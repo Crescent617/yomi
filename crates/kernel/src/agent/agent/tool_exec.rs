@@ -12,7 +12,9 @@
 //!        ├─ pre_tool_use hooks        — filesystem gate, first veto
 //!        ├─ permission check          — split into approved / denied
 //!        ├─ emit + save denied        — immediately persisted
-//!        └─ JoinSet (all calls in parallel)
+//!        └─ dispatch (see "Scheduling semantics")
+//!             ├─ pool tasks spawned for the slow tools
+//!             ├─ inline tools run in issue order
 //!             ├─ results buffered as they complete
 //!             └─ emitted + persisted in CALL order once the batch settles
 //!             on cancel: abort all, drain what finished, then persist a
@@ -25,26 +27,43 @@
 //!
 //! # Scheduling semantics
 //!
-//! Every approved call in a batch runs concurrently, capped at
-//! [`MAX_CONCURRENT_TOOL_CALLS`] (a safety valve, not a typical
-//! constraint), and results are buffered and persisted in the order the
-//! calls were issued — the transcript order is deterministic regardless
-//! of which call finishes first. Hook/permission-denied results still
-//! land before the executed ones, as before.
+//! Two classes, one ordering contract.
 //!
-//! "All parallel" is the whole scheduling policy on purpose (Claude Code
-//! partitions by per-call safety, Codex by per-tool declaration, Gemini
-//! CLI by a small exclusion list; each pays for the classification). The
-//! kernel's own guards remain: `edit`/`write` take a per-path exclusive
-//! lock, so two writes to the same file serialize instead of racing.
-//! Cross-tool dependencies are still the model's contract to split into
+//! Calls to local, millisecond-scale tools ([`INLINE_TOOL_NAMES`]) run
+//! inline — one after another, in the order the model issued them. Two
+//! edits to the same file, or a `write` followed by a `read` of the same
+//! path, then resolve in a fixed order instead of by task scheduling;
+//! with a pool they race, and the loser of a same-file pair fails on a
+//! stale `old_string`.
+//!
+//! Everything that can block — shells, subagents, network, MCP/extension
+//! tools — is spawned into a concurrent pool capped at
+//! [`MAX_CONCURRENT_TOOL_CALLS`] (a safety valve, not a typical
+//! constraint). The pool is spawned *before* the inline phase, so a slow
+//! call never waits behind the fast ones.
+//!
+//! Results are buffered and persisted in CALL order either way: the
+//! transcript is deterministic regardless of which call finishes first.
+//! Hook/permission-denied results still land before the executed ones, as
+//! before.
+//!
+//! The split is about *duration*, not safety — the sibling harnesses
+//! classify by per-call safety (Claude Code), per-tool declaration (Codex)
+//! or an exclusion list (Gemini CLI), which costs more for no ordering
+//! guarantee. Nothing inline waits on a network, a process, or a person;
+//! nothing pooled is assumed fast. `edit`/`write` keep their per-path
+//! lock: it still guards against concurrent agents on the same file.
+//! Cross-tool dependencies remain the model's contract to split into
 //! separate turns (see the Tool Usage section of the system prompt).
 
 use crate::event::{Event, StopReason, ToolEvent};
 use crate::tools::executor::{
     build_tool_result, execute_single_tool, log_tool_result, ToolExecutionResult,
 };
-use crate::tools::{Tool, ToolExecCtx};
+use crate::tools::{
+    Tool, ToolExecCtx, CRON_TOOL_NAME, EDIT_TOOL_NAME, READ_TOOL_NAME, REMINDER_TOOL_NAME,
+    SKILL_TOOL_NAME, TODO_TOOL_NAME, WRITE_TOOL_NAME,
+};
 use crate::types::{Message, MessageId, Role, ToolCall};
 use futures::FutureExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -60,6 +79,31 @@ use crate::agent::AgentState;
 /// a safety valve for pathological batches (a 20-call response must not
 /// spawn 20 processes); normal batches are 3-5 calls and never queue.
 const MAX_CONCURRENT_TOOL_CALLS: usize = 10;
+
+/// Tools that touch only local files or in-memory session state and finish
+/// in milliseconds. They run inline, in issue order — see the module
+/// docs. Everything else goes to the concurrent pool.
+const INLINE_TOOL_NAMES: &[&str] = &[
+    READ_TOOL_NAME,
+    EDIT_TOOL_NAME,
+    WRITE_TOOL_NAME,
+    TODO_TOOL_NAME,
+    REMINDER_TOOL_NAME,
+    SKILL_TOOL_NAME,
+];
+
+/// Whether a call runs inline (in issue order) instead of in the pool.
+///
+/// `cron` is the one tool whose cost depends on its arguments: `trigger`
+/// runs the job's action in-process and a shell job may take up to
+/// `cron::worker::EXECUTION_TIMEOUT_SECS` (five minutes), so only its CRUD
+/// actions are inline.
+fn runs_inline(call: &ToolCall) -> bool {
+    if call.name == CRON_TOOL_NAME {
+        return call.arguments["action"].as_str() != Some("trigger");
+    }
+    INLINE_TOOL_NAMES.contains(&call.name.as_str())
+}
 
 impl Agent {
     /// Entry point called from the main loop when in `ExecutingTool` state.
@@ -183,8 +227,9 @@ impl Agent {
         Some((all_calls, pending))
     }
 
-    /// Execute `pending_calls` after permission checks (dispatch by
-    /// purity: concurrent when all read-only, sequential otherwise).
+    /// Execute `pending_calls` after the pre-tool-use hooks and the
+    /// permission check, then dispatch the approved ones (see the module
+    /// docs for scheduling).
     async fn execute_tools(&mut self, pending_calls: Vec<ToolCall>) -> Result<(), AgentError> {
         // Pre-assign MessageIds so Start/End events share one stable ID.
         let message_ids = assign_message_ids(&pending_calls);
@@ -231,11 +276,11 @@ impl Agent {
         // Persist denied results immediately.
         self.emit_and_save_results(denied);
 
-        // Run every approved call concurrently (results land in call order).
+        // Dispatch every approved call (results land in call order).
         if approved.is_empty() {
             return Ok(());
         }
-        self.run_concurrent_batch(approved, &message_ids).await
+        self.run_batch(approved, &message_ids).await
     }
 
     /// Emit `ToolEvent::Start` for every pending call.
@@ -344,41 +389,46 @@ impl Agent {
         }
     }
 
-    /// Run the batch in a `JoinSet`. Results are buffered as they complete
-    /// and emitted + persisted in CALL order once the batch settles — the
-    /// transcript order is deterministic and matches the order the model
-    /// issued the calls.
-    async fn run_concurrent_batch(
+    /// Dispatch the batch and persist its results in call order.
+    ///
+    /// The pool starts first (its calls are the long poles), then the
+    /// inline calls run sequentially in issue order, then the pool is
+    /// drained. Results are buffered whichever phase produced them and
+    /// emitted + persisted once the batch settles.
+    async fn run_batch(
         &mut self,
         approved: Vec<ToolCall>,
         message_ids: &BTreeMap<String, MessageId>,
     ) -> Result<(), AgentError> {
         let cancel_token = self.create_runtime_token();
         let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_CALLS));
-        let mut join_set = self.spawn_tool_tasks(&approved, message_ids, &cancel_token, permits);
+        let mut join_set = self.spawn_pool_tasks(&approved, message_ids, &cancel_token, permits);
         let mut results: HashMap<String, ToolExecutionResult> = HashMap::new();
 
+        // Inline phase: no `spawn`, ordering is the whole point. A cancel
+        // is only observable between calls — these tools are milliseconds
+        // of `tokio::fs`, not pre-emptible work — but the pool is already
+        // running, so a cancel here still owes every unexecuted call a
+        // placeholder.
+        for call in approved.iter().filter(|c| runs_inline(c)) {
+            if self.cancel_token.is_cancelled() {
+                return Err(self
+                    .cancel_batch(&approved, &mut results, message_ids, &mut join_set)
+                    .await);
+            }
+            let params = self.params_for(call, message_ids, &cancel_token);
+            let result = execute_call_guarded(params).await;
+            results.insert(result.tool_call_id.clone(), result);
+        }
+
+        // Pool phase: collect the rest.
         loop {
             tokio::select! {
                 biased;
                 () = self.cancel_token.cancelled() => {
-                    join_set.abort_all();
-                    // Drain completed tasks before bailing so we don't lose
-                    // results that finished before the abort propagated.
-                    while let Some(outcome) = join_set.join_next().await {
-                        if let Some(result) = Self::unwrap_join_outcome(outcome) {
-                            results.insert(result.tool_call_id.clone(), result);
-                        }
-                    }
-                    // Real results interleave with synthesized cancelled
-                    // placeholders in call order — see
-                    // `persist_batch_in_order` for the chain-completeness
-                    // contract. On the daemon-shutdown path these
-                    // bus-published messages may be lost with the conductor —
-                    // the direct-written interruption marker remains the
-                    // guaranteed record.
-                    self.persist_batch_in_order(&approved, &mut results, Some(message_ids));
-                    return Err(AgentError::Cancelled("tool execution".into()));
+                    return Err(self
+                        .cancel_batch(&approved, &mut results, message_ids, &mut join_set)
+                        .await);
                 }
                 outcome = join_set.join_next() => {
                     match outcome {
@@ -394,6 +444,30 @@ impl Agent {
 
         self.persist_batch_in_order(&approved, &mut results, None);
         Ok(())
+    }
+
+    /// Cancel path, shared by both phases: abort the pool, drain whatever
+    /// finished before the abort propagated, then persist real results and
+    /// synthesized cancelled placeholders interleaved in call order (the
+    /// assistant→tool chain stays complete — see `persist_batch_in_order`).
+    async fn cancel_batch(
+        &mut self,
+        approved: &[ToolCall],
+        results: &mut HashMap<String, ToolExecutionResult>,
+        message_ids: &BTreeMap<String, MessageId>,
+        join_set: &mut JoinSet<ToolExecutionResult>,
+    ) -> AgentError {
+        join_set.abort_all();
+        while let Some(outcome) = join_set.join_next().await {
+            if let Some(result) = Self::unwrap_join_outcome(outcome) {
+                results.insert(result.tool_call_id.clone(), result);
+            }
+        }
+        // On the daemon-shutdown path these bus-published messages may be
+        // lost with the conductor — the direct-written interruption marker
+        // remains the guaranteed record.
+        self.persist_batch_in_order(approved, results, Some(message_ids));
+        AgentError::Cancelled("tool execution".into())
     }
 
     /// Assemble the execution params for one call.
@@ -458,8 +532,8 @@ impl Agent {
         }
     }
 
-    /// Spawn one task per approved call.
-    fn spawn_tool_tasks(
+    /// Spawn one pool task per approved call that is not inline.
+    fn spawn_pool_tasks(
         &self,
         calls: &[ToolCall],
         message_ids: &BTreeMap<String, MessageId>,
@@ -467,7 +541,7 @@ impl Agent {
         permits: Arc<tokio::sync::Semaphore>,
     ) -> JoinSet<ToolExecutionResult> {
         let mut join_set = JoinSet::new();
-        for call in calls {
+        for call in calls.iter().filter(|c| !runs_inline(c)) {
             let params = self.params_for(call, message_ids, cancel_token);
             let permits = Arc::clone(&permits);
             join_set.spawn(

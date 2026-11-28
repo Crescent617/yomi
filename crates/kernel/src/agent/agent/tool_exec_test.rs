@@ -667,61 +667,21 @@ mod dispatch {
     }
 }
 
-/// 纯查询批（`read`/`grep` 解析为 `Level::Safe`，这里借内建名表）：
-/// 并发执行（后发先至），但结果按发出序落库。
+/// 内联类工具（`read`/`edit`/`write`/…）按发出顺序串行执行：`edit`
+/// 慢（120ms）先发、`read` 快（10ms）后发，并发会让 read 先完成——
+/// 出现这个交错序就说明内联没生效。落库序与执行序一致。
 #[tokio::test]
-async fn pure_batch_runs_concurrently_and_persists_in_call_order() {
+async fn inline_calls_run_sequentially_in_issue_order() {
     use dispatch::*;
 
     let mut agent = spawn_agent().await;
     let log = order_log();
-    // "read" 慢（120ms）先发，"grep" 快（10ms）后发。
     agent
         .tool_registry
-        .register(logging_tool("read", log.clone(), "slow-read", 120));
+        .register(logging_tool("edit", log.clone(), "slow-edit", 120));
     agent
         .tool_registry
-        .register(logging_tool("grep", log.clone(), "fast-grep", 10));
-    push_batch(
-        &mut agent,
-        vec![("call-read", "read"), ("call-grep", "grep")],
-    );
-
-    agent.handle_execute_tool().await.expect("batch");
-
-    // 并发实证：grep 在 slow-read 仍在跑时已启动并完成（串行执行不可能
-    // 产生这个交错序）。
-    let entries = log.lock().unwrap().clone();
-    assert_eq!(
-        entries,
-        [
-            "start:slow-read",
-            "start:fast-grep",
-            "end:fast-grep",
-            "end:slow-read",
-        ],
-        "pure batch must overlap: {entries:?}"
-    );
-    // 完成序是 grep 先，但落库序必须是发出序。
-    assert_eq!(tool_result_ids(&agent), ["call-read", "call-grep"]);
-}
-
-/// 混合批（写操作 + 读）：所有调用同样并发执行，结果仍按发出序落库。
-/// 写/读之间没有分档规则——依赖关系由模型分轮表达，工具内部的自保手段
-/// （edit/write 的同路径文件锁）照常生效。
-#[tokio::test]
-async fn mixed_batch_runs_concurrently_with_ordered_results() {
-    use dispatch::*;
-
-    let mut agent = spawn_agent().await;
-    let log = order_log();
-    // edit 慢（120ms）先发，read 快（10ms）后发：并发则 read 先完成。
-    agent
-        .tool_registry
-        .register(logging_tool("edit", log.clone(), "edit-slow", 120));
-    agent
-        .tool_registry
-        .register(logging_tool("read", log.clone(), "read-fast", 10));
+        .register(logging_tool("read", log.clone(), "fast-read", 10));
     push_batch(&mut agent, vec![("call-1", "edit"), ("call-2", "read")]);
 
     agent.handle_execute_tool().await.expect("batch");
@@ -730,15 +690,185 @@ async fn mixed_batch_runs_concurrently_with_ordered_results() {
     assert_eq!(
         entries,
         [
-            "start:edit-slow",
-            "start:read-fast",
-            "end:read-fast",
-            "end:edit-slow",
+            "start:slow-edit",
+            "end:slow-edit",
+            "start:fast-read",
+            "end:fast-read",
         ],
-        "a batch with a write must still overlap: {entries:?}"
+        "inline calls must run one after another, in issue order: {entries:?}"
     );
-    // 完成序是 read 先，落库序仍是发出序。
     assert_eq!(tool_result_ids(&agent), ["call-1", "call-2"]);
+}
+
+/// 池化调用不等待内联调用（先起池、再跑内联），但结果仍按发出序落库：
+/// `grep`（池，120ms）先发、`edit`（内联，10ms）后发，edit 在 grep 结束
+/// 前就完成，而 transcript 里仍是 grep 的结果在前。
+#[tokio::test]
+async fn pool_starts_before_inline_and_results_keep_call_order() {
+    use dispatch::*;
+
+    let mut agent = spawn_agent().await;
+    let log = order_log();
+    agent
+        .tool_registry
+        .register(logging_tool("grep", log.clone(), "slow-grep", 120));
+    agent
+        .tool_registry
+        .register(logging_tool("edit", log.clone(), "fast-edit", 10));
+    push_batch(
+        &mut agent,
+        vec![("call-grep", "grep"), ("call-edit", "edit")],
+    );
+
+    agent.handle_execute_tool().await.expect("batch");
+
+    let entries = log.lock().unwrap().clone();
+    let pos = |needle: &str| {
+        entries
+            .iter()
+            .position(|e| e == needle)
+            .unwrap_or_else(|| panic!("missing {needle} in {entries:?}"))
+    };
+    assert!(
+        pos("end:fast-edit") < pos("end:slow-grep"),
+        "the inline call must finish while the pooled one is still running: {entries:?}"
+    );
+    assert_eq!(tool_result_ids(&agent), ["call-grep", "call-edit"]);
+}
+
+/// 内联阶段被取消：已经跑完的内联调用留下真实结果，还没轮到的内联
+/// 调用和仍在池里的调用都补 cancelled 占位，批仍是完整的
+/// assistant→tool 链。
+#[tokio::test]
+async fn cancel_during_inline_phase_persists_placeholders() {
+    use crate::tools::executor::CANCELLED_TOOL_OUTPUT_TEXT;
+    use crate::types::TOOL_CANCELLED_META_KEY;
+    use dispatch::*;
+    use std::time::Duration;
+
+    let mut agent = spawn_agent().await;
+    let log = order_log();
+    agent
+        .tool_registry
+        .register(logging_tool("read", log.clone(), "slow-read", 100));
+    agent
+        .tool_registry
+        .register(logging_tool("edit", log.clone(), "never-edit", 10));
+    agent.tool_registry.register(NamedTool {
+        name: "shell",
+        run: Box::new(|| {
+            Box::pin(async {
+                std::future::pending::<()>().await;
+                unreachable!()
+            })
+        }),
+    });
+    push_batch(
+        &mut agent,
+        vec![
+            ("call-read", "read"),
+            ("call-edit", "edit"),
+            ("call-shell", "shell"),
+        ],
+    );
+
+    let cancel = agent.cancel_token.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        cancel.cancel();
+    });
+
+    let result = tokio::time::timeout(Duration::from_secs(10), agent.handle_execute_tool())
+        .await
+        .expect("batch should settle promptly after cancel");
+    assert!(
+        matches!(result, Err(crate::agent::AgentError::Cancelled(_))),
+        "expected cancellation, got {result:?}"
+    );
+    // 取消落在第一个内联调用执行期间：第二个内联调用根本没开始。
+    assert_eq!(
+        log.lock().unwrap().clone(),
+        ["start:slow-read", "end:slow-read"],
+        "the pending inline call must never start"
+    );
+
+    assert_eq!(
+        tool_result_ids(&agent),
+        ["call-read", "call-edit", "call-shell"]
+    );
+    let text_of = |id: &str| {
+        let msg = agent
+            .message_buffer
+            .messages()
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("missing tool result for {id}"));
+        match msg.content.first() {
+            Some(crate::types::ContentBlock::Text { text }) => (text.clone(), msg.clone()),
+            other => panic!("expected text content, got {other:?}"),
+        }
+    };
+    let (done_text, done_msg) = text_of("call-read");
+    assert!(done_text.contains("slow-read ok"), "{done_text}");
+    assert!(!done_msg
+        .metadata
+        .as_ref()
+        .is_some_and(|md| md.contains_key(TOOL_CANCELLED_META_KEY)));
+    for id in ["call-edit", "call-shell"] {
+        let (text, msg) = text_of(id);
+        assert_eq!(text, format!("Error: {CANCELLED_TOOL_OUTPUT_TEXT}"));
+        assert_eq!(
+            msg.metadata
+                .as_ref()
+                .and_then(|md| md.get(TOOL_CANCELLED_META_KEY))
+                .map(String::as_str),
+            Some("true"),
+            "cancelled flag missing on {id}"
+        );
+    }
+}
+
+/// 分级只看耗时：`cron` 的 CRUD 动作是本地 JSON store 读写（内联），
+/// `trigger` 在工具里直接跑 job action、shell job 最长 300s（进池）。
+#[test]
+fn inline_classification_splits_by_duration() {
+    let call = |name: &str, args: serde_json::Value| ToolCall {
+        id: "c".to_string(),
+        name: name.to_string(),
+        arguments: args,
+    };
+    for name in ["read", "edit", "write", "todo", "reminder", "skill"] {
+        assert!(
+            super::runs_inline(&call(name, json!({}))),
+            "{name} is inline"
+        );
+    }
+    for name in [
+        "shell",
+        "agent",
+        "grep",
+        "glob",
+        "sleep",
+        "web_search",
+        "ask_user",
+        "post_message",
+        "some_ext_tool",
+    ] {
+        assert!(
+            !super::runs_inline(&call(name, json!({}))),
+            "{name} belongs to the pool"
+        );
+    }
+    for action in ["list", "get", "create", "update", "delete"] {
+        assert!(
+            super::runs_inline(&call("cron", json!({ "action": action }))),
+            "cron {action} is inline"
+        );
+    }
+    assert!(!super::runs_inline(&call(
+        "cron",
+        json!({ "action": "trigger" })
+    )));
 }
 
 /// 并发阀门：同批同时执行上限 `MAX_CONCURRENT_TOOL_CALLS`（10）；超出
