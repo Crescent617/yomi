@@ -547,7 +547,7 @@ async fn fresh_results_do_not_trip_the_guard() {
     );
 }
 
-// ── dispatch semantics: purity-based scheduling ─────────────────────────────
+// ── dispatch semantics: duration-based scheduling ───────────────────────────
 
 /// Shared harness for the two dispatch tests below: spawn a bare agent and
 /// register mock tools under the given names.
@@ -667,9 +667,8 @@ mod dispatch {
     }
 }
 
-/// 内联类工具（`read`/`edit`/`write`/…）按发出顺序串行执行：`edit`
-/// 慢（120ms）先发、`read` 快（10ms）后发，并发会让 read 先完成——
-/// 出现这个交错序就说明内联没生效。落库序与执行序一致。
+/// 内联类按发出顺序串行：edit 慢（120ms）先发、read 快（10ms）后发，
+/// 并发会产生交错序——出现即说明内联没生效。
 #[tokio::test]
 async fn inline_calls_run_sequentially_in_issue_order() {
     use dispatch::*;
@@ -700,9 +699,8 @@ async fn inline_calls_run_sequentially_in_issue_order() {
     assert_eq!(tool_result_ids(&agent), ["call-1", "call-2"]);
 }
 
-/// 池化调用不等待内联调用（先起池、再跑内联），但结果仍按发出序落库：
-/// `grep`（池，120ms）先发、`edit`（内联，10ms）后发，edit 在 grep 结束
-/// 前就完成，而 transcript 里仍是 grep 的结果在前。
+/// 池先于内联启动：内联的 edit（10ms）在池里的 grep（120ms）结束前
+/// 完成，但落库仍按发出序（grep 在前）。
 #[tokio::test]
 async fn pool_starts_before_inline_and_results_keep_call_order() {
     use dispatch::*;
@@ -736,9 +734,8 @@ async fn pool_starts_before_inline_and_results_keep_call_order() {
     assert_eq!(tool_result_ids(&agent), ["call-grep", "call-edit"]);
 }
 
-/// 内联阶段被取消：已经跑完的内联调用留下真实结果，还没轮到的内联
-/// 调用和仍在池里的调用都补 cancelled 占位，批仍是完整的
-/// assistant→tool 链。
+/// 内联阶段被取消：已完成的内联调用留真实结果，没轮到的内联调用和
+/// 仍在池里的调用补 cancelled 占位，批仍完整。
 #[tokio::test]
 async fn cancel_during_inline_phase_persists_placeholders() {
     use crate::tools::executor::CANCELLED_TOOL_OUTPUT_TEXT;
@@ -828,8 +825,8 @@ async fn cancel_during_inline_phase_persists_placeholders() {
     }
 }
 
-/// 分级只看耗时：`cron` 的 CRUD 动作是本地 JSON store 读写（内联），
-/// `trigger` 在工具里直接跑 job action、shell job 最长 300s（进池）。
+/// 分级只看耗时：cron 的 CRUD 内联、trigger 进池（shell job 最长
+/// 300s）；未知/缺失 action 默认进池。
 #[test]
 fn inline_classification_splits_by_duration() {
     let call = |name: &str, args: serde_json::Value| ToolCall {
@@ -869,6 +866,13 @@ fn inline_classification_splits_by_duration() {
         "cron",
         json!({ "action": "trigger" })
     )));
+    // 未知/缺失/非对象 action 一律进池（fail 方向是并发，无害）。
+    assert!(!super::runs_inline(&call("cron", json!({}))));
+    assert!(!super::runs_inline(&call(
+        "cron",
+        json!({ "action": "replay" })
+    )));
+    assert!(!super::runs_inline(&call("cron", json!("not-an-object"))));
 }
 
 /// 并发阀门：同批同时执行上限 `MAX_CONCURRENT_TOOL_CALLS`（10）；超出
