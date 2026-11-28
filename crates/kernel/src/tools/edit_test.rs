@@ -397,19 +397,18 @@ async fn test_concurrent_edit_overlapping_old_str() {
 }
 
 #[tokio::test]
-async fn test_blind_edit_does_not_unlock_write_overwrite() {
-    // A successful edit on a never-read file must NOT mark it as known:
-    // write-overwrite's read-first gate stays closed until an actual read.
+async fn test_edit_then_write_without_read() {
+    // Neither tool requires a prior read. An edit on a never-read file
+    // succeeds; a following create-mode write is rejected because the file
+    // exists (write is create-only), so the edited content survives.
     let temp_dir = TempDir::new().unwrap();
     let base_path = temp_dir.path().canonicalize().unwrap();
 
     let file_path = base_path.join("test.txt");
     tokio::fs::write(&file_path, "hello world").await.unwrap();
 
-    let store = Arc::new(FileStateStore::new());
-    let edit_tool = EditTool::new(Arc::clone(&store));
+    let edit_tool = EditTool::new(None);
 
-    // Blind edit succeeds (edit itself has no gate)
     let args = serde_json::json!({
         "path": "test.txt",
         "old_str": "hello",
@@ -419,21 +418,16 @@ async fn test_blind_edit_does_not_unlock_write_overwrite() {
     let result = edit_tool.exec(args, ctx).await.unwrap();
     assert!(!result.is_error);
 
-    // ...but the file is still unknown to the store
-    assert!(!store.has_recorded(&file_path));
-
-    // So write-overwrite is still blocked by the read-first gate
-    let write_tool = crate::tools::write::WriteTool::new(store);
+    let write_tool = crate::tools::write::WriteTool::new();
     let args = serde_json::json!({
         "file_path": "test.txt",
-        "content": "blind overwrite"
+        "content": "overwritten"
     });
     let ctx = ToolExecCtx::new("test2", &base_path, "test-session");
     let result = write_tool.exec(args, ctx).await.unwrap();
     assert!(result.is_error);
-    assert!(result.error_text().contains("not been read"));
+    assert!(result.error_text().contains("already exists"));
 
-    // Content from the earlier edit is untouched by the rejected overwrite
     let content = tokio::fs::read_to_string(&file_path).await.unwrap();
     assert_eq!(content, "goodbye world");
 }

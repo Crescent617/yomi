@@ -750,3 +750,45 @@ async fn mixed_batch_runs_concurrently_with_ordered_results() {
     // 完成序是 read 先，落库序仍是发出序。
     assert_eq!(tool_result_ids(&agent), ["call-1", "call-2"]);
 }
+
+/// 并发阀门：同批同时执行上限 `MAX_CONCURRENT_TOOL_CALLS`（10）；超出
+/// 的调用排队而不是一次全起。15 个各 20ms 的调用：峰值并发 ≤10，且
+/// 明显 >1（证明仍在并行）。
+#[tokio::test]
+async fn batch_concurrency_is_capped() {
+    use dispatch::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut agent = spawn_agent().await;
+    let now_running = std::sync::Arc::new(AtomicUsize::new(0));
+    let peak = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = now_running.clone();
+    let peak_c = peak.clone();
+    agent.tool_registry.register(NamedTool {
+        name: "probe_capped",
+        run: Box::new(move || {
+            let counter = counter.clone();
+            let peak_c = peak_c.clone();
+            Box::pin(async move {
+                let running = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_c.fetch_max(running, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                counter.fetch_sub(1, Ordering::SeqCst);
+                crate::types::ToolOutput::text("ok")
+            })
+        }),
+    });
+
+    let calls: Vec<(String, &'static str)> = (0..15)
+        .map(|i| (format!("call-{i}"), "probe_capped"))
+        .collect();
+    let calls_ref: Vec<(&str, &str)> = calls.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+    push_batch(&mut agent, calls_ref);
+
+    agent.handle_execute_tool().await.expect("batch");
+
+    let peak = peak.load(Ordering::SeqCst);
+    assert!(peak <= 10, "peak concurrency must be capped, got {peak}");
+    assert!(peak > 1, "calls must still run in parallel, got {peak}");
+    assert_eq!(tool_result_ids(&agent).len(), 15);
+}

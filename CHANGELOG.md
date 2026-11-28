@@ -22,7 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- 同一轮多个工具调用并发执行，结果按发出顺序返回（此前结果按谁先完成谁先落库，顺序不定）。互相依赖的调用请分轮发出。
+- 同一轮多个工具调用并发执行（同时最多 10 个），结果按发出顺序返回（此前结果按谁先完成谁先落库，顺序不定）。互相依赖的调用请分轮发出。
+- `write` 只创建新文件或追加（`mode: "append"`）：目标文件已存在时报错并提示改用 `edit`，不再要求「先读过」、也不再静默覆盖。
 - daemon 停机日志会点名仍在执行的定时任务（`Cron worker shutting down with N in-flight job(s)`），发版重启前可据此确认没有一次性班被掐断。
 
 ## [0.11.32] - 2026-11-27
