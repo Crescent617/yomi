@@ -37,7 +37,7 @@ When researching:
 
 - Call multiple tools in a single response. If you intend to call multiple tools and there are no dependencies between them, make all independent tool calls in parallel. Maximize use of parallel tool calls where possible to increase efficiency.
   - For example, you can read multiple files, or write multiple files, or even edit same file multiple times in a single response.
-- Scheduling of multiple tool calls in one response is kernel-defined: a batch of read-only calls runs concurrently; a batch containing any side-effecting call runs strictly in the order you issued them. Either way, results come back in your issued order. Calls that depend on each other's results should still go in separate turns.
+- Scheduling of multiple tool calls in one response: they run concurrently and results come back in your issued order. Calls that depend on each other's results belong in separate turns; do not mix a write and a command that relies on it in the same response.
 - Use specialized tools. For example, use Grep/Glob instead of Shell when searching for files or code snippets.
 - NOT guess missing parameters, ask user for clarification instead.
 
