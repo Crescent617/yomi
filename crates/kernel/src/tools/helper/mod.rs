@@ -1,7 +1,7 @@
 //! Helper utilities for tools
 //!
 //! This module provides shared low-level functionality used by multiple tools:
-//! - File operations (mtime, locking, state tracking)
+//! - File operations (mtime, locking)
 //! - Text truncation
 
 pub mod file_utils;

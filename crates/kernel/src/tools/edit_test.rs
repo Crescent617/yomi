@@ -54,10 +54,10 @@ async fn test_edit_tool_no_read_first_multiline() {
 
 #[tokio::test]
 async fn test_edit_succeeds_despite_external_change_elsewhere() {
-    // Anti-regression pin: edit has NO staleness gate. Even with a recorded
-    // mtime that no longer matches (file modified externally), the edit must
-    // succeed as long as old_str matches the current bytes. If a staleness
-    // gate is ever re-introduced, this test goes red.
+    // Anti-regression pin: edit has NO staleness gate. The file is modified
+    // externally between calls; the edit must still succeed as long as
+    // old_str matches the current bytes. If a staleness gate is ever
+    // re-introduced, this test goes red.
     let temp_dir = TempDir::new().unwrap();
     let base_path = temp_dir.path().canonicalize().unwrap();
 
@@ -66,9 +66,7 @@ async fn test_edit_succeeds_despite_external_change_elsewhere() {
         .await
         .unwrap();
 
-    // 外部修改文件的其他区域（store 未更新）
-    // sleep 1.1s 确保 mtime 真的变化（超过秒级粒度文件系统的分辨率）
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    // 外部修改文件的其他区域
     tokio::fs::write(&file_path, "hello\nCHANGED\nfoo")
         .await
         .unwrap();
@@ -103,7 +101,7 @@ async fn test_edit_external_change_breaks_old_str_match() {
         .await
         .unwrap();
 
-    let tool = EditTool::default();
+    let tool = EditTool::new();
     let args = serde_json::json!({
         "path": "test.txt",
         "old_str": "hello\nworld",

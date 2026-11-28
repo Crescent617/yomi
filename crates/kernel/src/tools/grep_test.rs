@@ -23,7 +23,7 @@ async fn test_grep_tool_filename() {
         .await
         .unwrap();
 
-    let tool = GrepTool::default();
+    let tool = GrepTool::new();
     let args = serde_json::json!({
         "pattern": "println!",
         "output_mode": "filename"
@@ -49,7 +49,7 @@ async fn test_grep_tool_content_mode() {
     .await
     .unwrap();
 
-    let tool = GrepTool::default();
+    let tool = GrepTool::new();
     let args = serde_json::json!({
         "pattern": "println!",
         "output_mode": "content"
@@ -70,7 +70,7 @@ async fn test_grep_tool_case_insensitive() {
         .await
         .unwrap();
 
-    let tool = GrepTool::default();
+    let tool = GrepTool::new();
     let args = serde_json::json!({
         "pattern": "main",
         "output_mode": "content",
@@ -95,7 +95,7 @@ async fn test_grep_tool_glob_filter() {
         .await
         .unwrap();
 
-    let tool = GrepTool::default();
+    let tool = GrepTool::new();
     let args = serde_json::json!({
         "pattern": "main",
         "glob": "*.rs"
@@ -117,7 +117,7 @@ async fn test_grep_tool_no_matches() {
         .await
         .unwrap();
 
-    let tool = GrepTool::default();
+    let tool = GrepTool::new();
     let args = serde_json::json!({
         "pattern": "nonexistent",
         "output_mode": "filename"
@@ -141,7 +141,7 @@ async fn test_grep_tool_context_lines() {
     .await
     .unwrap();
 
-    let tool = GrepTool::default();
+    let tool = GrepTool::new();
     let args = serde_json::json!({
         "pattern": "fn main",
         "output_mode": "content",
@@ -188,7 +188,7 @@ async fn test_grep_tool_hidden_files() {
         .await
         .unwrap();
 
-    let tool = GrepTool::default();
+    let tool = GrepTool::new();
 
     // Always searches hidden files (claude-code behavior)
     let args = serde_json::json!({

@@ -61,7 +61,15 @@ impl Tool for WriteTool {
             .as_str()
             .ok_or_else(|| KernelError::tool("Missing 'content' argument"))?;
         let mode = args["mode"].as_str().unwrap_or("create");
-        let is_append = mode == "append";
+        let is_append = match mode {
+            "create" => false,
+            "append" => true,
+            other => {
+                return Ok(ToolOutput::error(format!(
+                    "Invalid mode: {other}. Use \"create\" (default) or \"append\"."
+                )))
+            }
+        };
 
         // Note: file_path is expected to be absolute from the agent
         // But we also support relative paths for convenience
@@ -108,10 +116,31 @@ impl Tool for WriteTool {
             file.write_all(content.as_bytes()).await?;
             file.flush().await?;
         } else {
-            tokio::fs::write(&path, content).await?;
+            // create_new：把 create-only 做成文件系统级原子操作——
+            // g_lock 只挡得住本进程，挡不住外部同时写同一文件。
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .await
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        KernelError::tool(format!(
+                            "File already exists: {file_path_str}. Use edit to modify it, or mode \"append\" to append; delete the file first if you really mean to replace it."
+                        ))
+                    } else {
+                        KernelError::from(e)
+                    }
+                })?;
+            file.write_all(content.as_bytes()).await?;
+            file.flush().await?;
         }
 
-        let op = if is_append { "appended" } else { "created" };
+        let op = if is_append && file_exists {
+            "appended"
+        } else {
+            "created"
+        };
         Ok(ToolOutput::text_with_summary(
             format!("File {op}: {file_path_str}"),
             "",

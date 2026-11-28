@@ -17,13 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `yomi cron list` 新增 LAST RUN 与 LAST ERROR 两列：定时任务的最近执行时间与最近失败原因；图形界面 Automation 面板同步显示。任务消息发出后的 agent 执行失败（模型重试耗尽、daemon 重启打断、撞迭代上限、循环熔断）从此写进 LAST ERROR，此前这类失败完全不可见。
+- `yomi cron list` 新增 LAST RUN 与 LAST ERROR 两列：定时任务的最近执行时间与最近失败原因；图形界面 Automation 面板同步显示。任务消息发出后的 agent 执行失败（模型重试耗尽、daemon 优雅停机打断、撞迭代上限、循环熔断）从此写进 LAST ERROR，此前这类失败完全不可见；kill -9 强杀导致的在途失败仍不可见。
 - 新增环境变量 `YOMI_STREAM_RETRY_BUDGET_SECS`（默认 `1800`）：模型调用重试的总时长预算，超过即判定本轮失败并给出清晰报错，不再无限退避重试（此前上游故障时单轮可静默重试一小时以上）。
 
 ### Changed
 
 - 同一轮多个工具调用按工具耗时分开调度：`read`/`edit`/`write`/`todo`/`reminder`/`skill` 与 `cron` 的增删改查按发出顺序依次执行（同一文件的两次修改、先写后读都按你发出的顺序生效），其余（`shell`、`agent`、`web_search`、`grep`、`glob`、`cron trigger` 等耗时调用）并发执行（同时最多 10 个）；结果一律按发出顺序返回。互相依赖的调用仍建议分轮发出。
-- `write` 只创建新文件或追加（`mode: "append"`）：目标文件已存在时报错并提示改用 `edit`，不再要求「先读过」、也不再静默覆盖。
+- `write` 只创建新文件或追加（`mode: "append"`）：目标文件已存在时报错并提示改用 `edit`，不再要求「先读过」、也不再静默覆盖。`mode` 取值由 `overwrite` 更名为 `create`（默认，行为即创建），传旧值 `overwrite` 会报参数错误。
 - daemon 停机日志会点名仍在执行的定时任务（`Cron worker shutting down with N in-flight job(s)`），发版重启前可据此确认没有一次性班被掐断。
 
 ## [0.11.32] - 2026-11-27
