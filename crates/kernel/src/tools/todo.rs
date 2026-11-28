@@ -161,11 +161,6 @@ impl Tool for TodoTool {
         TODO_TOOL_NAME
     }
 
-    // Safe 级别（自动批准）但写会话 todo 状态：批调度须按发出序串行。
-    fn side_effects(&self) -> bool {
-        true
-    }
-
     fn desc(&self) -> &'static str {
         r"Manage todo list for tracking progress.
 When to use:

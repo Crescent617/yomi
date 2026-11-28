@@ -12,32 +12,32 @@
 //!        ├─ pre_tool_use hooks        — filesystem gate, first veto
 //!        ├─ permission check          — split into approved / denied
 //!        ├─ emit + save denied        — immediately persisted
-//!        └─ dispatch by purity:
-//!             ├─ all calls resolve to Level::Safe (read-only)
-//!             │    → JoinSet (parallel exec), results buffered and
-//!             │      emitted + persisted in CALL order
-//!             └─ any side-effecting call (Caution/Dangerous)
-//!                  → strictly sequential in call order
-//!             on cancel: abort what is running, persist what finished,
-//!             then persist a synthesized cancelled result for every
-//!             call that never did — the assistant→tool chain stays
-//!             complete, so `sanitize` keeps the batch in context
+//!        └─ JoinSet (all calls in parallel)
+//!             ├─ results buffered as they complete
+//!             └─ emitted + persisted in CALL order once the batch settles
+//!             on cancel: abort all, drain what finished, then persist a
+//!             synthesized cancelled result for every call that never did —
+//!             the assistant→tool chain stays complete, so `sanitize` keeps
+//!             the batch in context
 //!   └─ finish_tool_batch()           — loop guard (warn / break), then back
 //!                                      to Streaming for the next model round
 //! ```
 //!
 //! # Scheduling semantics
 //!
-//! Kernel-defined, not model-convention: an executed batch's results are
-//! persisted in the order the calls were issued ("先出先执行" holds on the
-//! result side; hook/permission-denied results still land first, as
-//! before), and a batch containing any side-effecting call executes
-//! strictly in issue order — `write A` followed by `edit A` in one
-//! message can no longer race. Batches of pure queries keep full
-//! concurrency (wall time max instead of sum). Purity reuses the
-//! permission resolver's chokepoint (`Level::Safe`), minus tools that
-//! declare kernel-state side effects (`Tool::side_effects`, e.g.
-//! todo/reminder).
+//! Every approved call in a batch runs concurrently (the pre-2026-11
+//! behavior), and results are persisted in the order the calls were
+//! issued — the transcript order is deterministic regardless of which
+//! call finishes first. Hook/permission-denied results still land before
+//! the executed ones, as before.
+//!
+//! "All parallel" is the whole scheduling policy on purpose (Claude Code
+//! partitions by per-call safety, Codex by per-tool declaration, Gemini
+//! CLI by a small exclusion list; each pays for the classification). The
+//! kernel's own guards remain: `edit`/`write` take a per-path exclusive
+//! lock, so two writes to the same file serialize instead of racing.
+//! Cross-tool dependencies are still the model's contract to split into
+//! separate turns (see the Tool Usage section of the system prompt).
 
 use crate::event::{Event, StopReason, ToolEvent};
 use crate::tools::executor::{
@@ -54,12 +54,6 @@ use tracing::Instrument;
 use super::super::AgentError;
 use super::Agent;
 use crate::agent::AgentState;
-
-/// Grace for an in-flight sequential call to finish wrapping its result
-/// after cancel fires (the tool holds the same cancel token and usually
-/// winds down immediately) — side effects may already have happened, so
-/// the transcript should prefer the real result over a placeholder.
-const SERIAL_CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Agent {
     /// Entry point called from the main loop when in `ExecutingTool` state.
@@ -231,8 +225,11 @@ impl Agent {
         // Persist denied results immediately.
         self.emit_and_save_results(denied);
 
-        // Dispatch approved calls (concurrent or sequential by purity).
-        self.run_parallel(approved, &message_ids).await
+        // Run every approved call concurrently (results land in call order).
+        if approved.is_empty() {
+            return Ok(());
+        }
+        self.run_concurrent_batch(approved, &message_ids).await
     }
 
     /// Emit `ToolEvent::Start` for every pending call.
@@ -341,42 +338,11 @@ impl Agent {
         }
     }
 
-    /// Dispatch an approved batch by purity: an all-read-only batch runs
-    /// concurrently; a batch containing any side-effecting call runs
-    /// strictly in issue order. Either way results land in call order.
-    async fn run_parallel(
-        &mut self,
-        approved: Vec<ToolCall>,
-        message_ids: &BTreeMap<String, MessageId>,
-    ) -> Result<(), AgentError> {
-        if approved.is_empty() {
-            return Ok(());
-        }
-        if approved.iter().all(|c| self.is_pure_call(c)) {
-            self.run_pure_concurrent(approved, message_ids).await
-        } else {
-            self.run_serial(approved, message_ids).await
-        }
-    }
-
-    /// Purity reuses the permission resolver's single chokepoint
-    /// (`Level::Safe` = read-only per the builtin table / declared level /
-    /// shell command text), minus tools that declare kernel-state side
-    /// effects (todo/reminder): those auto-approve as Safe but mutate
-    /// session state, so a batch of them must keep issue-order execution.
-    fn is_pure_call(&self, call: &ToolCall) -> bool {
-        let tool = self.tool_registry.get(&call.name);
-        let declared = tool.as_ref().and_then(|tool| tool.level());
-        crate::permission::resolve_level(declared, &call.name, &call.arguments)
-            == crate::permission::Level::Safe
-            && !tool.is_some_and(|tool| tool.side_effects())
-    }
-
-    /// Run an all-read-only batch in a `JoinSet`. Results are buffered as
-    /// they complete and emitted + persisted in CALL order once the batch
-    /// settles — the transcript order is deterministic and matches the
-    /// order the model issued the calls.
-    async fn run_pure_concurrent(
+    /// Run the batch in a `JoinSet`. Results are buffered as they complete
+    /// and emitted + persisted in CALL order once the batch settles — the
+    /// transcript order is deterministic and matches the order the model
+    /// issued the calls.
+    async fn run_concurrent_batch(
         &mut self,
         approved: Vec<ToolCall>,
         message_ids: &BTreeMap<String, MessageId>,
@@ -423,52 +389,7 @@ impl Agent {
         Ok(())
     }
 
-    /// Run a batch containing side-effecting calls strictly in issue order:
-    /// `write A` followed by `edit A` in one message can no longer race.
-    /// Each result is emitted + persisted as soon as its call finishes —
-    /// sequential execution IS call order, so no buffering is needed.
-    async fn run_serial(
-        &mut self,
-        approved: Vec<ToolCall>,
-        message_ids: &BTreeMap<String, MessageId>,
-    ) -> Result<(), AgentError> {
-        let cancel_token = self.create_runtime_token();
-
-        let mut index = 0;
-        while index < approved.len() {
-            let params = self.params_for(&approved[index], message_ids, &cancel_token);
-            let mut in_flight = std::pin::pin!(execute_call_guarded(params));
-            let result = tokio::select! {
-                biased;
-                () = self.cancel_token.cancelled() => {
-                    // 副作用可能已发生：给在途调用一段宽限把真实结果收尾
-                    //（工具持有同一个 cancel token，通常会立刻自行了断），
-                    // 宽限耗尽才按未完成处理——transcript 尽量记真实结果。
-                    tokio::time::timeout(SERIAL_CANCEL_GRACE, &mut in_flight)
-                        .await
-                        .ok()
-                }
-                result = &mut in_flight => Some(result),
-            };
-            let Some(result) = result else {
-                // Current + remaining calls never produced a result —
-                // cancelled placeholders in call order (see
-                // `persist_batch_in_order`).
-                self.persist_batch_in_order(
-                    &approved[index..],
-                    &mut HashMap::new(),
-                    Some(message_ids),
-                );
-                return Err(AgentError::Cancelled("tool execution".into()));
-            };
-            self.emit_and_save_results(vec![result]);
-            index += 1;
-        }
-        Ok(())
-    }
-
-    /// Assemble the execution params for one call (shared by the
-    /// concurrent and sequential dispatch paths).
+    /// Assemble the execution params for one call.
     fn params_for(
         &self,
         call: &ToolCall,

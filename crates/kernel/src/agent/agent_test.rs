@@ -664,6 +664,7 @@ async fn cancelled_agent_exits_loop() {
 /// error → retry loop → the emitted `Retrying` event's `wait_ms` (floored
 /// at 1s, plus up to 25% jitter).
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // 环境变量互斥锁需要跨 await 持有
 async fn retrying_event_carries_retry_after_wait() {
     use crate::agent::{Agent, AgentShared, AgentSpawnArgs};
     use crate::provider::ModelConfig;
@@ -2341,9 +2342,10 @@ async fn loop_max_iterations_winds_down_visibly_without_turn_hooks() {
 
 /// 重试墙钟预算：`YOMI_STREAM_RETRY_BUDGET_SECS=1`，stub endpoint 每次
 /// 延迟 1.5s 才报 429（可重试错误）——首次失败到达时预算已耗尽，
-/// 必须以 "retry budget exhausted" 失败而不是继续重试（max_retries
-/// 保持默认 20，确保终止来自预算而非次数）。
+/// 必须以「预算耗尽」错误失败而不是继续重试（重试次数上限保持默认
+/// 20，确保终止来自预算而非次数）。
 #[tokio::test]
+#[allow(clippy::await_holding_lock)] // 环境变量互斥锁需要跨 await 持有
 async fn retry_budget_exhaustion_fails_the_turn() {
     use crate::agent::{Agent, AgentShared, AgentSpawnArgs};
     use crate::provider::ModelConfig;
