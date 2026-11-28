@@ -7,6 +7,11 @@ use crate::agent::{AgentError, CancelToken};
 use crate::types::FinishReason;
 use std::time::Duration;
 
+/// 改 stream 重试相关环境变量的测试必须串行：env 是进程级的，并行跑时
+/// 一个测试设的预算/次数会漏进另一个测试（2026-11-28 实测互染：预算=1
+/// 让 Retry-After 测试的首次失败直接触发预算分支，Retrying 事件缺席）。
+static STREAM_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn auto_continue_is_claimed_only_once_until_reset() {
     let mut used = false;
@@ -668,7 +673,8 @@ async fn retrying_event_carries_retry_after_wait() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     // One retry only: the first failure emits the Retrying event under
-    // test, the second fails the run.
+    // test, the second fails the run. 串行化：env 是进程级的。
+    let _env = STREAM_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::env::set_var("YOMI_STREAM_MAX_RETRIES", "1");
 
     // Stub model endpoint: read the full request (so the client never sees
@@ -2331,4 +2337,110 @@ async fn loop_max_iterations_winds_down_visibly_without_turn_hooks() {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), loop_task)
         .await
         .expect("agent loop must exit after cancel");
+}
+
+/// 重试墙钟预算：`YOMI_STREAM_RETRY_BUDGET_SECS=1`，stub endpoint 每次
+/// 延迟 1.5s 才报 429（可重试错误）——首次失败到达时预算已耗尽，
+/// 必须以 "retry budget exhausted" 失败而不是继续重试（max_retries
+/// 保持默认 20，确保终止来自预算而非次数）。
+#[tokio::test]
+async fn retry_budget_exhaustion_fails_the_turn() {
+    use crate::agent::{Agent, AgentShared, AgentSpawnArgs};
+    use crate::provider::ModelConfig;
+    use crate::types::SessionId;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 串行化：env 是进程级的（与 Retry-After 测试互斥）。
+    let _env = STREAM_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::env::set_var("YOMI_STREAM_RETRY_BUDGET_SECS", "1");
+
+    // Stub model endpoint：读完整请求后睡 1.5s 再回 429（可重试）。
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let body = r#"{"error":{"message":"rate limited","type":"rate_limit_error","code":"rate_limit_exceeded"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let model_config = ModelConfig {
+        name: "test".to_string(),
+        model_id: "stub-model".to_string(),
+        endpoint: format!("http://{addr}"),
+        api_key: "stub-key".to_string(),
+        context_window: 128_000,
+        ..ModelConfig::default()
+    };
+    let mut models = BTreeMap::new();
+    models.insert("test".to_string(), model_config);
+    let shared = Arc::new(AgentShared::new(
+        Arc::new(models),
+        "test".to_string(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        None,
+    ));
+
+    let working_dir = tempfile::tempdir().unwrap();
+    let args = AgentSpawnArgs {
+        base_prompt: "test".to_string(),
+        skills: Vec::new(),
+        history: Vec::new(),
+        session_id: SessionId::new().to_string(),
+        parent_session_id: None,
+        max_iterations: 1,
+        tool_loop_guard: crate::agent::LoopGuard::default(),
+        working_dir: working_dir.path().to_path_buf(),
+        cancel_token: None,
+        tool_flags: crate::tools::ToolFlags::new(false),
+        file_state_store: None,
+        tool_blocklist: Vec::new(),
+        max_tool_output_length: 1024,
+        mailbox: Arc::new(crate::comms::Mailbox::new()),
+        input_bus: None,
+        ext_tools: Vec::new(),
+    };
+    let mut agent = Agent::new(&shared, args).await;
+
+    let result = tokio::time::timeout(Duration::from_secs(10), agent.handle_streaming_with_retry())
+        .await
+        .expect("budget-exhausted run must settle promptly");
+    std::env::remove_var("YOMI_STREAM_RETRY_BUDGET_SECS");
+    assert!(result.is_err(), "budget exhausted — the run must fail");
+
+    let stop_reason = format!("{:?}", agent.last_stop_reason);
+    assert!(
+        stop_reason.contains("retry budget exhausted"),
+        "failure must name the budget, got: {stop_reason}"
+    );
 }

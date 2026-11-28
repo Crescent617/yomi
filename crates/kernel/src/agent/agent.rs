@@ -1661,6 +1661,21 @@ impl Agent {
         ))
         .filter(|n| *n > 0)
         .unwrap_or(DEFAULT_STREAM_MAX_RETRIES);
+        // Wall-clock budget for the whole retry loop (whichever limit hits
+        // first ends the turn): without it, 20 retries × minute-scale
+        // backoffs can spin a turn for over an hour during an upstream
+        // outage — observed 2026-11-24: two unattended turns retried
+        // 77/78 minutes and then vanished without a trace. Failing at a
+        // bounded time produces a clear error that cron/GUI surfaces.
+        let retry_budget = Duration::from_secs(
+            crate::utils::env::env_parse::<u64>(&format!(
+                "{}STREAM_RETRY_BUDGET_SECS",
+                crate::ENV_PREFIX
+            ))
+            .filter(|n| *n > 0)
+            .unwrap_or(DEFAULT_STREAM_RETRY_BUDGET_SECS),
+        );
+        let retry_started = std::time::Instant::now();
         let mut attempt = 0;
         let mut context_recovery_attempted = false;
 
@@ -1691,6 +1706,17 @@ impl Agent {
                 Err(e) if attempt >= max_retries => {
                     return self
                         .fail_agent("Streaming failed after max retries", e)
+                        .await;
+                }
+                Err(e) if retry_started.elapsed() >= retry_budget => {
+                    return self
+                        .fail_agent(
+                            &format!(
+                                "Streaming failed: retry budget exhausted ({}s wall clock)",
+                                retry_budget.as_secs()
+                            ),
+                            e,
+                        )
                         .await;
                 }
                 Err(e) if !should_retry_streaming_error(attempt, e.is_retryable()) => {
@@ -1728,6 +1754,12 @@ fn should_retry_streaming_error(attempt: u32, retryable: bool) -> bool {
 
 /// Default streaming retry budget per turn (`YOMI_STREAM_MAX_RETRIES` overrides).
 const DEFAULT_STREAM_MAX_RETRIES: u32 = 20;
+/// Default wall-clock budget for the whole retry loop per turn
+/// (`YOMI_STREAM_RETRY_BUDGET_SECS` overrides). 30 minutes: long enough to
+/// ride out transient blips and short rate-limit windows, short enough that
+/// an hours-long upstream outage fails the turn with a visible error
+/// instead of spinning silently.
+const DEFAULT_STREAM_RETRY_BUDGET_SECS: u64 = 30 * 60;
 /// Exponential backoff for retries without a server hint: 1s × 2^(n-1), capped.
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const RETRY_MAX_DELAY: Duration = Duration::from_mins(5);
