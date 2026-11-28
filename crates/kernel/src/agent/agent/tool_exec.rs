@@ -27,34 +27,19 @@
 //!
 //! # Scheduling semantics
 //!
-//! Two classes, one ordering contract.
+//! Two classes, one ordering contract. Local millisecond-scale calls
+//! ([`runs_inline`]: [`INLINE_TOOL_NAMES`] plus `cron`'s CRUD actions)
+//! run inline, sequentially, in issue order — two edits to the same
+//! file, or a `write` then a `read` of the same path, resolve in a fixed
+//! order instead of racing on the per-path lock. Everything that can
+//! block (shells, subagents, network, MCP/extension tools) is spawned
+//! into a concurrent pool capped at [`MAX_CONCURRENT_TOOL_CALLS`],
+//! *before* the inline phase, so a slow call never waits behind the fast
+//! ones. The split is about duration, not safety.
 //!
-//! Calls to local, millisecond-scale tools ([`INLINE_TOOL_NAMES`]) run
-//! inline — one after another, in the order the model issued them. Two
-//! edits to the same file, or a `write` followed by a `read` of the same
-//! path, then resolve in a fixed order instead of by task scheduling;
-//! with a pool they race, and the loser of a same-file pair fails on a
-//! stale `old_string`.
-//!
-//! Everything that can block — shells, subagents, network, MCP/extension
-//! tools — is spawned into a concurrent pool capped at
-//! [`MAX_CONCURRENT_TOOL_CALLS`] (a safety valve, not a typical
-//! constraint). The pool is spawned *before* the inline phase, so a slow
-//! call never waits behind the fast ones.
-//!
-//! Results are buffered and persisted in CALL order either way: the
-//! transcript is deterministic regardless of which call finishes first.
-//! Hook/permission-denied results still land before the executed ones, as
-//! before.
-//!
-//! The split is about *duration*, not safety — the sibling harnesses
-//! classify by per-call safety (Claude Code), per-tool declaration (Codex)
-//! or an exclusion list (Gemini CLI), which costs more for no ordering
-//! guarantee. Nothing inline waits on a network, a process, or a person;
-//! nothing pooled is assumed fast. `edit`/`write` keep their per-path
-//! lock: it still guards against concurrent agents on the same file.
-//! Cross-tool dependencies remain the model's contract to split into
-//! separate turns (see the Tool Usage section of the system prompt).
+//! Results are buffered and persisted in CALL order either way; denied
+//! results still land first. Cross-call dependencies remain the model's
+//! contract to split into separate turns (see the system prompt).
 
 use crate::event::{Event, StopReason, ToolEvent};
 use crate::tools::executor::{
@@ -75,14 +60,13 @@ use super::super::AgentError;
 use super::Agent;
 use crate::agent::AgentState;
 
-/// Upper bound on tool calls running at the same time within one batch —
-/// a safety valve for pathological batches (a 20-call response must not
-/// spawn 20 processes); normal batches are 3-5 calls and never queue.
+/// Cap on concurrently running pool calls within one batch — a safety
+/// valve for pathological batches; normal batches (3-5 calls) never queue.
 const MAX_CONCURRENT_TOOL_CALLS: usize = 10;
 
-/// Tools that touch only local files or in-memory session state and finish
-/// in milliseconds. They run inline, in issue order — see the module
-/// docs. Everything else goes to the concurrent pool.
+/// Local, millisecond-scale tools. [`runs_inline`] is the full
+/// classification (it also admits `cron`'s CRUD actions); everything it
+/// rejects goes to the pool.
 const INLINE_TOOL_NAMES: &[&str] = &[
     READ_TOOL_NAME,
     EDIT_TOOL_NAME,
@@ -94,13 +78,15 @@ const INLINE_TOOL_NAMES: &[&str] = &[
 
 /// Whether a call runs inline (in issue order) instead of in the pool.
 ///
-/// `cron` is the one tool whose cost depends on its arguments: `trigger`
-/// runs the job's action in-process and a shell job may take up to
-/// `cron::worker::EXECUTION_TIMEOUT_SECS` (five minutes), so only its CRUD
-/// actions are inline.
+/// `cron` is classified per call: `trigger` runs the job action
+/// in-process (a shell job may take minutes), so only the known CRUD
+/// actions are inline; an unknown action defaults to the pool.
 fn runs_inline(call: &ToolCall) -> bool {
     if call.name == CRON_TOOL_NAME {
-        return call.arguments["action"].as_str() != Some("trigger");
+        return matches!(
+            call.arguments["action"].as_str(),
+            Some("list" | "get" | "create" | "update" | "delete")
+        );
     }
     INLINE_TOOL_NAMES.contains(&call.name.as_str())
 }
@@ -389,12 +375,9 @@ impl Agent {
         }
     }
 
-    /// Dispatch the batch and persist its results in call order.
-    ///
-    /// The pool starts first (its calls are the long poles), then the
-    /// inline calls run sequentially in issue order, then the pool is
-    /// drained. Results are buffered whichever phase produced them and
-    /// emitted + persisted once the batch settles.
+    /// Dispatch the batch and persist its results in call order: spawn
+    /// the pool first (its calls are the long poles), run the inline
+    /// calls sequentially in issue order, then drain the pool.
     async fn run_batch(
         &mut self,
         approved: Vec<ToolCall>,
@@ -405,11 +388,9 @@ impl Agent {
         let mut join_set = self.spawn_pool_tasks(&approved, message_ids, &cancel_token, permits);
         let mut results: HashMap<String, ToolExecutionResult> = HashMap::new();
 
-        // Inline phase: no `spawn`, ordering is the whole point. A cancel
-        // is only observable between calls — these tools are milliseconds
-        // of `tokio::fs`, not pre-emptible work — but the pool is already
-        // running, so a cancel here still owes every unexecuted call a
-        // placeholder.
+        // No `spawn` here — issue order is the whole point. Cancel is
+        // only observable between calls; the pool is already running, so
+        // a cancel owes every unexecuted call a placeholder.
         for call in approved.iter().filter(|c| runs_inline(c)) {
             if self.cancel_token.is_cancelled() {
                 return Err(self
@@ -446,10 +427,9 @@ impl Agent {
         Ok(())
     }
 
-    /// Cancel path, shared by both phases: abort the pool, drain whatever
-    /// finished before the abort propagated, then persist real results and
-    /// synthesized cancelled placeholders interleaved in call order (the
-    /// assistant→tool chain stays complete — see `persist_batch_in_order`).
+    /// Cancel path, shared by both phases: abort the pool, drain what
+    /// finished, then persist real results interleaved with cancelled
+    /// placeholders in call order — see `persist_batch_in_order`.
     async fn cancel_batch(
         &mut self,
         approved: &[ToolCall],
