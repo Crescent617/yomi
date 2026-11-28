@@ -161,7 +161,7 @@ graph TD
 
     subgraph "Tool Layer"
         ToolRegistry["tools::ToolRegistry<br/>工具注册表"]
-        Executor["tools::executor<br/>并行执行"]
+        Executor["tools::executor<br/>单个工具执行"]
         Subagent["tools::SubagentTool<br/>子 Agent 启动"]
         Shell["ShellTool"]
         Read["ReadTool"]
@@ -299,7 +299,7 @@ sequenceDiagram
     alt 工具调用
         Agent->>Tools: 解析 ToolCallRequest
         Agent->>EB: Event::Tool(Start)
-        Tools->>Tools: 并行执行（execute_tools_parallel）
+        Tools->>Tools: 快工具按发出序依次执行 + 慢工具并发池
         Tools->>Agent: 返回 ToolOutput
         Agent->>EB: Event::Tool(End)
         Agent->>MB: 追加工具结果消息
