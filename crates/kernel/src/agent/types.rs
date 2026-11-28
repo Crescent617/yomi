@@ -71,7 +71,6 @@ pub struct AgentSpawnArgs {
     /// session-level policy such as sub-agent recursion prevention.
     pub tool_flags: crate::tools::ToolFlags,
     /// Optional file state store (for restoring from previous session)
-    pub file_state_store: Option<Arc<crate::tools::helper::FileStateStore>>,
     pub tool_blocklist: Vec<String>,
     /// Maximum tool output length in bytes
     pub max_tool_output_length: usize,
@@ -98,7 +97,6 @@ impl std::fmt::Debug for AgentSpawnArgs {
             .field("working_dir", &self.working_dir)
             .field("cancel_token", &self.cancel_token.is_some())
             .field("tool_flags", &self.tool_flags)
-            .field("file_state_store", &self.file_state_store.is_some())
             .field("tool_blocklist", &self.tool_blocklist)
             .field("max_tool_output_length", &self.max_tool_output_length)
             .field("mailbox", &self.mailbox)
@@ -126,7 +124,6 @@ impl AgentSpawnArgs {
             working_dir: working_dir.into(),
             cancel_token: None,
             tool_flags: crate::tools::ToolFlags::new(true),
-            file_state_store: None,
             tool_blocklist: Vec::new(),
             max_tool_output_length: 40_000,
             input_bus: None,
@@ -194,16 +191,6 @@ impl AgentSpawnArgs {
     #[must_use]
     pub fn with_cancel_token(mut self, token: super::CancelToken) -> Self {
         self.cancel_token = Some(token);
-        self
-    }
-
-    /// Set file state store (for restoring from previous session)
-    #[must_use]
-    pub fn with_file_state_store(
-        mut self,
-        store: Arc<crate::tools::helper::FileStateStore>,
-    ) -> Self {
-        self.file_state_store = Some(store);
         self
     }
 
@@ -420,7 +407,6 @@ pub struct AgentShared {
     /// Skill 热加载协调器：每次 spawn 按目录现场扫描，同目录并发扫描单飞合并
     pub skill_loader: crate::skill::SkillLoader,
     /// File state store for tracking file modification times (cleared on compaction)
-    pub file_state_store: Option<Arc<crate::tools::helper::FileStateStore>>,
     /// Checkpoint store for file history tracking
     pub checkpoint_store: Option<Arc<dyn crate::checkpoint::CheckpointStore>>,
     /// Data directory for file backup storage
@@ -472,7 +458,6 @@ impl AgentShared {
         usage_store: Option<Arc<dyn crate::storage::UsageStore>>,
         permission_state: Option<crate::permission::PermissionState>,
         skill_folders: Vec<std::path::PathBuf>,
-        file_state_store: Option<Arc<crate::tools::helper::FileStateStore>>,
         checkpoint_store: Option<Arc<dyn crate::checkpoint::CheckpointStore>>,
     ) -> Self {
         Self::with_data_dir(
@@ -486,7 +471,6 @@ impl AgentShared {
             usage_store,
             permission_state,
             skill_folders,
-            file_state_store,
             checkpoint_store,
             std::path::PathBuf::new(),
         )
@@ -504,7 +488,6 @@ impl AgentShared {
         usage_store: Option<Arc<dyn crate::storage::UsageStore>>,
         permission_state: Option<crate::permission::PermissionState>,
         skill_folders: Vec<std::path::PathBuf>,
-        file_state_store: Option<Arc<crate::tools::helper::FileStateStore>>,
         checkpoint_store: Option<Arc<dyn crate::checkpoint::CheckpointStore>>,
         data_dir: std::path::PathBuf,
     ) -> Self {
@@ -520,7 +503,6 @@ impl AgentShared {
             permission_state,
             skill_folders,
             skill_loader: crate::skill::SkillLoader::new(),
-            file_state_store,
             checkpoint_store,
             data_dir,
             message_interceptor: None,
@@ -540,12 +522,10 @@ impl AgentShared {
     pub fn with_per_session(
         &self,
         permission_state: Option<crate::permission::PermissionState>,
-        file_state_store: Option<Arc<crate::tools::helper::FileStateStore>>,
         checkpoint_store: Option<Arc<dyn crate::checkpoint::CheckpointStore>>,
     ) -> Self {
         Self {
             permission_state,
-            file_state_store,
             checkpoint_store,
             channel_hub: self.channel_hub.clone(),
             event_bus: self.event_bus.clone(),

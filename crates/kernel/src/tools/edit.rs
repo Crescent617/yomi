@@ -1,25 +1,19 @@
-use crate::tools::helper::{FileStateStore, MAX_FILE_SIZE};
+use crate::tools::helper::MAX_FILE_SIZE;
 use crate::tools::{Tool, ToolExecCtx};
 use crate::types::{KernelError, Result, ToolOutput};
 use crate::utils::g_lock::{g_lock_timeout, DEFAULT_LOCK_TIMEOUT};
 use crate::utils::path::expand_tilde;
 use async_trait::async_trait;
 use serde_json::Value;
-use std::sync::Arc;
 
 pub const EDIT_TOOL_NAME: &str = "edit";
 
 #[derive(Default)]
-pub struct EditTool {
-    file_state_store: Option<Arc<FileStateStore>>,
-}
+pub struct EditTool;
 
 impl EditTool {
-    /// Create a new `EditTool` with optional file state store
-    pub fn new(store: impl Into<Option<Arc<FileStateStore>>>) -> Self {
-        Self {
-            file_state_store: store.into(),
-        }
+    pub fn new() -> Self {
+        Self
     }
 }
 
@@ -289,12 +283,6 @@ Rules:
 
         // Write the new content (exclusive lock still held)
         tokio::fs::write(&path, &new_content).await?;
-
-        // Record the post-edit state; a later write compares against the
-        // file as this edit left it.
-        if let Some(ref store) = self.file_state_store {
-            store.refresh(&path).await;
-        }
 
         // Build success message
         let resp = if replace_all {

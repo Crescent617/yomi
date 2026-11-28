@@ -23,7 +23,6 @@ async fn schema_does_not_accept_agent_id() {
             None,
             Vec::new(),
             None,
-            None,
         )),
         InputBus::new(),
         SessionId::from("parent_session"),
@@ -86,7 +85,6 @@ async fn subagent_inherits_current_runtime_auto_approve_level() {
             None,
             Some(permission_state),
             Vec::new(),
-            None,
             None,
         )
         .with_event_bus(Arc::clone(&event_bus)),
@@ -204,7 +202,6 @@ async fn template_fixture(parent_working_dir: Option<&str>) -> (TemplateFixture,
             None,
             None,
             Vec::new(),
-            None,
             None,
         )
         .with_event_bus(Arc::clone(&event_bus)),
@@ -390,7 +387,6 @@ async fn sync_result_comes_from_event_stream_not_store() {
             None,
             Vec::new(),
             None,
-            None,
         )
         .with_event_bus(Arc::clone(&event_bus)),
     );
@@ -495,7 +491,6 @@ async fn run_sync_until_stop(partial: Option<&str>, reason: crate::event::StopRe
             None,
             None,
             Vec::new(),
-            None,
             None,
         )
         .with_event_bus(Arc::clone(&event_bus)),
@@ -617,7 +612,6 @@ async fn async_cancel_reclaims_subagent_claim() {
             None,
             Vec::new(),
             None,
-            None,
         )
         .with_event_bus(Arc::clone(&event_bus)),
     );
@@ -707,7 +701,6 @@ async fn async_direct_cancel_keeps_partial_output_and_hint() {
             None,
             None,
             Vec::new(),
-            None,
             None,
         )
         .with_event_bus(Arc::clone(&event_bus)),

@@ -27,7 +27,7 @@ pub mod websearch;
 pub mod write;
 
 // Re-export from helper module
-pub use helper::{FileStateStore, DEFAULT_MAX_TOOL_OUTPUT_LENGTH, MAX_FILE_SIZE};
+pub use helper::{DEFAULT_MAX_TOOL_OUTPUT_LENGTH, MAX_FILE_SIZE};
 
 // Re-export from executor directly
 pub use executor::{build_tool_result, ToolExecutionResult};
@@ -300,10 +300,6 @@ impl ToolRegistry {
     /// Register standard tools with the given configuration.
     #[must_use]
     pub fn with_standard_tools(mut self, config: ToolRegistryConfig) -> Self {
-        let file_state_store = config
-            .file_state_store
-            .unwrap_or_else(|| Arc::new(FileStateStore::new()));
-
         // Register Bash tool
         let bash_ctx = ShellToolCtx::new(
             config.input_bus.cloned(),
@@ -313,24 +309,14 @@ impl ToolRegistry {
         let bash_tool = ShellTool::new().with_ctx(bash_ctx);
         self.register(bash_tool);
 
-        // Register Read tool with file state store
-        let read_tool = ReadTool::new(Arc::clone(&file_state_store));
-        self.register(read_tool);
-
-        // Register Edit tool with file state store
-        let edit_tool = EditTool::new(Arc::clone(&file_state_store));
-        self.register(edit_tool);
-
-        // Register Write tool with file state store
-        let write_tool = WriteTool::new();
-        self.register(write_tool);
+        self.register(ReadTool::new());
+        self.register(EditTool::new());
+        self.register(WriteTool::new());
 
         // Register Glob tool
         self.register(GlobTool::new());
 
-        // Register Grep tool with file state store
-        let grep_tool = GrepTool::new(Arc::clone(&file_state_store));
-        self.register(grep_tool);
+        self.register(GrepTool::new());
 
         // Register WebSearch tool
         #[cfg(feature = "websearch")]
@@ -483,16 +469,6 @@ pub struct ToolRegistryConfig<'a> {
     pub event_bus: &'a crate::comms::EventBusHandle,
     pub session_id: &'a str,
     pub input_bus: Option<&'a Arc<crate::comms::InputBus>>,
-    pub file_state_store: Option<Arc<FileStateStore>>,
     pub tool_blocklist: Vec<String>,
     pub flags: ToolFlags,
-}
-
-impl ToolRegistryConfig<'_> {
-    /// Set the file state store.
-    #[must_use]
-    pub fn with_file_state_store(mut self, store: Option<Arc<FileStateStore>>) -> Self {
-        self.file_state_store = store;
-        self
-    }
 }

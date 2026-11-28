@@ -540,7 +540,6 @@ impl Kernel {
             Some(storage.usage_store()),
             None,
             skill_folders,
-            None,
             Some(checkpoint_store),
             data_dir,
         )

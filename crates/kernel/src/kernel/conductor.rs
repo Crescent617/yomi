@@ -1006,7 +1006,6 @@ impl Conductor {
                     event_bus: &event_bus_handle,
                     session_id: &sid.0,
                     input_bus: Some(&self.input_bus),
-                    file_state_store: None,
                     tool_blocklist: ctx.tool_blocklist.clone(),
                     flags: ctx.tool_flags,
                 },
@@ -1152,15 +1151,6 @@ impl Conductor {
             })
             .unwrap_or_else(crate::agent::CancelToken::new);
 
-        // Create file state store
-        let file_state_store = match Self::create_file_state_store(&sid.0, &self.data_dir).await {
-            Ok(store) => store,
-            Err(e) => {
-                tracing::error!("Failed to create file state store: {}", e);
-                Arc::new(crate::tools::helper::FileStateStore::new())
-            }
-        };
-
         // Create permission state from session's auto_approve_level
         let auto_approve_level = ctx
             .session_info
@@ -1171,11 +1161,10 @@ impl Conductor {
         let permission_state = Some(crate::permission::PermissionState::new(auto_approve_level));
 
         let checkpoint_store = ctx.base_clone.checkpoint_store.clone();
-        let shared = Arc::new(ctx.base_clone.with_per_session(
-            permission_state,
-            Some(Arc::clone(&file_state_store)),
-            checkpoint_store,
-        ));
+        let shared = Arc::new(
+            ctx.base_clone
+                .with_per_session(permission_state, checkpoint_store),
+        );
 
         let args = AgentSpawnArgs::new(ctx.base_prompt, sid.0.clone(), mailbox, ctx.cwd.clone())
             .with_skills(ctx.skills)
@@ -1183,7 +1172,6 @@ impl Conductor {
             .with_max_iterations(self.agent_config.max_iterations)
             .with_tool_loop_guard(self.agent_config.tool_loop_guard())
             .with_tool_flags(ctx.tool_flags)
-            .with_file_state_store(Arc::clone(&file_state_store))
             .with_tool_blocklist(ctx.tool_blocklist)
             .with_max_tool_output_length(self.agent_config.max_tool_output_length)
             .with_cancel_token(cancel_token.clone())
@@ -1226,25 +1214,6 @@ impl Conductor {
             },
         );
         let _ = start_tx.send(());
-    }
-
-    /// Create and populate the file state store for this session
-    async fn create_file_state_store(
-        session_id: &str,
-        data_dir: &std::path::Path,
-    ) -> crate::types::Result<Arc<crate::tools::helper::FileStateStore>> {
-        let jsonl_store =
-            crate::storage::file_state::JsonlFileStateStore::new(session_id, data_dir);
-        jsonl_store.maybe_vacuum().await?;
-        let persistent_store: Arc<dyn crate::storage::FileStateStore> = Arc::new(jsonl_store);
-
-        let states = persistent_store.read_all().await?;
-
-        let file_state_store = crate::tools::helper::FileStateStore::new()
-            .with_persistent(persistent_store)
-            .with_states(states.into_iter().map(|fs| (fs.path, fs.mtime)));
-
-        Ok(Arc::new(file_state_store))
     }
 }
 

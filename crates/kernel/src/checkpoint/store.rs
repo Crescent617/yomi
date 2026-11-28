@@ -1,6 +1,6 @@
 //! Checkpoint V2 - Filesystem-based checkpoint system
 //!
-//! Complete session snapshot including messages, `file_states`, todos, and file backups.
+//! Complete session snapshot including messages, todos, and file backups.
 //! Each checkpoint is self-contained in its own directory for atomic cleanup.
 
 use crate::types::{KernelError, Result};
@@ -255,9 +255,6 @@ impl crate::checkpoint::CheckpointStore for FilesystemCheckpointStore {
         // Get paths to session files
         let sessions_dir = self.sessions_dir();
         let messages_path = sessions_dir.join(format!("{session_id}.jsonl"));
-        let file_states_path = sessions_dir
-            .join("file_states")
-            .join(format!("{session_id}.jsonl"));
         let todos_path = sessions_dir
             .join("todos")
             .join(format!("{session_id}.json"));
@@ -265,12 +262,6 @@ impl crate::checkpoint::CheckpointStore for FilesystemCheckpointStore {
         // Copy messages.jsonl
         if messages_path.exists() {
             self.copy_file(&messages_path, &dir.join("messages.jsonl"))
-                .await?;
-        }
-
-        // Copy file_states.jsonl if exists
-        if file_states_path.exists() {
-            self.copy_file(&file_states_path, &dir.join("file_states.jsonl"))
                 .await?;
         }
 
@@ -417,9 +408,6 @@ impl crate::checkpoint::CheckpointStore for FilesystemCheckpointStore {
         // Get paths to session files
         let sessions_dir = self.sessions_dir();
         let messages_path = sessions_dir.join(format!("{session_id}.jsonl"));
-        let file_states_path = sessions_dir
-            .join("file_states")
-            .join(format!("{session_id}.jsonl"));
         let todos_path = sessions_dir
             .join("todos")
             .join(format!("{session_id}.json"));
@@ -431,13 +419,7 @@ impl crate::checkpoint::CheckpointStore for FilesystemCheckpointStore {
             info!("Restored messages for checkpoint seq={}", target_sequence);
         }
 
-        // 2. Restore file_states.jsonl if exists
-        let src = target_dir.join("file_states.jsonl");
-        if src.exists() {
-            self.copy_file(&src, &file_states_path).await?;
-        }
-
-        // 3. Restore todos.json if exists
+        // 2. Restore todos.json if exists
         let src = target_dir.join("todos.json");
         if src.exists() {
             self.copy_file(&src, &todos_path).await?;

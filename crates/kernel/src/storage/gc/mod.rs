@@ -6,7 +6,6 @@
 //! - `sessions/{id}.jsonl` (message history)
 //! - `sessions/todos/{id}.json`
 //! - `sessions/goals/{id}.json`
-//! - `sessions/file_states/{id}.jsonl`
 //! - `checkpoints/{id}/` (self-contained directory)
 //! - `assets/{hash}.{ext}` (content-addressed files shared by message histories)
 //!
@@ -40,8 +39,10 @@ const SESSION_FILE_KINDS: &[(&str, &str)] = &[
     // legacy: goal mode was removed (2026-08); keep this entry only to
     // clean up pre-existing sessions/goals/*.json files.
     ("goals", "json"),
-    ("file_states", "jsonl"),
     ("rules", "md"), // sessions/rules/{id}.md — per-session rules
+    // legacy: per-session file-mtime tracking was removed (2026-11); keep
+    // this entry only to clean up pre-existing sessions/file_states/*.jsonl.
+    ("file_states", "jsonl"),
 ];
 
 /// Options controlling a gc run
@@ -94,7 +95,7 @@ pub struct GcReport {
     pub sessions: Vec<SessionId>,
     /// Number of collected subagent sessions (subset of `sessions`)
     pub subagent_sessions: u64,
-    /// Data files deleted (`messages/todos/goals/file_states`)
+    /// Data files deleted (`messages/todos/goals`)
     pub files_deleted: u64,
     /// Checkpoint directories deleted
     pub checkpoint_dirs_deleted: u64,

@@ -140,7 +140,6 @@ async fn orphan_harness_with(
         None,
         Vec::new(),
         None,
-        None,
     );
     shared.event_bus = Some(Arc::clone(&event_bus));
     // 与生产拓扑一致的持久化池（run 循环的 MessageAdded/Stopped

@@ -1,4 +1,4 @@
-use crate::tools::helper::{maybe_truncate_output, FileStateStore, MAX_FILE_SIZE};
+use crate::tools::helper::{maybe_truncate_output, MAX_FILE_SIZE};
 use crate::tools::{Tool, ToolExecCtx};
 use crate::types::{KernelError, Result, ToolOutput};
 use crate::utils::g_lock::{g_lock_timeout, DEFAULT_LOCK_TIMEOUT};
@@ -11,21 +11,15 @@ use crate::utils::path::expand_tilde;
 use async_trait::async_trait;
 use serde_json::Value;
 use std::path::Path;
-use std::sync::Arc;
 
 pub const READ_TOOL_NAME: &str = "read";
 
 #[derive(Default)]
-pub struct ReadTool {
-    file_state_store: Option<Arc<FileStateStore>>,
-}
+pub struct ReadTool;
 
 impl ReadTool {
-    /// Create a new `ReadTool` with optional file state store
-    pub fn new(store: impl Into<Option<Arc<FileStateStore>>>) -> Self {
-        Self {
-            file_state_store: store.into(),
-        }
+    pub fn new() -> Self {
+        Self
     }
 }
 
@@ -87,10 +81,6 @@ impl ReadTool {
                     Ok(url) => url,
                     Err(e) => return Ok(unsupported(&e.to_string())),
                 };
-                // Track file mtime if store is available
-                if let Some(ref store) = self.file_state_store {
-                    store.refresh(path).await;
-                }
                 let text = match info {
                     Some(info) => {
                         let secs = info.duration_ms;
@@ -119,10 +109,6 @@ impl ReadTool {
             Err(e) => return Ok(unsupported(&e.to_string())),
         };
 
-        // Track file mtime if store is available
-        if let Some(ref store) = self.file_state_store {
-            store.refresh(path).await;
-        }
         Ok(Some(output))
     }
 
@@ -157,10 +143,6 @@ impl ReadTool {
         } else {
             text
         };
-
-        if let Some(ref store) = self.file_state_store {
-            store.refresh(path).await;
-        }
 
         let output = if end < total_lines {
             let notice = format!(

@@ -234,7 +234,6 @@ async fn repeated_token_usage_events_are_recorded_once() {
         None,
         Vec::new(),
         None,
-        None,
     ));
 
     let working_dir = tempfile::tempdir().unwrap();
@@ -249,7 +248,6 @@ async fn repeated_token_usage_events_are_recorded_once() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -300,7 +298,6 @@ async fn handle_clear_keeps_system_prompt() {
         None,
         Vec::new(),
         None,
-        None,
     ));
 
     let working_dir = tempfile::tempdir().unwrap();
@@ -318,7 +315,6 @@ async fn handle_clear_keeps_system_prompt() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -368,7 +364,6 @@ async fn apply_compacted_messages_keeps_system_prompt() {
         None,
         Vec::new(),
         None,
-        None,
     ));
 
     let working_dir = tempfile::tempdir().unwrap();
@@ -386,7 +381,6 @@ async fn apply_compacted_messages_keeps_system_prompt() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -443,7 +437,6 @@ async fn force_full_compact_emits_event_bracket_on_early_failure() {
         None,
         Vec::new(),
         None,
-        None,
     );
     shared.event_bus = Some(event_bus.clone());
     let shared = Arc::new(shared);
@@ -461,7 +454,6 @@ async fn force_full_compact_emits_event_bracket_on_early_failure() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -543,7 +535,6 @@ async fn compaction_result_emits_compacted_outcome() {
         None,
         Vec::new(),
         None,
-        None,
     );
     shared.event_bus = Some(event_bus.clone());
     let shared = Arc::new(shared);
@@ -561,7 +552,6 @@ async fn compaction_result_emits_compacted_outcome() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -628,7 +618,6 @@ async fn cancelled_agent_exits_loop() {
         None,
         Vec::new(),
         None,
-        None,
     ));
 
     let working_dir = tempfile::tempdir().unwrap();
@@ -643,7 +632,6 @@ async fn cancelled_agent_exits_loop() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -748,7 +736,6 @@ async fn retrying_event_carries_retry_after_wait() {
         None,
         Vec::new(),
         None,
-        None,
     );
     shared.event_bus = Some(event_bus.clone());
     let shared = Arc::new(shared);
@@ -766,7 +753,6 @@ async fn retrying_event_carries_retry_after_wait() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -867,7 +853,6 @@ async fn interrupted_marker_closes_pending_tool_batch() {
         None,
         Vec::new(),
         None,
-        None,
     ));
 
     // 历史：一个被打断的工具批（assistant 带 tool_calls、无结果）。
@@ -897,7 +882,6 @@ async fn interrupted_marker_closes_pending_tool_batch() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -989,7 +973,6 @@ async fn pre_tool_use_hook_denies_tool_call() {
         None,
         Vec::new(),
         None,
-        None,
         data_dir.path().to_path_buf(),
     ));
 
@@ -1019,7 +1002,6 @@ async fn pre_tool_use_hook_denies_tool_call() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -1092,7 +1074,6 @@ mod rewind_tests {
             None,
             None,
             Vec::new(),
-            None,
             Some(checkpoint_store.clone()),
         );
         let event_bus = crate::comms::EventBus::new();
@@ -1111,7 +1092,6 @@ mod rewind_tests {
             working_dir: working_dir.path().to_path_buf(),
             cancel_token: None,
             tool_flags: crate::tools::ToolFlags::new(false),
-            file_state_store: None,
             tool_blocklist: Vec::new(),
             max_tool_output_length: 1024,
             mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -1400,7 +1380,6 @@ async fn empty_completion_is_not_persisted_and_fails_turn_cleanly() {
         None,
         Vec::new(),
         None,
-        None,
     );
     shared.event_bus = Some(event_bus.clone());
     let shared = Arc::new(shared);
@@ -1418,7 +1397,6 @@ async fn empty_completion_is_not_persisted_and_fails_turn_cleanly() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -1530,7 +1508,6 @@ async fn ext_tools_merge_shadow_and_blocklist() {
         None,
         Vec::new(),
         None,
-        None,
     ));
 
     let working_dir = tempfile::tempdir().unwrap();
@@ -1545,7 +1522,6 @@ async fn ext_tools_merge_shadow_and_blocklist() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: vec!["probe_blocked".to_string()],
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -1597,7 +1573,6 @@ async fn interrupted_marker_user_cancel_stays_off_direct_store_write() {
         None,
         Vec::new(),
         None,
-        None,
     ));
 
     let working_dir = tempfile::tempdir().unwrap();
@@ -1612,7 +1587,6 @@ async fn interrupted_marker_user_cancel_stays_off_direct_store_write() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -1677,7 +1651,6 @@ async fn interrupted_marker_user_cancel_is_published_to_bus() {
             None,
             Vec::new(),
             None,
-            None,
         )
         .with_event_bus(bus.clone()),
     );
@@ -1695,7 +1668,6 @@ async fn interrupted_marker_user_cancel_is_published_to_bus() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -1793,7 +1765,6 @@ async fn build_turn_hook_agent(session_id: &str) -> TurnHookHarness {
         None,
         Vec::new(),
         None,
-        None,
         data_dir.path().to_path_buf(),
     );
     let event_bus = crate::comms::EventBus::new();
@@ -1810,7 +1781,6 @@ async fn build_turn_hook_agent(session_id: &str) -> TurnHookHarness {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -2248,7 +2218,6 @@ async fn loop_max_iterations_winds_down_visibly_without_turn_hooks() {
         None,
         Vec::new(),
         None,
-        None,
         data_dir.path().to_path_buf(),
     );
     let event_bus = crate::comms::EventBus::new();
@@ -2270,7 +2239,6 @@ async fn loop_max_iterations_winds_down_visibly_without_turn_hooks() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: Some(cancel.clone()),
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: mailbox.clone(),
@@ -2410,7 +2378,6 @@ async fn retry_budget_exhaustion_fails_the_turn() {
         None,
         Vec::new(),
         None,
-        None,
     ));
 
     let working_dir = tempfile::tempdir().unwrap();
@@ -2425,7 +2392,6 @@ async fn retry_budget_exhaustion_fails_the_turn() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),

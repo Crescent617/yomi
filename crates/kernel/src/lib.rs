@@ -60,7 +60,6 @@ pub use provider::{
 };
 pub use skill::{drop_manual_skills, Skill, SkillLoader, SkillScanner};
 pub use storage::{
-    file_state::{FileState, FileStateStore, JsonlFileStateStore},
     message::{JsonlMessageStore, MessageStore},
     project::{ProjectStore, SqliteProjectStore},
     session::{SessionInfo, SessionStore, SqliteSessionStore},

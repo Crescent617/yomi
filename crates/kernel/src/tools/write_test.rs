@@ -150,7 +150,7 @@ async fn test_write_then_edit_no_need_read() {
     let result = write_tool.exec(args, ctx).await.unwrap();
     assert!(result.success());
 
-    let edit_tool = crate::tools::edit::EditTool::new(None);
+    let edit_tool = crate::tools::edit::EditTool::new();
 
     // Edit without reading first: allowed (edit has no read-first gate).
     let args = serde_json::json!({
