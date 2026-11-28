@@ -293,11 +293,6 @@ impl StorageSet {
     pub fn gc(&self) -> super::gc::GarbageCollector {
         super::gc::GarbageCollector::new(self.clone())
     }
-    ///
-    /// File state stores are per-session, so this returns a new instance each time
-    pub fn file_state_store(&self, session_id: &str) -> super::JsonlFileStateStore {
-        super::JsonlFileStateStore::new(session_id, &self.data_dir)
-    }
 }
 
 #[cfg(test)]

@@ -5,7 +5,6 @@
 //! - `message`: Chat message history
 //! - `usage`: Token usage tracking
 //! - `todo`: Todo list persistence
-//! - `file_state`: File modification tracking
 //!
 //! # Quick Start
 //! Use [`StorageSet`] to initialize all storage backends at once:
@@ -24,7 +23,6 @@
 //! ```
 
 pub mod favorite;
-pub mod file_state;
 pub mod gc;
 pub mod jsonl_store;
 pub mod message;
@@ -43,7 +41,6 @@ pub(crate) mod migrations;
 
 // Re-export common types for convenience
 pub use favorite::{AddFavoriteInput, FavoriteAnswer, FavoriteStore, SqliteFavoriteStore};
-pub use file_state::{FileState, FileStateStore, JsonlFileStateStore};
 pub use gc::{GarbageCollector, GcOptions, GcReport};
 pub use message::{JsonlMessageStore, MessageStore};
 pub use pinned_session::{

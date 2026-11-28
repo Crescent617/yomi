@@ -33,7 +33,6 @@ fn shared_with(
         None,
         Vec::new(),
         None,
-        None,
         std::path::PathBuf::from("."),
     )
 }

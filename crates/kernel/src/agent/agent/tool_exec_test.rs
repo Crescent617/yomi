@@ -114,7 +114,6 @@ async fn cancel_persists_cancelled_results_for_unfinished_calls() {
         None,
         Vec::new(),
         None,
-        None,
     ));
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
@@ -128,7 +127,6 @@ async fn cancel_persists_cancelled_results_for_unfinished_calls() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -268,7 +266,6 @@ async fn closed_out_history_does_not_re_execute_batch() {
             None,
             Vec::new(),
             None,
-            None,
         ));
         let working_dir = tempfile::tempdir().unwrap();
         let args = AgentSpawnArgs {
@@ -282,7 +279,6 @@ async fn closed_out_history_does_not_re_execute_batch() {
             working_dir: working_dir.path().to_path_buf(),
             cancel_token: None,
             tool_flags: crate::tools::ToolFlags::new(false),
-            file_state_store: None,
             tool_blocklist: Vec::new(),
             max_tool_output_length: 1024,
             mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -372,7 +368,6 @@ async fn identical_call_loop_warns_then_breaks_turn() {
         None,
         Vec::new(),
         None,
-        None,
     ));
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
@@ -386,7 +381,6 @@ async fn identical_call_loop_warns_then_breaks_turn() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -504,7 +498,6 @@ async fn fresh_results_do_not_trip_the_guard() {
         None,
         Vec::new(),
         None,
-        None,
     ));
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
@@ -518,7 +511,6 @@ async fn fresh_results_do_not_trip_the_guard() {
         working_dir: working_dir.path().to_path_buf(),
         cancel_token: None,
         tool_flags: crate::tools::ToolFlags::new(false),
-        file_state_store: None,
         tool_blocklist: Vec::new(),
         max_tool_output_length: 1024,
         mailbox: Arc::new(crate::comms::Mailbox::new()),
@@ -603,7 +595,6 @@ mod dispatch {
             None,
             Vec::new(),
             None,
-            None,
         ));
         let working_dir = tempfile::tempdir().unwrap();
         let args = AgentSpawnArgs {
@@ -617,7 +608,6 @@ mod dispatch {
             working_dir: working_dir.path().to_path_buf(),
             cancel_token: None,
             tool_flags: crate::tools::ToolFlags::new(false),
-            file_state_store: None,
             tool_blocklist: Vec::new(),
             max_tool_output_length: 1024,
             mailbox: Arc::new(crate::comms::Mailbox::new()),

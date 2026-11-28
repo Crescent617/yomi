@@ -32,13 +32,3 @@ async fn test_storage_set_open() {
     assert!(temp_dir.path().join("sessions").exists());
     assert!(temp_dir.path().join("sessions/todos").exists());
 }
-
-#[tokio::test]
-async fn test_file_state_store() {
-    let temp_dir = TempDir::new().unwrap();
-    let storage = StorageSet::open(temp_dir.path()).await.unwrap();
-
-    let file_store = storage.file_state_store("test-session");
-    // Just verify it was created successfully
-    drop(file_store);
-}

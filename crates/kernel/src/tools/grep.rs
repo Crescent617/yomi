@@ -1,4 +1,4 @@
-use crate::tools::helper::{get_mtime, get_mtimes_concurrent, FileStateStore};
+use crate::tools::helper::get_mtimes_concurrent;
 use crate::tools::{Tool, ToolExecCtx};
 use crate::types::{KernelError, Result, ToolOutput};
 use crate::utils::grep_engine::{search, SearchMode, SearchOutcome, SearchParams};
@@ -9,7 +9,6 @@ use serde_json::Value;
 
 use std::fmt::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::Duration;
 
 pub const GREP_TOOL_NAME: &str = "grep";
@@ -19,16 +18,11 @@ const TRUNCATED_MSG: &str =
     "\n\n(Results are truncated. Consider using a more specific pattern or increase limit.)";
 
 #[derive(Default)]
-pub struct GrepTool {
-    file_state_store: Option<Arc<FileStateStore>>,
-}
+pub struct GrepTool;
 
 impl GrepTool {
-    /// Create a new `GrepTool` with optional file state store
-    pub fn new(store: impl Into<Option<Arc<FileStateStore>>>) -> Self {
-        Self {
-            file_state_store: store.into(),
-        }
+    pub fn new() -> Self {
+        Self
     }
 }
 
@@ -342,25 +336,8 @@ impl Tool for GrepTool {
             }
             SearchOutcome::Counts(counts) => Self::format_count_output(&counts, limit, offset),
             SearchOutcome::Content(parsed) => {
-                let (response, displayed_files) =
+                let (response, _displayed_files) =
                     Self::process_content_output(&parsed, limit, offset, show_line_numbers);
-
-                // Record only the files that were actually displayed (after pagination)
-                if let Some(ref store) = self.file_state_store {
-                    let mut states = Vec::with_capacity(displayed_files.len());
-                    for file_path in displayed_files {
-                        // Convert relative paths to absolute for recording
-                        let absolute_path = if file_path.is_absolute() {
-                            file_path
-                        } else {
-                            ctx.working_dir.join(file_path)
-                        };
-                        if let Some(mtime) = get_mtime(&absolute_path).await {
-                            states.push((absolute_path, mtime));
-                        }
-                    }
-                    store.record_batch(states).await;
-                }
 
                 response
             }

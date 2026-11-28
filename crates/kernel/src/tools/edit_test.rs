@@ -1,6 +1,5 @@
 use super::*;
 
-use crate::tools::helper::get_mtime;
 use std::io::Write;
 use tempfile::{NamedTempFile, TempDir};
 
@@ -10,19 +9,7 @@ async fn test_edit_tool_basic() {
     writeln!(temp_file, "hello world").unwrap();
     let path = temp_file.path().parent().unwrap();
     let file_name = temp_file.path().file_name().unwrap().to_str().unwrap();
-    // Use canonicalized path for file state store
-    let full_path = path.join(file_name).canonicalize().unwrap();
-
-    // First, simulate a read by setting file state with actual file's mtime
-    let store = Arc::new(FileStateStore::new());
-    let _content = "hello world".to_string();
-
-    // Get actual file mtime
-    let mtime = crate::tools::helper::get_mtime(&full_path).await.unwrap();
-
-    store.record(full_path.clone(), mtime).await;
-
-    let tool = EditTool::new(store);
+    let tool = EditTool::new();
 
     let args = serde_json::json!({
         "path": file_name,
@@ -48,8 +35,7 @@ async fn test_edit_tool_no_read_first_multiline() {
     let path = temp_file.path().parent().unwrap();
     let file_name = temp_file.path().file_name().unwrap().to_str().unwrap();
 
-    let store = Arc::new(FileStateStore::new());
-    let tool = EditTool::new(store);
+    let tool = EditTool::new();
 
     let args = serde_json::json!({
         "path": file_name,
@@ -80,10 +66,6 @@ async fn test_edit_succeeds_despite_external_change_elsewhere() {
         .await
         .unwrap();
 
-    let store = Arc::new(FileStateStore::new());
-    let mtime = get_mtime(&file_path).await.unwrap();
-    store.record(file_path.clone(), mtime).await;
-
     // 外部修改文件的其他区域（store 未更新）
     // sleep 1.1s 确保 mtime 真的变化（超过秒级粒度文件系统的分辨率）
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
@@ -91,7 +73,7 @@ async fn test_edit_succeeds_despite_external_change_elsewhere() {
         .await
         .unwrap();
 
-    let tool = EditTool::new(store);
+    let tool = EditTool::new();
     let args = serde_json::json!({
         "path": "test.txt",
         "old_str": "foo",
@@ -141,15 +123,7 @@ async fn test_edit_crlf() {
     let path = temp_file.path().parent().unwrap();
     let file_name = temp_file.path().file_name().unwrap().to_str().unwrap();
 
-    let store = Arc::new(FileStateStore::new());
-    let mtime = get_mtime(&temp_file.path().canonicalize().unwrap())
-        .await
-        .unwrap();
-    store
-        .record(temp_file.path().canonicalize().unwrap(), mtime)
-        .await;
-
-    let tool = EditTool::new(store);
+    let tool = EditTool::new();
     let args = serde_json::json!({
         "path": file_name,
         "old_str": "line1\nline2",
@@ -171,15 +145,7 @@ async fn test_edit_curly_quotes() {
     let path = temp_file.path().parent().unwrap();
     let file_name = temp_file.path().file_name().unwrap().to_str().unwrap();
 
-    let store = Arc::new(FileStateStore::new());
-    let mtime = get_mtime(&temp_file.path().canonicalize().unwrap())
-        .await
-        .unwrap();
-    store
-        .record(temp_file.path().canonicalize().unwrap(), mtime)
-        .await;
-
-    let tool = EditTool::new(store);
+    let tool = EditTool::new();
     let args = serde_json::json!({
         "path": file_name,
         "old_str": "println!('hello');",
@@ -201,15 +167,7 @@ async fn test_edit_unicode_whitespace() {
     let path = temp_file.path().parent().unwrap();
     let file_name = temp_file.path().file_name().unwrap().to_str().unwrap();
 
-    let store = Arc::new(FileStateStore::new());
-    let mtime = get_mtime(&temp_file.path().canonicalize().unwrap())
-        .await
-        .unwrap();
-    store
-        .record(temp_file.path().canonicalize().unwrap(), mtime)
-        .await;
-
-    let tool = EditTool::new(store);
+    let tool = EditTool::new();
     let args = serde_json::json!({
         "path": file_name,
         "old_str": "let x = 1;",
@@ -233,15 +191,7 @@ async fn test_edit_crlf_multi() {
     let path = temp_file.path().parent().unwrap();
     let file_name = temp_file.path().file_name().unwrap().to_str().unwrap();
 
-    let store = Arc::new(FileStateStore::new());
-    let mtime = get_mtime(&temp_file.path().canonicalize().unwrap())
-        .await
-        .unwrap();
-    store
-        .record(temp_file.path().canonicalize().unwrap(), mtime)
-        .await;
-
-    let tool = EditTool::new(store);
+    let tool = EditTool::new();
     let args = serde_json::json!({
         "path": file_name,
         "old_str": "b\nc",
@@ -265,15 +215,7 @@ async fn test_edit_crlf_mixed_lf() {
     let path = temp_file.path().parent().unwrap();
     let file_name = temp_file.path().file_name().unwrap().to_str().unwrap();
 
-    let store = Arc::new(FileStateStore::new());
-    let mtime = get_mtime(&temp_file.path().canonicalize().unwrap())
-        .await
-        .unwrap();
-    store
-        .record(temp_file.path().canonicalize().unwrap(), mtime)
-        .await;
-
-    let tool = EditTool::new(store);
+    let tool = EditTool::new();
     let args = serde_json::json!({
         "path": file_name,
         "old_str": "b\nc",
@@ -297,15 +239,7 @@ async fn test_edit_crlf_trailing() {
     let path = temp_file.path().parent().unwrap();
     let file_name = temp_file.path().file_name().unwrap().to_str().unwrap();
 
-    let store = Arc::new(FileStateStore::new());
-    let mtime = get_mtime(&temp_file.path().canonicalize().unwrap())
-        .await
-        .unwrap();
-    store
-        .record(temp_file.path().canonicalize().unwrap(), mtime)
-        .await;
-
-    let tool = EditTool::new(store);
+    let tool = EditTool::new();
     let args = serde_json::json!({
         "path": file_name,
         "old_str": "a\n",
@@ -328,15 +262,7 @@ async fn test_edit_fullwidth_quotes() {
     let path = temp_file.path().parent().unwrap();
     let file_name = temp_file.path().file_name().unwrap().to_str().unwrap();
 
-    let store = Arc::new(FileStateStore::new());
-    let mtime = get_mtime(&temp_file.path().canonicalize().unwrap())
-        .await
-        .unwrap();
-    store
-        .record(temp_file.path().canonicalize().unwrap(), mtime)
-        .await;
-
-    let tool = EditTool::new(store);
+    let tool = EditTool::new();
     let args = serde_json::json!({
         "path": file_name,
         "old_str": "say'hello\"world'",
@@ -361,12 +287,8 @@ async fn test_concurrent_edit_overlapping_old_str() {
     let file_path = base_path.join("test.txt");
     tokio::fs::write(&file_path, "hello world").await.unwrap();
 
-    let store = Arc::new(FileStateStore::new());
-    let mtime = get_mtime(&file_path).await.unwrap();
-    store.record(file_path.clone(), mtime).await;
-
-    let tool1 = EditTool::new(Arc::clone(&store));
-    let tool2 = EditTool::new(Arc::clone(&store));
+    let tool1 = EditTool::new();
+    let tool2 = EditTool::new();
 
     let args1 = serde_json::json!({
         "path": "test.txt",
@@ -407,7 +329,7 @@ async fn test_edit_then_write_without_read() {
     let file_path = base_path.join("test.txt");
     tokio::fs::write(&file_path, "hello world").await.unwrap();
 
-    let edit_tool = EditTool::new(None);
+    let edit_tool = EditTool::new();
 
     let args = serde_json::json!({
         "path": "test.txt",

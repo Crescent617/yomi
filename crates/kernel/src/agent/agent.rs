@@ -157,11 +157,9 @@ impl Agent {
                 event_bus: &event_bus,
                 session_id: &args.session_id,
                 input_bus: args.input_bus.as_ref(),
-                file_state_store: None,
                 tool_blocklist: args.tool_blocklist.clone(),
                 flags: args.tool_flags,
-            }
-            .with_file_state_store(args.file_state_store.clone()),
+            },
             args.ext_tools,
         );
 
@@ -250,19 +248,14 @@ impl Agent {
             self.message_buffer.push_arc(sys.clone());
         }
 
-        // 3. Clear file state store
-        if let Some(ref store) = self.shared.file_state_store {
-            store.clear().await;
-        }
-
-        // 4. Clear todo storage
+        // 3. Clear todo storage
         if let Some(ref store) = self.shared.todo_storage {
             if let Err(e) = store.clear(&self.session_id.0).await {
                 tracing::warn!("failed to clear todo storage: {}", e);
             }
         }
 
-        // 5. Replace persisted messages with just system prompt
+        // 4. Replace persisted messages with just system prompt
         self.emit(Event::Internal(
             crate::event::InternalEvent::MessageReplaced {
                 messages: self.message_buffer.messages().to_vec(),
@@ -1401,17 +1394,6 @@ impl Agent {
                     .await;
                 let new_count = self.message_buffer.len();
                 let compacted_count = old_count.saturating_sub(new_count);
-
-                if rewritten {
-                    if let Some(ref file_state_store) = self.shared.file_state_store {
-                        tracing::info!(
-                            "clearing file state after conversation compaction ({} -> {} messages)",
-                            old_count,
-                            new_count
-                        );
-                        file_state_store.clear().await;
-                    }
-                }
 
                 Ok(if !rewritten {
                     "No compaction needed".to_string()
