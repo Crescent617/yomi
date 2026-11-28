@@ -1,26 +1,22 @@
-use crate::tools::helper::{get_mtime, FileStateStore};
 use crate::tools::{Tool, ToolExecCtx};
 use crate::types::{KernelError, Result, ToolOutput};
 use crate::utils::g_lock::{g_lock_timeout, DEFAULT_LOCK_TIMEOUT};
 use crate::utils::path::expand_tilde;
 use async_trait::async_trait;
 use serde_json::Value;
-use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
 pub const WRITE_TOOL_NAME: &str = "write";
 
+/// 只建新文件或追加：已存在的文件一律拒绝（要改内容走 edit，真要从头
+/// 重写就先把旧文件删掉）——「盲覆盖」从根上不存在，也就不需要
+/// 先读后写、修改时间对比这类防护。
 #[derive(Default)]
-pub struct WriteTool {
-    file_state_store: Option<Arc<FileStateStore>>,
-}
+pub struct WriteTool;
 
 impl WriteTool {
-    /// Create a new `WriteTool` with optional file state store
-    pub fn new(store: impl Into<Option<Arc<FileStateStore>>>) -> Self {
-        Self {
-            file_state_store: store.into(),
-        }
+    pub fn new() -> Self {
+        Self
     }
 }
 
@@ -31,7 +27,7 @@ impl Tool for WriteTool {
     }
 
     fn desc(&self) -> &'static str {
-        "Write a file to the local filesystem. Overwrites/appends existing files or creates new ones. Overwriting an existing file requires reading it first; creating a new file or appending does not."
+        "Write a file to the local filesystem. Creates a new file, or appends to an existing one with mode \"append\". Never overwrites: if the file already exists (and mode is not \"append\") the call fails — use edit to modify its content, or delete the file first if you really mean to replace it."
     }
 
     fn schema(&self) -> Value {
@@ -48,9 +44,9 @@ impl Tool for WriteTool {
                 },
                 "mode": {
                     "type": "string",
-                    "description": "Write mode: 'overwrite' (default) or 'append'",
-                    "enum": ["overwrite", "append"],
-                    "default": "overwrite"
+                    "description": "Write mode: 'create' (default; fails if the file already exists) or 'append'",
+                    "enum": ["create", "append"],
+                    "default": "create"
                 }
             },
             "required": ["file_path", "content"]
@@ -64,7 +60,7 @@ impl Tool for WriteTool {
         let content = args["content"]
             .as_str()
             .ok_or_else(|| KernelError::tool("Missing 'content' argument"))?;
-        let mode = args["mode"].as_str().unwrap_or("overwrite");
+        let mode = args["mode"].as_str().unwrap_or("create");
         let is_append = mode == "append";
 
         // Note: file_path is expected to be absolute from the agent
@@ -78,20 +74,6 @@ impl Tool for WriteTool {
 
         tracing::debug!("Write: {} (mode: {})", path.display(), mode);
 
-        // Check if file exists
-        let file_exists = tokio::fs::try_exists(&path).await?;
-
-        // Check read-first requirement for existing files (skip for append mode)
-        if file_exists && !is_append {
-            if let Some(ref store) = self.file_state_store {
-                if !store.has_recorded(&path) {
-                    return Ok(ToolOutput::error(format!(
-                        "File has not been read yet. Read it first before writing: {file_path_str}"
-                    )));
-                }
-            }
-        }
-
         // Ensure parent directory exists
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() && !tokio::fs::try_exists(parent).await? {
@@ -99,31 +81,19 @@ impl Tool for WriteTool {
             }
         }
 
-        // Determine operation type for response message
-        let op = match (file_exists, is_append) {
-            (false, _) => "created",
-            (true, true) => "appended",
-            (true, false) => "updated",
-        };
-
         // Write file: acquire lock to serialize concurrent tool calls
         let _guard = g_lock_timeout(path.to_string_lossy(), DEFAULT_LOCK_TIMEOUT).await?;
 
-        // Re-check staleness under lock to catch concurrent modifications.
-        // If the file has disappeared since the exists-check above, treat it as a conflict.
+        // Existence check under the lock (no TOCTOU with a concurrent writer).
+        let file_exists = tokio::fs::try_exists(&path).await?;
+
+        // Create-only: refuse to replace an existing file. Explicit intent to
+        // replace must go through edit (content-addressed) or a deliberate rm
+        // first — a blind whole-file overwrite is never one tool call away.
         if file_exists && !is_append {
-            if let Some(ref store) = self.file_state_store {
-                let Some(mtime) = get_mtime(&path).await else {
-                    return Ok(ToolOutput::error(format!(
-                        "File is no longer accessible (deleted or permission denied): {file_path_str}"
-                    )));
-                };
-                if let Err(error) = store.check_staleness(&path, mtime) {
-                    return Ok(ToolOutput::error(format!(
-                        "{error} (file: {file_path_str})"
-                    )));
-                }
-            }
+            return Ok(ToolOutput::error(format!(
+                "File already exists: {file_path_str}. Use edit to modify it, or mode \"append\" to append; delete the file first if you really mean to replace it."
+            )));
         }
 
         // Track file for checkpoint before modification (under lock to avoid stale backup)
@@ -141,17 +111,7 @@ impl Tool for WriteTool {
             tokio::fs::write(&path, content).await?;
         }
 
-        // Update file state store. Appending to an existing, never-read file
-        // only refreshes known files — otherwise append would silently
-        // unlock blind overwrite.
-        if let Some(ref store) = self.file_state_store {
-            if is_append && file_exists {
-                store.refresh_if_known(&path).await;
-            } else {
-                store.refresh(&path).await;
-            }
-        }
-
+        let op = if is_append { "appended" } else { "created" };
         Ok(ToolOutput::text_with_summary(
             format!("File {op}: {file_path_str}"),
             "",

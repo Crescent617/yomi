@@ -25,11 +25,12 @@
 //!
 //! # Scheduling semantics
 //!
-//! Every approved call in a batch runs concurrently (the pre-2026-11
-//! behavior), and results are persisted in the order the calls were
-//! issued — the transcript order is deterministic regardless of which
-//! call finishes first. Hook/permission-denied results still land before
-//! the executed ones, as before.
+//! Every approved call in a batch runs concurrently, capped at
+//! [`MAX_CONCURRENT_TOOL_CALLS`] (a safety valve, not a typical
+//! constraint), and results are buffered and persisted in the order the
+//! calls were issued — the transcript order is deterministic regardless
+//! of which call finishes first. Hook/permission-denied results still
+//! land before the executed ones, as before.
 //!
 //! "All parallel" is the whole scheduling policy on purpose (Claude Code
 //! partitions by per-call safety, Codex by per-tool declaration, Gemini
@@ -54,6 +55,11 @@ use tracing::Instrument;
 use super::super::AgentError;
 use super::Agent;
 use crate::agent::AgentState;
+
+/// Upper bound on tool calls running at the same time within one batch —
+/// a safety valve for pathological batches (a 20-call response must not
+/// spawn 20 processes); normal batches are 3-5 calls and never queue.
+const MAX_CONCURRENT_TOOL_CALLS: usize = 10;
 
 impl Agent {
     /// Entry point called from the main loop when in `ExecutingTool` state.
@@ -348,7 +354,8 @@ impl Agent {
         message_ids: &BTreeMap<String, MessageId>,
     ) -> Result<(), AgentError> {
         let cancel_token = self.create_runtime_token();
-        let mut join_set = self.spawn_tool_tasks(&approved, message_ids, &cancel_token);
+        let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_CALLS));
+        let mut join_set = self.spawn_tool_tasks(&approved, message_ids, &cancel_token, permits);
         let mut results: HashMap<String, ToolExecutionResult> = HashMap::new();
 
         loop {
@@ -457,13 +464,23 @@ impl Agent {
         calls: &[ToolCall],
         message_ids: &BTreeMap<String, MessageId>,
         cancel_token: &tokio_util::sync::CancellationToken,
+        permits: Arc<tokio::sync::Semaphore>,
     ) -> JoinSet<ToolExecutionResult> {
         let mut join_set = JoinSet::new();
         for call in calls {
             let params = self.params_for(call, message_ids, cancel_token);
+            let permits = Arc::clone(&permits);
             join_set.spawn(
-                async move { execute_call_guarded(params).await }
-                    .instrument(tracing::Span::current()),
+                async move {
+                    // 并发阀门：超过上限的调用排队等待，取消时随 aborted
+                    // task 一起退出（许可由任务持有，drop 即归还）。
+                    let _permit = permits
+                        .acquire_owned()
+                        .await
+                        .expect("tool concurrency semaphore is never closed");
+                    execute_call_guarded(params).await
+                }
+                .instrument(tracing::Span::current()),
             );
         }
         join_set

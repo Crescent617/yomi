@@ -322,7 +322,7 @@ impl ToolRegistry {
         self.register(edit_tool);
 
         // Register Write tool with file state store
-        let write_tool = WriteTool::new(Arc::clone(&file_state_store));
+        let write_tool = WriteTool::new();
         self.register(write_tool);
 
         // Register Glob tool

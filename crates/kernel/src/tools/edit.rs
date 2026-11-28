@@ -290,11 +290,10 @@ Rules:
         // Write the new content (exclusive lock still held)
         tokio::fs::write(&path, &new_content).await?;
 
-        // Refresh the recorded mtime for files already known to us.
-        // A blind edit (old_str happened to match) must not mark a never-read
-        // file as known — that would unlock write-overwrite without any read.
+        // Record the post-edit state; a later write compares against the
+        // file as this edit left it.
         if let Some(ref store) = self.file_state_store {
-            store.refresh_if_known(&path).await;
+            store.refresh(&path).await;
         }
 
         // Build success message

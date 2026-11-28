@@ -80,15 +80,6 @@ impl FileStateStore {
         }
     }
 
-    /// Like [`refresh`](Self::refresh), but only for files already known to the
-    /// store. Mutations that don't reveal content (edit, append) must use this
-    /// so they can't mark a never-read file as known and unlock write-overwrite.
-    pub async fn refresh_if_known(&self, path: &Path) {
-        if self.has_recorded(path) {
-            self.refresh(path).await;
-        }
-    }
-
     /// Get the recorded mtime for a file
     pub fn get_mtime(&self, path: &Path) -> Option<u64> {
         let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());

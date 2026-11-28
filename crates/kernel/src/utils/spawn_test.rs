@@ -144,6 +144,9 @@ async fn missing_program_is_spawn_error_not_capture() {
     assert!(matches!(err, SpawnError::Spawn(_)));
 }
 
+/// 后裔（后台子进程）必须随进程组一起被杀：后台任务 2.5s 后才 touch
+/// 标记，取消在 300ms——组杀生效则标记永远不出现（原版 0.2s vs 300ms
+/// 是边界对撞，靠进程启动延迟碰运气，2026-11-28 起稳定翻红）。
 #[tokio::test]
 async fn cancel_kills_process_group_like_timeout() {
     let dir = tempfile::TempDir::new().unwrap();
@@ -151,7 +154,7 @@ async fn cancel_kills_process_group_like_timeout() {
     let script = sh_script(
         &dir,
         "hang",
-        &format!("sleep 0.2 && touch {} & sleep 60\n", marker.display()),
+        &format!("sleep 2.5 && touch {} & sleep 60\n", marker.display()),
     );
     let token = tokio_util::sync::CancellationToken::new();
     let t2 = token.clone();
@@ -166,7 +169,8 @@ async fn cancel_kills_process_group_like_timeout() {
     assert!(c.cancelled);
     assert!(!c.timed_out);
     assert_eq!(c.exit_code, None);
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // 等过年河的 touch 时刻，确认它没被触发。
+    tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(!marker.exists(), "descendant survived group kill on cancel");
 }
 
