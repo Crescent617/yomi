@@ -34,6 +34,11 @@ impl Tool for ReminderTool {
         REMINDER_TOOL_NAME
     }
 
+    // Safe 级别（自动批准）但注册定时提醒：批调度须按发出序串行。
+    fn side_effects(&self) -> bool {
+        true
+    }
+
     fn desc(&self) -> &'static str {
         "Schedule a self-reminder after a delay. Used ONLY when the user explicitly asks to be reminded of something after a short time. Do NOT use to track tool execution, poll async tasks, or wait for other tools to complete — they already notify you automatically when finished."
     }

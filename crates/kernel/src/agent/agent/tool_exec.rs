@@ -12,17 +12,32 @@
 //!        ├─ pre_tool_use hooks        — filesystem gate, first veto
 //!        ├─ permission check          — split into approved / denied
 //!        ├─ emit + save denied        — immediately persisted
-//!        └─ JoinSet (parallel exec)
-//!             └─ join_next() loop
-//!                  ├─ emit End event
-//!                  └─ push_message()  — immediately persisted
-//!             └─ on cancel: abort all, drain + persist what finished,
-//!               then persist a synthesized cancelled result for every
-//!               call that never did — the assistant→tool chain stays
-//!               complete, so `sanitize` keeps the batch in context
+//!        └─ dispatch by purity:
+//!             ├─ all calls resolve to Level::Safe (read-only)
+//!             │    → JoinSet (parallel exec), results buffered and
+//!             │      emitted + persisted in CALL order
+//!             └─ any side-effecting call (Caution/Dangerous)
+//!                  → strictly sequential in call order
+//!             on cancel: abort what is running, persist what finished,
+//!             then persist a synthesized cancelled result for every
+//!             call that never did — the assistant→tool chain stays
+//!             complete, so `sanitize` keeps the batch in context
 //!   └─ finish_tool_batch()           — loop guard (warn / break), then back
 //!                                      to Streaming for the next model round
 //! ```
+//!
+//! # Scheduling semantics
+//!
+//! Kernel-defined, not model-convention: an executed batch's results are
+//! persisted in the order the calls were issued ("先出先执行" holds on the
+//! result side; hook/permission-denied results still land first, as
+//! before), and a batch containing any side-effecting call executes
+//! strictly in issue order — `write A` followed by `edit A` in one
+//! message can no longer race. Batches of pure queries keep full
+//! concurrency (wall time max instead of sum). Purity reuses the
+//! permission resolver's chokepoint (`Level::Safe`), minus tools that
+//! declare kernel-state side effects (`Tool::side_effects`, e.g.
+//! todo/reminder).
 
 use crate::event::{Event, StopReason, ToolEvent};
 use crate::tools::executor::{
@@ -31,7 +46,7 @@ use crate::tools::executor::{
 use crate::tools::{Tool, ToolExecCtx};
 use crate::types::{Message, MessageId, Role, ToolCall};
 use futures::FutureExt;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tokio::task::JoinSet;
 use tracing::Instrument;
@@ -39,6 +54,12 @@ use tracing::Instrument;
 use super::super::AgentError;
 use super::Agent;
 use crate::agent::AgentState;
+
+/// Grace for an in-flight sequential call to finish wrapping its result
+/// after cancel fires (the tool holds the same cancel token and usually
+/// winds down immediately) — side effects may already have happened, so
+/// the transcript should prefer the real result over a placeholder.
+const SERIAL_CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Agent {
     /// Entry point called from the main loop when in `ExecutingTool` state.
@@ -162,7 +183,8 @@ impl Agent {
         Some((all_calls, pending))
     }
 
-    /// Execute `pending_calls` in parallel, after permission checks.
+    /// Execute `pending_calls` after permission checks (dispatch by
+    /// purity: concurrent when all read-only, sequential otherwise).
     async fn execute_tools(&mut self, pending_calls: Vec<ToolCall>) -> Result<(), AgentError> {
         // Pre-assign MessageIds so Start/End events share one stable ID.
         let message_ids = assign_message_ids(&pending_calls);
@@ -209,7 +231,7 @@ impl Agent {
         // Persist denied results immediately.
         self.emit_and_save_results(denied);
 
-        // Run approved calls concurrently, persisting each result as it arrives.
+        // Dispatch approved calls (concurrent or sequential by purity).
         self.run_parallel(approved, &message_ids).await
     }
 
@@ -319,8 +341,9 @@ impl Agent {
         }
     }
 
-    /// Spawn all `approved` calls in a `JoinSet`, then emit and persist each
-    /// result as soon as it completes.
+    /// Dispatch an approved batch by purity: an all-read-only batch runs
+    /// concurrently; a batch containing any side-effecting call runs
+    /// strictly in issue order. Either way results land in call order.
     async fn run_parallel(
         &mut self,
         approved: Vec<ToolCall>,
@@ -329,14 +352,38 @@ impl Agent {
         if approved.is_empty() {
             return Ok(());
         }
+        if approved.iter().all(|c| self.is_pure_call(c)) {
+            self.run_pure_concurrent(approved, message_ids).await
+        } else {
+            self.run_serial(approved, message_ids).await
+        }
+    }
 
+    /// Purity reuses the permission resolver's single chokepoint
+    /// (`Level::Safe` = read-only per the builtin table / declared level /
+    /// shell command text), minus tools that declare kernel-state side
+    /// effects (todo/reminder): those auto-approve as Safe but mutate
+    /// session state, so a batch of them must keep issue-order execution.
+    fn is_pure_call(&self, call: &ToolCall) -> bool {
+        let tool = self.tool_registry.get(&call.name);
+        let declared = tool.as_ref().and_then(|tool| tool.level());
+        crate::permission::resolve_level(declared, &call.name, &call.arguments)
+            == crate::permission::Level::Safe
+            && !tool.is_some_and(|tool| tool.side_effects())
+    }
+
+    /// Run an all-read-only batch in a `JoinSet`. Results are buffered as
+    /// they complete and emitted + persisted in CALL order once the batch
+    /// settles — the transcript order is deterministic and matches the
+    /// order the model issued the calls.
+    async fn run_pure_concurrent(
+        &mut self,
+        approved: Vec<ToolCall>,
+        message_ids: &BTreeMap<String, MessageId>,
+    ) -> Result<(), AgentError> {
         let cancel_token = self.create_runtime_token();
         let mut join_set = self.spawn_tool_tasks(&approved, message_ids, &cancel_token);
-        // Ids of calls whose result has been persisted in this batch —
-        // filled by both the normal join arm and the post-abort drain, so
-        // the cancel path only synthesizes placeholders for calls that
-        // truly never produced a result (no double-persist).
-        let mut done_ids = HashSet::new();
+        let mut results: HashMap<String, ToolExecutionResult> = HashMap::new();
 
         loop {
             tokio::select! {
@@ -347,26 +394,17 @@ impl Agent {
                     // results that finished before the abort propagated.
                     while let Some(outcome) = join_set.join_next().await {
                         if let Some(result) = Self::unwrap_join_outcome(outcome) {
-                            done_ids.insert(result.tool_call_id.clone());
-                            self.emit_and_save_results(vec![result]);
+                            results.insert(result.tool_call_id.clone(), result);
                         }
                     }
-                    // Persist a synthesized cancelled result (call order) for
-                    // every call that never produced one: the assistant→tool
-                    // chain stays complete, so `sanitize` keeps the batch in
-                    // the provider-facing context and the model sees what it
-                    // attempted and where it was interrupted (a dangling call
-                    // would strip the whole chain). On the daemon-shutdown
-                    // path these bus-published messages may be lost with the
-                    // conductor, as can drained results above — the
-                    // direct-written interruption marker remains the
-                    // guaranteed record there.
-                    let cancelled: Vec<_> = approved
-                        .iter()
-                        .filter(|c| !done_ids.contains(c.id.as_str()))
-                        .map(|c| self.build_cancelled_result(&c.id, &c.name, message_ids))
-                        .collect();
-                    self.emit_and_save_results(cancelled);
+                    // Real results interleave with synthesized cancelled
+                    // placeholders in call order — see
+                    // `persist_batch_in_order` for the chain-completeness
+                    // contract. On the daemon-shutdown path these
+                    // bus-published messages may be lost with the conductor —
+                    // the direct-written interruption marker remains the
+                    // guaranteed record.
+                    self.persist_batch_in_order(&approved, &mut results, Some(message_ids));
                     return Err(AgentError::Cancelled("tool execution".into()));
                 }
                 outcome = join_set.join_next() => {
@@ -374,17 +412,122 @@ impl Agent {
                         None => break,   // JoinSet exhausted
                         Some(r) => {
                             let Some(result) = Self::unwrap_join_outcome(r) else { continue; };
-                            done_ids.insert(result.tool_call_id.clone());
-                            log_tool_result(&result);
-                            self.emit(Event::Tool(result.event));
-                            self.push_message(result.message);
+                            results.insert(result.tool_call_id.clone(), result);
                         }
                     }
                 }
             }
         }
 
+        self.persist_batch_in_order(&approved, &mut results, None);
         Ok(())
+    }
+
+    /// Run a batch containing side-effecting calls strictly in issue order:
+    /// `write A` followed by `edit A` in one message can no longer race.
+    /// Each result is emitted + persisted as soon as its call finishes —
+    /// sequential execution IS call order, so no buffering is needed.
+    async fn run_serial(
+        &mut self,
+        approved: Vec<ToolCall>,
+        message_ids: &BTreeMap<String, MessageId>,
+    ) -> Result<(), AgentError> {
+        let cancel_token = self.create_runtime_token();
+
+        let mut index = 0;
+        while index < approved.len() {
+            let params = self.params_for(&approved[index], message_ids, &cancel_token);
+            let mut in_flight = std::pin::pin!(execute_call_guarded(params));
+            let result = tokio::select! {
+                biased;
+                () = self.cancel_token.cancelled() => {
+                    // 副作用可能已发生：给在途调用一段宽限把真实结果收尾
+                    //（工具持有同一个 cancel token，通常会立刻自行了断），
+                    // 宽限耗尽才按未完成处理——transcript 尽量记真实结果。
+                    tokio::time::timeout(SERIAL_CANCEL_GRACE, &mut in_flight)
+                        .await
+                        .ok()
+                }
+                result = &mut in_flight => Some(result),
+            };
+            let Some(result) = result else {
+                // Current + remaining calls never produced a result —
+                // cancelled placeholders in call order (see
+                // `persist_batch_in_order`).
+                self.persist_batch_in_order(
+                    &approved[index..],
+                    &mut HashMap::new(),
+                    Some(message_ids),
+                );
+                return Err(AgentError::Cancelled("tool execution".into()));
+            };
+            self.emit_and_save_results(vec![result]);
+            index += 1;
+        }
+        Ok(())
+    }
+
+    /// Assemble the execution params for one call (shared by the
+    /// concurrent and sequential dispatch paths).
+    fn params_for(
+        &self,
+        call: &ToolCall,
+        message_ids: &BTreeMap<String, MessageId>,
+        cancel_token: &tokio_util::sync::CancellationToken,
+    ) -> RunSingleToolParams {
+        let tool_opt = self.tool_registry.get(&call.name);
+        if tool_opt.is_none() {
+            tracing::error!(
+                "Tool '{}' not found in registry. Available: {:?}",
+                call.name,
+                self.tool_registry.list()
+            );
+        }
+        RunSingleToolParams {
+            tool_opt,
+            call_id: call.id.clone(),
+            call_name: call.name.clone(),
+            arguments: call.arguments.clone(),
+            message_id: message_ids[&call.id].clone(),
+            cancel_token: cancel_token.clone(),
+            working_dir: self.working_dir.clone(),
+            session_id: self.session_id.0.to_string(),
+            turn: self.current_turn.clone(),
+            max_tool_output_length: self.max_tool_output_length,
+        }
+    }
+
+    /// Emit + persist buffered results in call order. With `cancelled_for`
+    /// (cancel path), calls without a real result get a synthesized
+    /// cancelled result, interleaved with the real ones in call order:
+    /// the assistant→tool chain stays complete, so `sanitize` keeps the
+    /// batch in the provider-facing context and the model sees what it
+    /// attempted and where it was interrupted. Without `cancelled_for` a
+    /// missing result is a bug and is logged (the batch then has a
+    /// dangling call — `sanitize` strips it).
+    fn persist_batch_in_order(
+        &mut self,
+        approved: &[ToolCall],
+        results: &mut HashMap<String, ToolExecutionResult>,
+        cancelled_for: Option<&BTreeMap<String, MessageId>>,
+    ) {
+        for call in approved {
+            let result = match results.remove(&call.id) {
+                Some(result) => result,
+                None => match cancelled_for {
+                    Some(message_ids) => {
+                        self.build_cancelled_result(&call.id, &call.name, message_ids)
+                    }
+                    None => {
+                        tracing::error!("tool call {} produced no result", call.id);
+                        continue;
+                    }
+                },
+            };
+            log_tool_result(&result);
+            self.emit(Event::Tool(result.event));
+            self.push_message(result.message);
+        }
     }
 
     /// Spawn one task per approved call.
@@ -395,75 +538,11 @@ impl Agent {
         cancel_token: &tokio_util::sync::CancellationToken,
     ) -> JoinSet<ToolExecutionResult> {
         let mut join_set = JoinSet::new();
-        let max_len = self.max_tool_output_length;
-
         for call in calls {
-            let tool_opt = self.tool_registry.get(&call.name);
-            if tool_opt.is_none() {
-                tracing::error!(
-                    "Tool '{}' not found in registry. Available: {:?}",
-                    call.name,
-                    self.tool_registry.list()
-                );
-            }
-
-            let call_id = call.id.clone();
-            let call_name = call.name.clone();
-            let arguments = call.arguments.clone();
-            let message_id = message_ids[&call.id].clone();
-            let session_id = self.session_id.0.to_string();
-            let working_dir = self.working_dir.clone();
-            let cancel = cancel_token.clone();
-            let turn = self.current_turn.clone();
-
+            let params = self.params_for(call, message_ids, cancel_token);
             join_set.spawn(
-                async move {
-                    // SAFETY: `run_single_tool` only touches stack-local data and
-                    // the `ToolExecCtx` (which is owned for this task). All `Tool`
-                    // implementations are expected to be panic-safe (no shared
-                    // mutable state without poisoning protection). We catch the
-                    // panic here so one bad tool doesn't crash the whole agent.
-                    let result =
-                        std::panic::AssertUnwindSafe(run_single_tool(RunSingleToolParams {
-                            tool_opt,
-                            call_id: &call_id,
-                            call_name: &call_name,
-                            arguments,
-                            message_id: message_id.clone(),
-                            cancel_token: cancel,
-                            working_dir,
-                            session_id,
-                            turn,
-                            max_tool_output_length: max_len,
-                        }))
-                        .catch_unwind()
-                        .await;
-
-                    match result {
-                        Ok(r) => r,
-                        Err(e) => {
-                            let msg = panic_message(&e);
-                            tracing::error!("Tool '{}' panicked: {}", call_name, msg);
-                            let output =
-                                crate::types::ToolOutput::error(format!("Tool panicked: {msg}"));
-                            let (event, message) = build_tool_result(
-                                &call_id,
-                                &call_name,
-                                &output,
-                                0,
-                                message_id.clone(),
-                                max_len,
-                            );
-                            ToolExecutionResult {
-                                tool_call_id: call_id,
-                                message_id,
-                                message,
-                                event,
-                            }
-                        }
-                    }
-                }
-                .instrument(tracing::Span::current()),
+                async move { execute_call_guarded(params).await }
+                    .instrument(tracing::Span::current()),
             );
         }
         join_set
@@ -500,10 +579,10 @@ fn assign_message_ids(calls: &[ToolCall]) -> BTreeMap<String, MessageId> {
 
 /// All parameters needed to execute one tool, bundled so the closure that
 /// moves into `JoinSet::spawn` doesn't capture many individual values.
-struct RunSingleToolParams<'a> {
+struct RunSingleToolParams {
     tool_opt: Option<Arc<dyn Tool>>,
-    call_id: &'a str,
-    call_name: &'a str,
+    call_id: String,
+    call_name: String,
     arguments: serde_json::Value,
     message_id: MessageId,
     cancel_token: tokio_util::sync::CancellationToken,
@@ -513,11 +592,52 @@ struct RunSingleToolParams<'a> {
     max_tool_output_length: usize,
 }
 
+/// Execute one tool call with panic containment: a panicking tool becomes
+/// an error result instead of crashing the agent. Shared by the concurrent
+/// (`JoinSet`) and sequential dispatch paths.
+///
+/// SAFETY: `run_single_tool` only touches stack-local data and the
+/// `ToolExecCtx` (which is owned for the call). All `Tool` implementations
+/// are expected to be panic-safe (no shared mutable state without poisoning
+/// protection).
+async fn execute_call_guarded(p: RunSingleToolParams) -> ToolExecutionResult {
+    let call_id = p.call_id.clone();
+    let call_name = p.call_name.clone();
+    let message_id = p.message_id.clone();
+    let max_len = p.max_tool_output_length;
+    let result = std::panic::AssertUnwindSafe(run_single_tool(p))
+        .catch_unwind()
+        .await;
+
+    match result {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = panic_message(&e);
+            tracing::error!("Tool '{}' panicked: {}", call_name, msg);
+            let output = crate::types::ToolOutput::error(format!("Tool panicked: {msg}"));
+            let (event, message) = build_tool_result(
+                &call_id,
+                &call_name,
+                &output,
+                0,
+                message_id.clone(),
+                max_len,
+            );
+            ToolExecutionResult {
+                tool_call_id: call_id,
+                message_id,
+                message,
+                event,
+            }
+        }
+    }
+}
+
 /// Execute one tool and wrap the output in a `ToolExecutionResult`.
-async fn run_single_tool(p: RunSingleToolParams<'_>) -> ToolExecutionResult {
+async fn run_single_tool(p: RunSingleToolParams) -> ToolExecutionResult {
     let start = std::time::Instant::now();
 
-    let mut ctx = ToolExecCtx::new(p.call_id, &p.working_dir, p.session_id)
+    let mut ctx = ToolExecCtx::new(&p.call_id, &p.working_dir, p.session_id)
         .with_cancel_token(Some(p.cancel_token));
     ctx.message_id = p.message_id.clone();
     ctx.turn = p.turn;
@@ -530,8 +650,8 @@ async fn run_single_tool(p: RunSingleToolParams<'_>) -> ToolExecutionResult {
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
     let (event, mut message) = build_tool_result(
-        p.call_id,
-        p.call_name,
+        &p.call_id,
+        &p.call_name,
         &output,
         elapsed_ms,
         p.message_id.clone(),
@@ -543,7 +663,7 @@ async fn run_single_tool(p: RunSingleToolParams<'_>) -> ToolExecutionResult {
     crate::utils::image::normalize_image_blocks(&mut message.content).await;
 
     ToolExecutionResult {
-        tool_call_id: p.call_id.to_string(),
+        tool_call_id: p.call_id,
         message_id: p.message_id,
         message,
         event,

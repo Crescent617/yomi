@@ -13,4 +13,4 @@ pub use checker::{
     check_tool_permissions, Checker, PermissionCheckResult, PermissionState, Response,
 };
 pub use level::{exceeds_threshold, Level};
-pub use resolver::ToolLevelResolver;
+pub use resolver::{resolve_level, ToolLevelResolver};
