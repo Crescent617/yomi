@@ -213,7 +213,7 @@ See [`docs/CONFIG.md`](docs/CONFIG.md) for `[[channels]]` setup (platform creden
 
 - **Read-Only by Default** - Tools are categorized by safety level
 - **Git-Aware** - Respects .gitignore in Glob/Grep operations
-- **File State Tracking** - Write/Edit tools require reading files first to prevent conflicts
+- **Create-Only Writes** - `write` only creates new files or appends; modifying an existing file goes through content-addressed `edit`
 - **Cancellation Support** - All long-running operations can be cancelled
 
 ## License

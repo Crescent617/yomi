@@ -13,7 +13,7 @@ async fn test_read_basic() {
         .await
         .unwrap();
 
-    let tool = ReadTool::default();
+    let tool = ReadTool::new();
     let args = serde_json::json!({"path": "test.txt"});
 
     let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
@@ -32,7 +32,7 @@ async fn test_read_with_offset() {
         .await
         .unwrap();
 
-    let tool = ReadTool::default();
+    let tool = ReadTool::new();
     let args = serde_json::json!({"path": "test.txt", "offset": 2});
 
     let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
@@ -54,7 +54,7 @@ async fn test_read_with_limit() {
         .await
         .unwrap();
 
-    let tool = ReadTool::default();
+    let tool = ReadTool::new();
     let args = serde_json::json!({"path": "test.txt", "limit": 2});
 
     let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
@@ -76,7 +76,7 @@ async fn test_read_with_offset_and_limit() {
         .await
         .unwrap();
 
-    let tool = ReadTool::default();
+    let tool = ReadTool::new();
     let args =
         serde_json::json!({"path": "test.txt", "offset": 2, "limit": 2, "line_numbers": true});
 
@@ -105,7 +105,7 @@ async fn test_read_with_line_numbers() {
         .await
         .unwrap();
 
-    let tool = ReadTool::default();
+    let tool = ReadTool::new();
     let args = serde_json::json!({"path": "test.txt", "line_numbers": true});
 
     let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
@@ -126,7 +126,7 @@ async fn test_read_offset_with_line_numbers() {
         .await
         .unwrap();
 
-    let tool = ReadTool::default();
+    let tool = ReadTool::new();
     let args = serde_json::json!({"path": "test.txt", "offset": 2, "line_numbers": true});
 
     let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
@@ -145,7 +145,7 @@ async fn test_read_file_not_found() {
     let temp_dir = TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    let tool = ReadTool::default();
+    let tool = ReadTool::new();
     let args = serde_json::json!({"path": "nonexistent.txt"});
 
     let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
@@ -164,7 +164,7 @@ async fn test_read_offset_out_of_range() {
         .await
         .unwrap();
 
-    let tool = ReadTool::default();
+    let tool = ReadTool::new();
     let args = serde_json::json!({"path": "test.txt", "offset": 10});
 
     let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
@@ -183,7 +183,7 @@ async fn test_read_without_line_numbers_stopped_hint() {
         .await
         .unwrap();
 
-    let tool = ReadTool::default();
+    let tool = ReadTool::new();
     let args = serde_json::json!({"path": "test.txt", "limit": 3, "line_numbers": false});
 
     let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
@@ -220,7 +220,7 @@ async fn test_read_truncation() {
         .await
         .unwrap();
 
-    let tool = ReadTool::default();
+    let tool = ReadTool::new();
     let args = serde_json::json!({"path": "large.txt"});
 
     let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
@@ -284,7 +284,7 @@ async fn test_read_animated_gif_flattens_to_first_frame() {
         .await
         .unwrap();
 
-    let tool = ReadTool::default();
+    let tool = ReadTool::new();
     let args = serde_json::json!({"path": "anim.gif"});
 
     let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
@@ -329,7 +329,7 @@ async fn test_read_static_gif_passes_through() {
     .await
     .unwrap();
 
-    let tool = ReadTool::default();
+    let tool = ReadTool::new();
     let args = serde_json::json!({"path": "still.gif"});
 
     let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
@@ -361,7 +361,7 @@ async fn test_read_image_detected_by_magic_bytes() {
     .await
     .unwrap();
 
-    let tool = ReadTool::default();
+    let tool = ReadTool::new();
     let args = serde_json::json!({"path": "mismatch.dat"});
 
     let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
@@ -380,7 +380,7 @@ async fn test_read_unsupported_image_data() {
         .await
         .unwrap();
 
-    let tool = ReadTool::default();
+    let tool = ReadTool::new();
     let args = serde_json::json!({"path": "fake.png"});
 
     let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
@@ -400,7 +400,7 @@ async fn test_read_binary_file_unsupported() {
         .await
         .unwrap();
 
-    let tool = ReadTool::default();
+    let tool = ReadTool::new();
     let args = serde_json::json!({"path": "data.bin"});
 
     let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
@@ -425,7 +425,7 @@ async fn test_read_text_starting_with_gif_magic() {
     .await
     .unwrap();
 
-    let tool = ReadTool::default();
+    let tool = ReadTool::new();
     let args = serde_json::json!({"path": "notes.txt"});
 
     let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
@@ -446,7 +446,7 @@ async fn test_read_corrupt_gif_strict_unsupported() {
         .await
         .unwrap();
 
-    let tool = ReadTool::default();
+    let tool = ReadTool::new();
     let args = serde_json::json!({"path": "broken.gif"});
 
     let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");

@@ -7,7 +7,7 @@ async fn test_write_tool_create_new() {
     let temp_dir = TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    let tool = WriteTool::default();
+    let tool = WriteTool::new();
     let args = serde_json::json!({
         "file_path": "test.txt",
         "content": "Hello, World!"
@@ -31,7 +31,7 @@ async fn test_write_tool_create_in_subdir() {
     let temp_dir = TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    let tool = WriteTool::default();
+    let tool = WriteTool::new();
     let args = serde_json::json!({
         "file_path": "src/nested/test.rs",
         "content": "fn main() {}"
@@ -60,7 +60,7 @@ async fn test_write_existing_file_is_rejected() {
         .await
         .unwrap();
 
-    let tool = WriteTool::default();
+    let tool = WriteTool::new();
     let args = serde_json::json!({
         "file_path": "existing.txt",
         "content": "new content"
@@ -83,7 +83,7 @@ async fn test_write_tool_absolute_path() {
     let temp_dir = TempDir::new().unwrap();
     let base_path = temp_dir.path();
 
-    let tool = WriteTool::default();
+    let tool = WriteTool::new();
     let absolute_path = base_path.join("absolute.txt");
     let args = serde_json::json!({
         "file_path": absolute_path.to_str().unwrap(),
@@ -108,7 +108,7 @@ async fn test_write_append_to_existing_file_works() {
         .await
         .unwrap();
 
-    let tool = WriteTool::default();
+    let tool = WriteTool::new();
     let args = serde_json::json!({
         "file_path": "existing.txt",
         "content": "+more",
@@ -131,6 +131,47 @@ async fn test_write_append_to_existing_file_works() {
         .await
         .unwrap();
     assert_eq!(content, "original+more");
+}
+
+#[tokio::test]
+async fn test_write_append_creates_missing_file_and_reports_created() {
+    let temp_dir = TempDir::new().unwrap();
+    let base_path = temp_dir.path();
+
+    let tool = WriteTool::new();
+    let args = serde_json::json!({
+        "file_path": "new.txt",
+        "content": "hello",
+        "mode": "append"
+    });
+    let ctx = ToolExecCtx::new("tc", base_path, "test-session");
+    let result = tool.exec(args, ctx).await.unwrap();
+    assert!(result.success());
+    // 文件此前不存在：报 created 而不是 appended。
+    assert!(result.text_content().contains("File created"));
+
+    let content = tokio::fs::read_to_string(base_path.join("new.txt"))
+        .await
+        .unwrap();
+    assert_eq!(content, "hello");
+}
+
+#[tokio::test]
+async fn test_write_invalid_mode_is_rejected() {
+    let temp_dir = TempDir::new().unwrap();
+    let base_path = temp_dir.path();
+
+    let tool = WriteTool::new();
+    let args = serde_json::json!({
+        "file_path": "x.txt",
+        "content": "x",
+        "mode": "overwrite"
+    });
+    let ctx = ToolExecCtx::new("tc", base_path, "test-session");
+    let result = tool.exec(args, ctx).await.unwrap();
+    assert!(result.is_error);
+    assert!(result.text_content().contains("Invalid mode"));
+    assert!(!base_path.join("x.txt").exists());
 }
 
 #[tokio::test]

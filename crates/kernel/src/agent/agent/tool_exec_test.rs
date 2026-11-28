@@ -742,12 +742,31 @@ async fn cancel_during_inline_phase_persists_placeholders() {
     use crate::types::TOOL_CANCELLED_META_KEY;
     use dispatch::*;
     use std::time::Duration;
+    use tokio::sync::Notify;
 
     let mut agent = spawn_agent().await;
     let log = order_log();
-    agent
-        .tool_registry
-        .register(logging_tool("read", log.clone(), "slow-read", 100));
+    // 第一个内联调用由两道 Notify 门控：进入执行先报 started，然后等
+    // 放行。测试在 started 之后才取消、再放行——取消必然落在第一个
+    // 调用执行期间，不靠毫秒定时器的余量。
+    let started = std::sync::Arc::new(Notify::new());
+    let proceed = std::sync::Arc::new(Notify::new());
+    agent.tool_registry.register(NamedTool {
+        name: "read",
+        run: Box::new({
+            let (started, proceed, log) = (started.clone(), proceed.clone(), log.clone());
+            move || {
+                let (started, proceed, log) = (started.clone(), proceed.clone(), log.clone());
+                Box::pin(async move {
+                    log.lock().unwrap().push("start:slow-read".to_string());
+                    started.notify_one();
+                    proceed.notified().await;
+                    log.lock().unwrap().push("end:slow-read".to_string());
+                    crate::types::ToolOutput::text("slow-read ok")
+                })
+            }
+        }),
+    });
     agent
         .tool_registry
         .register(logging_tool("edit", log.clone(), "never-edit", 10));
@@ -771,8 +790,9 @@ async fn cancel_during_inline_phase_persists_placeholders() {
 
     let cancel = agent.cancel_token.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(40)).await;
+        started.notified().await;
         cancel.cancel();
+        proceed.notify_one();
     });
 
     let result = tokio::time::timeout(Duration::from_secs(10), agent.handle_execute_tool())

@@ -60,7 +60,7 @@ pub enum AgentInput {
         /// Channel to send the result back
         result_tx: tokio::sync::mpsc::Sender<Result<(), AgentError>>,
     },
-    /// Clear the agent's context (messages, file state, todos, persisted history)
+    /// Clear the agent's context (messages, todos, persisted history)
     Clear,
     /// Response to an `ask_user` question (handled directly by `AskUserTool` via `input_bus`)
     AskUserResponse {
@@ -152,7 +152,7 @@ impl Agent {
         let shared = shared.clone();
 
         let tool_registry = ToolRegistry::assemble(
-            ToolRegistryConfig {
+            &ToolRegistryConfig {
                 shared: &shared,
                 event_bus: &event_bus,
                 session_id: &args.session_id,
@@ -229,7 +229,7 @@ impl Agent {
         self.cancel_token.runtime_token()
     }
 
-    /// Clear the agent's context (messages, file state, todos, persisted history).
+    /// Clear the agent's context (messages, todos, persisted history).
     /// Keeps the system prompt message.
     pub(crate) async fn handle_clear(&mut self) {
         tracing::info!("clearing agent context");
@@ -1375,7 +1375,7 @@ impl Agent {
         }
     }
 
-    /// Handle compaction result, persist every rewrite, and clear derived file state.
+    /// Handle compaction result and persist every rewrite.
     async fn handle_compaction_result(
         &mut self,
         result: Result<Option<crate::compactor::CompactionResult>, CompactionError>,
@@ -1690,6 +1690,13 @@ impl Agent {
                         .fail_agent("Streaming failed after max retries", e)
                         .await;
                 }
+                // 不可重试的错误先于预算臂判定：预算耗尽后才到达的
+                // 4xx 应报「不可重试」，不该冒名「预算耗尽」。
+                Err(e) if !should_retry_streaming_error(attempt, e.is_retryable()) => {
+                    return self
+                        .fail_agent("Streaming failed with non-retryable error", e)
+                        .await;
+                }
                 Err(e) if retry_started.elapsed() >= retry_budget => {
                     return self
                         .fail_agent(
@@ -1701,14 +1708,14 @@ impl Agent {
                         )
                         .await;
                 }
-                Err(e) if !should_retry_streaming_error(attempt, e.is_retryable()) => {
-                    return self
-                        .fail_agent("Streaming failed with non-retryable error", e)
-                        .await;
-                }
                 Err(e) => {
                     attempt += 1;
-                    let delay = retry_delay(attempt, e.retry_after());
+                    // Clamp the backoff to the remaining budget: an
+                    // uncapped `Retry-After` (up to 30 min) could otherwise
+                    // overshoot the budget almost twofold before the next
+                    // attempt gets a chance to fail.
+                    let delay = retry_delay(attempt, e.retry_after())
+                        .min(retry_budget.saturating_sub(retry_started.elapsed()));
                     tracing::warn!(
                         "Streaming failed (attempt {}/{}), retrying in {:?}: {}",
                         attempt,

@@ -1,6 +1,6 @@
 //! Checkpoint V2 - Filesystem-based checkpoint system
 //!
-//! Complete session snapshot including messages, `file_states`, todos, and file backups.
+//! Complete session snapshot including messages, todos, and file backups.
 
 use crate::types::Result;
 use async_trait::async_trait;
@@ -81,7 +81,7 @@ impl RewindTarget {
 pub trait CheckpointStore: Send + Sync {
     /// Create a new checkpoint for a completed turn
     ///
-    /// - Saves messages.jsonl, `file_states.jsonl`, todos.json to checkpoint directory
+    /// - Saves messages.jsonl, todos.json to checkpoint directory
     /// - Copies tracked file backups to checkpoint/objects/
     /// - Enforces retention policy
     async fn create_checkpoint(
@@ -105,7 +105,7 @@ pub trait CheckpointStore: Send + Sync {
     /// Rewind to a specific checkpoint by sequence number
     ///
     /// Algorithm:
-    /// 1. Restore messages.jsonl, `file_states.jsonl`, todos.json from checkpoint
+    /// 1. Restore messages.jsonl, todos.json from checkpoint
     /// 2. Collect file states from checkpoints after target (newest to target)
     /// 3. Apply collected states to restore files
     /// 4. Delete checkpoints after target

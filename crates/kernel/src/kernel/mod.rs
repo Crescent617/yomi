@@ -111,16 +111,6 @@ pub struct Kernel {
     ext_routes: dashmap::DashMap<(String, String), SessionId>,
     /// Global notification bus for state changes and other broadcasts.
     notification_bus: Arc<crate::notification::NotificationBus>,
-    /// cron `SendMessage` 的异步回执登记表：session → 待消费的 job 队列。
-    /// 消息入队时登记（FIFO），receipt watcher 看到该 session 的 turn 终态
-    /// （`AgentStatus::Stopped`）后从队头消费：失败类终态写回 job 的
-    /// `last_error`、完成清错。队列而非单值：两个 job 绑同一固定 session
-    /// 时各自的 turn 按入队序完成，FIFO 恰好对得上，不会互相覆盖。
-    /// 仍未精确覆盖的近似：绑固定 session 的 job 若有用户 turn 与 cron
-    /// turn 交错，回执可能归到相邻 turn 上（per-run session 无此问题）。
-    /// 纯内存即可：daemon 重启时在途 turn 本来就随 conductor 消亡。
-    pub(crate) cron_pending_receipts:
-        dashmap::DashMap<SessionId, std::collections::VecDeque<crate::cron::CronJobId>>,
     /// Global shutdown token for graceful stop.
     shutdown: tokio_util::sync::CancellationToken,
     /// Intake 闸：`stop()` 第一步 cancel——扇出到 conductor spawn 闸、
@@ -164,6 +154,12 @@ impl Kernel {
     /// greets with it).
     pub(crate) fn agent_name(&self) -> String {
         self.agent_config.name.clone()
+    }
+
+    /// cron `SendMessage` 异步回执登记表（receipt watcher 的消费端；
+    /// 登记表本体挂在 `AgentShared` 上，与 `CronTool` 的登记端共享）。
+    pub(crate) fn cron_receipts(&self) -> &Arc<crate::cron::CronReceipts> {
+        &self.agent_shared.cron_receipts
     }
 
     /// List all channels and their status.
@@ -604,7 +600,6 @@ impl Kernel {
             kv_cache: storage.kv_cache(),
             channel_manager,
             ext_routes: dashmap::DashMap::new(),
-            cron_pending_receipts: dashmap::DashMap::new(),
             notification_bus,
             shutdown,
             intake,
@@ -1240,25 +1235,11 @@ impl Kernel {
             }
         }
 
-        // Copy file states from parent to child
-        let data_dir = self.data_dir().await;
-        let file_states_dir = data_dir.join("sessions").join("file_states");
-        let parent_file_state =
-            file_states_dir.join(format!("{}.jsonl", parent_id.0.replace(['/', '\\'], "_")));
-        let child_file_state =
-            file_states_dir.join(format!("{}.jsonl", new_id.0.replace(['/', '\\'], "_")));
-        if parent_file_state.exists() {
-            if let Err(e) = tokio::fs::copy(&parent_file_state, &child_file_state).await {
-                tracing::warn!("failed to copy file state: {}", e);
-            } else {
-                tracing::info!("copied file state");
-            }
-        }
-
         // Copy per-session rules from parent to child: rules are part of
         // the session's spawn-time prompt, so dropping them on fork would
         // silently change the forked session's behavior. Copy failures
         // degrade to "no rules" — never fail the fork.
+        let data_dir = self.data_dir().await;
         if let (Some(src), Some(dst)) = (
             crate::prompt::session_rules_path(&data_dir, &parent_id.0),
             crate::prompt::session_rules_path(&data_dir, &new_id.0),
@@ -2551,24 +2532,12 @@ impl crate::cron::CronExecutor for Kernel {
                 let blocks = vec![ContentBlock::Text { text }];
                 // 先登记异步回执再入队：turn 终态由 receipt watcher 回写
                 // `last_error`（SendMessage 的"成功"只代表入队成功）。
-                self.cron_pending_receipts
-                    .entry(sid.clone())
-                    .or_default()
-                    .push_back(job.id.clone());
+                self.agent_shared
+                    .cron_receipts
+                    .register(&sid, job.id.clone());
                 if let Err(e) = self.send_message_inner(&sid, blocks, false).await {
-                    // 入队失败走同步错误路径，撤掉刚登记的这一项（只撤
-                    // 自己，不碰同 session 上别的 job 的登记），避免
-                    // watcher 把别的 turn 终态错记到这个 job 上。
-                    let mut emptied = false;
-                    if let Some(mut queue) = self.cron_pending_receipts.get_mut(&sid) {
-                        if let Some(pos) = queue.iter().rposition(|id| *id == job.id) {
-                            queue.remove(pos);
-                        }
-                        emptied = queue.is_empty();
-                    }
-                    if emptied {
-                        self.cron_pending_receipts.remove(&sid);
-                    }
+                    // 入队失败走同步错误路径，撤掉刚登记的这一项。
+                    self.agent_shared.cron_receipts.rollback(&sid, &job.id);
                     return Err(CronError::Session(e));
                 }
                 Ok(CronActionOutcome::Done)

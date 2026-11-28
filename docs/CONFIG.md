@@ -222,6 +222,7 @@ app_secret = "..."
 | `YOMI_DEFAULT_MODEL` | 默认模型标识名 | — |
 | `YOMI_SKILL_FOLDERS` | 技能目录（逗号分隔） | — |
 | `YOMI_STREAM_MAX_RETRIES` | 单轮 streaming 重试上限 | `20` |
+| `YOMI_STREAM_RETRY_BUDGET_SECS` | 单轮 streaming 重试的墙钟总预算（秒），超过即判本轮失败 | `1800` |
 | `YOMI_SOCKET` | daemon socket 地址 | — |
 | `YOMI_EXTRA_SOCKET` | daemon 额外监听地址（单值，如 `ws://0.0.0.0:57231` 供反代/远端访问，与主 ws 一样按 `socket_auth_hash` 校验） | — |
 | `YOMI_SOCKET_AUTH_HASH` | socket 鉴权哈希（覆盖 `socket_auth_hash`） | — |

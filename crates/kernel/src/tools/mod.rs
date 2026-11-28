@@ -219,7 +219,7 @@ impl ToolRegistry {
     /// 快照）——blocklist 与撞名让位在此收口，与内建一致。agent 与旁问
     /// （`kernel::btw`）共用：同源组装是同一份 definitions 的结构保证
     /// （prompt cache 复用的前提）。
-    pub fn assemble(config: ToolRegistryConfig<'_>, ext_tools: Vec<Arc<dyn Tool>>) -> Self {
+    pub fn assemble(config: &ToolRegistryConfig<'_>, ext_tools: Vec<Arc<dyn Tool>>) -> Self {
         let blocklist = config.tool_blocklist.clone();
         let mut registry = Self::new().with_standard_tools(config);
         for tool in ext_tools {
@@ -299,7 +299,7 @@ impl ToolRegistry {
 
     /// Register standard tools with the given configuration.
     #[must_use]
-    pub fn with_standard_tools(mut self, config: ToolRegistryConfig) -> Self {
+    pub fn with_standard_tools(mut self, config: &ToolRegistryConfig<'_>) -> Self {
         // Register Bash tool
         let bash_ctx = ShellToolCtx::new(
             config.input_bus.cloned(),
@@ -366,6 +366,7 @@ impl ToolRegistry {
                     Arc::clone(&config.shared.cron_scheduler),
                     config.shared.session_store.clone(),
                     config.input_bus.cloned(),
+                    Arc::clone(&config.shared.cron_receipts),
                     config.shared.config_auto_approve,
                     config.shared.data_dir.clone(),
                 ));

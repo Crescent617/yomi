@@ -1001,7 +1001,7 @@ impl Conductor {
 
             let event_bus_handle = self.event_bus.handle(sid.clone());
             let mut registry = crate::tools::ToolRegistry::assemble(
-                crate::tools::ToolRegistryConfig {
+                &crate::tools::ToolRegistryConfig {
                     shared: &ctx.base_clone,
                     event_bus: &event_bus_handle,
                     session_id: &sid.0,

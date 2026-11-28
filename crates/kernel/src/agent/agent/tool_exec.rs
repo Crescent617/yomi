@@ -385,7 +385,7 @@ impl Agent {
     ) -> Result<(), AgentError> {
         let cancel_token = self.create_runtime_token();
         let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_CALLS));
-        let mut join_set = self.spawn_pool_tasks(&approved, message_ids, &cancel_token, permits);
+        let mut join_set = self.spawn_pool_tasks(&approved, message_ids, &cancel_token, &permits);
         let mut results: HashMap<String, ToolExecutionResult> = HashMap::new();
 
         // No `spawn` here — issue order is the whole point. Cancel is
@@ -518,12 +518,12 @@ impl Agent {
         calls: &[ToolCall],
         message_ids: &BTreeMap<String, MessageId>,
         cancel_token: &tokio_util::sync::CancellationToken,
-        permits: Arc<tokio::sync::Semaphore>,
+        permits: &Arc<tokio::sync::Semaphore>,
     ) -> JoinSet<ToolExecutionResult> {
         let mut join_set = JoinSet::new();
         for call in calls.iter().filter(|c| !runs_inline(c)) {
             let params = self.params_for(call, message_ids, cancel_token);
-            let permits = Arc::clone(&permits);
+            let permits = Arc::clone(permits);
             join_set.spawn(
                 async move {
                     // 并发阀门：超过上限的调用排队等待，取消时随 aborted
