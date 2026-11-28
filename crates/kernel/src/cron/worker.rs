@@ -17,6 +17,11 @@ pub struct CronWorker {
     scheduler: Option<Arc<CronScheduler>>,
     /// precheck 闸门命令的执行环境（`YOMI_DATA_DIR` 注入）。
     data_dir: std::path::PathBuf,
+    /// 在途执行点名册（job id, job name）：关机时点名——一次性班/长任务
+    /// 随退升开蒸发是真实事故形态（2026-11-27 wqb-gold-watch），关机日志
+    /// 里点名让「发版前扫在途」有迹可查。按 id 记、按 id 删：同名唯一性
+    /// 是跨子系统的约定，点名册不依赖它。
+    in_flight: Arc<std::sync::Mutex<Vec<(String, String)>>>,
 }
 
 impl CronWorker {
@@ -33,6 +38,7 @@ impl CronWorker {
             store,
             scheduler,
             data_dir,
+            in_flight: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -41,7 +47,22 @@ impl CronWorker {
             tokio::select! {
                 biased;
                 () = token.cancelled() => {
-                    tracing::info!("Cron worker shutting down");
+                    let names: Vec<String> = self
+                        .in_flight
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(_, name)| name.clone())
+                        .collect();
+                    if names.is_empty() {
+                        tracing::info!("Cron worker shutting down");
+                    } else {
+                        tracing::warn!(
+                            "Cron worker shutting down with {} in-flight job(s): {}",
+                            names.len(),
+                            names.join(", ")
+                        );
+                    }
                     break;
                 }
                 Some(job) = self.task_rx.recv() => {
@@ -49,6 +70,12 @@ impl CronWorker {
                     let store = Arc::clone(&self.store);
                     let scheduler = self.scheduler.clone();
                     let data_dir = self.data_dir.clone();
+                    let in_flight = Arc::clone(&self.in_flight);
+                    let job_id = job.id.0.to_string();
+                    in_flight
+                        .lock()
+                        .unwrap()
+                        .push((job_id.clone(), job.name.clone()));
 
                     tokio::spawn(async move {
                         let start = std::time::Instant::now();
@@ -57,6 +84,10 @@ impl CronWorker {
                         let skipped =
                             matches!(result, Ok(CronActionOutcome::Skipped));
                         Self::finalize(store, scheduler, &job, result).await;
+                        in_flight
+                            .lock()
+                            .unwrap()
+                            .retain(|(id, _)| id != &job_id);
                         if skipped {
                             tracing::info!("Cron job {} gate-checked in {:?}", job.id.0, elapsed);
                         } else {
@@ -141,8 +172,18 @@ impl CronWorker {
         // next_run_at 由 scheduler 统一管理）。闸门跳过的触发不是一次
         // 执行：run_count 不增（max_runs 只计真正放行的运行）、
         // last_run_at/last_error 不动。
+        //
+        // SendMessage 的成功记账不碰 last_error：成败由异步回执稍后写
+        // （成功清错也归回执），这里若顺手清旧错，可能与回执刚落的新
+        // 错误反序覆盖。Shell/Internal 无异步阶段，照旧由这里写。
         if !skipped {
-            if let Err(e) = store.record_execution(&job.id, error).await {
+            let recorded = match (&job.action, error) {
+                (crate::cron::CronAction::SendMessage { .. }, None) => {
+                    store.record_execution_keeping_error(&job.id).await
+                }
+                (_, error) => store.record_execution(&job.id, error).await,
+            };
+            if let Err(e) = recorded {
                 tracing::error!("Failed to record cron execution: {}", e);
             }
         }

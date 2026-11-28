@@ -165,6 +165,8 @@ impl KernelServer {
             tokio::spawn(async move { worker.run(worker_token).await });
 
             *self.cron_scheduler.lock().unwrap() = Some(scheduler);
+
+            self.start_cron_receipt_watcher(self.shutdown.child_token());
         }
 
         if let Some(ref mgr) = self.kernel.channel_manager {
@@ -209,6 +211,82 @@ impl KernelServer {
                 }
             }
             tracing::info!("event forwarder exited");
+        });
+    }
+
+    /// cron `SendMessage` 的异步回执：入队即按成功记账，turn 的
+    /// 真实终态异步到达——盯事件总线上 `AgentStatus::Stopped`，从该
+    /// session 的回执队列（`Kernel::cron_pending_receipts`，FIFO）消费一条：
+    /// 失败类终态写回 job 的 `last_error`、完成清错、用户取消不动。
+    fn start_cron_receipt_watcher(&self, cancel: tokio_util::sync::CancellationToken) {
+        let Some(store) = self.kernel.cron_store.clone() else {
+            return;
+        };
+        let Some(bus) = self.kernel.event_bus() else {
+            return;
+        };
+        // 过滤在入队前生效（clone 之前）：只有 turn 终态进这个队列，
+        // streaming 事件风暴灌不满它、也更不会把它要等的那条挤掉。
+        let mut subscriber = bus.subscribe_all_filtered(|envelope| {
+            matches!(
+                envelope.event,
+                crate::event::Event::Agent(crate::event::AgentEvent::Lifecycle {
+                    state: crate::event::AgentStatus::Stopped { .. },
+                })
+            )
+        });
+        let kernel = Arc::clone(&self.kernel);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    Some((sid, envelope)) = subscriber.recv() => {
+                        let crate::event::Event::Agent(crate::event::AgentEvent::Lifecycle {
+                            state: crate::event::AgentStatus::Stopped { reason },
+                        }) = &envelope.event
+                        else {
+                            continue;
+                        };
+                        // FIFO 消费：同 session 的 turn 按入队序完成，
+                        // 队头就是本次终态对应的 job。
+                        let job_id = match kernel.cron_pending_receipts.get_mut(&sid) {
+                            Some(mut queue) => {
+                                let id = queue.pop_front();
+                                let emptied = queue.is_empty();
+                                drop(queue);
+                                if emptied {
+                                    kernel.cron_pending_receipts.remove(&sid);
+                                }
+                                id
+                            }
+                            None => None,
+                        };
+                        let Some(job_id) = job_id else {
+                            continue;
+                        };
+                        match crate::cron::receipt_outcome(reason) {
+                            crate::cron::ReceiptOutcome::Error(error) => {
+                                tracing::warn!(
+                                    job = %job_id.0,
+                                    session = %sid.0,
+                                    "cron async failure: {error}"
+                                );
+                                if let Err(e) = store.set_last_error(&job_id, Some(error)).await {
+                                    tracing::error!("failed to write cron last_error: {e}");
+                                }
+                            }
+                            crate::cron::ReceiptOutcome::Clear => {
+                                if let Err(e) = store.set_last_error(&job_id, None).await {
+                                    tracing::error!("failed to clear cron last_error: {e}");
+                                }
+                            }
+                            crate::cron::ReceiptOutcome::Ignore => {}
+                        }
+                    }
+                }
+            }
+            tracing::info!("cron receipt watcher exited");
         });
     }
 

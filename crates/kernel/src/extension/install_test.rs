@@ -141,6 +141,21 @@ impl crate::cron::CronStore for FailCreateStore {
     ) -> Result<(), crate::cron::CronError> {
         self.inner.record_execution(id, error).await
     }
+
+    async fn set_last_error(
+        &self,
+        id: &crate::cron::CronJobId,
+        error: Option<String>,
+    ) -> Result<(), crate::cron::CronError> {
+        self.inner.set_last_error(id, error).await
+    }
+
+    async fn record_execution_keeping_error(
+        &self,
+        id: &crate::cron::CronJobId,
+    ) -> Result<(), crate::cron::CronError> {
+        self.inner.record_execution_keeping_error(id).await
+    }
 }
 
 #[tokio::test]

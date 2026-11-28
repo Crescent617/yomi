@@ -118,6 +118,18 @@ impl CronStore for MockStore {
     ) -> Result<(), CronError> {
         Ok(())
     }
+
+    async fn set_last_error(
+        &self,
+        _id: &CronJobId,
+        _error: Option<String>,
+    ) -> Result<(), CronError> {
+        Ok(())
+    }
+
+    async fn record_execution_keeping_error(&self, _id: &CronJobId) -> Result<(), CronError> {
+        Ok(())
+    }
 }
 
 fn make_job(

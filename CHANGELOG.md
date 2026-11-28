@@ -15,6 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `yomi cron list` 新增 LAST RUN 与 LAST ERROR 两列：定时任务的最近执行时间与最近失败原因；图形界面 Automation 面板同步显示。任务消息发出后的 agent 执行失败（模型重试耗尽、daemon 重启打断、撞迭代上限、循环熔断）从此写进 LAST ERROR，此前这类失败完全不可见。
+- 新增环境变量 `YOMI_STREAM_RETRY_BUDGET_SECS`（默认 `1800`）：模型调用重试的总时长预算，超过即判定本轮失败并给出清晰报错，不再无限退避重试（此前上游故障时单轮可静默重试一小时以上）。
+
+### Changed
+
+- 同一轮多个工具调用的执行顺序由内核定义：只读调用并发执行，含写操作的批次严格按发出顺序串行执行；两种情况下结果都按发出顺序返回。此前同批写操作可能交错竞争、结果顺序不定。
+- daemon 停机日志会点名仍在执行的定时任务（`Cron worker shutting down with N in-flight job(s)`），发版重启前可据此确认没有一次性班被掐断。
+
 ## [0.11.32] - 2026-11-27
 
 ### Added

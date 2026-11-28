@@ -84,6 +84,22 @@ impl CronStore for MockStore {
         }
         Ok(())
     }
+
+    async fn set_last_error(
+        &self,
+        _id: &CronJobId,
+        _error: Option<String>,
+    ) -> Result<(), CronError> {
+        Ok(())
+    }
+
+    async fn record_execution_keeping_error(&self, id: &CronJobId) -> Result<(), CronError> {
+        // 与 record_execution 相同的记账，但不写 last_error。
+        if let Some(job) = self.jobs.lock().unwrap().get_mut(id.0.as_str()) {
+            job.run_count += 1;
+        }
+        Ok(())
+    }
 }
 
 impl MockStore {

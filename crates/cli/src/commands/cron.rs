@@ -171,7 +171,15 @@ pub async fn list(_global: &GlobalArgs, status: Option<String>, limit: usize) ->
     table
         .set_content_arrangement(ContentArrangement::Dynamic)
         .set_header(vec![
-            "ID", "NAME", "SCHEDULE", "STATUS", "NEXT RUN", "RUNS", "ACTION",
+            "ID",
+            "NAME",
+            "SCHEDULE",
+            "STATUS",
+            "NEXT RUN",
+            "LAST RUN",
+            "RUNS",
+            "LAST ERROR",
+            "ACTION",
         ]);
     table.load_preset(comfy_table::presets::NOTHING);
     if let Some(col) = table.column_mut(0) {
@@ -183,6 +191,14 @@ pub async fn list(_global: &GlobalArgs, status: Option<String>, limit: usize) ->
             .next_run_at
             .as_ref()
             .map_or_else(|| "-".to_string(), fmt_local);
+        let last_run = job
+            .last_run_at
+            .as_ref()
+            .map_or_else(|| "-".to_string(), fmt_local);
+        let last_error = job
+            .last_error
+            .as_ref()
+            .map_or_else(|| "-".to_string(), |e| truncate(e, 48));
         let runs = if job.has_max_runs() {
             format!("{}/{}", job.run_count, job.max_runs)
         } else {
@@ -194,7 +210,9 @@ pub async fn list(_global: &GlobalArgs, status: Option<String>, limit: usize) ->
             job.schedule.clone(),
             job.status.as_str().to_string(),
             next_run,
+            last_run,
             runs,
+            last_error,
             {
                 let mut summary = action_summary(&job.action);
                 if let Some(ref pre) = job.precheck {

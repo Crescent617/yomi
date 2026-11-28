@@ -16,6 +16,39 @@ pub use types::{
 };
 pub use worker::CronWorker;
 
+/// cron `SendMessage` 异步回执的判定结果（纯函数，供事件侧 watcher 使用）：
+/// turn 终态 → 该写什么。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceiptOutcome {
+    /// 失败类终态：写这条错误到 job 的 `last_error`。
+    Error(String),
+    /// 正常完成：清掉 `last_error`（上一轮失败已解除）。清错职责归回执
+    /// 而非入队记账，避免两者反序覆盖。
+    Clear,
+    /// 用户主动取消：既不写也不清（错误反映"最近一次失败"，取消不是失败）。
+    Ignore,
+}
+
+/// turn 终态 → 回执判定。`Stopped` 每 turn 至多发一次（`last_stop_reason`
+/// 消费即 take），映射见 [`crate::event::StopReason`]。
+pub fn receipt_outcome(reason: &crate::event::StopReason) -> ReceiptOutcome {
+    use crate::event::StopReason;
+    match reason {
+        StopReason::Failed { error } => ReceiptOutcome::Error(format!("cron turn failed: {error}")),
+        StopReason::Shutdown => {
+            ReceiptOutcome::Error("cron turn interrupted by daemon shutdown".to_string())
+        }
+        StopReason::MaxIterations { reached } => {
+            ReceiptOutcome::Error(format!("cron turn hit max iterations ({reached})"))
+        }
+        StopReason::ToolLoop { tool, count } => ReceiptOutcome::Error(format!(
+            "cron turn stopped by loop guard (`{tool}` x{count})"
+        )),
+        StopReason::Completed { .. } => ReceiptOutcome::Clear,
+        StopReason::Cancelled { .. } => ReceiptOutcome::Ignore,
+    }
+}
+
 /// 执行 cron action 的接口。`CronWorker` 只依赖此 trait，不依赖 `Kernel`。
 ///
 /// 这确保 cron 子系统与上层协调器的解耦：
