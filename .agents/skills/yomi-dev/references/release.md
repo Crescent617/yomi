@@ -6,6 +6,7 @@
 - 只要 fix 就要 review；amend/commit 之前必须完成当轮评审，无例外（2026-08-21/22）。
 - 打 tag 前在 HEAD 本地复跑 `just ci` 全绿——CI 门禁有洞（release.yml 无 fmt gate），"tag CI 绿"≠"HEAD 干净"（v0.10.20 带病发出，2026-09-05）。
 - 发版前把功能改动与 release commit 分开提交——并行发版撞车时便于丢弃本地 release commit（见步骤 5）。
+- 退升开前点名在途班：`yomi cron list` 扫一次性/临期 job（max_runs=1、expires_at 临近），有在途班要么等它跑完要么明说接受蒸发——一次性班的 sleep/等待循环随退升开消失且无报错（2026-11-27 wqb-gold-watch 烂尾）；daemon 停机日志的 `Cron worker shutting down with N in-flight job(s)` 行是事后核对点（在途点名功能落地起）。
 
 ## 1. 工作区与版本
 
