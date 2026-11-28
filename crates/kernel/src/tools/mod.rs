@@ -158,6 +158,14 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// 是否带副作用（写文件、改会话状态、影响外部世界）。工具批调度
+    /// 用：级别为 Safe 但声明了副作用的工具（如 todo/reminder 这类
+    /// 改内核状态的）不进并发档——同批多个写状态调用的先后序必须是
+    /// 发出序。默认 false；权限级别是 Safe 的工具若有副作用须覆盖。
+    fn side_effects(&self) -> bool {
+        false
+    }
+
     async fn exec(&self, args: Value, ctx: ToolExecCtx<'_>) -> Result<ToolOutput>;
 }
 
