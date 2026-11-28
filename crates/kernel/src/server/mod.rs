@@ -3,6 +3,7 @@ use crate::kernel::Kernel;
 use crate::transport::{recv_frame, send_frame};
 use crate::types::{Result, Role};
 use crate::wire::WireMsg;
+use futures::FutureExt;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -216,7 +217,7 @@ impl KernelServer {
 
     /// cron `SendMessage` 的异步回执：入队即按成功记账，turn 的
     /// 真实终态异步到达——盯事件总线上 `AgentStatus::Stopped`，从该
-    /// session 的回执队列（`Kernel::cron_pending_receipts`，FIFO）消费一条：
+    /// session 的回执队列（`Kernel::cron_receipts()`，FIFO）消费一条：
     /// 失败类终态写回 job 的 `last_error`、完成清错、用户取消不动。
     fn start_cron_receipt_watcher(&self, cancel: tokio_util::sync::CancellationToken) {
         let Some(store) = self.kernel.cron_store.clone() else {
@@ -250,38 +251,35 @@ impl KernelServer {
                         };
                         // FIFO 消费：同 session 的 turn 按入队序完成，
                         // 队头就是本次终态对应的 job。
-                        let job_id = match kernel.cron_pending_receipts.get_mut(&sid) {
-                            Some(mut queue) => {
-                                let id = queue.pop_front();
-                                let emptied = queue.is_empty();
-                                drop(queue);
-                                if emptied {
-                                    kernel.cron_pending_receipts.remove(&sid);
-                                }
-                                id
-                            }
-                            None => None,
-                        };
-                        let Some(job_id) = job_id else {
+                        let Some(job_id) = kernel.cron_receipts().pop(&sid) else {
                             continue;
                         };
-                        match crate::cron::receipt_outcome(reason) {
-                            crate::cron::ReceiptOutcome::Error(error) => {
-                                tracing::warn!(
-                                    job = %job_id.0,
-                                    session = %sid.0,
-                                    "cron async failure: {error}"
-                                );
-                                if let Err(e) = store.set_last_error(&job_id, Some(error)).await {
-                                    tracing::error!("failed to write cron last_error: {e}");
+                        // 单条处理 panic 不拖垮 watcher：无人监管的常驻
+                        // 任务静默死掉 = 回执停消费且毫无信号。
+                        let handled = std::panic::AssertUnwindSafe(async {
+                            match crate::cron::receipt_outcome(reason) {
+                                crate::cron::ReceiptOutcome::Error(error) => {
+                                    tracing::warn!(
+                                        job = %job_id.0,
+                                        session = %sid.0,
+                                        "cron async failure: {error}"
+                                    );
+                                    if let Err(e) = store.set_last_error(&job_id, Some(error)).await {
+                                        tracing::error!("failed to write cron last_error: {e}");
+                                    }
                                 }
-                            }
-                            crate::cron::ReceiptOutcome::Clear => {
-                                if let Err(e) = store.set_last_error(&job_id, None).await {
-                                    tracing::error!("failed to clear cron last_error: {e}");
+                                crate::cron::ReceiptOutcome::Clear => {
+                                    if let Err(e) = store.set_last_error(&job_id, None).await {
+                                        tracing::error!("failed to clear cron last_error: {e}");
+                                    }
                                 }
+                                crate::cron::ReceiptOutcome::Ignore => {}
                             }
-                            crate::cron::ReceiptOutcome::Ignore => {}
+                        })
+                        .catch_unwind()
+                        .await;
+                        if handled.is_err() {
+                            tracing::error!("cron receipt watcher: handler panicked; continuing");
                         }
                     }
                 }

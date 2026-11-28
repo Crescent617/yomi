@@ -49,6 +49,62 @@ pub fn receipt_outcome(reason: &crate::event::StopReason) -> ReceiptOutcome {
     }
 }
 
+/// cron `SendMessage` 的异步回执登记表：session → 待消费的 job 队列。
+///
+/// 消息入队时登记（FIFO），receipt watcher 看到该 session 的 turn 终态
+/// （`AgentStatus::Stopped`）后从队头消费：失败类终态写回 job 的
+/// `last_error`、完成清错。登记方有两个：调度/CLI 触发走
+/// `Kernel::execute_cron_action`，agent 经 cron 工具手动 trigger 走
+/// `CronTool`——两边必须用同一张表，否则未登记的 turn 终态会 pop 掉
+/// 别的 job 的回执（FIFO 错位）。队列而非单值：两个 job 绑同一固定
+/// session 时各自的 turn 按入队序完成，FIFO 恰好对得上。仍未精确覆盖
+/// 的近似：绑固定 session 的 job 若有用户 turn 与 cron turn 交错，回执
+/// 可能归到相邻 turn 上（per-run session 无此问题）。纯内存即可：
+/// daemon 重启时在途 turn 本来就随 conductor 消亡。
+#[derive(Default)]
+pub struct CronReceipts {
+    inner: dashmap::DashMap<crate::types::SessionId, std::collections::VecDeque<CronJobId>>,
+}
+
+impl CronReceipts {
+    /// 消息入队前登记（FIFO）；与 [`Self::rollback`] 配对。
+    pub fn register(&self, session: &crate::types::SessionId, job: CronJobId) {
+        self.inner
+            .entry(session.clone())
+            .or_default()
+            .push_back(job);
+    }
+
+    /// 入队失败时撤销本次登记：只撤自己（从队尾找），不碰同 session 上
+    /// 别的 job 的登记，避免 watcher 把别的 turn 终态错记到这个 job。
+    pub fn rollback(&self, session: &crate::types::SessionId, job: &CronJobId) {
+        let mut emptied = false;
+        if let Some(mut queue) = self.inner.get_mut(session) {
+            if let Some(pos) = queue.iter().rposition(|id| id == job) {
+                queue.remove(pos);
+            }
+            emptied = queue.is_empty();
+        }
+        if emptied {
+            self.inner.remove(session);
+        }
+    }
+
+    /// turn 终态到达：FIFO 消费队头。
+    pub fn pop(&self, session: &crate::types::SessionId) -> Option<CronJobId> {
+        let mut emptied = false;
+        let id = self.inner.get_mut(session).and_then(|mut queue| {
+            let id = queue.pop_front();
+            emptied = queue.is_empty();
+            id
+        });
+        if emptied {
+            self.inner.remove(session);
+        }
+        id
+    }
+}
+
 /// 执行 cron action 的接口。`CronWorker` 只依赖此 trait，不依赖 `Kernel`。
 ///
 /// 这确保 cron 子系统与上层协调器的解耦：

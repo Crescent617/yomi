@@ -47,13 +47,19 @@ impl CronWorker {
             tokio::select! {
                 biased;
                 () = token.cancelled() => {
-                    let names: Vec<String> = self
+                    // 点名在途 + 已触发但还在 channel 里没来得及执行的：
+                    // biased cancel 会让队列里的 job 静默蒸发，只点名
+                    // 已 dequeue 的会漏掉这一半。
+                    let mut names: Vec<String> = self
                         .in_flight
                         .lock()
                         .unwrap()
                         .iter()
                         .map(|(_, name)| name.clone())
                         .collect();
+                    while let Ok(job) = self.task_rx.try_recv() {
+                        names.push(format!("{} (queued)", job.name));
+                    }
                     if names.is_empty() {
                         tracing::info!("Cron worker shutting down");
                     } else {

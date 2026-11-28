@@ -34,6 +34,11 @@ pub struct CronTool {
     session_store: Option<Arc<dyn SessionStore>>,
     /// Needed to deliver `trigger` messages.
     input_bus: Option<Arc<InputBus>>,
+    /// 异步回执登记表（与 Kernel 调度路径共享同一张表）：agent 手动
+    /// trigger 的 `SendMessage` 与调度运行一样登记，turn 终态才能写回
+    /// `last_error`；不登记还会让未登记 turn 的 Stopped 错 pop 别的
+    /// job 的回执（FIFO 错位）。
+    receipts: Arc<crate::cron::CronReceipts>,
     /// Global config's auto-approve threshold — baseline for per-run session
     /// templates captured on create/unbind (floored at caution inside
     /// [`crate::cron::capture_session_template`]).
@@ -48,6 +53,7 @@ impl CronTool {
         scheduler: Arc<std::sync::Mutex<Option<Arc<CronScheduler>>>>,
         session_store: Option<Arc<dyn SessionStore>>,
         input_bus: Option<Arc<InputBus>>,
+        receipts: Arc<crate::cron::CronReceipts>,
         config_auto_approve: crate::permission::Level,
         data_dir: std::path::PathBuf,
     ) -> Self {
@@ -56,6 +62,7 @@ impl CronTool {
             scheduler,
             session_store,
             input_bus,
+            receipts,
             config_auto_approve,
             data_dir,
         }
@@ -426,14 +433,19 @@ impl CronTool {
                     }
                 };
                 let text = crate::cron::types::render_template(content);
-                input_bus
-                    .publish(
-                        sid,
-                        AgentInput::User {
-                            content: vec![ContentBlock::Text { text }],
-                        },
-                    )
-                    .map_err(|e| KernelError::tool(format!("failed to deliver message: {e}")))?;
+                // 与调度路径（Kernel::execute_cron_action）同一张回执表：
+                // 先登记再投递，投递失败撤销——否则这个 turn 的终态会被
+                // watcher 错配给别的 job（FIFO 错位）。
+                self.receipts.register(&sid, job.id.clone());
+                if let Err(e) = input_bus.publish(
+                    sid.clone(),
+                    AgentInput::User {
+                        content: vec![ContentBlock::Text { text }],
+                    },
+                ) {
+                    self.receipts.rollback(&sid, &job.id);
+                    return Err(KernelError::tool(format!("failed to deliver message: {e}")));
+                }
                 Ok(String::new())
             }
             CronAction::Shell {

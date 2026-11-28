@@ -406,7 +406,6 @@ pub struct AgentShared {
     pub skill_folders: Vec<std::path::PathBuf>,
     /// Skill 热加载协调器：每次 spawn 按目录现场扫描，同目录并发扫描单飞合并
     pub skill_loader: crate::skill::SkillLoader,
-    /// File state store for tracking file modification times (cleared on compaction)
     /// Checkpoint store for file history tracking
     pub checkpoint_store: Option<Arc<dyn crate::checkpoint::CheckpointStore>>,
     /// Data directory for file backup storage
@@ -428,6 +427,11 @@ pub struct AgentShared {
     /// 永不停止的 subagent 会残留一条，最坏后果是下一次完成被误跳
     /// 过一次转运（下下次自愈），不做清理。
     pub subagent_claims: Arc<dashmap::DashSet<crate::types::SessionId>>,
+    /// cron `SendMessage` 异步回执登记表（详见 [`crate::cron::CronReceipts`]）。
+    /// 挂在这里是因为登记方横跨 Kernel（调度/CLI 触发）与 `CronTool`
+    /// （agent 手动 trigger），而 `AgentShared` 是两者共同的接线点；
+    /// `with_per_session` 经 `..self.clone()` 共享同一 Arc。
+    pub cron_receipts: Arc<crate::cron::CronReceipts>,
     /// 会话持久化 worker 池（2026-08-22 洪峰丢回复根治）：conductor
     /// 的 `MessageAdded`/`MessageReplaced` 落盘出口——慢 IO 写（生产
     /// 为 jsonl）挪出事件循环，per-session FIFO worker 执行；
@@ -510,6 +514,7 @@ impl AgentShared {
             event_bus: None,
             background_tasks: Arc::new(BgTaskTracker::default()),
             subagent_claims: Arc::new(dashmap::DashSet::new()),
+            cron_receipts: Arc::new(crate::cron::CronReceipts::default()),
             persist_pool: None,
             cron_store: None,
             cron_scheduler: Arc::new(std::sync::Mutex::new(None)),

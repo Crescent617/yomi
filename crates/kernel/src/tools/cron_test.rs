@@ -10,6 +10,7 @@ struct TestFixture {
     tool: CronTool,
     cron_store: Arc<dyn CronStore>,
     session_store: Arc<dyn SessionStore>,
+    receipts: Arc<crate::cron::CronReceipts>,
 }
 
 async fn fixture(with_session_store: bool, with_input_bus: bool) -> TestFixture {
@@ -24,11 +25,13 @@ async fn fixture(with_session_store: bool, with_input_bus: bool) -> TestFixture 
     let session_store: Arc<dyn SessionStore> = Arc::new(SqliteSessionStore::new(pool));
     let input_bus = with_input_bus.then(InputBus::new);
 
+    let receipts = Arc::new(crate::cron::CronReceipts::default());
     let tool = CronTool::new(
         Arc::clone(&cron_store),
         Arc::new(std::sync::Mutex::new(None)),
         with_session_store.then(|| Arc::clone(&session_store)),
         input_bus,
+        Arc::clone(&receipts),
         // Fixture plays the "global config = safe" scenario: per-run
         // session templates must be floored to caution.
         crate::permission::Level::Safe,
@@ -39,6 +42,7 @@ async fn fixture(with_session_store: bool, with_input_bus: bool) -> TestFixture 
         tool,
         cron_store,
         session_store,
+        receipts,
     }
 }
 
@@ -629,6 +633,33 @@ async fn trigger_send_message_publishes_to_bus() {
         .unwrap();
     assert_eq!(sid, SessionId::from("sess-target"));
     assert!(matches!(input, AgentInput::User { .. }));
+}
+
+/// agent 手动 trigger 与调度路径登记同一张回执表：不登记的话这个
+/// turn 的终态会被 watcher 错配给同 session 上别的 job（FIFO 错位）。
+#[tokio::test]
+async fn trigger_send_message_registers_receipt() {
+    let f = fixture(true, true).await;
+    let out = exec(
+        &f.tool,
+        json!({"action": "create", "name": "a", "schedule": "0 9 * * *", "type": "send_message", "content": "hi", "session_id": "sess-target"}),
+    )
+    .await
+    .unwrap();
+    let v: Value = serde_json::from_str(&output_text(&out)).unwrap();
+    let job_id = v["job_id"].as_str().unwrap().to_string();
+
+    exec(&f.tool, json!({"action": "trigger", "id": job_id}))
+        .await
+        .unwrap();
+
+    let sid = SessionId::from("sess-target");
+    let popped = f
+        .receipts
+        .pop(&sid)
+        .expect("trigger must register a receipt");
+    assert_eq!(popped.0, job_id);
+    assert!(f.receipts.pop(&sid).is_none(), "exactly one receipt");
 }
 
 #[tokio::test]
