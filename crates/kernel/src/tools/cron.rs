@@ -379,7 +379,9 @@ impl CronTool {
         let result = self.execute_action(&job).await;
 
         // Manual triggers are not recorded: they don't consume
-        // `run_count`/`max_runs` and don't touch `last_run_at`/`last_error`.
+        // `run_count`/`max_runs` and don't touch `last_run_at` from this
+        // path. A SendMessage trigger still registers the async receipt,
+        // so the turn's failure/completion surfaces through `last_error`.
         match result {
             Ok(stdout) => {
                 let mut out = json!({ "triggered": true });

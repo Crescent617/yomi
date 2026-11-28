@@ -480,6 +480,18 @@ mod tests {
         ) -> Result<(), CronError> {
             self.inner.record_execution(id, error).await
         }
+
+        async fn set_last_error(
+            &self,
+            id: &CronJobId,
+            error: Option<String>,
+        ) -> Result<(), CronError> {
+            self.inner.set_last_error(id, error).await
+        }
+
+        async fn record_execution_keeping_error(&self, id: &CronJobId) -> Result<(), CronError> {
+            self.inner.record_execution_keeping_error(id).await
+        }
     }
 
     #[tokio::test]
@@ -743,4 +755,44 @@ mod tests {
         .await;
         assert_eq!(out, super::super::PrecheckOutcome::Skip);
     }
+}
+
+#[test]
+fn receipt_outcome_maps_stop_reasons() {
+    use crate::cron::{receipt_outcome, ReceiptOutcome};
+    use crate::event::StopReason;
+
+    // 失败类终态 → 写错误（文案含底层原因）。
+    assert_eq!(
+        receipt_outcome(&StopReason::Failed {
+            error: "Connection refused".to_string()
+        }),
+        ReceiptOutcome::Error("cron turn failed: Connection refused".to_string())
+    );
+    assert!(matches!(
+        receipt_outcome(&StopReason::Shutdown),
+        ReceiptOutcome::Error(_)
+    ));
+    assert_eq!(
+        receipt_outcome(&StopReason::MaxIterations { reached: 40 }),
+        ReceiptOutcome::Error("cron turn hit max iterations (40)".to_string())
+    );
+    assert_eq!(
+        receipt_outcome(&StopReason::ToolLoop {
+            tool: "grep".to_string(),
+            count: 3
+        }),
+        ReceiptOutcome::Error("cron turn stopped by loop guard (`grep` x3)".to_string())
+    );
+    // 正常完成 → 清错；用户取消 → 不动。
+    assert_eq!(
+        receipt_outcome(&StopReason::Completed {
+            finish_reason: None
+        }),
+        ReceiptOutcome::Clear
+    );
+    assert_eq!(
+        receipt_outcome(&StopReason::Cancelled { operation: None }),
+        ReceiptOutcome::Ignore
+    );
 }

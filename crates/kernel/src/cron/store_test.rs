@@ -259,3 +259,45 @@ async fn list_by_prefix_filters_and_escapes() {
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn set_last_error_writes_without_touching_run_stats() {
+    let store = test_store().await;
+    let job = shell_job("digest");
+    store.create(&job).await.unwrap();
+
+    // 入队记账（worker 同步路径）：run_count 1、无错误。
+    store.record_execution(&job.id, None).await.unwrap();
+    // 异步回执（watcher 路径）：turn 失败只写 last_error。
+    store
+        .set_last_error(&job.id, Some("cron turn failed: boom".to_string()))
+        .await
+        .unwrap();
+
+    let found = store.get(&job.id).await.unwrap().unwrap();
+    assert_eq!(found.run_count, 1, "receipt must not double-count the run");
+    assert!(found.last_run_at.is_some());
+    assert_eq!(found.last_error.as_deref(), Some("cron turn failed: boom"));
+
+    // SendMessage 成功记账：run_count 增但不碰 last_error（成败/清错
+    // 归异步回执，避免与回执反序覆盖）。
+    store.record_execution_keeping_error(&job.id).await.unwrap();
+    let found = store.get(&job.id).await.unwrap().unwrap();
+    assert_eq!(found.run_count, 2);
+    assert_eq!(found.last_error.as_deref(), Some("cron turn failed: boom"));
+
+    // 回执判定完成 → 清错。
+    store.set_last_error(&job.id, None).await.unwrap();
+    let found = store.get(&job.id).await.unwrap().unwrap();
+    assert_eq!(found.run_count, 2);
+    assert_eq!(found.last_error, None);
+
+    // Shell 类同步记账仍自带错误写。
+    store
+        .record_execution(&job.id, Some("shell failed".to_string()))
+        .await
+        .unwrap();
+    let found = store.get(&job.id).await.unwrap().unwrap();
+    assert_eq!(found.run_count, 3);
+    assert_eq!(found.last_error.as_deref(), Some("shell failed"));
+}

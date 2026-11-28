@@ -35,6 +35,13 @@ pub trait CronStore: Send + Sync {
         id: &CronJobId,
         error: Option<String>,
     ) -> Result<(), CronError>;
+    /// 记一次执行但**不动** `last_error`。`SendMessage` 的入队记账用：
+    /// 成败由异步回执稍后写（成功清错也归回执），避免 finalize 的
+    /// 「清旧错」写和回执刚落的新错误互相覆盖。
+    async fn record_execution_keeping_error(&self, id: &CronJobId) -> Result<(), CronError>;
+    /// 只写 `last_error`（不动 `run_count`/`last_run_at`）——供异步回执
+    /// 使用：SendMessage 入队即记一次执行，turn 的成败稍后由事件回写。
+    async fn set_last_error(&self, id: &CronJobId, error: Option<String>) -> Result<(), CronError>;
 }
 
 pub struct SqliteCronStore {
@@ -226,6 +233,34 @@ impl CronStore for SqliteCronStore {
         .bind(&*id.0)
         .execute(&self.pool)
         .await?;
+
+        Ok(())
+    }
+
+    async fn record_execution_keeping_error(&self, id: &CronJobId) -> Result<(), CronError> {
+        sqlx::query(
+            r"UPDATE cron_jobs SET
+                run_count = run_count + 1,
+                last_run_at = ?,
+                updated_at = ?
+            WHERE id = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(Utc::now().to_rfc3339())
+        .bind(&*id.0)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    async fn set_last_error(&self, id: &CronJobId, error: Option<String>) -> Result<(), CronError> {
+        sqlx::query("UPDATE cron_jobs SET last_error = ?, updated_at = ? WHERE id = ?")
+            .bind(error.as_ref())
+            .bind(Utc::now().to_rfc3339())
+            .bind(&*id.0)
+            .execute(&self.pool)
+            .await?;
 
         Ok(())
     }
