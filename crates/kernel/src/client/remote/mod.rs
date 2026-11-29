@@ -5,9 +5,12 @@
 mod api;
 
 use crate::notification::Notification;
-use crate::transport::{recv_frame, send_frame, ReadHalf, SocketAddr, Stream, WriteHalf};
+use crate::transport::{recv_frame_payload, send_frame, ReadHalf, SocketAddr, Stream, WriteHalf};
 use crate::types::{KernelError, Result, SessionError, SessionId};
-use crate::wire::{Envelope, ReqMethod, RequestIdGenerator, RespBody, RpcError, WireMsg};
+use crate::wire::{
+    decode_inbound, Envelope, InboundFrame, ReqMethod, RequestIdGenerator, RespBody, RpcError,
+    WireMsg,
+};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, Mutex};
@@ -179,21 +182,49 @@ impl RemoteKernel {
         cancel: tokio_util::sync::CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
+            let mut consecutive_bad_frames: u32 = 0;
             loop {
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
-                    result = recv_frame(&mut read_half) => {
-                        let msg = match result {
-                            Ok(m) => m,
+                    result = recv_frame_payload(&mut read_half) => {
+                        let payload = match result {
+                            Ok(p) => p,
                             Err(e) => {
                                 if e.kind() == std::io::ErrorKind::InvalidData {
-                                    // Daemon sent an oversized or malformed frame.
+                                    // Oversized frame: the payload was left
+                                    // unread, the stream is desynchronized.
                                     tracing::warn!("Inbound frame rejected: {e}");
                                 } else {
                                     tracing::warn!("Remote reader error: {e}");
                                 }
                                 break;
+                            }
+                        };
+
+                        // Frame-level version tolerance: a frame from a
+                        // newer daemon that fails to decode (unknown event
+                        // or notification variant) is skipped, not fatal —
+                        // this client never understood it anyway, and the
+                        // stream stays in sync.
+                        let msg = match decode_inbound(&payload) {
+                            InboundFrame::Msg(m) => {
+                                consecutive_bad_frames = 0;
+                                *m
+                            }
+                            InboundFrame::Undecodable { error, .. } => {
+                                consecutive_bad_frames += 1;
+                                if consecutive_bad_frames
+                                    > crate::wire::MAX_CONSECUTIVE_UNDECODABLE_FRAMES
+                                {
+                                    tracing::error!(
+                                        "Too many undecodable frames from daemon, \
+                                         closing connection"
+                                    );
+                                    break;
+                                }
+                                tracing::warn!("Inbound frame undecodable, skipping: {error}");
+                                continue;
                             }
                         };
 
@@ -318,7 +349,12 @@ impl RemoteKernel {
             .get("instance_id")
             .and_then(|value| value.as_str())
             .map(ToOwned::to_owned)
-            .ok_or_else(|| SessionError::WireProtocolMismatch.into())
+            .ok_or_else(|| {
+                SessionError::WireProtocolMismatch {
+                    reason: "hello response missing instance_id".to_string(),
+                }
+                .into()
+            })
     }
 
     /// Daemon's yomi version from the Hello handshake; `None` for daemons
@@ -435,31 +471,29 @@ impl RemoteKernel {
     }
 
     async fn validate_wire_protocol(&self) -> Result<()> {
-        // Wire protocol version handshake.
+        // Wire protocol version handshake: a window check, not equality —
+        // purely additive releases may drift between client and daemon.
         match self.call_raw(ReqMethod::Hello).await {
             Ok(val) => {
-                let server_proto = val
-                    .get("proto")
-                    .and_then(|v| v.as_u64())
-                    .map_or(0, |n| n as u32);
-                let client_proto = crate::wire::WIRE_PROTOCOL_VERSION;
-                if server_proto != client_proto {
-                    tracing::error!(
-                        "Wire protocol version mismatch: server v{}, client v{}",
-                        server_proto,
-                        client_proto,
-                    );
+                let server = crate::wire::parse_hello_compat(&val);
+                let client = crate::wire::CompatWindow {
+                    proto: crate::wire::WIRE_PROTOCOL_VERSION,
+                    min_proto: crate::wire::WIRE_MIN_COMPATIBLE_VERSION,
+                };
+                if let Err(reason) = crate::wire::check_wire_compat(server, client) {
+                    tracing::error!("Wire protocol incompatible: {reason}");
                     self.invalidate_connection().await;
-                    return Err(SessionError::WireProtocolMismatch.into());
+                    return Err(SessionError::WireProtocolMismatch { reason }.into());
                 }
             }
             Err(e) => {
-                // Old daemon that doesn't recognise `Hello` will close the
-                // connection (serde unknown variant). Treat this as a fatal
-                // mismatch rather than silently degrading.
-                tracing::error!("Hello handshake failed (old daemon?): {e}");
+                // A daemon too old to know `Hello` closes the connection
+                // (serde unknown variant). Treat this as a fatal mismatch
+                // rather than silently degrading.
+                let reason = format!("hello handshake failed (daemon too old?): {e}");
+                tracing::error!("{reason}");
                 self.invalidate_connection().await;
-                return Err(SessionError::WireProtocolMismatch.into());
+                return Err(SessionError::WireProtocolMismatch { reason }.into());
             }
         }
 

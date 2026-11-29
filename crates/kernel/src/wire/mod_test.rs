@@ -1,4 +1,7 @@
-use super::ReqMethod;
+use super::{
+    check_wire_compat, decode_inbound, parse_hello_compat, unsupported_method_error, CompatWindow,
+    InboundFrame, ReqMethod, WireMsg,
+};
 
 #[test]
 fn list_running_sessions_request_round_trips() {
@@ -31,4 +34,144 @@ fn btw_request_round_trips() {
             request_id: None,
         }
     );
+}
+
+#[test]
+fn parse_hello_compat_reads_min_proto_with_fallback() {
+    let full = serde_json::json!({"proto": 35, "min_proto": 33});
+    assert_eq!(
+        parse_hello_compat(&full),
+        CompatWindow {
+            proto: 35,
+            min_proto: 33
+        }
+    );
+
+    // Daemons predating the field enforced exact match — the fallback
+    // reproduces exactly that.
+    let legacy = serde_json::json!({"proto": 35});
+    assert_eq!(
+        parse_hello_compat(&legacy),
+        CompatWindow {
+            proto: 35,
+            min_proto: 35
+        }
+    );
+
+    let pre_hello = serde_json::json!({});
+    assert_eq!(
+        parse_hello_compat(&pre_hello),
+        CompatWindow {
+            proto: 0,
+            min_proto: 0
+        }
+    );
+}
+
+#[test]
+fn check_wire_compat_window_matrix() {
+    let window = |proto, min_proto| CompatWindow { proto, min_proto };
+
+    // Exact match — today's behaviour, unchanged.
+    assert!(check_wire_compat(window(35, 35), window(35, 35)).is_ok());
+    // Server older than the client but inside its window: additive
+    // drift, must connect.
+    assert!(check_wire_compat(window(35, 35), window(37, 35)).is_ok());
+    // Server newer than the client but inside its window: additive
+    // drift, must connect.
+    assert!(check_wire_compat(window(37, 35), window(35, 35)).is_ok());
+
+    // Daemon too old for the client (client raised its floor past it).
+    let err = check_wire_compat(window(34, 34), window(35, 35)).unwrap_err();
+    assert!(err.contains("upgrade the daemon"), "{err}");
+    // Client too old for the daemon (daemon raised its floor past it).
+    let err = check_wire_compat(window(36, 36), window(35, 35)).unwrap_err();
+    assert!(err.contains("upgrade the client"), "{err}");
+    // Pre-Hello daemon (no proto at all) is always too old.
+    assert!(check_wire_compat(window(0, 0), window(35, 35)).is_err());
+}
+
+#[test]
+fn decode_inbound_salvages_unknown_method_request() {
+    let payload = br#"{"type":"request","id":7,"method":{"fs_teleport":{"path":"/tmp"}}}"#;
+    match decode_inbound(payload) {
+        InboundFrame::Undecodable {
+            request_id,
+            method_hint,
+            ..
+        } => {
+            assert_eq!(request_id, Some(7));
+            assert_eq!(method_hint.as_deref(), Some("fs_teleport"));
+        }
+        other @ InboundFrame::Msg(_) => panic!("expected undecodable, got {other:?}"),
+    }
+}
+
+#[test]
+fn decode_inbound_salvages_unit_variant_method_name() {
+    let payload = br#"{"type":"request","id":3,"method":"teleport"}"#;
+    match decode_inbound(payload) {
+        InboundFrame::Undecodable {
+            request_id,
+            method_hint,
+            ..
+        } => {
+            assert_eq!(request_id, Some(3));
+            assert_eq!(method_hint.as_deref(), Some("teleport"));
+        }
+        other @ InboundFrame::Msg(_) => panic!("expected undecodable, got {other:?}"),
+    }
+}
+
+#[test]
+fn decode_inbound_skips_unknown_event_without_request_id() {
+    // `btw` is a real variant today; `future_thing` stands in for the
+    // next one. An event frame carries no request id to salvage.
+    let payload =
+        br#"{"type":"event","session_id":"sess_1","event_id":"e1","event":{"future_thing":{}}}"#;
+    match decode_inbound(payload) {
+        InboundFrame::Undecodable {
+            request_id,
+            method_hint,
+            ..
+        } => {
+            assert_eq!(request_id, None);
+            assert_eq!(method_hint, None);
+        }
+        other @ InboundFrame::Msg(_) => panic!("expected undecodable, got {other:?}"),
+    }
+}
+
+#[test]
+fn decode_inbound_passes_valid_messages() {
+    let payload = serde_json::to_vec(&WireMsg::Ping).unwrap();
+    assert!(matches!(
+        decode_inbound(&payload),
+        InboundFrame::Msg(m) if *m == WireMsg::Ping
+    ));
+}
+
+#[test]
+fn decode_inbound_garbage_has_nothing_to_salvage() {
+    match decode_inbound(b"not json at all") {
+        InboundFrame::Undecodable {
+            request_id,
+            method_hint,
+            ..
+        } => {
+            assert_eq!(request_id, None);
+            assert_eq!(method_hint, None);
+        }
+        other @ InboundFrame::Msg(_) => panic!("expected undecodable, got {other:?}"),
+    }
+}
+
+#[test]
+fn unsupported_method_error_names_the_method() {
+    let err = unsupported_method_error(Some("fs_teleport"), "unknown variant");
+    assert_eq!(err.code, "unsupported_method");
+    assert!(err.message.contains("fs_teleport"), "{}", err.message);
+
+    let err = unsupported_method_error(None, "bad frame");
+    assert_eq!(err.code, "unsupported_method");
 }

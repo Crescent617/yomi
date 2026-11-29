@@ -319,6 +319,107 @@ async fn test_remote_kernel_connect_with_auth() {
     shutdown.cancel();
 }
 
+/// Receive frames until the response for `want_id` arrives, skipping
+/// anything else the server may push in between.
+async fn recv_response(r: &mut crate::transport::ReadHalf, want_id: u64) -> crate::wire::RespBody {
+    loop {
+        let msg = crate::transport::recv_frame(r).await.unwrap();
+        if let crate::wire::WireMsg::Response { id, body } = msg {
+            if id == want_id {
+                return body;
+            }
+        }
+    }
+}
+
+/// Write a hand-rolled request frame — used to put methods on the wire
+/// that the local `ReqMethod` schema does not know. Flushes: the ws
+/// `WriteHalf` buffers until flush (same discipline as `send_frame`).
+async fn send_raw(w: &mut crate::transport::WriteHalf, payload: &[u8]) {
+    use tokio::io::AsyncWriteExt;
+    w.write_all(&(payload.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    w.write_all(payload).await.unwrap();
+    w.flush().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_unknown_method_gets_per_call_error_and_connection_survives() {
+    let (addr, _tmp, shutdown) = setup_ws_auth("pw-123").await;
+    let stream = crate::transport::connect_with_token(&addr, Some("pw-123"))
+        .await
+        .unwrap();
+    let (mut r, mut w) = stream.into_split();
+
+    // A "newer client's" call the local schema does not know: per-call
+    // unsupported_method error — not a dropped connection.
+    send_raw(
+        &mut w,
+        br#"{"type":"request","id":1,"method":{"fs_teleport":{"path":"/tmp"}}}"#,
+    )
+    .await;
+    let crate::wire::RespBody::Err { error } = recv_response(&mut r, 1).await else {
+        panic!("expected error body");
+    };
+    assert_eq!(error.code, "unsupported_method");
+    assert!(error.message.contains("fs_teleport"), "{}", error.message);
+
+    // The same connection still serves real requests, and Hello
+    // advertises the compatibility window.
+    send_raw(&mut w, br#"{"type":"request","id":2,"method":"hello"}"#).await;
+    let crate::wire::RespBody::Ok { result } = recv_response(&mut r, 2).await else {
+        panic!("expected ok body");
+    };
+    assert_eq!(
+        result.get("proto").and_then(|v| v.as_u64()),
+        Some(u64::from(crate::wire::WIRE_PROTOCOL_VERSION))
+    );
+    assert_eq!(
+        result.get("min_proto").and_then(|v| v.as_u64()),
+        Some(u64::from(crate::wire::WIRE_MIN_COMPATIBLE_VERSION))
+    );
+
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn test_consecutive_undecodable_frames_drop_the_connection() {
+    let (addr, _tmp, shutdown) = setup_ws_auth("pw-123").await;
+    let stream = crate::transport::connect_with_token(&addr, Some("pw-123"))
+        .await
+        .unwrap();
+    let (mut r, mut w) = stream.into_split();
+
+    let garbage = b"this is not a wire frame";
+    // Up to the limit the connection tolerates garbage (no request id
+    // to salvage → skip), and a valid frame resets the streak.
+    for _ in 0..crate::wire::MAX_CONSECUTIVE_UNDECODABLE_FRAMES {
+        send_raw(&mut w, garbage).await;
+    }
+    send_raw(&mut w, br#"{"type":"request","id":1,"method":"hello"}"#).await;
+    let crate::wire::RespBody::Ok { .. } = recv_response(&mut r, 1).await else {
+        panic!("expected ok body");
+    };
+
+    // One full streak with no valid frame in between drops the connection.
+    for _ in 0..=crate::wire::MAX_CONSECUTIVE_UNDECODABLE_FRAMES {
+        send_raw(&mut w, garbage).await;
+    }
+    let err = crate::transport::recv_frame(&mut r)
+        .await
+        .expect_err("connection should be closed after the garbage streak");
+    assert!(
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+        ),
+        "unexpected error kind: {err:?}"
+    );
+
+    shutdown.cancel();
+}
+
 #[tokio::test]
 async fn test_serve_accepts_connections_on_all_listeners() {
     let tmp = TempDir::new().unwrap();

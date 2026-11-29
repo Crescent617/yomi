@@ -22,7 +22,10 @@ import struct
 import sys
 
 MAX_FRAME_SIZE = 8 * 1024 * 1024
-WIRE_PROTOCOL_VERSION = 21
+WIRE_PROTOCOL_VERSION = 34
+# Oldest daemon wire protocol this client interoperates with; kept in
+# sync with WIRE_MIN_COMPATIBLE_VERSION in crates/kernel/src/wire/mod.rs.
+WIRE_MIN_COMPATIBLE_VERSION = 34
 
 
 def socket_path() -> str:
@@ -103,13 +106,21 @@ class Client:
             # Events and responses for other requests are dropped here.
 
     def hello(self) -> dict:
-        """Handshake: verify wire protocol version."""
+        """Handshake: window check, mirrors client-side validate_wire_protocol."""
         response = self.request("hello")
         result = response.get("body", {}).get("result", {})
         server_version = result.get("proto")
-        if server_version != WIRE_PROTOCOL_VERSION:
+        # Daemons predating min_proto enforced exact match.
+        server_min = result.get("min_proto", server_version)
+        if (
+            server_version is None
+            or server_version < WIRE_MIN_COMPATIBLE_VERSION
+            or server_min > WIRE_PROTOCOL_VERSION
+        ):
             raise RuntimeError(
-                f"wire protocol mismatch: client v{WIRE_PROTOCOL_VERSION}, server v{server_version}"
+                f"wire protocol mismatch: client v{WIRE_PROTOCOL_VERSION} "
+                f"(min v{WIRE_MIN_COMPATIBLE_VERSION}), "
+                f"server v{server_version} (min v{server_min})"
             )
         return response
 

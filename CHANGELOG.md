@@ -24,9 +24,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- 客户端与 daemon 的版本兼容检查从「必须完全一致」放宽为兼容窗口：纯新增功能的版本差可直接混用，不再要求客户端与 daemon 同步升级；只有破坏性协议变更才要求升级较旧一端，且报错会指明该升级哪一端。`yomi rpc hello` 应答新增 `min_proto` 字段标明兼容下限。兼容由较新一端提供：本版本客户端对旧版 daemon 调用其不认识的新功能时，旧 daemon 仍会断开连接（该次调用失败并自动重连），daemon 升级后消除。本次的远程文件系统能力即按新规则未升协议版本，与 0.11.32 的 daemon 可直接互连。
 - 同一轮多个工具调用按工具耗时分开调度：`read`/`edit`/`write`/`todo`/`reminder`/`skill` 与 `cron` 的增删改查按发出顺序依次执行（同一文件的两次修改、先写后读都按你发出的顺序生效），其余（`shell`、`agent`、`web_search`、`grep`、`glob`、`cron trigger` 等耗时调用）并发执行（同时最多 10 个）；结果一律按发出顺序返回。互相依赖的调用仍建议分轮发出。
 - `write` 只创建新文件或追加（`mode: "append"`）：目标文件已存在时报错并提示改用 `edit`，不再要求「先读过」、也不再静默覆盖。`mode` 取值由 `overwrite` 更名为 `create`（默认，行为即创建），传旧值 `overwrite` 会报参数错误。
 - daemon 停机日志会点名仍在执行的定时任务（`Cron worker shutting down with N in-flight job(s)`），发版重启前可据此确认没有一次性班被掐断。
+
+### Fixed
+
+- 客户端收到不认识的事件帧（对端 daemon 版本较新时）不再断开整个连接，跳过该帧继续工作；daemon 收到不认识的方法调用时返回明确的不支持错误，连接保持。
 
 ## [0.11.32] - 2026-11-27
 

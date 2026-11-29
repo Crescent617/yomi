@@ -7,7 +7,51 @@ use serde::{Deserialize, Serialize};
 
 // ── Wire Protocol ────────────────────────────────────────────────────────
 
-/// Wire protocol version. Bumped on any breaking change to the IPC schema.
+/// Wire protocol version. Bumped only on **breaking** changes to the IPC
+/// schema; purely additive changes (new `ReqMethod`/`Event` variants, new
+/// optional fields with serde defaults) do NOT bump it, because both
+/// directions tolerate unknown variants at the frame layer:
+///
+/// - daemon: an undecodable request frame is answered with an
+///   `unsupported_method` error response instead of dropping the
+///   connection (`server::handle_connection` + [`decode_inbound`]);
+/// - client: an undecodable event/notification frame is skipped, not
+///   fatal (`client::remote` reader loop).
+///
+/// Tolerance is provided by the newer side only: a tolerant client
+/// calling a genuinely new method on a pre-tolerance daemon (same wire
+/// version) still gets the old behavior — the daemon drops the
+/// connection, the call fails and the client reconnects. This bootstrap
+/// gap closes as daemons upgrade.
+///
+/// Compatibility is a **window**, not equality: each build declares the
+/// current version and the oldest peer version it still interoperates
+/// with ([`WIRE_MIN_COMPATIBLE_VERSION`]); the Hello handshake carries
+/// both, and two builds interoperate iff their windows overlap
+/// ([`check_wire_compat`]).
+///
+/// Both sides carry a floor because each floor covers the "peer is
+/// older than me" direction, and only the newer build can guarantee
+/// tolerance of an older schema — the older build could not foresee it.
+/// Under the bump discipline below the floor always equals the current
+/// version, so the check degenerates to equality; the overlap semantics
+/// exists so a future breaking release MAY still choose to tolerate the
+/// previous protocol (degraded compatibility, window `[N-1, N]`)
+/// without any schema change.
+///
+/// Rules of thumb:
+/// - additive — no bump: new method/event variant, new optional field
+///   (`#[serde(default)]`);
+/// - breaking — bump `WIRE_PROTOCOL_VERSION` AND raise
+///   `WIRE_MIN_COMPATIBLE_VERSION` to the new value: removing or
+///   renaming a variant, changing a field's type or meaning, changing
+///   the semantics of an existing flow;
+/// - never add variants to enums nested inside existing *response*
+///   payloads — old clients parse those strictly, per call.
+///
+/// History (every bump below predates frame-layer tolerance, when an
+/// additive change was connection-fatal for the mismatched direction
+/// too, so even those had to bump):
 /// 31: `Event::Btw` 是新枚举变体——旧客户端反序列化事件帧会直接失败
 /// （连接被读端当致命错误掐断），属破坏性变更，必须让旧端在 Hello 处
 /// 快速失败而不是在事件流上反复重连暴毙。
@@ -18,8 +62,72 @@ use serde::{Deserialize, Serialize};
 /// 33: `ReqMethod` 新增 `preview_system_prompt`——同上，Hello 处快速失败。
 /// 34: extension cron 收养改 refresh 语义（6e058a03）——安装报告的
 /// created/updated/untouched 值域变化，老客户端按旧语义解读会误判，同上升版。
-/// 35: `ReqMethod` 新增 `fs_*` 系列（远程文件系统能力）——同上。
-pub const WIRE_PROTOCOL_VERSION: u32 = 35;
+/// 35 起不再升版：`fs_*` 系列（远程文件系统能力）与
+/// `AgentStatus::Stopped.origin` 均为纯增量，是新纪律的首次实践。
+pub const WIRE_PROTOCOL_VERSION: u32 = 34;
+
+/// Oldest peer wire protocol this build still interoperates with.
+/// Raised only together with a breaking [`WIRE_PROTOCOL_VERSION`] bump;
+/// while changes stay additive, client and daemon releases may drift
+/// apart by any number of versions and keep working.
+pub const WIRE_MIN_COMPATIBLE_VERSION: u32 = 34;
+
+/// One party's wire compatibility window: the version it speaks and the
+/// oldest peer version it still interoperates with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompatWindow {
+    /// Current wire protocol version.
+    pub proto: u32,
+    /// Oldest peer version this party interoperates with.
+    pub min_proto: u32,
+}
+
+/// Extract the compatibility window from a Hello result value. A missing
+/// `min_proto` falls back to `proto` — daemons predating the field
+/// enforced exact match, and that is exactly what the fallback
+/// reproduces. A missing `proto` yields 0, outside every window, so
+/// pre-Hello daemons are rejected like any too-old peer.
+pub fn parse_hello_compat(value: &serde_json::Value) -> CompatWindow {
+    let proto = value
+        .get("proto")
+        .and_then(|v| v.as_u64())
+        .map_or(0, |n| n as u32);
+    let min_proto = value
+        .get("min_proto")
+        .and_then(|v| v.as_u64())
+        .map_or(proto, |n| n as u32);
+    CompatWindow { proto, min_proto }
+}
+
+/// Window check for the Hello handshake: compatible iff the two windows
+/// **overlap** — some protocol version exists that both sides tolerate
+/// (`server.proto >= client.min_proto && server.min_proto <=
+/// client.proto`). The `Err` string names the side that must be
+/// upgraded (for logs and the mismatch error path).
+pub fn check_wire_compat(
+    server: CompatWindow,
+    client: CompatWindow,
+) -> std::result::Result<(), String> {
+    if server.proto < client.min_proto {
+        return Err(format!(
+            "daemon speaks wire protocol v{} but this client needs v{} or newer — upgrade the daemon",
+            server.proto, client.min_proto
+        ));
+    }
+    if server.min_proto > client.proto {
+        return Err(format!(
+            "daemon requires wire protocol v{} or newer but this client speaks v{} — upgrade the client",
+            server.min_proto, client.proto
+        ));
+    }
+    Ok(())
+}
+
+/// Undecodable inbound frames tolerated in a row before a connection is
+/// dropped — guards against a peer flooding garbage frames (skipping
+/// keeps the stream framed and safe; the log spam is not). Shared by the
+/// daemon's connection loop and the client's reader task.
+pub(crate) const MAX_CONSECUTIVE_UNDECODABLE_FRAMES: u32 = 16;
 
 /// All operations a client can request from the daemon.
 ///
@@ -477,6 +585,77 @@ pub struct RpcError {
     /// Structured error detail (e.g. serialized `SessionError`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<serde_json::Value>,
+}
+
+/// Result of decoding one inbound frame payload.
+#[derive(Debug)]
+pub enum InboundFrame {
+    /// Fully decoded message (boxed — `WireMsg` is an order of magnitude
+    /// larger than the salvage fields).
+    Msg(Box<WireMsg>),
+    /// The payload was read off the wire completely (the stream is still
+    /// in sync) but does not decode as a [`WireMsg`] — typically a method
+    /// or event variant introduced by a newer peer.
+    /// `request_id`/`method_hint` are salvaged from the raw JSON when
+    /// possible, so a server can answer with a per-request error instead
+    /// of dropping the connection.
+    Undecodable {
+        request_id: Option<u64>,
+        method_hint: Option<String>,
+        error: String,
+    },
+}
+
+/// Decode an inbound frame payload with peer-version tolerance: unknown
+/// variants degrade to [`InboundFrame::Undecodable`] instead of an error.
+/// Callers decide the policy — servers answer salvaged requests with
+/// [`unsupported_method_error`], clients skip unknown event frames.
+pub fn decode_inbound(payload: &[u8]) -> InboundFrame {
+    match serde_json::from_slice::<WireMsg>(payload) {
+        Ok(msg) => InboundFrame::Msg(Box::new(msg)),
+        Err(e) => {
+            let value = serde_json::from_slice::<serde_json::Value>(payload).ok();
+            InboundFrame::Undecodable {
+                request_id: value.as_ref().and_then(salvage_request_id),
+                method_hint: value.as_ref().and_then(salvage_method_hint),
+                error: e.to_string(),
+            }
+        }
+    }
+}
+
+/// Request id from a raw request frame (`{"type":"request","id":N,…}`).
+fn salvage_request_id(value: &serde_json::Value) -> Option<u64> {
+    if value.get("type")?.as_str()? != "request" {
+        return None;
+    }
+    value.get("id")?.as_u64()
+}
+
+/// Best-effort method name from a raw request frame: unit variants
+/// serialize as `"method": "hello"`, struct variants as
+/// `"method": {"btw": {…}}`.
+fn salvage_method_hint(value: &serde_json::Value) -> Option<String> {
+    let method = value.get("method")?;
+    if let Some(name) = method.as_str() {
+        return Some(name.to_string());
+    }
+    method.as_object()?.keys().next().cloned()
+}
+
+/// Error body answering a request the local schema cannot decode: a
+/// per-call failure — the connection stays up. A newer client calling a
+/// method this build does not know yet surfaces exactly this.
+pub fn unsupported_method_error(method_hint: Option<&str>, detail: &str) -> RpcError {
+    let message = match method_hint {
+        Some(name) => format!("method `{name}` not understood by this daemon: {detail}"),
+        None => format!("undecodable request: {detail}"),
+    };
+    RpcError {
+        code: "unsupported_method".to_string(),
+        message,
+        detail: None,
+    }
 }
 
 /// Next request ID generator (thread-safe).

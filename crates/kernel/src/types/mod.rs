@@ -866,8 +866,14 @@ pub enum SessionError {
     #[error("{0}")]
     Other(String),
     /// Wire protocol version mismatch between client and daemon.
-    #[error("wire protocol mismatch between client and daemon; upgrade both to the same version")]
-    WireProtocolMismatch,
+    #[error("wire protocol mismatch between client and daemon: {reason}")]
+    WireProtocolMismatch {
+        /// Which side is too old and what each side speaks (from the
+        /// Hello window check). `default` keeps the field optional on
+        /// the wire in both directions.
+        #[serde(default)]
+        reason: String,
+    },
 }
 
 /// Core error type for kernel operations
@@ -1084,6 +1090,8 @@ impl From<reqwest::Error> for KernelError {
     }
 }
 
+#[cfg(test)]
+mod mod_test;
 #[cfg(test)]
 mod response_test;
 pub mod session_message;
