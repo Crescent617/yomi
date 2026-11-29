@@ -20,6 +20,9 @@ export async function pickDirectory(
       settleDirectoryPicker(null);
     }
     directoryPickerState.open = true;
+    // open 可能保持 true（重入时 $effect 不会因 open 变化重新触发），
+    // 位置复位靠 openSeq 驱动。
+    directoryPickerState.openSeq += 1;
     directoryPickerState.title = title;
     directoryPickerState.resolve = resolve;
   });
@@ -27,6 +30,8 @@ export async function pickDirectory(
 
 interface DirectoryPickerState {
   open: boolean;
+  /** 每次 pickDirectory 递增——重入时 open 不变，组件靠它重新从 home 开始。 */
+  openSeq: number;
   title: string;
   resolve: ((path: string | null) => void) | null;
 }
@@ -34,6 +39,7 @@ interface DirectoryPickerState {
 /** DirectoryPicker.svelte 挂全局（+layout），由这里的模块状态驱动。 */
 export const directoryPickerState = $state<DirectoryPickerState>({
   open: false,
+  openSeq: 0,
   title: "选择目录",
   resolve: null,
 });

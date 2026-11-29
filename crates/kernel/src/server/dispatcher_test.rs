@@ -384,6 +384,62 @@ async fn test_unknown_method_gets_per_call_error_and_connection_survives() {
 }
 
 #[tokio::test]
+async fn test_fs_methods_wire_round_trip() {
+    use base64::Engine as _;
+
+    let (addr, _tmp, shutdown) = setup_ws_auth("pw-123").await;
+    let client = RemoteKernel::connect_with_auth(&addr, Some("pw-123".to_string()))
+        .await
+        .unwrap();
+
+    // create_dir → write → stat → list → read：serde 形状、分发与
+    // fs_body 错误码映射的全链路覆盖（真实 ws 连接）。
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("sub");
+    let dir_str = dir.to_string_lossy().into_owned();
+    client.fs_create_dir(dir_str.clone(), true).await.unwrap();
+
+    let file = dir.join("hello.txt").to_string_lossy().into_owned();
+    let b64 = base64::engine::general_purpose::STANDARD.encode("hello fs");
+    let outcome = client
+        .fs_write_file(file.clone(), b64.clone(), false, None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.size, 8);
+
+    let st = client.fs_stat(file.clone()).await.unwrap();
+    assert!(st.exists);
+    assert_eq!(st.size, 8);
+
+    let listing = client.fs_list_dir(Some(dir_str)).await.unwrap();
+    assert_eq!(listing.entries.len(), 1);
+    assert_eq!(listing.entries[0].name, "hello.txt");
+
+    let bytes = client.fs_read_file(file, None, None).await.unwrap();
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&bytes.data_base64)
+            .unwrap(),
+        b"hello fs"
+    );
+
+    // 错误码过 wire：对目录路径写入 → fs_is_directory（client 目前把
+    // code 压进 message 文本，见 FsError 的注释）。
+    let err = client
+        .fs_write_file(
+            tmp.path().join("sub").to_string_lossy().into_owned(),
+            b64,
+            false,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("fs_is_directory"), "{err}");
+
+    shutdown.cancel();
+}
+
+#[tokio::test]
 async fn test_consecutive_undecodable_frames_drop_the_connection() {
     let (addr, _tmp, shutdown) = setup_ws_auth("pw-123").await;
     let stream = crate::transport::connect_with_token(&addr, Some("pw-123"))

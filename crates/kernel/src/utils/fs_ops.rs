@@ -250,9 +250,15 @@ pub async fn read_file(path: &str, offset: Option<u64>, limit: Option<u64>) -> R
             p.display()
         )));
     }
-    crate::utils::file_read::read_path_range(&p, offset, limit)
-        .await
-        .map_err(|e| FsError::Other(e.to_string()))
+    match crate::utils::file_read::read_path_range(&p, offset, limit).await {
+        Ok(bytes) => Ok(bytes),
+        Err(e) => Err(match tokio::fs::metadata(&p).await {
+            // TOCTOU：预检与 open 之间文件消失/权限收紧——按当前状态
+            // 归类（read_path_range 的 KernelError 已丢失 io kind）。
+            Err(meta_err) => FsError::from_io("read", &p, &meta_err),
+            Ok(_) => FsError::Other(e.to_string()),
+        }),
+    }
 }
 
 /// 整文件写入（单发上限 [`MAX_WRITE_BYTES`]）。`expected_mtime_ms` 给定
@@ -284,15 +290,24 @@ pub async fn write_file(
     .await
     .map_err(|e| FsError::Other(format!("lock {}: {e}", p.display())))?;
 
+    // 一次 metadata 同时供 mtime 乐观校验与目录预检：目标是目录报
+    // fs_is_directory（与 read_file 一致的错误分类），不落 Other。
+    let existing = match tokio::fs::metadata(&p).await {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(FsError::from_io("stat", &p, &e)),
+    };
     if let Some(expected) = expected_mtime_ms {
-        let actual = match tokio::fs::metadata(&p).await {
-            Ok(m) => mtime_ms_of(&m),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-            Err(e) => return Err(FsError::from_io("stat", &p, &e)),
-        };
+        let actual = existing.as_ref().map_or(0, mtime_ms_of);
         if actual != expected {
             return Err(FsError::MtimeConflict { expected, actual });
         }
+    }
+    if existing.as_ref().is_some_and(|m| m.is_dir()) {
+        return Err(FsError::IsDirectory(format!(
+            "is a directory: {}",
+            p.display()
+        )));
     }
     if create_dirs {
         if let Some(parent) = p.parent() {
@@ -301,9 +316,32 @@ pub async fn write_file(
                 .map_err(|e| FsError::from_io("mkdir", parent, &e))?;
         }
     }
-    tokio::fs::write(&p, &bytes)
+    // symlink 保持写穿（rename 会替换链接本体而非其目标，brew 管理的
+    // 配置多是 symlink）；普通路径走同目录临时文件 + rename 的原子写，
+    // 写中途崩溃不留半截目标文件。per-path 锁内同目标串行，临时名
+    // 不互踩。
+    let through_symlink = tokio::fs::symlink_metadata(&p)
         .await
-        .map_err(|e| FsError::from_io("write", &p, &e))?;
+        .is_ok_and(|m| m.file_type().is_symlink());
+    if through_symlink {
+        tokio::fs::write(&p, &bytes)
+            .await
+            .map_err(|e| FsError::from_io("write", &p, &e))?;
+    } else {
+        let tmp = p.with_file_name(format!(
+            "{}.yomi-tmp",
+            p.file_name()
+                .ok_or_else(|| FsError::Other(format!("no file name in {}", p.display())))?
+                .to_string_lossy()
+        ));
+        tokio::fs::write(&tmp, &bytes)
+            .await
+            .map_err(|e| FsError::from_io("write", &tmp, &e))?;
+        if let Err(e) = tokio::fs::rename(&tmp, &p).await {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(FsError::from_io("write", &p, &e));
+        }
+    }
     let m = tokio::fs::metadata(&p)
         .await
         .map_err(|e| FsError::from_io("stat", &p, &e))?;
