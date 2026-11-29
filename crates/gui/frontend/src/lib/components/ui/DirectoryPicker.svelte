@@ -1,5 +1,12 @@
 <script lang="ts">
-  import { ArrowUp, Folder, FolderPlus, House, RefreshCw } from "lucide-svelte";
+  import {
+    ArrowUp,
+    Folder,
+    FolderPlus,
+    House,
+    RefreshCw,
+    X,
+  } from "lucide-svelte";
   import Modal from "./Modal.svelte";
   import * as api from "../../api";
   import { joinPath } from "../../fs/provider";
@@ -47,8 +54,11 @@
         path: l.path,
         parent: l.parent,
         sep: l.sep,
-        // 选择器只关心目录；symlink 可能指向目录，一并列出。
-        dirs: l.entries.filter((e) => e.kind !== "file"),
+        // 只列目录（symlink 可能指向目录，一并列出）；隐藏条目不进列表
+        // ——选项目目录时它们是噪音，真要去 ~/.yomi 这类地方可以手输路径。
+        dirs: l.entries.filter(
+          (e) => e.kind !== "file" && !e.name.startsWith("."),
+        ),
         truncated: l.truncated,
       };
       pathInput = l.path;
@@ -185,10 +195,11 @@
         </button>
         <button
           type="button"
-          class="px-3 py-1.5 rounded text-sm border border-input text-foreground"
+          title="取消新建"
+          class="p-1.5 rounded hover:bg-secondary text-muted-foreground"
           onclick={() => (creating = false)}
         >
-          取消
+          <X class="w-4 h-4" />
         </button>
       </div>
     {:else}
