@@ -621,8 +621,16 @@ pub async fn send_frame<W: AsyncWrite + Unpin>(writer: &mut W, msg: &WireMsg) ->
     writer.flush().await
 }
 
-/// Receive a length-prefixed JSON frame.
-pub async fn recv_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<WireMsg> {
+/// Receive a length-prefixed frame's raw payload.
+///
+/// Split from [`recv_frame`] so callers can apply their own decode
+/// policy. An error here means the stream is **desynchronized** (an
+/// oversized frame's payload was left unread) and the connection must be
+/// torn down. A payload that merely fails to deserialize is *not* an
+/// error at this layer: the frame was fully consumed, the stream is
+/// still in sync, and the caller may skip it (see
+/// [`crate::wire::decode_inbound`]).
+pub async fn recv_frame_payload<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     reader.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
@@ -634,6 +642,12 @@ pub async fn recv_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Wire
     }
     let mut payload = vec![0u8; len];
     reader.read_exact(&mut payload).await?;
+    Ok(payload)
+}
+
+/// Receive a length-prefixed JSON frame.
+pub async fn recv_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<WireMsg> {
+    let payload = recv_frame_payload(reader).await?;
     serde_json::from_slice(&payload).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -641,3 +655,6 @@ pub async fn recv_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Wire
         )
     })
 }
+
+#[cfg(test)]
+mod mod_test;

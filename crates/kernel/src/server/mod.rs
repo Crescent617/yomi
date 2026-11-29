@@ -1,8 +1,8 @@
 use crate::event::{AgentEvent, AgentStatus, Envelope, Event, InternalEvent};
 use crate::kernel::Kernel;
-use crate::transport::{recv_frame, send_frame};
+use crate::transport::{recv_frame_payload, send_frame};
 use crate::types::{Result, Role};
-use crate::wire::WireMsg;
+use crate::wire::{decode_inbound, unsupported_method_error, InboundFrame, RespBody, WireMsg};
 use futures::FutureExt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -515,12 +515,13 @@ impl KernelServer {
             tokio::sync::RwLock<std::collections::HashMap<String, tokio::task::JoinHandle<()>>>,
         > = std::sync::Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
 
+        let mut consecutive_bad_frames: u32 = 0;
         loop {
-            let msg = tokio::select! {
+            let payload = tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
-                result = recv_frame(&mut read_half) => match result {
-                    Ok(m) => m,
+                result = recv_frame_payload(&mut read_half) => match result {
+                    Ok(p) => p,
                     Err(e) => {
                         match e.kind() {
                             // Peer closed the connection without a protocol-level
@@ -528,7 +529,8 @@ impl KernelServer {
                             std::io::ErrorKind::UnexpectedEof => {
                                 tracing::debug!("Client disconnected: {e}");
                             }
-                            // Peer sent an oversized or malformed frame.
+                            // Oversized frame: the payload was left unread,
+                            // the stream is desynchronized — unsalvageable.
                             std::io::ErrorKind::InvalidData => {
                                 tracing::warn!("Inbound frame rejected: {e}");
                             }
@@ -539,6 +541,48 @@ impl KernelServer {
                         break;
                     }
                 },
+            };
+
+            // Frame-level version tolerance: a payload from a newer peer
+            // that fails to decode must not kill the connection — answer
+            // salvaged requests with a per-call error, skip the rest.
+            let msg = match decode_inbound(&payload) {
+                InboundFrame::Msg(m) => {
+                    consecutive_bad_frames = 0;
+                    *m
+                }
+                InboundFrame::Undecodable {
+                    request_id,
+                    method_hint,
+                    error,
+                } => {
+                    consecutive_bad_frames += 1;
+                    if consecutive_bad_frames > crate::wire::MAX_CONSECUTIVE_UNDECODABLE_FRAMES {
+                        tracing::error!("Too many undecodable frames in a row, closing connection");
+                        break;
+                    }
+                    match request_id {
+                        Some(id) => {
+                            tracing::warn!(
+                                "Undecodable request (method hint {method_hint:?}), \
+                                 replying unsupported_method: {error}"
+                            );
+                            let body = RespBody::Err {
+                                error: unsupported_method_error(method_hint.as_deref(), &error),
+                            };
+                            if let Err(e) = send_tx.send(WireMsg::Response { id, body }).await {
+                                tracing::warn!(
+                                    "Outbound channel closed, dropping response for id={id}: {e}"
+                                );
+                                break;
+                            }
+                        }
+                        None => {
+                            tracing::warn!("Inbound frame undecodable, skipping: {error}");
+                        }
+                    }
+                    continue;
+                }
             };
 
             match msg {

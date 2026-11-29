@@ -71,6 +71,7 @@ e2e/调试起 daemon 必须三重隔离：`YOMI_DATA_DIR`（数据）、`YOMI_SO
 ## Rules
 ### Protocol
 - **统一 `snake_case`。** 全项目（Wire、Tauri IPC、数据库、前端 TypeScript）使用 `snake_case`。Rust 类型用 `#[serde(rename_all = "snake_case")]`；Tauri 命令加 `#[tauri::command(rename_all = "snake_case")]`。前端 TS 接口与 Rust serde 输出直接对齐，不做二次映射。内核核心数据结构（如 `Message`）本身不挂 `rename_all`，默认即 `snake_case`，与数据库一致。仅在需要格式化转换时（如审批级别枚举→显示字符串），由 GUI wrapper 层处理
+- **Wire 版本纪律**：协议版本号只在破坏性变更时提升并同步抬高兼容下限 `WIRE_MIN_COMPATIBLE_VERSION`；纯增量变更（新方法/新事件变体/带 default 的新可选字段）不升版，靠帧层容错兼容。细则与判定函数见 `crates/kernel/src/wire/mod.rs` 头注释。
 
 ### Rust
 - write ut in separate test file.
