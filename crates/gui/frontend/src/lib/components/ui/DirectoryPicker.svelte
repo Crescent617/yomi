@@ -44,12 +44,18 @@
     }
   });
 
+  // navigate 允许并发触发（目录项点击、路径框 Enter 都不挡），用序号
+  // 丢弃乱序到达的旧响应，防止旧 listing 覆盖新位置。
+  let navigateSeq = 0;
+
   async function navigate(path: string | undefined) {
+    const seq = ++navigateSeq;
     loading = true;
     error = null;
     creating = false;
     try {
       const l = await api.fsListDir(path);
+      if (seq !== navigateSeq) return;
       listing = {
         path: l.path,
         parent: l.parent,
@@ -63,10 +69,11 @@
       };
       pathInput = l.path;
     } catch (e) {
+      if (seq !== navigateSeq) return;
       error = e instanceof Error ? e.message : String(e);
       pathInput = listing?.path ?? "";
     } finally {
-      loading = false;
+      if (seq === navigateSeq) loading = false;
     }
   }
 

@@ -19,12 +19,9 @@ function entry(name: string, kind: "dir" | "file", size = 0) {
   return { name, kind, size, mtime_ms: 1764000000000 };
 }
 
-// 26 dirs + a few files — enough to exercise scrolling at 640px.
+// 14 个可见目录（够在 640px 视口内滚出滚动条）+ 2 个隐藏目录
+// （picker 会过滤它们，留着验证过滤行为）+ 1 个文件。
 const homeDirs = [
-  ".agents",
-  ".cache",
-  ".config",
-  ".local",
   ".ssh",
   ".yomi",
   "Applications",
@@ -191,4 +188,25 @@ test("truncated listing", async ({ page }) => {
   await page.getByPlaceholder("输入路径后回车").press("Enter");
   await page.waitForSelector("text=已截断");
   await page.screenshot({ path: `${OUT_DIR}/5-truncated.png` });
+});
+
+// 回归：Modal 的全局 Enter 曾拦截聚焦按钮的按键（preventDefault 后走
+// onSubmit），Tab 到目录按钮按 Enter 会以当前目录直接了结选择器。
+test("Enter on focused dir button navigates instead of submitting", async ({
+  page,
+}) => {
+  await boot(page);
+  await openPicker(page);
+  await page.getByRole("button", { name: "Projects" }).focus();
+  await page.keyboard.press("Enter");
+  // 进入子目录（路径栏更新），选择器仍然开着。
+  await page.waitForSelector("text=yomi-web");
+  await page
+    .getByPlaceholder("输入路径后回车")
+    .evaluate((el) =>
+      (el as HTMLInputElement).value === "/Users/demo/Projects"
+        ? null
+        : Promise.reject(new Error("path input not updated")),
+    );
+  await page.waitForSelector("text=选择此目录");
 });

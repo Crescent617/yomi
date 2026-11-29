@@ -10,9 +10,17 @@ function base64ToBytes(b64: string): Uint8Array {
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
-  let bin = "";
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  return btoa(bin);
+  // 分段 fromCharCode：4MB 上限下逐字节 += 会拼出百万级中间串。
+  const CHUNK = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    parts.push(
+      String.fromCharCode(
+        ...bytes.subarray(i, Math.min(i + CHUNK, bytes.length)),
+      ),
+    );
+  }
+  return btoa(parts.join(""));
 }
 
 /**
