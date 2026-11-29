@@ -239,7 +239,7 @@ impl RunState {
                 Step::Continue(vec![])
             }
             Event::Agent(AgentEvent::Lifecycle {
-                state: AgentStatus::Stopped { reason },
+                state: AgentStatus::Stopped { reason, .. },
             }) if self.armed => {
                 let (status, error) = match reason {
                     StopReason::Completed { .. } => (RunStatus::Completed, None),

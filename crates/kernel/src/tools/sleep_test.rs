@@ -21,6 +21,7 @@ fn user_input() -> AgentInput {
         content: vec![ContentBlock::Text {
             text: "hello".to_string(),
         }],
+        origin: None,
     }
 }
 

@@ -179,7 +179,10 @@ impl Mailbox {
     pub async fn snapshot(&self) -> MailboxSnapshot {
         let item = |kind: MailboxItemKind, entry: &MailboxEntry| -> Option<MailboxItem> {
             let blocks: &[ContentBlock] = match &entry.input {
-                AgentInput::Steer(blocks) | AgentInput::User { content: blocks } => blocks,
+                AgentInput::Steer(blocks)
+                | AgentInput::User {
+                    content: blocks, ..
+                } => blocks,
                 _ => return None,
             };
             let (preview, text, blocks_len) = texts_of(blocks);

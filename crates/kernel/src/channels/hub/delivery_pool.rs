@@ -405,7 +405,7 @@ async fn handle_event(
     // ── run 结束：取走 buffer 投递（投递路径新鲜重读路由；易错前置
     // 未过时 buffer 原样保留，等巡检节拍重试）──
     if let Event::Agent(AgentEvent::Lifecycle {
-        state: AgentStatus::Stopped { reason },
+        state: AgentStatus::Stopped { reason, .. },
     }) = &event
     {
         settle_deliver(session_id, buffer, SettleKind::Stopped(reason), ctx).await;

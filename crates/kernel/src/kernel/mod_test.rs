@@ -955,7 +955,8 @@ async fn stop_winds_down_active_run_before_shutdown() {
                 envelope.event,
                 Event::Agent(AgentEvent::Lifecycle {
                     state: AgentStatus::Stopped {
-                        reason: StopReason::Shutdown
+                        reason: StopReason::Shutdown,
+                        ..
                     }
                 })
             ) {
@@ -1158,6 +1159,7 @@ async fn stop_does_not_respawn_queued_run() {
                     state:
                         AgentStatus::Stopped {
                             reason: StopReason::Shutdown,
+                            ..
                         },
                 }) => saw_shutdown = true,
                 _ => {}

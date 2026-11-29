@@ -391,6 +391,7 @@ async fn run_loop_forwards_orphan_stop_to_parent() {
                 Event::Agent(AgentEvent::Lifecycle {
                     state: AgentStatus::Stopped {
                         reason: completed(),
+                        origin: None,
                     },
                 }),
             ),
@@ -458,6 +459,7 @@ async fn stopped_waits_for_slow_persist_before_forwarding() {
                 Event::Agent(AgentEvent::Lifecycle {
                     state: AgentStatus::Stopped {
                         reason: completed(),
+                        origin: None,
                     },
                 }),
             ),

@@ -25,7 +25,12 @@ const TURN_HOOK_INPUT_PREVIEW_CHARS: usize = 200;
 #[derive(Clone)]
 pub enum AgentInput {
     /// User message with multi-modal content blocks
-    User { content: Vec<ContentBlock> },
+    User {
+        content: Vec<ContentBlock>,
+        /// 来源标记（cron 等异步发起方）：随本 turn 的终态事件带回，
+        /// 见 [`crate::types::InputOrigin`]。交互输入一律 `None`。
+        origin: Option<crate::types::InputOrigin>,
+    },
     /// Continue the agent from Idle to Streaming (`/continue` via RPC: GUI/CLI/TUI)
     Continue,
     /// Cancel current operation; the agent loop exits once the cancellation
@@ -105,6 +110,9 @@ pub struct Agent {
     /// 才发（见 `complete_turn_if_needed`），期间原因存这里（消费时
     /// take）。所有原因记录必须经 `note_stopped` 收口。
     last_stop_reason: Option<StopReason>,
+    /// 本 turn 触发输入的来源标记（`AgentInput::User` 的 `origin`），
+    /// 发射 `Stopped` 时原样带回（消费时 take）。交互输入为 `None`。
+    turn_origin: Option<crate::types::InputOrigin>,
 }
 
 impl Agent {
@@ -205,6 +213,7 @@ impl Agent {
             current_model_config: None,
             auto_continue_used: false,
             last_stop_reason: None,
+            turn_origin: None,
         }
     }
 
@@ -675,10 +684,13 @@ impl Agent {
         }
     }
 
-    /// `Stopped` lifecycle 事件的唯一发射口。
-    fn emit_lifecycle_stopped(&self, reason: StopReason) {
+    /// `Stopped` lifecycle 事件的唯一发射口。`turn_origin` 消费即 take
+    /// （与 `last_stop_reason` 同规约）：下一个不由 `User` 输入触发的
+    /// turn（`/continue`、恢复重跑等）不得继承上一个 turn 的来源。
+    fn emit_lifecycle_stopped(&mut self, reason: StopReason) {
+        let origin = self.turn_origin.take();
         self.emit(Event::Agent(AgentEvent::Lifecycle {
-            state: AgentStatus::Stopped { reason },
+            state: AgentStatus::Stopped { reason, origin },
         }));
     }
 
@@ -953,8 +965,10 @@ impl Agent {
 
     async fn handle_input(&mut self, input: AgentInput) -> Result<(), AgentError> {
         match input {
-            AgentInput::User { content } => {
+            AgentInput::User { content, origin } => {
                 self.auto_continue_used = false;
+                // 来源标记随本 turn 走：终态事件带回给异步发起方对账。
+                self.turn_origin = origin;
                 self.inject_user_message(content, false).await
             }
             AgentInput::Steer(blocks) => self.inject_user_message(blocks, true).await,

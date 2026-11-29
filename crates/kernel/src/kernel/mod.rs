@@ -99,6 +99,9 @@ pub struct Kernel {
     favorite_store: Arc<dyn crate::storage::FavoriteStore>,
     /// Cron store for scheduled job operations.
     pub(crate) cron_store: Option<Arc<dyn crate::cron::CronStore>>,
+    /// cron action 的唯一执行实现（详见 [`crate::cron::CronActionRunner`]）：
+    /// 本 struct 的 `CronExecutor` 实现与 `trigger_cron_job` 都委托它。
+    cron_runner: crate::cron::CronActionRunner,
     /// Shared slot for the running cron scheduler (shared with `AgentShared`).
     pub(crate) cron_scheduler: Arc<std::sync::Mutex<Option<Arc<crate::cron::CronScheduler>>>>,
     /// Shared slot for the daemon restart sink (filled by `KernelServer`).
@@ -154,12 +157,6 @@ impl Kernel {
     /// greets with it).
     pub(crate) fn agent_name(&self) -> String {
         self.agent_config.name.clone()
-    }
-
-    /// cron `SendMessage` 异步回执登记表（receipt watcher 的消费端；
-    /// 登记表本体挂在 `AgentShared` 上，与 `CronTool` 的登记端共享）。
-    pub(crate) fn cron_receipts(&self) -> &Arc<crate::cron::CronReceipts> {
-        &self.agent_shared.cron_receipts
     }
 
     /// List all channels and their status.
@@ -557,6 +554,11 @@ impl Kernel {
         let agent_shared = Arc::new(agent_shared);
 
         let input_bus = InputBus::new();
+        let cron_runner = crate::cron::CronActionRunner::new(
+            agent_shared.session_store.clone(),
+            Some(Arc::clone(&input_bus)),
+            agent_shared.data_dir.clone(),
+        );
         let rx = input_bus.subscribe_all();
         let intake = tokio_util::sync::CancellationToken::new();
         let base_prompt = agent_config.system_prompt.clone();
@@ -595,6 +597,7 @@ impl Kernel {
             pinned_session_store,
             favorite_store,
             cron_store,
+            cron_runner,
             cron_scheduler,
             restart_tx: Arc::new(std::sync::Mutex::new(None)),
             kv_cache: storage.kv_cache(),
@@ -1674,7 +1677,13 @@ impl Kernel {
             .then(|| tasks::session_title::input_from_blocks(&blocks))
             .flatten();
         self.input_bus
-            .publish(session_id.clone(), AgentInput::User { content: blocks })
+            .publish(
+                session_id.clone(),
+                AgentInput::User {
+                    content: blocks,
+                    origin: None,
+                },
+            )
             .map_err(|e| KernelError::io(format!("InputBus full: {e}")))?;
 
         if let Some(query) = title_input {
@@ -1816,12 +1825,15 @@ impl Kernel {
             tracing::debug!(session_id = %session_id.0, item_id, "mailbox steer-promote: item not pending");
             return false;
         };
-        let AgentInput::User { content } = entry else {
+        let AgentInput::User { content, .. } = entry else {
             // 控制输入（Compact/Rewind 等）不能提升——原样塞回，不能
             // 静默吞掉（Rewind 挂着 result_tx，吞了调用方永远等不到）。
             mb.push(entry).await;
             return false;
         };
+        // 注意：提升为 steer 会丢弃 origin（steer 不带来源标记）。一条
+        // 被提升的 cron 消息不再产生自己的回执——job 的 last_error 滞留
+        // 到下一次运行。可接受：steer 提升是人对排队消息的显式干预。
         mb.push_steer(mark_user_steer(content)).await;
         self.conductor.emit_mailbox_changed(session_id, &mb).await;
         true
@@ -2307,10 +2319,10 @@ impl Kernel {
     /// Trigger a cron job manually (execute immediately). Manual triggers
     /// are not recorded: they don't consume `run_count`/`max_runs` and
     /// don't touch `last_run_at` from this path — but a `SendMessage`
-    /// trigger still registers the async receipt, so the turn's failure
-    /// or completion does surface through `last_error` (that's the whole
-    /// point of the receipt watcher: manual runs are as visible as
-    /// scheduled ones).
+    /// trigger's message carries the job identity (`InputOrigin`), so the
+    /// turn's failure or completion does surface through `last_error`
+    /// (that's the whole point of the receipt watcher: manual runs are as
+    /// visible as scheduled ones).
     pub async fn trigger_cron_job(&self, id: &crate::cron::CronJobId) -> Result<()> {
         let store = self
             .cron_store
@@ -2509,59 +2521,7 @@ impl crate::cron::CronExecutor for Kernel {
         &self,
         job: &crate::cron::CronJob,
     ) -> std::result::Result<crate::cron::CronActionOutcome, crate::cron::CronError> {
-        use crate::cron::types::{render_template, CronAction, CronError};
-        use crate::cron::CronActionOutcome;
-        use crate::types::{ContentBlock, SessionId};
-
-        match &job.action {
-            CronAction::SendMessage {
-                session_id,
-                content,
-                session_template,
-            } => {
-                // 绑定的 job 发往固定会话；未绑定的 job 每次运行新建独立会话。
-                let sid = match session_id {
-                    Some(sid) => SessionId::from(sid.clone()),
-                    None => {
-                        let store = self.session_store().await;
-                        crate::cron::spawn_run_session(&store, session_template.as_ref(), &job.name)
-                            .await?
-                    }
-                };
-                let text = render_template(content);
-                let blocks = vec![ContentBlock::Text { text }];
-                // 先登记异步回执再入队：turn 终态由 receipt watcher 回写
-                // `last_error`（SendMessage 的"成功"只代表入队成功）。
-                self.agent_shared
-                    .cron_receipts
-                    .register(&sid, job.id.clone());
-                if let Err(e) = self.send_message_inner(&sid, blocks, false).await {
-                    // 入队失败走同步错误路径，撤掉刚登记的这一项。
-                    self.agent_shared.cron_receipts.rollback(&sid, &job.id);
-                    return Err(CronError::Session(e));
-                }
-                Ok(CronActionOutcome::Done)
-            }
-            CronAction::Shell {
-                command,
-                working_dir,
-            } => {
-                let out = crate::cron::run_shell_command(
-                    command,
-                    working_dir.as_deref(),
-                    &self.agent_shared.data_dir,
-                )
-                .await?;
-                Ok(if out.self_complete {
-                    CronActionOutcome::SelfComplete
-                } else {
-                    CronActionOutcome::Done
-                })
-            }
-            CronAction::Internal { .. } => {
-                Err(CronError::UnsupportedAction("Internal".to_string()))
-            }
-        }
+        self.cron_runner.run(job).await.map(|run| run.outcome)
     }
 }
 

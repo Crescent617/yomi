@@ -211,7 +211,7 @@ impl SubagentTool {
             }
 
             if let Event::Agent(AgentEvent::Lifecycle {
-                state: AgentStatus::Stopped { reason },
+                state: AgentStatus::Stopped { reason, .. },
                 ..
             }) = event
             {

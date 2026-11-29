@@ -249,7 +249,7 @@ impl Conductor {
                             }
                         }
                         Event::Agent(AgentEvent::Lifecycle {
-                            state: AgentStatus::Stopped { reason },
+                            state: AgentStatus::Stopped { reason, .. },
                         }) => {
                             // 转运/收尾前显式排空该 session 的落盘队
                             // 列——"最终答案必落盘"从旧的循环时序隐含
@@ -500,9 +500,10 @@ impl Conductor {
                 // 图片落盘 + 绝对路径标注（当前轮进模型即可 Read/文件
                 // 操作；历史读回经 inline_assets_in_message 有同款标注）。
                 let input = match input {
-                    AgentInput::User { content } => AgentInput::User {
+                    AgentInput::User { content, origin } => AgentInput::User {
                         content: crate::utils::asset::process_image_blocks(content, &self.data_dir)
                             .await,
+                        origin,
                     },
                     AgentInput::Steer(content) => AgentInput::Steer(
                         crate::utils::asset::process_image_blocks(content, &self.data_dir).await,
@@ -1240,7 +1241,7 @@ fn pet_activity(event: &AgentEvent) -> Option<AgentActivity> {
             state: AgentStatus::Running,
         } => Some(AgentActivity::Started),
         AgentEvent::Lifecycle {
-            state: AgentStatus::Stopped { reason },
+            state: AgentStatus::Stopped { reason, .. },
         } => Some(AgentActivity::Stopped {
             reason: reason.clone(),
         }),

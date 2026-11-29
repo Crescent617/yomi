@@ -49,59 +49,110 @@ pub fn receipt_outcome(reason: &crate::event::StopReason) -> ReceiptOutcome {
     }
 }
 
-/// cron `SendMessage` 的异步回执登记表：session → 待消费的 job 队列。
-///
-/// 消息入队时登记（FIFO），receipt watcher 看到该 session 的 turn 终态
-/// （`AgentStatus::Stopped`）后从队头消费：失败类终态写回 job 的
-/// `last_error`、完成清错。登记方有两个：调度/CLI 触发走
-/// `Kernel::execute_cron_action`，agent 经 cron 工具手动 trigger 走
-/// `CronTool`——两边必须用同一张表，否则未登记的 turn 终态会 pop 掉
-/// 别的 job 的回执（FIFO 错位）。队列而非单值：两个 job 绑同一固定
-/// session 时各自的 turn 按入队序完成，FIFO 恰好对得上。仍未精确覆盖
-/// 的近似：绑固定 session 的 job 若有用户 turn 与 cron turn 交错，回执
-/// 可能归到相邻 turn 上（per-run session 无此问题）。纯内存即可：
-/// daemon 重启时在途 turn 本来就随 conductor 消亡。
-#[derive(Default)]
-pub struct CronReceipts {
-    inner: dashmap::DashMap<crate::types::SessionId, std::collections::VecDeque<CronJobId>>,
+/// cron action 的唯一执行实现：调度器（经 `CronExecutor`）、CLI 手动
+/// trigger（`Kernel::trigger_cron_job`）、agent 的 cron 工具 trigger
+/// 全部走这里。SendMessage 的消息带来源标记（[`crate::types::InputOrigin`]），
+/// turn 终态事件原样带回、由 receipt watcher 按 job 对账写回
+/// `last_error`——按身份相关，不存在登记/配对环节。超时包装
+/// （worker/CLI/tool 各自的语义不同）与 shell stdout 的呈现留在调用侧。
+pub struct CronActionRunner {
+    session_store: Option<Arc<dyn crate::storage::SessionStore>>,
+    input_bus: Option<Arc<crate::comms::InputBus>>,
+    data_dir: std::path::PathBuf,
 }
 
-impl CronReceipts {
-    /// 消息入队前登记（FIFO）；与 [`Self::rollback`] 配对。
-    pub fn register(&self, session: &crate::types::SessionId, job: CronJobId) {
-        self.inner
-            .entry(session.clone())
-            .or_default()
-            .push_back(job);
+/// 一次 action 执行的结果。
+pub struct CronActionRun {
+    pub outcome: CronActionOutcome,
+    /// shell 捕获的原始 stdout（其余 action 为空）：worker 丢弃，
+    /// trigger 截断后透传给调用方。
+    pub stdout: String,
+}
+
+impl CronActionRunner {
+    pub fn new(
+        session_store: Option<Arc<dyn crate::storage::SessionStore>>,
+        input_bus: Option<Arc<crate::comms::InputBus>>,
+        data_dir: std::path::PathBuf,
+    ) -> Self {
+        Self {
+            session_store,
+            input_bus,
+            data_dir,
+        }
     }
 
-    /// 入队失败时撤销本次登记：只撤自己（从队尾找），不碰同 session 上
-    /// 别的 job 的登记，避免 watcher 把别的 turn 终态错记到这个 job。
-    pub fn rollback(&self, session: &crate::types::SessionId, job: &CronJobId) {
-        let mut emptied = false;
-        if let Some(mut queue) = self.inner.get_mut(session) {
-            if let Some(pos) = queue.iter().rposition(|id| id == job) {
-                queue.remove(pos);
+    pub async fn run(&self, job: &CronJob) -> Result<CronActionRun, CronError> {
+        use crate::types::{ContentBlock, SessionId};
+        match &job.action {
+            CronAction::SendMessage {
+                session_id,
+                content,
+                session_template,
+            } => {
+                // 先确认能投递，再建会话——否则无 bus 模式下每次 trigger
+                // 都泄漏一个空 session。
+                let input_bus = self.input_bus.as_ref().ok_or_else(|| {
+                    CronError::Session(crate::types::KernelError::tool(
+                        "trigger is not available in this mode".to_string(),
+                    ))
+                })?;
+                // 绑定的 job 发往固定会话；未绑定的 job 每次运行新建独立会话。
+                let sid = match session_id {
+                    Some(sid) => SessionId::from(sid.clone()),
+                    None => {
+                        let store = self.session_store.as_ref().ok_or_else(|| {
+                            CronError::Session(crate::types::KernelError::tool(
+                                "trigger of a per-run job requires session store".to_string(),
+                            ))
+                        })?;
+                        spawn_run_session(store, session_template.as_ref(), &job.name).await?
+                    }
+                };
+                let text = types::render_template(content);
+                let mut blocks = vec![ContentBlock::Text { text }];
+                crate::utils::image::normalize_image_blocks(&mut blocks).await;
+                // 消息带来源标记：turn 终态事件原样带回，receipt watcher
+                // 按 job 对账写回 `last_error`（SendMessage 的"成功"只
+                // 代表入队成功）。
+                if let Err(e) = input_bus.publish(
+                    sid,
+                    crate::agent::AgentInput::User {
+                        content: blocks,
+                        origin: Some(crate::types::InputOrigin::Cron {
+                            job_id: job.id.clone(),
+                        }),
+                    },
+                ) {
+                    return Err(CronError::Session(crate::types::KernelError::io(format!(
+                        "InputBus full: {e}"
+                    ))));
+                }
+                Ok(CronActionRun {
+                    outcome: CronActionOutcome::Done,
+                    stdout: String::new(),
+                })
             }
-            emptied = queue.is_empty();
+            CronAction::Shell {
+                command,
+                working_dir,
+            } => {
+                let out =
+                    run_shell_command(command, working_dir.as_deref(), &self.data_dir).await?;
+                let outcome = if out.self_complete {
+                    CronActionOutcome::SelfComplete
+                } else {
+                    CronActionOutcome::Done
+                };
+                Ok(CronActionRun {
+                    outcome,
+                    stdout: out.stdout,
+                })
+            }
+            CronAction::Internal { endpoint, .. } => Err(CronError::UnsupportedAction(format!(
+                "internal: {endpoint}"
+            ))),
         }
-        if emptied {
-            self.inner.remove(session);
-        }
-    }
-
-    /// turn 终态到达：FIFO 消费队头。
-    pub fn pop(&self, session: &crate::types::SessionId) -> Option<CronJobId> {
-        let mut emptied = false;
-        let id = self.inner.get_mut(session).and_then(|mut queue| {
-            let id = queue.pop_front();
-            emptied = queue.is_empty();
-            id
-        });
-        if emptied {
-            self.inner.remove(session);
-        }
-        id
     }
 }
 

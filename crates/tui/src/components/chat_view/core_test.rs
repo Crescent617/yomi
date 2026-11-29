@@ -68,6 +68,7 @@ fn test_update_subagent_stopped() {
             reason: kernel::event::StopReason::Completed {
                 finish_reason: Some(kernel::types::FinishReason::Stop),
             },
+            origin: None,
         },
     });
     cv.update_subagent("call_01", event);
