@@ -25,7 +25,10 @@ fn model_end(text: &str) -> Event {
 
 fn stopped(reason: StopReason) -> Event {
     Event::Agent(AgentEvent::Lifecycle {
-        state: AgentStatus::Stopped { reason },
+        state: AgentStatus::Stopped {
+            reason,
+            origin: None,
+        },
     })
 }
 

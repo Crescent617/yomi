@@ -494,7 +494,7 @@ impl ObsTracker {
                 self.materialize_card(session_id).await;
             }
             Event::Agent(AgentEvent::Lifecycle {
-                state: AgentStatus::Stopped { reason },
+                state: AgentStatus::Stopped { reason, .. },
             }) => {
                 // Degenerate path: settle without a reply (crash/lost
                 // events). The hub forwarder calls `handle_stopped` with

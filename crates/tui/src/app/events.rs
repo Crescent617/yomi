@@ -286,7 +286,7 @@ impl Model {
                         AgentStatus::Running => {
                             // Agent started - could show in status bar if needed
                         }
-                        AgentStatus::Stopped { reason } => match reason {
+                        AgentStatus::Stopped { reason, .. } => match reason {
                             StopReason::Completed { finish_reason } => {
                                 match finish_reason {
                                     Some(FinishReason::MaxTokens) => {

@@ -756,7 +756,7 @@ fn render_subagent_inline(sa: &SubagentState, _width: usize) -> Vec<Arc<Line<'st
                     }
                 }
                 kernel::event::Event::Agent(kernel::event::AgentEvent::Lifecycle {
-                    state: kernel::event::AgentStatus::Stopped { reason },
+                    state: kernel::event::AgentStatus::Stopped { reason, .. },
                     ..
                 }) => match reason {
                     kernel::event::StopReason::Completed { .. } => " Agent completed".to_string(),

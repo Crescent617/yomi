@@ -215,10 +215,14 @@ impl KernelServer {
         });
     }
 
-    /// cron `SendMessage` 的异步回执：入队即按成功记账，turn 的
-    /// 真实终态异步到达——盯事件总线上 `AgentStatus::Stopped`，从该
-    /// session 的回执队列（`Kernel::cron_receipts()`，FIFO）消费一条：
-    /// 失败类终态写回 job 的 `last_error`、完成清错、用户取消不动。
+    /// cron `SendMessage` 的异步回执：入队即按成功记账，turn 的真实
+    /// 终态异步到达——盯事件总线上带来源标记（[`crate::types::InputOrigin`]）
+    /// 的 `AgentStatus::Stopped`，按 job 身份直接对账：失败类终态写回
+    /// 该 job 的 `last_error`、完成清错、用户取消不动。无登记表、无
+    /// 时序假设：别的来源的 turn（用户消息等）结构性不可达本路径。
+    /// 已知留白：排队中被撤回（mailbox remove/clear/steer 提升）的
+    /// cron 消息不产生终态事件，该 job 的 `last_error` 滞留到下一次
+    /// 运行——撤回是显式人工干预，可接受。
     fn start_cron_receipt_watcher(&self, cancel: tokio_util::sync::CancellationToken) {
         let Some(store) = self.kernel.cron_store.clone() else {
             return;
@@ -236,24 +240,24 @@ impl KernelServer {
                 })
             )
         });
-        let kernel = Arc::clone(&self.kernel);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
-                    Some((sid, envelope)) = subscriber.recv() => {
+                    Some((_, envelope)) = subscriber.recv() => {
                         let crate::event::Event::Agent(crate::event::AgentEvent::Lifecycle {
-                            state: crate::event::AgentStatus::Stopped { reason },
+                            state:
+                                crate::event::AgentStatus::Stopped {
+                                    reason,
+                                    origin:
+                                        Some(crate::types::InputOrigin::Cron { job_id }),
+                                },
                         }) = &envelope.event
                         else {
                             continue;
                         };
-                        // FIFO 消费：同 session 的 turn 按入队序完成，
-                        // 队头就是本次终态对应的 job。
-                        let Some(job_id) = kernel.cron_receipts().pop(&sid) else {
-                            continue;
-                        };
+                        let job_id = job_id.clone();
                         // 单条处理 panic 不拖垮 watcher：无人监管的常驻
                         // 任务静默死掉 = 回执停消费且毫无信号。
                         let handled = std::panic::AssertUnwindSafe(async {
@@ -261,7 +265,6 @@ impl KernelServer {
                                 crate::cron::ReceiptOutcome::Error(error) => {
                                     tracing::warn!(
                                         job = %job_id.0,
-                                        session = %sid.0,
                                         "cron async failure: {error}"
                                     );
                                     if let Err(e) = store.set_last_error(&job_id, Some(error)).await {

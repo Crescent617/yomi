@@ -47,6 +47,7 @@ use crate::comms::{MailboxItemKind, MailboxScope};
 
 fn user_input(value: &str) -> AgentInput {
     AgentInput::User {
+        origin: None,
         content: vec![text(value)],
     }
 }

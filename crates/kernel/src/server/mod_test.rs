@@ -140,6 +140,7 @@ fn stopped_lifecycle_removes_buffer_entry() {
                     reason: StopReason::Completed {
                         finish_reason: None,
                     },
+                    origin: None,
                 },
             }),
         ),

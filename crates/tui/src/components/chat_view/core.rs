@@ -391,7 +391,7 @@ impl ChatView {
             {
                 if tool_id == parent_tool_id {
                     if let kernel::event::Event::Agent(kernel::event::AgentEvent::Lifecycle {
-                        state: kernel::event::AgentStatus::Stopped { ref reason },
+                        state: kernel::event::AgentStatus::Stopped { ref reason, .. },
                         ..
                     }) = event
                     {

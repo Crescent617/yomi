@@ -119,6 +119,7 @@ async fn subagent_inherits_current_runtime_auto_approve_level() {
                         reason: crate::event::StopReason::Completed {
                             finish_reason: None,
                         },
+                        origin: None,
                     },
                 }),
             ),
@@ -260,6 +261,7 @@ async fn run_spawn_opt(
                         reason: crate::event::StopReason::Completed {
                             finish_reason: None,
                         },
+                        origin: None,
                     },
                 }),
             ),
@@ -444,6 +446,7 @@ async fn sync_result_comes_from_event_stream_not_store() {
                         reason: crate::event::StopReason::Completed {
                             finish_reason: None,
                         },
+                        origin: None,
                     },
                 }),
             ),
@@ -538,7 +541,10 @@ async fn run_sync_until_stop(partial: Option<&str>, reason: crate::event::StopRe
             crate::event::Envelope::new(
                 subagent_id.clone(),
                 crate::event::Event::Agent(crate::event::AgentEvent::Lifecycle {
-                    state: crate::event::AgentStatus::Stopped { reason },
+                    state: crate::event::AgentStatus::Stopped {
+                        reason,
+                        origin: None,
+                    },
                 }),
             ),
         )
@@ -754,6 +760,7 @@ async fn async_direct_cancel_keeps_partial_output_and_hint() {
                 crate::event::Event::Agent(crate::event::AgentEvent::Lifecycle {
                     state: crate::event::AgentStatus::Stopped {
                         reason: crate::event::StopReason::Cancelled { operation: None },
+                        origin: None,
                     },
                 }),
             ),

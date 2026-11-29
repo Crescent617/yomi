@@ -194,7 +194,13 @@ pub enum AgentStatus {
     /// Agent started running
     Running,
     /// Agent stopped (includes various end reasons)
-    Stopped { reason: StopReason },
+    Stopped {
+        reason: StopReason,
+        /// 触发本 turn 的输入来源（`AgentInput::User` 的 `origin` 原样
+        /// 带回）：异步发起方按身份对账，无需按 session 时序猜。
+        #[serde(default)]
+        origin: Option<crate::types::InputOrigin>,
+    },
 }
 
 /// Reasons why the Agent stopped

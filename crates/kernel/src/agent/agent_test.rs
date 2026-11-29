@@ -1440,6 +1440,7 @@ async fn empty_completion_is_not_persisted_and_fails_turn_cleanly() {
             state:
                 crate::event::AgentStatus::Stopped {
                     reason: crate::event::StopReason::Failed { error },
+                    ..
                 },
         }) = &envelope.event
         {
@@ -1452,6 +1453,129 @@ async fn empty_completion_is_not_persisted_and_fails_turn_cleanly() {
         error.contains("inconsistent model stream completion"),
         "error: {error}"
     );
+}
+
+/// 来源标记全链路：带 `origin` 的 User 输入经 mailbox → `handle_input`
+/// 打标 → turn 收尾的 `Stopped` 原样带回（cron 回执按 job 身份对账全靠
+/// 这条链）；下一个无来源的输入不得继承（发射口 take 语义）。
+#[tokio::test]
+async fn stopped_event_carries_turn_origin() {
+    use crate::agent::{Agent, AgentShared, AgentSpawnArgs};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let working_dir = tempfile::tempdir().unwrap();
+    let mut models = BTreeMap::new();
+    models.insert(
+        "test".to_string(),
+        crate::provider::ModelConfig {
+            name: "test".to_string(),
+            model_id: "test-id".to_string(),
+            ..Default::default()
+        },
+    );
+    let event_bus = crate::comms::EventBus::new();
+    let mut shared = AgentShared::new(
+        Arc::new(models),
+        "test".to_string(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+    );
+    shared.event_bus = Some(event_bus.clone());
+    let shared = Arc::new(shared);
+
+    let session_id = crate::types::SessionId::new();
+    let mut sub = event_bus.subscribe(session_id.clone());
+    let mailbox = Arc::new(crate::comms::Mailbox::new());
+    let args = AgentSpawnArgs {
+        base_prompt: "test".to_string(),
+        skills: Vec::new(),
+        history: Vec::new(),
+        session_id: session_id.to_string(),
+        parent_session_id: None,
+        max_iterations: 1,
+        tool_loop_guard: crate::agent::LoopGuard::default(),
+        working_dir: working_dir.path().to_path_buf(),
+        cancel_token: None,
+        tool_flags: crate::tools::ToolFlags::new(false),
+        tool_blocklist: Vec::new(),
+        max_tool_output_length: 1024,
+        mailbox: mailbox.clone(),
+        input_bus: None,
+        ext_tools: Vec::new(),
+    };
+    let agent = Agent::new(&shared, args).await;
+    let loop_task = tokio::spawn(agent.start_loop());
+
+    let origin = crate::types::InputOrigin::Cron {
+        job_id: crate::types::CronJobId::from("cron_test_origin"),
+    };
+    mailbox
+        .push(crate::agent::AgentInput::User {
+            content: vec![crate::types::ContentBlock::Text {
+                text: "hi".to_string(),
+            }],
+            origin: Some(origin.clone()),
+        })
+        .await;
+
+    // 第一个 Stopped 必须携带 origin（模型不可用，turn 以 Failed 收尾
+    // 不影响本断言——origin 与终态原因无关）。
+    let first = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while let Some((_, envelope)) = sub.recv().await {
+            if let crate::event::Event::Agent(crate::event::AgentEvent::Lifecycle {
+                state: crate::event::AgentStatus::Stopped { origin, .. },
+            }) = &envelope.event
+            {
+                return origin.clone();
+            }
+        }
+        None
+    })
+    .await
+    .expect("first Stopped within timeout");
+    assert_eq!(
+        first,
+        Some(origin),
+        "cron turn's Stopped must carry its origin"
+    );
+
+    // 第二个无来源输入的 Stopped 必须是 None（take：不继承上一个 turn）。
+    mailbox
+        .push(crate::agent::AgentInput::User {
+            content: vec![crate::types::ContentBlock::Text {
+                text: "again".to_string(),
+            }],
+            origin: None,
+        })
+        .await;
+    let second = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while let Some((_, envelope)) = sub.recv().await {
+            if let crate::event::Event::Agent(crate::event::AgentEvent::Lifecycle {
+                state: crate::event::AgentStatus::Stopped { origin, .. },
+            }) = &envelope.event
+            {
+                return Some(origin.clone());
+            }
+        }
+        None
+    })
+    .await
+    .expect("second Stopped within timeout");
+    assert_eq!(
+        second,
+        Some(None),
+        "origin must not leak into the next turn"
+    );
+
+    loop_task.abort();
 }
 
 /// 外挂合并（`Agent::new` 收口）：有效进表、撞内建让位、blocklist 拦截、
@@ -2252,6 +2376,7 @@ async fn loop_max_iterations_winds_down_visibly_without_turn_hooks() {
             content: vec![crate::types::ContentBlock::Text {
                 text: "hi".to_string(),
             }],
+            origin: None,
         })
         .await;
 
@@ -2274,6 +2399,7 @@ async fn loop_max_iterations_winds_down_visibly_without_turn_hooks() {
                     state:
                         crate::event::AgentStatus::Stopped {
                             reason: crate::event::StopReason::MaxIterations { .. },
+                            ..
                         },
                 }) => {
                     stopped_seen = true;

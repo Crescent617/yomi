@@ -119,6 +119,7 @@ async fn actor_delivers_reply_on_stopped() {
                 reason: StopReason::Completed {
                     finish_reason: None,
                 },
+                origin: None,
             },
         }),
     ];
@@ -345,6 +346,7 @@ fn run_events(text: &str) -> Vec<Event> {
                 reason: StopReason::Completed {
                     finish_reason: None,
                 },
+                origin: None,
             },
         }),
     ]

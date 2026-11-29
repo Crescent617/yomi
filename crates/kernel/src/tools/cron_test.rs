@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::agent::AgentInput;
 use crate::cron::SqliteCronStore;
 use crate::storage::migrations::run_migrations;
 use crate::storage::{NewSession, SqliteSessionStore};
@@ -10,7 +11,7 @@ struct TestFixture {
     tool: CronTool,
     cron_store: Arc<dyn CronStore>,
     session_store: Arc<dyn SessionStore>,
-    receipts: Arc<crate::cron::CronReceipts>,
+    input_bus: Option<Arc<InputBus>>,
 }
 
 async fn fixture(with_session_store: bool, with_input_bus: bool) -> TestFixture {
@@ -25,13 +26,11 @@ async fn fixture(with_session_store: bool, with_input_bus: bool) -> TestFixture 
     let session_store: Arc<dyn SessionStore> = Arc::new(SqliteSessionStore::new(pool));
     let input_bus = with_input_bus.then(InputBus::new);
 
-    let receipts = Arc::new(crate::cron::CronReceipts::default());
     let tool = CronTool::new(
         Arc::clone(&cron_store),
         Arc::new(std::sync::Mutex::new(None)),
         with_session_store.then(|| Arc::clone(&session_store)),
-        input_bus,
-        Arc::clone(&receipts),
+        input_bus.clone(),
         // Fixture plays the "global config = safe" scenario: per-run
         // session templates must be floored to caution.
         crate::permission::Level::Safe,
@@ -42,7 +41,7 @@ async fn fixture(with_session_store: bool, with_input_bus: bool) -> TestFixture 
         tool,
         cron_store,
         session_store,
-        receipts,
+        input_bus,
     }
 }
 
@@ -622,7 +621,7 @@ async fn trigger_send_message_publishes_to_bus() {
     let v: Value = serde_json::from_str(&output_text(&out)).unwrap();
     let job_id = v["job_id"].as_str().unwrap().to_string();
 
-    let mut rx = f.tool.input_bus.as_ref().unwrap().subscribe_all();
+    let mut rx = f.input_bus.as_ref().unwrap().subscribe_all();
     exec(&f.tool, json!({"action": "trigger", "id": job_id}))
         .await
         .unwrap();
@@ -635,10 +634,10 @@ async fn trigger_send_message_publishes_to_bus() {
     assert!(matches!(input, AgentInput::User { .. }));
 }
 
-/// agent 手动 trigger 与调度路径登记同一张回执表：不登记的话这个
-/// turn 的终态会被 watcher 错配给同 session 上别的 job（FIFO 错位）。
+/// agent 手动 trigger 的消息必须带来源标记（job 身份）：turn 终态
+/// 事件原样带回，watcher 按身份对账写回 `last_error`。
 #[tokio::test]
-async fn trigger_send_message_registers_receipt() {
+async fn trigger_send_message_tags_origin() {
     let f = fixture(true, true).await;
     let out = exec(
         &f.tool,
@@ -649,17 +648,30 @@ async fn trigger_send_message_registers_receipt() {
     let v: Value = serde_json::from_str(&output_text(&out)).unwrap();
     let job_id = v["job_id"].as_str().unwrap().to_string();
 
+    let mut rx = f.input_bus.as_ref().unwrap().subscribe_all();
     exec(&f.tool, json!({"action": "trigger", "id": job_id}))
         .await
         .unwrap();
 
-    let sid = SessionId::from("sess-target");
-    let popped = f
-        .receipts
-        .pop(&sid)
-        .expect("trigger must register a receipt");
-    assert_eq!(popped.0, job_id);
-    assert!(f.receipts.pop(&sid).is_none(), "exactly one receipt");
+    // 消息必须带来源标记：turn 终态事件原样带回，watcher 按 job 对账。
+    let (_sid, input) = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match input {
+        AgentInput::User { origin, .. } => {
+            assert_eq!(
+                origin,
+                Some(crate::types::InputOrigin::Cron {
+                    job_id: crate::types::CronJobId::from(job_id.as_str()),
+                })
+            );
+        }
+        other => panic!(
+            "expected user input, got {:?}",
+            std::mem::discriminant(&other)
+        ),
+    }
 }
 
 #[tokio::test]
@@ -946,7 +958,7 @@ async fn trigger_per_run_send_message_spawns_fresh_session_each_time() {
     let v: Value = serde_json::from_str(&output_text(&out)).unwrap();
     let job_id = v["job_id"].as_str().unwrap().to_string();
 
-    let mut rx = f.tool.input_bus.as_ref().unwrap().subscribe_all();
+    let mut rx = f.input_bus.as_ref().unwrap().subscribe_all();
     exec(&f.tool, json!({"action": "trigger", "id": job_id}))
         .await
         .unwrap();

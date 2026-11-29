@@ -3,12 +3,11 @@
 //! A single tool with multiple actions (list/create/update/delete/trigger),
 //! gated behind the `cron` tool flag (`[features] cron_tool`, default off).
 
-use crate::agent::AgentInput;
 use crate::comms::InputBus;
 use crate::cron::{CronAction, CronJobId, CronJobStatus, CronScheduler, CronStore};
 use crate::storage::SessionStore;
 use crate::tools::{Tool, ToolExecCtx};
-use crate::types::{ContentBlock, KernelError, Result, SessionId, ToolOutput};
+use crate::types::{KernelError, Result, SessionId, ToolOutput};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -30,21 +29,16 @@ pub struct CronTool {
     /// notify it so new/updated/deleted jobs are picked up immediately.
     scheduler: Arc<std::sync::Mutex<Option<Arc<CronScheduler>>>>,
     /// Needed to spawn per-run sessions for `send_message` jobs that omit
-    /// `session_id` (and for `trigger` of such jobs).
+    /// `session_id`（create/update 的模板继承也要用）。
     session_store: Option<Arc<dyn SessionStore>>,
-    /// Needed to deliver `trigger` messages.
-    input_bus: Option<Arc<InputBus>>,
-    /// 异步回执登记表（与 Kernel 调度路径共享同一张表）：agent 手动
-    /// trigger 的 `SendMessage` 与调度运行一样登记，turn 终态才能写回
-    /// `last_error`；不登记还会让未登记 turn 的 Stopped 错 pop 别的
-    /// job 的回执（FIFO 错位）。
-    receipts: Arc<crate::cron::CronReceipts>,
+    /// trigger 的执行体：与调度器/CLI 共用同一实现
+    /// （[`crate::cron::CronActionRunner`]）——`SendMessage` 消息的来源
+    /// 标记（job 身份）在那里打上，终态对账不依赖任何登记表。
+    runner: crate::cron::CronActionRunner,
     /// Global config's auto-approve threshold — baseline for per-run session
     /// templates captured on create/unbind (floored at caution inside
     /// [`crate::cron::capture_session_template`]).
     config_auto_approve: crate::permission::Level,
-    /// Injected into shell-job children as `YOMI_DATA_DIR`.
-    data_dir: std::path::PathBuf,
 }
 
 impl CronTool {
@@ -53,18 +47,16 @@ impl CronTool {
         scheduler: Arc<std::sync::Mutex<Option<Arc<CronScheduler>>>>,
         session_store: Option<Arc<dyn SessionStore>>,
         input_bus: Option<Arc<InputBus>>,
-        receipts: Arc<crate::cron::CronReceipts>,
         config_auto_approve: crate::permission::Level,
         data_dir: std::path::PathBuf,
     ) -> Self {
+        let runner = crate::cron::CronActionRunner::new(session_store.clone(), input_bus, data_dir);
         Self {
             store,
             scheduler,
             session_store,
-            input_bus,
-            receipts,
+            runner,
             config_auto_approve,
-            data_dir,
         }
     }
 
@@ -383,14 +375,40 @@ impl CronTool {
             .map_err(|e| KernelError::tool(format!("failed to get cron job: {e}")))?
             .ok_or_else(|| KernelError::tool(format!("cron job '{}' not found", id.0)))?;
 
-        let result = self.execute_action(&job).await;
+        // 执行委托给共享的 CronActionRunner（与调度器/CLI 同一实现）；
+        // 手动触发是一次性同步执行，超时包装与 stdout 的截断、
+        // self-complete 注记是 trigger 特有的呈现，留在工具侧。
+        let result = tokio::time::timeout(
+            Duration::from_secs(TRIGGER_TIMEOUT_SECS),
+            self.runner.run(&job),
+        )
+        .await;
 
         // Manual triggers are not recorded: they don't consume
         // `run_count`/`max_runs` and don't touch `last_run_at` from this
-        // path. A SendMessage trigger still registers the async receipt,
-        // so the turn's failure/completion surfaces through `last_error`.
+        // path. A SendMessage trigger's message carries the job identity
+        // (InputOrigin), so the turn's failure/completion still surfaces
+        // through `last_error` via the receipt watcher.
         match result {
-            Ok(stdout) => {
+            Err(_) => Err(KernelError::tool(format!(
+                "trigger timed out after {TRIGGER_TIMEOUT_SECS} seconds"
+            ))),
+            Ok(Err(e)) => Err(KernelError::tool(format!("trigger failed: {e}"))),
+            Ok(Ok(run)) => {
+                let mut stdout = run.stdout.trim().to_string();
+                if matches!(run.outcome, crate::cron::CronActionOutcome::SelfComplete) {
+                    if !stdout.is_empty() {
+                        stdout.push('\n');
+                    }
+                    stdout.push_str(
+                        "[job asked to self-complete (exit 42); honored on scheduled runs]",
+                    );
+                }
+                let stdout = crate::utils::strs::truncate_with_suffix(
+                    &stdout,
+                    MAX_STDOUT,
+                    "... [truncated]",
+                );
                 let mut out = json!({ "triggered": true });
                 if !stdout.is_empty() {
                     out["stdout"] = json!(stdout);
@@ -400,61 +418,6 @@ impl CronTool {
                 }
                 Ok(ToolOutput::text(out.to_string()))
             }
-            Err(e) => Err(KernelError::tool(format!("trigger failed: {e}"))),
-        }
-    }
-
-    /// Execute a job action once (for `trigger`). Returns captured stdout.
-    async fn execute_action(&self, job: &crate::cron::CronJob) -> Result<String> {
-        match &job.action {
-            CronAction::SendMessage {
-                session_id,
-                content,
-                session_template,
-            } => {
-                // 先确认能投递，再建会话——否则无 bus 模式下每次 trigger
-                // 都泄漏一个空 session。
-                let input_bus = self.input_bus.as_ref().ok_or_else(|| {
-                    KernelError::tool("trigger is not available in this mode".to_string())
-                })?;
-                // 与调度路径一致：绑定的 job 发往固定会话，未绑定的 job
-                // 本次运行新建独立会话。
-                let sid = match session_id {
-                    Some(sid) => SessionId::from(sid.clone()),
-                    None => {
-                        let store = self.session_store.as_ref().ok_or_else(|| {
-                            KernelError::tool(
-                                "trigger of a per-run job requires session store".to_string(),
-                            )
-                        })?;
-                        crate::cron::spawn_run_session(store, session_template.as_ref(), &job.name)
-                            .await
-                            .map_err(crate::types::KernelError::from)?
-                    }
-                };
-                let text = crate::cron::types::render_template(content);
-                // 与调度路径（Kernel::execute_cron_action）同一张回执表：
-                // 先登记再投递，投递失败撤销——否则这个 turn 的终态会被
-                // watcher 错配给别的 job（FIFO 错位）。
-                self.receipts.register(&sid, job.id.clone());
-                if let Err(e) = input_bus.publish(
-                    sid.clone(),
-                    AgentInput::User {
-                        content: vec![ContentBlock::Text { text }],
-                    },
-                ) {
-                    self.receipts.rollback(&sid, &job.id);
-                    return Err(KernelError::tool(format!("failed to deliver message: {e}")));
-                }
-                Ok(String::new())
-            }
-            CronAction::Shell {
-                command,
-                working_dir,
-            } => execute_shell(command, working_dir.as_deref(), &self.data_dir).await,
-            CronAction::Internal { endpoint, .. } => Err(KernelError::tool(format!(
-                "unsupported action type (internal: {endpoint})"
-            ))),
         }
     }
 }
@@ -503,43 +466,6 @@ fn job_summary(job: &crate::cron::CronJob) -> Value {
         ));
     }
     v
-}
-
-/// Run a shell command via the shared cron runner (same hardening as the
-/// worker), with the worker's execution timeout. Returns captured stdout
-/// (truncated to 4KB).
-///
-/// A self-complete request (exit 42) is only honored by the scheduler on
-/// scheduled runs; this manual path just reports it.
-async fn execute_shell(
-    command: &str,
-    working_dir: Option<&str>,
-    data_dir: &std::path::Path,
-) -> Result<String> {
-    let output = tokio::time::timeout(
-        Duration::from_secs(TRIGGER_TIMEOUT_SECS),
-        crate::cron::run_shell_command(command, working_dir, data_dir),
-    )
-    .await
-    .map_err(|_| {
-        KernelError::tool(format!(
-            "shell command timed out after {TRIGGER_TIMEOUT_SECS} seconds"
-        ))
-    })?
-    .map_err(|e| KernelError::tool(e.to_string()))?;
-
-    let mut stdout = output.stdout.trim().to_string();
-    if output.self_complete {
-        if !stdout.is_empty() {
-            stdout.push('\n');
-        }
-        stdout.push_str("[job asked to self-complete (exit 42); honored on scheduled runs]");
-    }
-    Ok(crate::utils::strs::truncate_with_suffix(
-        &stdout,
-        MAX_STDOUT,
-        "... [truncated]",
-    ))
 }
 
 /// Non-empty string arg, or a "required" tool error.

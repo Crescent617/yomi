@@ -115,6 +115,18 @@ define_id!(EventId => "evt_");
 define_id!(MailboxItemId => "mbx_");
 define_id!(BtwId => "btw_");
 
+// ─── Input origin ───────────────────────────────────────────────────────
+
+/// 一条用户输入的来源标记：随 `AgentInput::User` 穿过 bus/邮箱/turn，
+/// turn 的终态事件（`AgentStatus::Stopped`）原样带回——异步发起方按
+/// 身份对账（「这个 turn 结束 = 我那一单跑完了」），不靠「session +
+/// 时序」猜。cron 是目前唯一的使用者；新增来源在此加变体。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case", rename_all_fields = "snake_case")]
+pub enum InputOrigin {
+    Cron { job_id: CronJobId },
+}
+
 // ─── Specialised extensions ─────────────────────────────────────────────
 
 impl SessionId {
