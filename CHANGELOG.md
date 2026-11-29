@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.33] - 2026-11-29
+
 ### Added
 
 - 新增 daemon 侧文件系统 RPC 能力（`fs_list_dir`/`fs_stat`/`fs_read_file`/`fs_write_file`/`fs_create_dir`）：认证客户端可对 daemon 主机做目录列举、元信息、分块读、整文件写（单发上限 4MB，支持 `expected_mtime_ms` 乐观并发校验）与建目录。图形界面连接远程 daemon 时，「选择目录」（新建项目、安装扩展）改为应用内远程目录浏览器，不再错误地展示本机文件系统；文件浏览器/编辑器在远程模式下亦指向 daemon 侧。注意：该能力面等价于既有的 shell 工具权限，但使任意路径读写成为一等 API。
@@ -32,6 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - 客户端收到不认识的事件帧（对端 daemon 版本较新时）不再断开整个连接，跳过该帧继续工作；daemon 收到不认识的方法调用时返回明确的不支持错误，连接保持。
+- 图形界面弹窗内 Tab 聚焦按钮后按回车不再误触发默认操作（此前在「取消」按钮上按回车会执行确认）；远程目录选择器快速切换目录时不再被迟到的旧目录内容覆盖，选择器重复打开时回到初始目录。
 
 ## [0.11.32] - 2026-11-27
 
