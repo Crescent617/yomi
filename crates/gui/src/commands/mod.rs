@@ -6,6 +6,7 @@ pub mod companion;
 pub mod debug;
 pub mod extension;
 pub mod favorite;
+pub mod fs;
 pub mod keep_awake;
 pub mod pet;
 pub mod project;

@@ -111,6 +111,49 @@ impl KernelApi for RemoteKernel {
         .await
     }
 
+    async fn fs_list_dir(&self, path: Option<String>) -> Result<crate::utils::fs_ops::DirListing> {
+        self.call_json(ReqMethod::FsListDir { path }).await
+    }
+
+    async fn fs_stat(&self, path: String) -> Result<crate::utils::fs_ops::FsStat> {
+        self.call_json(ReqMethod::FsStat { path }).await
+    }
+
+    async fn fs_read_file(
+        &self,
+        path: String,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    ) -> Result<crate::utils::file_read::FileBytes> {
+        self.call_json(ReqMethod::FsReadFile {
+            path,
+            offset,
+            limit,
+        })
+        .await
+    }
+
+    async fn fs_write_file(
+        &self,
+        path: String,
+        data_base64: String,
+        create_dirs: bool,
+        expected_mtime_ms: Option<u64>,
+    ) -> Result<crate::utils::fs_ops::WriteOutcome> {
+        self.call_json(ReqMethod::FsWriteFile {
+            path,
+            data_base64,
+            create_dirs,
+            expected_mtime_ms,
+        })
+        .await
+    }
+
+    async fn fs_create_dir(&self, path: String, recursive: bool) -> Result<String> {
+        self.call_json(ReqMethod::FsCreateDir { path, recursive })
+            .await
+    }
+
     async fn list_projects(&self) -> Result<Vec<Project>> {
         self.call_json(ReqMethod::ListProjects).await
     }

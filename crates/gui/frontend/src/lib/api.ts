@@ -109,6 +109,91 @@ export async function listProjects(): Promise<ProjectInfo[]> {
   return invokeCmd("list_projects");
 }
 
+// ── Remote fs（daemon 侧文件系统；local 模式等价于本机）───────────────────
+
+export type FsEntryKind = "dir" | "file" | "symlink";
+
+export interface FsDirEntry {
+  name: string;
+  kind: FsEntryKind;
+  size: number;
+  mtime_ms: number;
+}
+
+export interface FsDirListing {
+  /** 规范化后的绝对路径（daemon 侧）。 */
+  path: string;
+  parent: string | null;
+  /** daemon 侧路径分隔符——两端可能不同 OS，拼接靠它。 */
+  sep: string;
+  entries: FsDirEntry[];
+  truncated: boolean;
+}
+
+export interface FsStat {
+  exists: boolean;
+  kind?: FsEntryKind;
+  size: number;
+  mtime_ms: number;
+  readonly: boolean;
+}
+
+export interface FsFileBytes {
+  data_base64: string;
+  mime: string;
+  file_size: number;
+  start_offset: number;
+  end_offset: number;
+  mtime_ms: number;
+}
+
+export interface FsWriteOutcome {
+  size: number;
+  mtime_ms: number;
+}
+
+export async function fsListDir(path?: string): Promise<FsDirListing> {
+  return invokeCmd("fs_list_dir", { path: path ?? null });
+}
+
+export async function fsStat(path: string): Promise<FsStat> {
+  return invokeCmd("fs_stat", { path });
+}
+
+export async function fsReadFile(
+  path: string,
+  offset?: number,
+  limit?: number,
+): Promise<FsFileBytes> {
+  return invokeCmd("fs_read_file", {
+    path,
+    offset: offset ?? null,
+    limit: limit ?? null,
+  });
+}
+
+export async function fsWriteFile(
+  path: string,
+  dataBase64: string,
+  createDirs = false,
+  /** 乐观并发校验（`fs_mtime_conflict`）——为编辑器远程保存预留，当前无 GUI 调用方。 */
+  expectedMtimeMs?: number,
+): Promise<FsWriteOutcome> {
+  return invokeCmd("fs_write_file", {
+    path,
+    data_base64: dataBase64,
+    create_dirs: createDirs,
+    expected_mtime_ms: expectedMtimeMs ?? null,
+  });
+}
+
+export async function fsCreateDir(
+  path: string,
+  recursive = false,
+): Promise<string> {
+  return invokeCmd("fs_create_dir", { path, recursive });
+}
+
 export async function createProject(
   dir: string,
   name?: string,

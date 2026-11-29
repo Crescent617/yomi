@@ -16,7 +16,10 @@ use serde::{Deserialize, Serialize};
 /// 在 Hello 处快速失败拿到干净的 WireProtocolMismatch，而不是含糊的
 /// connection lost。
 /// 33: `ReqMethod` 新增 `preview_system_prompt`——同上，Hello 处快速失败。
-pub const WIRE_PROTOCOL_VERSION: u32 = 34;
+/// 34: extension cron 收养改 refresh 语义（6e058a03）——安装报告的
+/// created/updated/untouched 值域变化，老客户端按旧语义解读会误判，同上升版。
+/// 35: `ReqMethod` 新增 `fs_*` 系列（远程文件系统能力）——同上。
+pub const WIRE_PROTOCOL_VERSION: u32 = 35;
 
 /// All operations a client can request from the daemon.
 ///
@@ -46,6 +49,41 @@ pub enum ReqMethod {
         source: crate::utils::file_read::FileSource,
         offset: Option<u64>,
         limit: Option<u64>,
+    },
+
+    // ── Remote fs（GUI 远程模式的文件系统能力，见 `utils::fs_ops`）──────
+    /// 列 daemon 侧目录。`path` 缺省为 daemon 的 home，支持 `~` 展开；
+    /// 目录在前排序，超上限截断（`truncated`）。symlink 只标注不跟随。
+    FsListDir {
+        path: Option<String>,
+    },
+    /// Stat daemon 侧路径（跟随 symlink）；不存在返回 `exists: false`，
+    /// 不是错误。
+    FsStat {
+        path: String,
+    },
+    /// 读任意 daemon 侧文件的字节区间（与 `ReadFile` 同一分块编码；
+    /// `ReadFile` 保持 asset/attachment 受限面不变）。
+    FsReadFile {
+        path: String,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    },
+    /// 整文件写入（单发上限 4MB raw，推导见 `fs_ops::MAX_WRITE_BYTES`）。
+    /// `expected_mtime_ms` 给定时做乐观并发校验，不匹配报 `fs_mtime_conflict`。
+    FsWriteFile {
+        path: String,
+        data_base64: String,
+        #[serde(default)]
+        create_dirs: bool,
+        #[serde(default)]
+        expected_mtime_ms: Option<u64>,
+    },
+    /// 建目录（`recursive` 同 `mkdir -p`），返回规范化后的路径。
+    FsCreateDir {
+        path: String,
+        #[serde(default)]
+        recursive: bool,
     },
 
     // ── Project ──────────────────────────────────────────────────────────

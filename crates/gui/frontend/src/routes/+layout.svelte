@@ -12,6 +12,7 @@
   import ToastContainer from "../lib/components/ui/ToastContainer.svelte";
   import ImagePreview from "../lib/components/ui/ImagePreview.svelte";
   import FilePreviewOverlay from "../lib/components/ui/FilePreviewOverlay.svelte";
+  import DirectoryPicker from "../lib/components/ui/DirectoryPicker.svelte";
   import {
     initSettings,
     guiPreferences,
@@ -148,5 +149,6 @@
   <!-- pet 窗口也要挂 ToastContainer：伙伴面板里的错误反馈（发送失败、
        open-in-main 失败）走同一个 toast store。 -->
   <ToastContainer />
-  {#if !isPetWindow}<ImagePreview /><FilePreviewOverlay />{/if}
+  {#if !isPetWindow}<ImagePreview /><FilePreviewOverlay /><DirectoryPicker
+    />{/if}
 </div>

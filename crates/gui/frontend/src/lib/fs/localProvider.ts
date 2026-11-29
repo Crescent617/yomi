@@ -5,6 +5,7 @@ import {
   writeTextFile,
   stat,
   exists,
+  mkdir,
 } from "@tauri-apps/plugin-fs";
 import type { FileSystemProvider, FileEntry, FileStat } from "./provider";
 
@@ -43,5 +44,10 @@ export class LocalFSProvider implements FileSystemProvider {
 
   async exists(path: string): Promise<boolean> {
     return exists(path);
+  }
+
+  async createDir(path: string, recursive = true): Promise<string> {
+    await mkdir(path, { recursive });
+    return path;
   }
 }

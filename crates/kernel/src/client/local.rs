@@ -52,6 +52,47 @@ impl KernelApi for Kernel {
         crate::utils::file_read::read_file(&source, &self.data_dir().await, offset, limit).await
     }
 
+    async fn fs_list_dir(&self, path: Option<String>) -> Result<crate::utils::fs_ops::DirListing> {
+        crate::utils::fs_ops::list_dir(path.as_deref())
+            .await
+            .map_err(crate::types::KernelError::from)
+    }
+
+    async fn fs_stat(&self, path: String) -> Result<crate::utils::fs_ops::FsStat> {
+        crate::utils::fs_ops::stat(&path)
+            .await
+            .map_err(crate::types::KernelError::from)
+    }
+
+    async fn fs_read_file(
+        &self,
+        path: String,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    ) -> Result<crate::utils::file_read::FileBytes> {
+        crate::utils::fs_ops::read_file(&path, offset, limit)
+            .await
+            .map_err(crate::types::KernelError::from)
+    }
+
+    async fn fs_write_file(
+        &self,
+        path: String,
+        data_base64: String,
+        create_dirs: bool,
+        expected_mtime_ms: Option<u64>,
+    ) -> Result<crate::utils::fs_ops::WriteOutcome> {
+        crate::utils::fs_ops::write_file(&path, &data_base64, create_dirs, expected_mtime_ms)
+            .await
+            .map_err(crate::types::KernelError::from)
+    }
+
+    async fn fs_create_dir(&self, path: String, recursive: bool) -> Result<String> {
+        crate::utils::fs_ops::create_dir(&path, recursive)
+            .await
+            .map_err(crate::types::KernelError::from)
+    }
+
     async fn list_projects(&self) -> Result<Vec<Project>> {
         Self::list_projects(self).await
     }

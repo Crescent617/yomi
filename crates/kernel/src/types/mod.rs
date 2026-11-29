@@ -1022,6 +1022,14 @@ impl From<crate::utils::g_lock::GLockError> for KernelError {
     }
 }
 
+impl From<crate::utils::fs_ops::FsError> for KernelError {
+    fn from(e: crate::utils::fs_ops::FsError) -> Self {
+        // 错误类别在 message 前缀里保留（`fs_not_found` 等经 RPC 路径时
+        // 由 RpcError.code 承载；本地路径合入 io 类）。
+        Self::Io(format!("[{}] {e}", e.code()))
+    }
+}
+
 impl From<std::io::Error> for KernelError {
     fn from(e: std::io::Error) -> Self {
         Self::Io(e.to_string())

@@ -115,6 +115,24 @@ pub trait KernelApi: Send + Sync {
         limit: Option<u64>,
     ) -> Result<crate::utils::file_read::FileBytes>;
 
+    // ── Remote fs（任意路径的 daemon 侧文件能力，见 `utils::fs_ops`）─────
+    async fn fs_list_dir(&self, path: Option<String>) -> Result<crate::utils::fs_ops::DirListing>;
+    async fn fs_stat(&self, path: String) -> Result<crate::utils::fs_ops::FsStat>;
+    async fn fs_read_file(
+        &self,
+        path: String,
+        offset: Option<u64>,
+        limit: Option<u64>,
+    ) -> Result<crate::utils::file_read::FileBytes>;
+    async fn fs_write_file(
+        &self,
+        path: String,
+        data_base64: String,
+        create_dirs: bool,
+        expected_mtime_ms: Option<u64>,
+    ) -> Result<crate::utils::fs_ops::WriteOutcome>;
+    async fn fs_create_dir(&self, path: String, recursive: bool) -> Result<String>;
+
     // ── Project ──────────────────────────────────────────────────────────
     async fn list_projects(&self) -> Result<Vec<Project>>;
     async fn create_project(
