@@ -124,6 +124,32 @@ impl KernelServer {
                 )
             }
 
+            // ── Remote fs（GUI 远程文件能力）───────────────────────────
+            ReqMethod::FsListDir { path } => {
+                fs_body(crate::utils::fs_ops::list_dir(path.as_deref()).await)
+            }
+            ReqMethod::FsStat { path } => fs_body(crate::utils::fs_ops::stat(&path).await),
+            ReqMethod::FsReadFile {
+                path,
+                offset,
+                limit,
+            } => fs_body(crate::utils::fs_ops::read_file(&path, offset, limit).await),
+            ReqMethod::FsWriteFile {
+                path,
+                data_base64,
+                create_dirs,
+                expected_mtime_ms,
+            } => fs_body(crate::utils::fs_ops::write_file(
+                &path,
+                &data_base64,
+                create_dirs,
+                expected_mtime_ms,
+            )
+            .await),
+            ReqMethod::FsCreateDir { path, recursive } => {
+                fs_body(crate::utils::fs_ops::create_dir(&path, recursive).await)
+            }
+
             // ── Project ──────────────────────────────────────────────────
             ReqMethod::ListProjects => {
                 rpc_body("list_projects_failed", self.kernel.list_projects().await)
@@ -1056,18 +1082,26 @@ fn rpc_error(code: &str, message: impl Into<String>) -> RespBody {
     }
 }
 
-fn rpc_body<T: serde::Serialize>(default_code: &str, result: crate::types::Result<T>) -> RespBody {
+/// fs_* 方法的响应包装：错误码来自 `FsError::code()`（客户端按类处理），
+/// 与 `rpc_body` 的 `default_code` 兜底策略不同，这里每个错误自带类别。
+fn fs_body<T: serde::Serialize>(
+    result: std::result::Result<T, crate::utils::fs_ops::FsError>,
+) -> RespBody {
     match result {
-        Ok(val) => match serde_json::to_value(val) {
-            Ok(v) => RespBody::Ok { result: v },
-            Err(e) => RespBody::Err {
-                error: RpcError {
-                    code: "serialize_error".to_string(),
-                    message: e.to_string(),
-                    detail: None,
-                },
+        Ok(val) => ok_body(val),
+        Err(e) => RespBody::Err {
+            error: RpcError {
+                code: e.code().to_string(),
+                message: e.to_string(),
+                detail: None,
             },
         },
+    }
+}
+
+fn rpc_body<T: serde::Serialize>(default_code: &str, result: crate::types::Result<T>) -> RespBody {
+    match result {
+        Ok(val) => ok_body(val),
         Err(e) => {
             let (code, detail) = match &e {
                 crate::types::KernelError::Session(ref se) => (

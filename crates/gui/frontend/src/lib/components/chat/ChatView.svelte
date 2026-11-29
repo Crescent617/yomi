@@ -18,6 +18,7 @@
   } from "../../session";
   import * as api from "../../api";
   import { previewFile } from "../../file-preview.svelte";
+  import { pickDirectory } from "../../fs/directoryPicker.svelte";
   import TabBar from "../layout/TabBar.svelte";
   import MessageList from "./MessageList.svelte";
   import ChatInput from "./ChatInput.svelte";
@@ -459,12 +460,9 @@
 
   async function browseProjectDir() {
     try {
-      const selected = await open({
-        directory: true,
-        multiple: false,
-      });
+      const selected = await pickDirectory("选择项目目录");
       if (selected) {
-        newProjectPath = selected as string;
+        newProjectPath = selected;
       }
     } catch (e) {
       console.error("Failed to open directory picker:", e);

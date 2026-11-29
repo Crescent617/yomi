@@ -67,6 +67,15 @@ impl FileSource {
     }
 }
 
+/// Milliseconds since the Unix epoch, 0 when the platform has no mtime.
+/// Shared by every struct that exposes a file's mtime on the wire.
+pub(crate) fn mtime_ms_of(meta: &std::fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 /// Resolve `source` to an existing regular file on the daemon's host.
 async fn resolve(source: &FileSource, data_dir: &Path) -> Option<PathBuf> {
     match source {
@@ -96,44 +105,50 @@ pub async fn read_file(
     offset: Option<u64>,
     limit: Option<u64>,
 ) -> crate::types::Result<FileBytes> {
-    use crate::types::KernelError;
-    use base64::Engine as _;
-
     let path = resolve(source, data_dir).await.ok_or_else(|| {
-        KernelError::config(format!(
+        crate::types::KernelError::config(format!(
             "file unavailable: {} (missing, not a file, or outside the workspace)",
             source.display()
         ))
     })?;
+    read_path_range(&path, offset, limit).await
+}
 
-    let meta = tokio::fs::metadata(&path)
+/// Read a byte range of a file at an already-resolved path. Shared core of
+/// [`read_file`] (source-restricted) and the `fs_read_file` RPC (arbitrary
+/// path) — chunking rules live here exactly once.
+pub async fn read_path_range(
+    path: &Path,
+    offset: Option<u64>,
+    limit: Option<u64>,
+) -> crate::types::Result<FileBytes> {
+    use crate::types::KernelError;
+    use base64::Engine as _;
+
+    let meta = tokio::fs::metadata(path)
         .await
-        .map_err(|e| KernelError::io(format!("stat {}: {e}", source.display())))?;
+        .map_err(|e| KernelError::io(format!("stat {}: {e}", path.display())))?;
     let file_size = meta.len();
-    let mtime_ms = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_millis() as u64);
+    let mtime_ms = mtime_ms_of(&meta);
 
     let limit = limit.unwrap_or(DEFAULT_CHUNK_BYTES).min(MAX_CHUNK_BYTES);
     let start = offset.unwrap_or(0).min(file_size);
     let end = start.saturating_add(limit).min(file_size);
 
-    let mut file = tokio::fs::File::open(&path)
+    let mut file = tokio::fs::File::open(path)
         .await
-        .map_err(|e| KernelError::io(format!("open {}: {e}", source.display())))?;
+        .map_err(|e| KernelError::io(format!("open {}: {e}", path.display())))?;
     file.seek(std::io::SeekFrom::Start(start))
         .await
         .map_err(KernelError::from)?;
     let mut bytes = vec![0u8; (end - start) as usize];
     file.read_exact(&mut bytes)
         .await
-        .map_err(|e| KernelError::io(format!("read {}: {e}", source.display())))?;
+        .map_err(|e| KernelError::io(format!("read {}: {e}", path.display())))?;
 
     Ok(FileBytes {
         data_base64: base64::engine::general_purpose::STANDARD.encode(bytes),
-        mime: mime_guess::from_path(&path)
+        mime: mime_guess::from_path(path)
             .first_or_octet_stream()
             .essence_str()
             .to_string(),

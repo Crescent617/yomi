@@ -5,6 +5,7 @@ fn test_expand_tilde() {
     let home = HOME_DIR.as_ref().expect("home dir must resolve");
 
     // Test tilde expansion
+    assert_eq!(expand_tilde("~"), *home);
     assert_eq!(expand_tilde("~/foo"), home.join("foo"));
     assert_eq!(expand_tilde("~/.yomi"), home.join(".yomi"));
 

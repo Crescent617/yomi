@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { open } from "@tauri-apps/plugin-dialog";
+  import { pickDirectory } from "../../fs/directoryPicker.svelte";
   import {
     AlertCircle,
     CheckCircle2,
@@ -36,7 +36,9 @@
   }
 
   async function pickFolder() {
-    const dir = await open({ directory: true, multiple: false });
+    // 统一入口：local 走原生对话框，remote 走远程目录浏览器——
+    // 扩展目录本来就是 daemon 侧路径。
+    const dir = await pickDirectory("选择扩展目录");
     if (typeof dir === "string") source = dir;
   }
 

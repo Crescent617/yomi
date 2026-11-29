@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 新增 daemon 侧文件系统 RPC 能力（`fs_list_dir`/`fs_stat`/`fs_read_file`/`fs_write_file`/`fs_create_dir`）：认证客户端可对 daemon 主机做目录列举、元信息、分块读、整文件写（单发上限 4MB，支持 `expected_mtime_ms` 乐观并发校验）与建目录。图形界面连接远程 daemon 时，「选择目录」（新建项目、安装扩展）改为应用内远程目录浏览器，不再错误地展示本机文件系统；文件浏览器/编辑器在远程模式下亦指向 daemon 侧。注意：该能力面等价于既有的 shell 工具权限，但使任意路径读写成为一等 API。
+
 - `yomi cron list` 新增 LAST RUN 与 LAST ERROR 两列：定时任务的最近执行时间与最近失败原因；图形界面 Automation 面板同步显示。任务消息发出后的 agent 执行失败（模型重试耗尽、daemon 优雅停机打断、撞迭代上限、循环熔断）从此写进 LAST ERROR，此前这类失败完全不可见；kill -9 强杀导致的在途失败仍不可见。
 - 新增环境变量 `YOMI_STREAM_RETRY_BUDGET_SECS`（默认 `1800`）：模型调用重试的总时长预算，超过即判定本轮失败并给出清晰报错，不再无限退避重试（此前上游故障时单轮可静默重试一小时以上）。
 

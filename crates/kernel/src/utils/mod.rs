@@ -5,6 +5,7 @@ pub mod attachments;
 pub mod env;
 pub mod file_chunk;
 pub mod file_read;
+pub mod fs_ops;
 pub mod g_lock;
 pub mod grep_engine;
 pub mod grep_output;
