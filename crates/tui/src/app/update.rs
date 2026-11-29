@@ -14,6 +14,7 @@ use crate::{
     id::Id,
     msg::Msg,
 };
+use kernel::client::KernelApi;
 use kernel::event::Command;
 use kernel::permission::Level;
 
@@ -616,6 +617,71 @@ impl Model {
                     self.state.should_redraw = true;
                     None
                 }
+                Msg::CommandBind(platform) => {
+                    let platform = platform.unwrap_or_else(|| "feishu".to_string());
+                    // 重入：取消上一轮轮询，并通知 daemon 丢弃旧会话
+                    if let Some(old) = self.bind_flow.take() {
+                        old.cancel.cancel();
+                        if let Some(old_id) = old.bind_id {
+                            let coord = Arc::clone(&self.kernel);
+                            tokio::spawn(async move {
+                                if let Err(e) = coord.channel_bind_cancel(old_id).await {
+                                    tracing::debug!("bind cancel notify failed: {e}");
+                                }
+                            });
+                        }
+                    }
+                    let cancel = tokio_util::sync::CancellationToken::new();
+                    self.bind_flow = Some(super::types::BindFlow {
+                        cancel: cancel.clone(),
+                        bind_id: None,
+                        dialog_open: false,
+                    });
+                    spawn_bind_flow(
+                        Arc::clone(&self.kernel),
+                        self.cmd_tx.clone(),
+                        cancel,
+                        platform,
+                    );
+                    None
+                }
+                Msg::BindUpdate(view) => {
+                    // 无进行中的流程（弹窗已关/已取消）——丢弃迟到的轮询更新，
+                    // 否则已关闭的弹窗会被重新弹出。
+                    let flow = self.bind_flow.as_mut()?;
+                    if view.bind_id.is_empty() || !view.url.is_empty() {
+                        // begin 结果视图（失败带错误 / 成功带链接）：弹出弹窗
+                        if !view.bind_id.is_empty() {
+                            flow.bind_id = Some(view.bind_id.clone());
+                        }
+                        flow.dialog_open = true;
+                        if let Err(e) = self.app.attr(
+                            &Id::BindDialog,
+                            Attribute::Custom(attr::DIALOG_SHOW),
+                            AttrValue::Payload(tuirealm::props::PropPayload::Any(Box::new(view))),
+                        ) {
+                            tracing::warn!("Failed to show bind dialog: {e}");
+                        }
+                        self.set_focus(&Id::BindDialog);
+                    } else {
+                        // 轮询状态更新：仅当属于当前会话且弹窗可见时原地刷新；
+                        // 不动焦点——绑定期间可能有权限审批等其他弹窗在工作。
+                        if flow.bind_id.as_deref() != Some(view.bind_id.as_str())
+                            || !flow.dialog_open
+                        {
+                            return None;
+                        }
+                        if let Err(e) = self.app.attr(
+                            &Id::BindDialog,
+                            Attribute::Custom(attr::DIALOG_SHOW),
+                            AttrValue::Payload(tuirealm::props::PropPayload::Any(Box::new(view))),
+                        ) {
+                            tracing::warn!("Failed to update bind dialog: {e}");
+                        }
+                    }
+                    self.state.should_redraw = true;
+                    None
+                }
                 Msg::CommandModels(key) => {
                     if let Some(key) = key {
                         // Direct switch: /models <key>
@@ -1044,10 +1110,163 @@ impl Model {
                     self.state.should_redraw = true;
                     None
                 }
+                Msg::CloseBindDialog => {
+                    // 停掉后台轮询任务、通知 daemon 丢弃会话，
+                    // 之后迟到的 BindUpdate 因流程回收被丢弃
+                    if let Some(flow) = self.bind_flow.take() {
+                        flow.cancel.cancel();
+                        if let Some(bind_id) = flow.bind_id {
+                            let coord = Arc::clone(&self.kernel);
+                            tokio::spawn(async move {
+                                if let Err(e) = coord.channel_bind_cancel(bind_id).await {
+                                    tracing::debug!("bind cancel notify failed: {e}");
+                                }
+                            });
+                        }
+                    }
+                    // Hide bind dialog and return focus to input box
+                    if let Err(e) = self.app.attr(
+                        &Id::BindDialog,
+                        Attribute::Custom(attr::DIALOG_HIDE),
+                        AttrValue::Flag(true),
+                    ) {
+                        tracing::warn!("Failed to hide bind dialog: {}", e);
+                    }
+                    self.set_focus(&Id::InputBox);
+                    self.state.should_redraw = true;
+                    None
+                }
                 _ => None,
             }
         } else {
             None
+        }
+    }
+}
+
+/// `/bind` 流程的后台任务：向 daemon 申请绑定链接并弹出初始视图，
+/// 随后转入后台轮询。begin 在途期间流程被取代/关闭时回收 daemon 会话，
+/// 不得让旧会话的初始视图覆盖新弹窗。
+fn spawn_bind_flow(
+    coord: Arc<dyn KernelApi>,
+    tx: tokio::sync::mpsc::UnboundedSender<Msg>,
+    cancel: tokio_util::sync::CancellationToken,
+    platform: String,
+) {
+    tokio::spawn(async move {
+        let view = match coord.channel_bind_begin(platform, None).await {
+            Ok(begun) => {
+                if cancel.is_cancelled() {
+                    let _ = coord.channel_bind_cancel(begun.bind_id).await;
+                    return;
+                }
+                let interval = std::time::Duration::from_millis(begun.poll_interval_ms.max(1000));
+                tokio::spawn(bind_poll_loop(
+                    Arc::clone(&coord),
+                    tx.clone(),
+                    cancel.clone(),
+                    begun.bind_id.clone(),
+                    interval,
+                ));
+                crate::msg::BindView {
+                    bind_id: begun.bind_id,
+                    url: begun.url,
+                    status: "waiting".into(),
+                    detail: None,
+                }
+            }
+            Err(e) => {
+                if cancel.is_cancelled() {
+                    return;
+                }
+                crate::msg::BindView {
+                    bind_id: String::new(),
+                    url: String::new(),
+                    status: "failed".into(),
+                    detail: Some(e.to_string()),
+                }
+            }
+        };
+        if let Err(e) = tx.send(Msg::BindUpdate(view)) {
+            tracing::debug!("cmd channel closed, dropping bind view: {e}");
+        }
+    });
+}
+
+/// 绑定轮询循环：串行 poll 直到终态（success/expired/failed）、daemon
+/// 重启（连接中断）或流程取消。瞬时错误（网络抖动等）不终止轮询，
+/// 把错误亮给弹窗，不留在假 waiting。
+async fn bind_poll_loop(
+    coord: Arc<dyn KernelApi>,
+    tx: tokio::sync::mpsc::UnboundedSender<Msg>,
+    cancel: tokio_util::sync::CancellationToken,
+    bind_id: String,
+    interval: std::time::Duration,
+) {
+    loop {
+        tokio::select! {
+            () = cancel.cancelled() => break,
+            () = tokio::time::sleep(interval) => {}
+        }
+        if cancel.is_cancelled() {
+            break;
+        }
+        match coord.channel_bind_poll(bind_id.clone()).await {
+            Ok(p) => {
+                let done = matches!(p.status.as_str(), "success" | "expired" | "failed");
+                let detail = p.error.clone().or(p.app_id.clone());
+                if tx
+                    .send(Msg::BindUpdate(crate::msg::BindView {
+                        bind_id: bind_id.clone(),
+                        url: String::new(), // 由弹窗保留
+                        status: p.status,
+                        detail,
+                    }))
+                    .is_err()
+                {
+                    break;
+                }
+                if done {
+                    break;
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                // daemon 重启后旧会话不存在——终态，重试无意义。
+                if msg.contains("unknown bind session") {
+                    let _ = tx.send(Msg::BindUpdate(crate::msg::BindView {
+                        bind_id: bind_id.clone(),
+                        url: String::new(),
+                        status: "failed".into(),
+                        detail: Some(
+                            "bind session lost (daemon restarted) — run /bind again".into(),
+                        ),
+                    }));
+                    break;
+                }
+                // daemon 重启（绑定成功触发）会掐断连接——这不是失败，
+                // 是「正在重启」。
+                let restarting = msg.contains("connection_closed")
+                    || msg.contains("Connection to kernel daemon");
+                if restarting {
+                    let _ = tx.send(Msg::BindUpdate(crate::msg::BindView {
+                        bind_id: bind_id.clone(),
+                        url: String::new(),
+                        status: "restarting".into(),
+                        detail: None,
+                    }));
+                } else {
+                    tracing::warn!("bind poll failed: {e}");
+                    let _ = tx.send(Msg::BindUpdate(crate::msg::BindView {
+                        bind_id: bind_id.clone(),
+                        url: String::new(),
+                        status: "waiting".into(),
+                        detail: Some(format!("poll error (retrying): {e}")),
+                    }));
+                    continue;
+                }
+                break;
+            }
         }
     }
 }

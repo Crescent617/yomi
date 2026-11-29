@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 新增 `/bind` 命令（终端与图形界面，当前仅支持 feishu）：扫码绑定飞书通道——在飞书手机 App 打开生成的链接并授权后，自动创建机器人、写入配置并重启生效，不再需要手工填写 app_id / app_secret。
+
 ## [0.11.33] - 2026-11-29
 
 ### Added

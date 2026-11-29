@@ -112,6 +112,8 @@ pub struct Kernel {
     /// `ext_route` 的内存回退路由表（无 channel store 时）：(source, key)
     /// → session。纯内存，daemon 重启后首个 emit 重建映射。
     ext_routes: dashmap::DashMap<(String, String), SessionId>,
+    /// `/bind` 扫码绑定会话表（daemon 级，纯内存，重启丢弃）。
+    pub(crate) bind_sessions: crate::channels::bind::BindSessions,
     /// Global notification bus for state changes and other broadcasts.
     notification_bus: Arc<crate::notification::NotificationBus>,
     /// Global shutdown token for graceful stop.
@@ -603,6 +605,7 @@ impl Kernel {
             kv_cache: storage.kv_cache(),
             channel_manager,
             ext_routes: dashmap::DashMap::new(),
+            bind_sessions: crate::channels::bind::BindSessions::new(),
             notification_bus,
             shutdown,
             intake,

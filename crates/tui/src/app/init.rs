@@ -362,6 +362,13 @@ impl Model {
             vec![Sub::new(EventClause::Any, SubClause::Always)],
         )?;
 
+        // Mount bind dialog component (hidden by default)
+        app.mount(
+            Id::BindDialog,
+            Box::new(crate::components::BindDialog::new()),
+            vec![Sub::new(EventClause::Any, SubClause::Always)],
+        )?;
+
         // Mount todo list component (floating panel)
         app.mount(
             Id::TodoList,
