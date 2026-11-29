@@ -267,3 +267,49 @@ async fn create_dir_recursive_and_single() {
     create_dir(&single, false).await.unwrap();
     assert!(Path::new(&single).is_dir());
 }
+
+#[tokio::test]
+async fn write_file_rejects_directory_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let err = write_file(tmp.path().to_str().unwrap(), &b64("x"), false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "fs_is_directory");
+}
+
+#[tokio::test]
+async fn write_file_atomic_leaves_no_tmp_residue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("a.txt");
+    let outcome = write_file(f.to_str().unwrap(), &b64("hello"), false, None)
+        .await
+        .unwrap();
+    assert_eq!(outcome.size, 5);
+    assert_eq!(std::fs::read_to_string(&f).unwrap(), "hello");
+    let residue: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".yomi-tmp"))
+        .collect();
+    assert!(residue.is_empty(), "tmp residue: {residue:?}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn write_file_writes_through_symlink() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("real.txt");
+    std::fs::write(&target, "old").unwrap();
+    let link = tmp.path().join("link.txt");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    write_file(link.to_str().unwrap(), &b64("new"), false, None)
+        .await
+        .unwrap();
+    // 写穿：目标内容更新，链接本体原样（rename 会替换链接，故走写穿）。
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "new");
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}

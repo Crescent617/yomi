@@ -38,6 +38,8 @@
   let newDirName = $state("");
 
   $effect(() => {
+    // openSeq 依赖：重入（open 已为 true）也要重新从 home 开始。
+    void directoryPickerState.openSeq;
     if (directoryPickerState.open) {
       // 每次打开从 home 重新开始（上次的浏览位置不留恋）。
       void navigate(undefined);

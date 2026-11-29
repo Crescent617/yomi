@@ -95,6 +95,10 @@ pub struct KernelServer {
     /// of the cron subsystem (start / reload / shutdown) independently of the
     /// `Kernel`, which only provides the data layer (`CronStore`).
     pub(crate) cron_scheduler: Arc<std::sync::Mutex<Option<Arc<crate::cron::CronScheduler>>>>,
+    /// Cron 回执 watcher 的任务句柄：优雅停机 cancel 后要等它把已入队
+    /// 的回执排空（有预算兜底）——停机打断的批次正是 `last_error`
+    /// 的标称场景，随进程退出丢掉就等于特性没做。
+    pub(crate) receipt_watcher: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
     pub(crate) shutdown: tokio_util::sync::CancellationToken,
     /// Per-session event buffer for replay on re-subscribe.
     pub(crate) event_buffer: Arc<EventBuffer>,
@@ -132,6 +136,7 @@ impl KernelServer {
             connections: Arc::new(dashmap::DashMap::new()),
             next_conn_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             cron_scheduler,
+            receipt_watcher: Arc::new(std::sync::Mutex::new(None)),
             shutdown: tokio_util::sync::CancellationToken::new(),
             event_buffer: Arc::new(EventBuffer::new(10_000)),
             session_subscribers: Arc::new(SessionSubscribers::new(4096)),
@@ -240,12 +245,26 @@ impl KernelServer {
                 })
             )
         });
-        tokio::spawn(async move {
+        let handle = tokio::spawn(async move {
+            // cancel 触发后转入排空模式（硬预算兜底防悬挂）：把已入队
+            // 未处理的回执处理完再退——优雅停机打断的批次（kernel.stop
+            // 阶段②发出的 Stopped）正是 last_error 的标称场景。
+            let mut drain_deadline: Option<tokio::time::Instant> = None;
             loop {
                 tokio::select! {
                     biased;
-                    () = cancel.cancelled() => break,
-                    Some((_, envelope)) = subscriber.recv() => {
+                    () = cancel.cancelled(), if drain_deadline.is_none() => {
+                        drain_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_secs(2));
+                    }
+                    () = tokio::time::sleep_until(drain_deadline.unwrap_or_else(
+                        // 仅排空模式生效（guard 保证）；占位值只为惰性求值。
+                        || tokio::time::Instant::now() + Duration::from_hours(1),
+                    )), if drain_deadline.is_some() => break,
+                    maybe = subscriber.recv() => {
+                        let Some((_, envelope)) = maybe else {
+                            break;
+                        };
                         let crate::event::Event::Agent(crate::event::AgentEvent::Lifecycle {
                             state:
                                 crate::event::AgentStatus::Stopped {
@@ -289,6 +308,7 @@ impl KernelServer {
             }
             tracing::info!("cron receipt watcher exited");
         });
+        *self.receipt_watcher.lock().unwrap() = Some(handle);
     }
 
     fn start_subscriber_sweeper(&self, cancel: tokio_util::sync::CancellationToken) {
@@ -413,6 +433,12 @@ impl KernelServer {
         // （Stopped → 状态卡 PATCH / 客户端通知）无人投递。
         self.kernel.stop().await;
         self.shutdown.cancel();
+        // cancel 后回执 watcher 转入排空模式；等它排完再返回，否则
+        // 进程随即退出，队列尾部的停机回执丢失。
+        let watcher = self.receipt_watcher.lock().unwrap().take();
+        if let Some(watcher) = watcher {
+            let _ = watcher.await;
+        }
     }
 
     /// 防御性强拆（宿主进程等不到 serve 退出、准备 abort serve 任务
