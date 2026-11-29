@@ -135,7 +135,6 @@ export interface FsStat {
   kind?: FsEntryKind;
   size: number;
   mtime_ms: number;
-  readonly: boolean;
 }
 
 export interface FsFileBytes {

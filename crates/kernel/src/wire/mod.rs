@@ -76,7 +76,6 @@ pub enum ReqMethod {
         data_base64: String,
         #[serde(default)]
         create_dirs: bool,
-        #[serde(default)]
         expected_mtime_ms: Option<u64>,
     },
     /// 建目录（`recursive` 同 `mkdir -p`），返回规范化后的路径。

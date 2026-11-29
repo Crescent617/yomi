@@ -60,8 +60,11 @@
       onClose?.();
     } else if (e.key === "Enter" && onSubmit) {
       const target = e.target as HTMLElement | null;
-      // Don't hijack Enter from text inputs.
-      if (target?.matches("textarea, input, select, [contenteditable]")) return;
+      // Don't hijack Enter from text inputs, and don't override a focused
+      // button's native Enter-to-click (its action may differ from submit —
+      // e.g. a focused Cancel must not confirm).
+      if (target?.matches("textarea, input, select, [contenteditable], button"))
+        return;
       e.preventDefault();
       onSubmit();
     }

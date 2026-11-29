@@ -43,6 +43,8 @@ pub struct DirListing {
     /// 远端路径分隔符——GUI 与 daemon 可能不同 OS，拼接靠它。
     pub sep: String,
     pub entries: Vec<DirEntry>,
+    /// 达到 `MAX_LIST_ENTRIES` 即截断——截断发生在排序之前，留下的是
+    /// 文件系统枚举序的任意子集，不保证目录优先。
     pub truncated: bool,
 }
 
@@ -54,7 +56,6 @@ pub struct FsStat {
     pub kind: Option<EntryKind>,
     pub size: u64,
     pub mtime_ms: u64,
-    pub readonly: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,7 +64,10 @@ pub struct WriteOutcome {
     pub mtime_ms: u64,
 }
 
-/// fs 操作的错误：`code()` 进 `RpcError.code` 供客户端按类处理，
+/// fs 操作的错误。`code()` 进 `RpcError.code`，在 wire 上保留类别；
+/// 但注意两端 client 目前都把它压进 message 文本（remote 的
+/// `RPC error [code]: …`、local 的 `[code] …` 前缀），按类编程处理
+/// 需要客户端先透传结构化错误——在那之前 code 的价值是日志与排障。
 /// Display 是人类可读的 message。
 #[derive(Debug)]
 pub enum FsError {
@@ -221,14 +225,12 @@ pub async fn stat(path: &str) -> Result<FsStat> {
             }),
             size: m.len(),
             mtime_ms: mtime_ms_of(&m),
-            readonly: m.permissions().readonly(),
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FsStat {
             exists: false,
             kind: None,
             size: 0,
             mtime_ms: 0,
-            readonly: false,
         }),
         Err(e) => Err(FsError::from_io("stat", &p, &e)),
     }
