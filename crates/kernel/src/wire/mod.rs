@@ -62,8 +62,9 @@ use serde::{Deserialize, Serialize};
 /// 33: `ReqMethod` 新增 `preview_system_prompt`——同上，Hello 处快速失败。
 /// 34: extension cron 收养改 refresh 语义（6e058a03）——安装报告的
 /// created/updated/untouched 值域变化，老客户端按旧语义解读会误判，同上升版。
-/// 35 起不再升版：`fs_*` 系列（远程文件系统能力）与
-/// `AgentStatus::Stopped.origin` 均为纯增量，是新纪律的首次实践。
+/// 35 起不再升版：`fs_*` 系列（远程文件系统能力）、
+/// `AgentStatus::Stopped.origin` 与 `ReqMethod::channel_bind_begin/poll/cancel`
+/// （/bind 扫码绑定）均为纯增量，是新纪律的实践。
 pub const WIRE_PROTOCOL_VERSION: u32 = 34;
 
 /// Oldest peer wire protocol this build still interoperates with.
@@ -146,6 +147,25 @@ pub enum ReqMethod {
         content: String,
     },
     Restart,
+
+    // ── 扫码绑定（/bind feishu）─────────────────────────────────────
+    /// 申请绑定链接：返回 `{ bind_id, url, expires_in_secs, poll_interval_ms }`。
+    ChannelBindBegin {
+        /// 目标平台，当前仅 "feishu"
+        platform: String,
+        /// feishu（默认）| lark 国际版
+        domain: Option<String>,
+    },
+    /// 轮询绑定状态：`{ status: waiting|success|expired|failed, app_id?,
+    /// owner_open_id?, error?, poll_interval_ms }`。success 时凭据已写入
+    /// config 并触发 daemon 重启。
+    ChannelBindPoll {
+        bind_id: String,
+    },
+    /// 取消并丢弃绑定会话。
+    ChannelBindCancel {
+        bind_id: String,
+    },
 
     // ── Files ────────────────────────────────────────────────────────────
     /// Read a byte range of a daemon-side file (asset or declared

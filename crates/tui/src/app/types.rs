@@ -159,6 +159,21 @@ pub struct Model {
     pub(crate) active_subagents: std::collections::HashSet<String>,
     /// Background shell processes currently running for this session.
     pub(crate) background_shell_count: usize,
+    /// 进行中的 /bind 流程（弹窗 + 后台轮询）。None 表示无绑定流程，
+    /// 迟到的 `Msg::BindUpdate` 一律丢弃（已关闭的弹窗不得被重新弹出）。
+    pub(crate) bind_flow: Option<BindFlow>,
+}
+
+/// /bind 流程的会话状态
+pub(crate) struct BindFlow {
+    /// 取消后台轮询任务；弹窗关闭或重入 /bind 时取消
+    pub cancel: tokio_util::sync::CancellationToken,
+    /// begin 成功后的绑定会话 id——跨会话的迟到轮询更新凭它过滤；
+    /// begin 完成前为 None
+    pub bind_id: Option<String>,
+    /// 弹窗当前是否可见。不能用 `query(DIALOG_SHOW)` 判——`BindDialog` 的
+    /// `attr()` 拦截该属性不落 props，query 恒为 None
+    pub dialog_open: bool,
 }
 
 /// Format a session ID for display, truncating long IDs with ellipsis.

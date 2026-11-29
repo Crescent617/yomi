@@ -12,6 +12,22 @@ use tokio::sync::{mpsc, RwLock};
 /// (session IDs are ULIDs, so "*" can never collide with a real one).
 const ALL_SUBSCRIPTION_KEY: &str = "*";
 
+/// 预留生命周期容量并延迟发送重启信号：容量现在就占住，发送等当前
+/// RPC 应答送达调用方之后再进行。`ReqMethod::Restart` 与 /bind 成功
+/// 路径共用。
+fn schedule_daemon_restart(
+    restart_tx: &mpsc::Sender<()>,
+) -> std::result::Result<(), mpsc::error::TrySendError<mpsc::Sender<()>>> {
+    let permit = restart_tx.clone().try_reserve_owned()?;
+    tokio::spawn(async move {
+        // Keep the server alive long enough for the queued RPC response
+        // to reach the caller, while reserving lifecycle capacity now.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        permit.send(());
+    });
+    Ok(())
+}
+
 impl KernelServer {
     pub(crate) async fn dispatch_request(
         &self,
@@ -93,23 +109,65 @@ impl KernelServer {
                         "daemon restart is not supported by this server",
                     );
                 };
-                let restart_tx = restart_tx.clone();
-                match restart_tx.try_reserve_owned() {
-                    Ok(permit) => {
-                        tokio::spawn(async move {
-                            // Keep the server alive long enough for the queued RPC response
-                            // to reach the caller, while reserving lifecycle capacity now.
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                            permit.send(());
-                        });
-                        RespBody::Ok {
-                            result: serde_json::Value::Null,
-                        }
-                    }
+                match schedule_daemon_restart(restart_tx) {
+                    Ok(()) => RespBody::Ok {
+                        result: serde_json::Value::Null,
+                    },
                     Err(error) => rpc_error(
                         "restart_unavailable",
                         format!("failed to request daemon restart: {error}"),
                     ),
+                }
+            }
+            ReqMethod::ChannelBindBegin { platform, domain } => rpc_body(
+                "channel_bind_begin_failed",
+                self.kernel
+                    .bind_sessions
+                    .begin(&platform, domain.as_deref())
+                    .await
+                    .and_then(|b| {
+                        serde_json::to_value(b)
+                            .map_err(|e| crate::types::KernelError::Serde(e.to_string()))
+                    }),
+            ),
+            ReqMethod::ChannelBindPoll { bind_id } => {
+                match self.kernel.bind_sessions.poll(&bind_id).await {
+                    Err(e) => rpc_error("channel_bind_poll_failed", e.to_string()),
+                    Ok(poll) => {
+                        // 凭据写配置已在 poll 内完成；daemon 侧额外触发重启
+                        // 使新通道生效，mark_restart_signalled 保证只触发一次。
+                        if poll.status == "success"
+                            && self.kernel.bind_sessions.mark_restart_signalled(&bind_id)
+                        {
+                            match &self.restart_tx {
+                                Some(restart_tx) => {
+                                    if let Err(e) = schedule_daemon_restart(restart_tx) {
+                                        tracing::warn!(
+                                            "bind: request daemon restart failed: {e}"
+                                        );
+                                    }
+                                }
+                                None => {
+                                    tracing::warn!(
+                                        "bind: this server cannot restart the daemon; \
+                                         the bound channel applies on the next restart"
+                                    );
+                                }
+                            }
+                        }
+                        rpc_body(
+                            "channel_bind_poll_failed",
+                            serde_json::to_value(poll).map_err(|e| {
+                                crate::types::KernelError::Serde(e.to_string())
+                            }),
+                        )
+                    }
+                }
+            }
+            ReqMethod::ChannelBindCancel { bind_id } => {
+                self.kernel.bind_sessions.cancel(&bind_id);
+                RespBody::Ok {
+                    result: serde_json::Value::Null,
                 }
             }
             ReqMethod::ReadFile {

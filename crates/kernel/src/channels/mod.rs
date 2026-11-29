@@ -17,6 +17,10 @@ pub(crate) use utils::MAX_RETRY_DELAY;
 
 pub(crate) mod attachments;
 
+/// `/bind` 扫码绑定（设备授权流程）：向平台 accounts 端点申请绑定链接，
+/// 授权后把自动创建的机器人凭据写入 `[[channels]]` 配置块。
+pub mod bind;
+
 pub(crate) mod card_trigger;
 pub(crate) mod comment;
 pub(crate) mod header;

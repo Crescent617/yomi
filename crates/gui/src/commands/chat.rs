@@ -383,6 +383,46 @@ pub async fn btw(
     Ok(id.0.to_string())
 }
 
+/// `/bind` 扫码绑定：申请绑定链接。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn channel_bind_begin(
+    state: State<'_, AppState>,
+    platform: String,
+    domain: Option<String>,
+) -> Result<kernel::channels::bind::BindBegin, GuiError> {
+    let coord = state.kernel_snapshot();
+    coord
+        .channel_bind_begin(platform, domain)
+        .await
+        .map_err(GuiError::kernel)
+}
+
+/// `/bind` 扫码绑定：轮询状态；success 时凭据已写配置并触发重启。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn channel_bind_poll(
+    state: State<'_, AppState>,
+    bind_id: String,
+) -> Result<kernel::channels::bind::BindPoll, GuiError> {
+    let coord = state.kernel_snapshot();
+    coord
+        .channel_bind_poll(bind_id)
+        .await
+        .map_err(GuiError::kernel)
+}
+
+/// `/bind` 扫码绑定：取消。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn channel_bind_cancel(
+    state: State<'_, AppState>,
+    bind_id: String,
+) -> Result<(), GuiError> {
+    let coord = state.kernel_snapshot();
+    coord
+        .channel_bind_cancel(bind_id)
+        .await
+        .map_err(GuiError::kernel)
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn mailbox_snapshot(
     state: State<'_, AppState>,
