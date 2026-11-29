@@ -26,6 +26,8 @@ grep 'Loaded 0 active cron jobs' ~/.yomi-test/logs/daemon.$(date +%Y-%m-%d).log
 
 观测：db `~/.yomi-test/yomi.db`、转录 `~/.yomi-test/sessions/<sid>.jsonl`、日志 `~/.yomi-test/logs/`。取 id 用 sqlite、改状态用 CLI。approval 群 `oc_4b1f6d93…`。绝不 `daemon restart` 生产 daemon。
 
+**红线：测试 daemon 绝不携带生产 channel 凭据**（2026-11-29 事故：fs e2e 手搓 /tmp 配置克隆生产 config.toml，key 清了但 `[[channels]]` 留着生产 app_id——测试 daemon 一连 ws 就与生产 daemon 负载均衡瓜分事件，hrli 七条消息被抢进无 key daemon 各回一张 🙀 卡，生产日志零记录）。config 只许用 `config-test.toml`（test bot）；确需自带 config（wire harness 等）必须无 `[[channels]]` 或 `enabled = false`。跑完即 stop——存活测试 daemon 每多活一分钟都在抢生产消息。
+
 **跑 evals/harness-e2e.sh 需第四件套**：`YOMI_DB="$HOME/.yomi-test/yomi.db"`——脚本的 sqlite 断言与 `SESS_DIR` 从 `YOMI_DB` 派生，缺省指向生产 db/rules（2026-09-06 教训：rules 孤儿文件写进生产、sessions 断言全歪）。另：`session send` 后到 agent spawn 之间 `phase` 仍是 idle（mailbox 排队窗口），自写 wait 循环先 `sleep 3` 再轮询，否则过早判 idle（同日探针 cleanup 竞态惨案）。
 
 ## 2. 测飞书通道
@@ -104,3 +106,4 @@ cargo test -p kernel e2e_feishu -- --ignored --nocapture
 | 新代码「不生效」（新功能/新日志串全无） | `target/debug/yomi` 的 mtime——cargo 显示 Compiling ≠ 二进制被替换；陈旧就 rm 后重链。build 只花几秒且无 Compiling 行就是嗅觉信号（2026-10-21 同日两遇） |
 | 测试 daemon 没有 debug 级日志 | `daemon restart` 的替代进程由旧 daemon 拉起、不继承当前 shell 的 RUST_LOG——先 stop，再带变量 start |
 | 加 reaction 触发了 bot 回声过滤/测不到事件 | lark-cli 加 reaction 默认 **bot 身份**（operator_type=app，按设计被过滤）；`--as user` 才是用户身份，且用户令牌需 scope `im:message.reactions:write_only`（device flow 授权） |
+| 用户收到「API key not configured」卡但生产日志零记录 | `pgrep -lf 'target/debug/yomi'` 找第二个连同一 feishu app 的 daemon——飞书 ws 多连接负载均衡瓜分事件（2026-11-29 事故） |
