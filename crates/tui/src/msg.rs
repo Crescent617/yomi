@@ -6,6 +6,18 @@ use kernel::checkpoint::Checkpoint;
 use kernel::event::Event as AppEvent;
 use kernel::types::ContentBlock;
 
+/// 绑定弹窗的视图状态（/bind）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindView {
+    /// 所属绑定会话 id；begin 失败的视图为空串。
+    /// 轮询更新凭它过滤跨会话的迟到消息（关闭后立刻重绑的场景）。
+    pub bind_id: String,
+    pub url: String,
+    /// waiting / success / expired / failed / restarting
+    pub status: String,
+    pub detail: Option<String>,
+}
+
 /// User event type for tuirealm
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UserEvent {
@@ -106,6 +118,7 @@ pub enum Msg {
 
     // Help dialog
     CloseHelpDialog, // Close the help dialog
+    CloseBindDialog, // Close the bind dialog（恢复焦点到输入框）
 
     // Checkpoint commands
     CommandRewind,                            // /rewind - show checkpoint picker
@@ -129,6 +142,10 @@ pub enum Msg {
         model_id: String,
         context_window: u32,
     },
+
+    // 扫码绑定 (/bind)
+    CommandBind(Option<String>), // /bind [platform] - 申请绑定链接并弹窗
+    BindUpdate(BindView),        // 绑定状态更新（链接/轮询状态）
 
     // Context window (/ctx)
     CommandCtx(Option<String>), // /ctx [value|reset] - query or set the session override

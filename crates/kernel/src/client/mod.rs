@@ -340,6 +340,18 @@ pub trait KernelApi: Send + Sync {
         session_id: Option<String>,
     ) -> Result<String>;
 
+    // ── 扫码绑定（/bind feishu）────────────────────────────────────
+    /// 申请绑定链接，返回 `(bind_id, url, expires_in_secs, poll_interval_ms)`。
+    async fn channel_bind_begin(
+        &self,
+        platform: String,
+        domain: Option<String>,
+    ) -> Result<crate::channels::bind::BindBegin>;
+    /// 轮询绑定状态；success 时凭据已写配置并触发 daemon 重启。
+    async fn channel_bind_poll(&self, bind_id: String) -> Result<crate::channels::bind::BindPoll>;
+    /// 取消绑定会话。
+    async fn channel_bind_cancel(&self, bind_id: String) -> Result<()>;
+
     // ── Channels ───────────────────────────────────────────────────────
     /// Open a platform thread in `chat_id` and run `text` in a fresh
     /// session bound to it. Returns the session id, anchor message id

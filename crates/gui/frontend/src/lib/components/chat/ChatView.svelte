@@ -24,6 +24,7 @@
   import ChatInput from "./ChatInput.svelte";
   import QuoteSelectionPopover from "./QuoteSelectionPopover.svelte";
   import BtwCard from "./BtwCard.svelte";
+  import BindCard from "./BindCard.svelte";
   import LoadingPlaceholder from "../ui/LoadingPlaceholder.svelte";
   import PopoverPanel from "../ui/PopoverPanel.svelte";
   import FilePreview from "../editor/FilePreview.svelte";
@@ -1461,6 +1462,7 @@
           >
             <MessageList />
             <BtwCard sessionId={activeSession.id} />
+            <BindCard />
           </div>
           <div class="shrink-0 w-full">
             <div class="mx-auto w-full max-w-4xl px-4 lg:px-6">

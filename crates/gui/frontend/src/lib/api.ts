@@ -833,6 +833,38 @@ export async function btw(
   });
 }
 
+// ── 扫码绑定（/bind） ──
+
+export interface BindBegin {
+  bind_id: string;
+  url: string;
+  expires_in_secs: number;
+  poll_interval_ms: number;
+}
+
+export interface BindPoll {
+  status: string; // waiting | success | expired | failed
+  app_id?: string;
+  owner_open_id?: string;
+  error?: string;
+  poll_interval_ms: number;
+}
+
+export async function channelBindBegin(
+  platform: string,
+  domain?: string,
+): Promise<BindBegin> {
+  return invokeCmd("channel_bind_begin", { platform, domain: domain ?? null });
+}
+
+export async function channelBindPoll(bind_id: string): Promise<BindPoll> {
+  return invokeCmd("channel_bind_poll", { bind_id });
+}
+
+export async function channelBindCancel(bind_id: string): Promise<void> {
+  return invokeCmd("channel_bind_cancel", { bind_id });
+}
+
 // ── Mailbox（pending 消息管理面） ──
 
 export interface MailboxItem {

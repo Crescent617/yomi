@@ -9,6 +9,7 @@ import * as api from "./api";
 import { showNotification } from "./state.svelte";
 import { forkSession } from "./session";
 import { askBtw } from "./btw.svelte";
+import { startBind } from "./bind.svelte";
 import { SLASH_COMMANDS } from "./commands";
 import { buildContentBlocks, type TaggedContentBlock } from "./types";
 
@@ -172,6 +173,18 @@ export async function runSessionCommand(
           return "handled";
         }
         await askBtw(session_id, question);
+        return "handled";
+      }
+      case "/bind": {
+        const platform = parts[1]?.toLowerCase() ?? "feishu";
+        if (platform !== "feishu") {
+          showNotification(
+            `暂不支持绑定 ${platform}（当前仅 feishu）`,
+            "warning",
+          );
+          return "failed";
+        }
+        await startBind(platform);
         return "handled";
       }
       default:

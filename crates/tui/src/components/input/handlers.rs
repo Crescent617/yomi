@@ -95,6 +95,7 @@ impl InputComponent {
                 Some(Msg::CommandCtx(arg))
             }
             "/compact" => Some(Msg::CommandCompact),
+            "/bind" => Some(Msg::CommandBind(parts.get(1).map(|s| (*s).to_string()))),
             "/rewind" => Some(Msg::CommandRewind),
             "/undo" => Some(Msg::CommandUndo),
             "/help" => Some(Msg::CommandHelp),
