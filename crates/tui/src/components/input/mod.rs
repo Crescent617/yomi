@@ -28,7 +28,10 @@ pub const SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/rewind", "Restore conversation/file checkpoint"),
     ("/undo", "Undo last turn"),
     ("/compact", "Force message compaction"),
-    ("/bind", "[platform] Bind channel via QR link (feishu)"),
+    (
+        "/channels",
+        "Manage channels (add / delete / re-bind / details)",
+    ),
     (
         "/steer",
         "[content] Inject before next turn (bare: steer queued message)",

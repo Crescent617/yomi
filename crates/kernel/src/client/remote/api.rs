@@ -815,9 +815,16 @@ impl KernelApi for RemoteKernel {
         &self,
         platform: String,
         domain: Option<String>,
+        name: Option<String>,
+        force: bool,
     ) -> Result<crate::channels::bind::BindBegin> {
-        self.call_json(ReqMethod::ChannelBindBegin { platform, domain })
-            .await
+        self.call_json(ReqMethod::ChannelBindBegin {
+            platform,
+            domain,
+            name,
+            force,
+        })
+        .await
     }
 
     async fn channel_bind_poll(&self, bind_id: String) -> Result<crate::channels::bind::BindPoll> {
@@ -827,6 +834,18 @@ impl KernelApi for RemoteKernel {
     async fn channel_bind_cancel(&self, bind_id: String) -> Result<()> {
         self.call_unit(ReqMethod::ChannelBindCancel { bind_id })
             .await
+    }
+
+    async fn channel_list_config(&self) -> Result<Vec<crate::channels::bind::ChannelConfigEntry>> {
+        self.call_json(ReqMethod::ChannelListConfig).await
+    }
+
+    async fn channel_remove(&self, name: String) -> Result<()> {
+        self.call_unit(ReqMethod::ChannelRemove { name }).await
+    }
+
+    async fn list_channels(&self) -> Result<Vec<crate::channels::ChannelInfo>> {
+        self.call_json(ReqMethod::ListChannels).await
     }
 
     async fn channel_new_thread(

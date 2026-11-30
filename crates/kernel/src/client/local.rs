@@ -481,8 +481,12 @@ impl KernelApi for Kernel {
         &self,
         platform: String,
         domain: Option<String>,
+        name: Option<String>,
+        force: bool,
     ) -> Result<crate::channels::bind::BindBegin> {
-        self.bind_sessions.begin(&platform, domain.as_deref()).await
+        self.bind_sessions
+            .begin(&platform, domain.as_deref(), name.as_deref(), force)
+            .await
     }
 
     async fn channel_bind_poll(&self, bind_id: String) -> Result<crate::channels::bind::BindPoll> {
@@ -492,6 +496,27 @@ impl KernelApi for Kernel {
     async fn channel_bind_cancel(&self, bind_id: String) -> Result<()> {
         self.bind_sessions.cancel(&bind_id);
         Ok(())
+    }
+
+    async fn channel_list_config(&self) -> Result<Vec<crate::channels::bind::ChannelConfigEntry>> {
+        let path = crate::config::Config::write_path();
+        tokio::task::spawn_blocking(move || crate::channels::bind::list_channel_configs(&path))
+            .await
+            .map_err(|e| crate::types::KernelError::Config(format!("list channels join: {e}")))?
+    }
+
+    async fn channel_remove(&self, name: String) -> Result<()> {
+        // 与 daemon 路径一致：先取消同名在途会话，再文本级删除。
+        // 本地 in-process kernel 不触发重启（同 bind apply 的既有语义）。
+        self.bind_sessions.cancel_by_channel_name(&name);
+        let path = crate::config::Config::write_path();
+        tokio::task::spawn_blocking(move || crate::channels::bind::remove_channel(&path, &name))
+            .await
+            .map_err(|e| crate::types::KernelError::Config(format!("remove channel join: {e}")))?
+    }
+
+    async fn list_channels(&self) -> Result<Vec<crate::channels::ChannelInfo>> {
+        Ok(Self::list_channels(self))
     }
 
     async fn channel_new_thread(

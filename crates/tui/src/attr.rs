@@ -161,6 +161,9 @@ pub const DIALOG_HIDE: &str = "dialog_hide";
 pub const PICKER_ITEMS: &str = "picker_items";
 /// Attribute for setting query in fuzzy picker.
 pub const PICKER_QUERY: &str = "picker_query";
+/// Attribute for reporting a channel-remove failure to the manager dialog
+/// (payload: error message string; unlocks the list and shows the error line).
+pub const CHANNEL_MANAGER_ERROR: &str = "channel_manager_error";
 
 // =============================================================================
 // Todo List

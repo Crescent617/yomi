@@ -148,6 +148,11 @@ fn ok_png() -> &'static [u8] {
 }
 
 fn response_for(method: &str, path: &str) -> Vec<u8> {
+    // WS endpoint negotiation: bad credentials return a non-zero code with
+    // an empty msg (mirrors Feishu's auth failure payload).
+    if method == "POST" && path.starts_with("/callback/ws/endpoint") {
+        return br#"{"code":99991661,"msg":""}"#.into();
+    }
     // Message resource download (received images/files): `img_ok` serves
     // PNG bytes, anything else a JSON error body (which must fail
     // magic-byte detection).
@@ -370,6 +375,46 @@ fn response_for(method: &str, path: &str) -> Vec<u8> {
 fn stub_adapter(base_url: &str) -> super::FeishuAdapter {
     super::FeishuAdapter::new("app".to_string(), "secret".to_string())
         .with_base_url(base_url.to_string())
+}
+
+#[tokio::test]
+async fn ws_endpoint_error_includes_code_and_reports_error_state() {
+    use crate::channels::{ChannelRuntimeState, ChannelStatus};
+
+    let stub = StubFeishu::start().await;
+    let adapter = stub_adapter(&stub.base_url);
+    let err = adapter.ws_endpoint().await.unwrap_err();
+    assert!(err.to_string().contains("99991661"), "{err}");
+
+    // 内部重试不返回 Err，但必须把 Error 与错误详情写入 watch
+    let (tx, mut rx) = tokio::sync::watch::channel(ChannelRuntimeState::default());
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (incoming_tx, _incoming_rx) = tokio::sync::mpsc::channel(1);
+    let handle = tokio::spawn({
+        let cancel = cancel.clone();
+        async move {
+            adapter
+                .run_receiver_with_status(incoming_tx, cancel, tx)
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if rx.borrow().status == ChannelStatus::Error {
+                break;
+            }
+            rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("error state reported");
+    assert!(rx
+        .borrow()
+        .last_error
+        .as_deref()
+        .is_some_and(|e| e.contains("99991661")));
+    cancel.cancel();
+    handle.await.unwrap().unwrap();
 }
 
 // ── Request-construction tests ──────────────────────────────────────

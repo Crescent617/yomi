@@ -15,5 +15,6 @@ pub enum Id {
     CheckpointPicker, // Fuzzy finder for checkpoint rewind (/rewind)
     HelpDialog,       // Help dialog for keyboard shortcuts
     BindDialog,       // 扫码绑定弹窗 (/bind)
+    ChannelManager,   // 渠道管理面板 (/bind 无参)
     TodoList,         // Floating todo list panel
 }

@@ -369,6 +369,17 @@ impl Model {
             vec![Sub::new(EventClause::Any, SubClause::Always)],
         )?;
 
+        // Mount channel manager dialog (hidden by default; Tick drives
+        // throttled status refresh while the panel is open)
+        app.mount(
+            Id::ChannelManager,
+            Box::new(crate::components::ChannelManagerDialog::new()),
+            vec![
+                Sub::new(EventClause::Tick, SubClause::Always),
+                Sub::new(EventClause::Any, SubClause::Always),
+            ],
+        )?;
+
         // Mount todo list component (floating panel)
         app.mount(
             Id::TodoList,

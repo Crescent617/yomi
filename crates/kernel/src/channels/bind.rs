@@ -59,6 +59,9 @@ impl BindPlatform {
 /// 进行中的绑定会话（`bind_id` 索引，daemon 级单例持有）
 pub struct BindSession {
     platform: BindPlatform,
+    /// 落盘目标通道名——begin 时解析固化（显式指定或自动编号），
+    /// apply 不再回读平台缺省名。
+    channel_name: String,
     device_code: String,
     base_url: String,
     expires_at: Instant,
@@ -103,6 +106,10 @@ pub struct BindBegin {
     pub url: String,
     pub expires_in_secs: u64,
     pub poll_interval_ms: u64,
+    /// 解析后的落盘通道名（前端展示「将保存为 …」）。旧 daemon 不返回
+    /// 此字段，serde default 兼容。
+    #[serde(default)]
+    pub channel_name: String,
 }
 
 /// poll 的返回（wire 载荷）。`status`: waiting/success/expired/failed/
@@ -155,10 +162,34 @@ impl BindSessions {
     }
 
     /// 申请绑定链接。`platform` 当前仅支持 "feishu"；`domain` 缺省 feishu。
-    pub async fn begin(&self, platform: &str, domain: Option<&str>) -> Result<BindBegin> {
+    /// `name` 缺省时按现有 `[[channels]]` 块自动编号（feishu-bot、
+    /// feishu-bot-2…）；显式 name 与现有块重名时需 `force`（re-bind
+    /// 换凭据，落盘原位替换）。
+    pub async fn begin(
+        &self,
+        platform: &str,
+        domain: Option<&str>,
+        name: Option<&str>,
+        force: bool,
+    ) -> Result<BindBegin> {
         let platform = BindPlatform::parse(platform)?;
         let domain = BindDomain::parse(domain.unwrap_or("feishu"))?;
         self.purge_expired();
+
+        // 通道名在 begin 边界解析固化。读 config 失败（权限/IO）直接
+        // 报错——名字解析依赖现有块列表，不能拿空文本猜。
+        let config_path = crate::config::Config::write_path();
+        let config_text = match tokio::fs::read_to_string(&config_path).await {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(KernelError::Config(format!(
+                    "read config {}: {e}",
+                    config_path.display()
+                )))
+            }
+        };
+        let channel_name = resolve_channel_name(&config_text, platform, name, force)?;
 
         let base = domain.accounts_base();
         http_call(base, "init", &[]).await?;
@@ -191,6 +222,10 @@ impl BindSessions {
                 "bind begin returned incomplete qr payload".into(),
             ));
         }
+        // 飞书官方 SDK 契约：launcher 链接必须携带 from=sdk&tp=sdk&source=…。
+        // 裸 user_code 链接在飞书 App 扫一扫会被退回主页，在浏览器打开也
+        // 无法走完 PersonalAgent 创建回调（poll 永远 authorization_pending）。
+        let url = with_sdk_source_params(&url);
         let expires_in = r
             .get("expire_in")
             .or_else(|| r.get("expires_in"))
@@ -206,6 +241,7 @@ impl BindSessions {
         let bind_id = format!("bind_{}", ulid::Ulid::new());
         let session = BindSession {
             platform,
+            channel_name: channel_name.clone(),
             device_code,
             base_url: base.to_string(),
             expires_at: Instant::now() + Duration::from_secs(expires_in),
@@ -223,6 +259,7 @@ impl BindSessions {
             url,
             expires_in_secs: expires_in,
             poll_interval_ms: interval * 1000,
+            channel_name,
         })
     }
 
@@ -288,19 +325,25 @@ impl BindSessions {
 
         let err = r.get("error").and_then(|v| v.as_str()).unwrap_or("");
         match err {
-            "" | "authorization_pending" => Ok(BindPoll {
-                status: "waiting".into(),
-                app_id: None,
-                owner_open_id: None,
-                error: None,
-                poll_interval_ms: interval.as_millis() as u64,
-            }),
+            "" | "authorization_pending" => {
+                // 既无凭据也无 error：可能是正常 pending，也可能是平台返回了
+                // {code, msg} / {error_description} 等未识别结构。不能把异常
+                // 静默吞成 waiting——提取可读摘要放进 detail 供前端展示。
+                let hint = poll_pending_hint(&r);
+                Ok(BindPoll {
+                    status: "waiting".into(),
+                    app_id: None,
+                    owner_open_id: None,
+                    error: hint,
+                    poll_interval_ms: interval.as_millis() as u64,
+                })
+            }
             "slow_down" => Ok(BindPoll {
                 status: "waiting".into(),
                 app_id: None,
                 owner_open_id: None,
                 error: None,
-                poll_interval_ms: 10_000,
+                poll_interval_ms: (interval + Duration::from_secs(5)).as_millis() as u64,
             }),
             "access_denied" => {
                 let outcome = BindOutcome::Failed("用户拒绝授权".into());
@@ -361,7 +404,7 @@ impl BindSessions {
     /// poll 在落盘窗口内会看到 `Granted`/`PendingApply` 而加入重试——同内容
     /// 原子写幂等，后写覆盖先写，结果一致。
     async fn apply_outcome(&self, bind_id: &str, interval: Duration) -> BindPoll {
-        let (platform, app_id, app_secret, owner_open_id) = {
+        let (channel_name, platform_type, app_id, app_secret, owner_open_id) = {
             let sessions = self.sessions.lock().unwrap();
             let Some(s) = sessions.get(bind_id) else {
                 return outcome_to_poll(
@@ -383,7 +426,8 @@ impl BindSessions {
                         ..
                     },
                 ) => (
-                    s.platform,
+                    s.channel_name.clone(),
+                    s.platform.platform_type(),
                     app_id.clone(),
                     app_secret.clone(),
                     owner_open_id.clone(),
@@ -403,8 +447,8 @@ impl BindSessions {
         let joined = tokio::task::spawn_blocking(move || {
             let r = apply_credentials(
                 &path,
-                &platform.default_channel_name(),
-                platform.platform_type(),
+                &channel_name,
+                platform_type,
                 &app_id,
                 &app_secret,
                 owner_open_id.as_deref(),
@@ -455,6 +499,15 @@ impl BindSessions {
         self.sessions.lock().unwrap().remove(bind_id);
     }
 
+    /// 丢弃指定通道名的全部在途会话（`ChannelRemove` 前调用，防止
+    /// 渠道删除后又被在途 QR 流程写回）。
+    pub fn cancel_by_channel_name(&self, channel_name: &str) {
+        self.sessions
+            .lock()
+            .unwrap()
+            .retain(|_, s| s.channel_name != channel_name);
+    }
+
     /// 置位「已触发 daemon 重启」标记，仅第一次调用返回 true——
     /// dispatcher 据此保证重启只触发一次（重复 poll 到 success 不再重启）。
     pub fn mark_restart_signalled(&self, bind_id: &str) -> bool {
@@ -471,6 +524,63 @@ impl BindSessions {
     fn purge_expired(&self) {
         let mut sessions = self.sessions.lock().unwrap();
         sessions.retain(|_, s| s.created.elapsed() < SESSION_TTL);
+    }
+}
+
+/// 为飞书 launcher 验证链接追加官方 SDK 要求的来源参数
+/// （`from=sdk&tp=sdk&source=yomi`），保留服务端已有的全部查询参数。
+/// 若平台未来已自带 `from`/`tp` 则尊重原值不重复添加。
+fn with_sdk_source_params(raw: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    let existing: std::collections::HashSet<String> =
+        url.query_pairs().map(|(k, _)| k.into_owned()).collect();
+    let missing: Vec<_> = [("from", "sdk"), ("tp", "sdk"), ("source", "yomi")]
+        .into_iter()
+        .filter(|(k, _)| !existing.contains(*k))
+        .collect();
+    if !missing.is_empty() {
+        url.query_pairs_mut().extend_pairs(missing);
+    }
+    url.to_string()
+}
+
+/// 从「无凭据且无顶层 error」的 poll 响应里提取排障线索。
+/// 标准 RFC 8628 pending 响应为 `{"error":"authorization_pending"}`，
+/// 返回 None；其余结构（如飞书业务错误 `{code, msg}` 或
+/// `error_description`）返回摘要，避免被静默当成 waiting 无限转圈。
+fn poll_pending_hint(r: &serde_json::Value) -> Option<String> {
+    if r.get("error")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty())
+    {
+        return None;
+    }
+    for key in ["error_description", "msg", "message"] {
+        if let Some(s) = r.get(key).and_then(|v| v.as_str()) {
+            if !s.is_empty() && s != "authorization_pending" {
+                return Some(s.to_string());
+            }
+        }
+    }
+    if let Some(code) = r.get("code").and_then(|v| v.as_i64()) {
+        if code != 0 {
+            return Some(format!("platform returned code={code}"));
+        }
+    }
+    // 既非标准 pending 也非已知错误结构：给出字段名提示（不含值，防泄露）
+    let keys: Vec<&str> = r
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default();
+    if keys.is_empty() || (keys.len() == 1 && keys[0] == "error") {
+        None
+    } else {
+        Some(format!(
+            "unrecognized poll response (fields: {})",
+            keys.join(",")
+        ))
     }
 }
 
@@ -587,6 +697,205 @@ fn backup_path(config_path: &std::path::Path) -> std::path::PathBuf {
 }
 
 // ── [[channels]] 文本级 upsert（移植自 feishu-bind，逐字节保留其他内容）──
+
+/// 通道名合法性：小写字母/数字/中划线，字母或数字开头，最长 32——
+/// TOML basic string 与日志/卡片展示双安全。
+fn valid_channel_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() && !bytes[0].is_ascii_digit() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+/// 自动编号：`feishu-bot` 起，占用则 `feishu-bot-2`、`-3`…首个空位。
+fn auto_channel_name(existing: &std::collections::HashSet<String>, base: &str) -> String {
+    if !existing.contains(base) {
+        return base.to_string();
+    }
+    let mut n: u32 = 2;
+    loop {
+        let candidate = format!("{base}-{n}");
+        if !existing.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// 解析落盘通道名：显式 name 校验合法性、重名需 force（re-bind）；
+/// 缺省按现有块（含 disabled）自动编号。
+fn resolve_channel_name(
+    config_text: &str,
+    platform: BindPlatform,
+    requested: Option<&str>,
+    force: bool,
+) -> Result<String> {
+    let existing: std::collections::HashSet<String> = find_channel_blocks(config_text)
+        .into_iter()
+        .filter_map(|(_, _, name)| name)
+        .collect();
+    match requested {
+        Some(name) => {
+            if !valid_channel_name(name) {
+                return Err(KernelError::Config(format!(
+                    "invalid channel name '{name}' (lowercase letters, digits and \
+                     hyphens, starting with a letter or digit, max 32 chars)"
+                )));
+            }
+            if existing.contains(name) && !force {
+                return Err(KernelError::Config(format!(
+                    "channel '{name}' already exists (choose another name, or \
+                     re-bind with force to overwrite its credentials)"
+                )));
+            }
+            Ok(name.to_string())
+        }
+        None => Ok(auto_channel_name(
+            &existing,
+            &platform.default_channel_name(),
+        )),
+    }
+}
+
+/// 自动编号建议名（TUI 命名输入框预填）：与 begin 缺省解析同一规则，
+/// 避免前端各自实现漂移。`existing` 为现有 `[[channels]]` 块名。
+pub fn suggest_channel_name(existing: &[String], platform: &str) -> String {
+    let base = BindPlatform::parse(platform)
+        .map_or_else(|_| "feishu-bot".to_string(), |p| p.default_channel_name());
+    let set: std::collections::HashSet<String> = existing.iter().cloned().collect();
+    auto_channel_name(&set, &base)
+}
+
+/// config 级渠道条目（`ChannelListConfig` 的返回元素）：来自
+/// `[[channels]]` 配置而非运行时状态，disabled 的块也在列。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChannelConfigEntry {
+    pub name: String,
+    pub platform_type: String,
+    /// `app_id` 非机密（飞书后台可见）；无 `app_id` 字段的平台（telegram）
+    /// 为空串。`app_secret` 绝不返回。
+    pub app_id: String,
+    pub enabled: bool,
+    pub admin_users: Vec<String>,
+}
+
+/// 列出 config 里的全部 `[[channels]]` 块（含 disabled）。用 toml 解析
+/// （daemon 能运行说明 config 是合法 TOML）；文件不存在返回空列表。
+pub fn list_channel_configs(config_path: &std::path::Path) -> Result<Vec<ChannelConfigEntry>> {
+    let text = match std::fs::read_to_string(config_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(KernelError::Config(format!(
+                "read config {}: {e}",
+                config_path.display()
+            )))
+        }
+    };
+    let value: toml::Value = toml::from_str(&text)
+        .map_err(|e| KernelError::Config(format!("parse config {}: {e}", config_path.display())))?;
+    let mut out = Vec::new();
+    if let Some(channels) = value.get("channels").and_then(|c| c.as_array()) {
+        for ch in channels {
+            let Some(name) = ch.get("name").and_then(|n| n.as_str()) else {
+                continue;
+            };
+            let platform = ch.get("platform");
+            let platform_type = platform
+                .and_then(|p| p.get("type"))
+                .and_then(|t| t.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let app_id = platform
+                .and_then(|p| p.get("app_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let enabled = ch
+                .get("enabled")
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(true);
+            let admin_users = ch
+                .get("admin_users")
+                .and_then(toml::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            out.push(ChannelConfigEntry {
+                name: name.to_string(),
+                platform_type,
+                app_id,
+                enabled,
+                admin_users,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// 从 config.toml 文本级删除名为 `name` 的 `[[channels]]` 块（含归属的
+/// `[channels.*]` 子表），其余内容与注释逐字节保留；写前留
+/// `.bind-bak` 备份。块不存在时报错。
+pub fn remove_channel(config_path: &std::path::Path, name: &str) -> Result<()> {
+    // 读径与 apply_credentials 同一纪律：仅 NotFound 可容忍（报
+    // 「config 不存在」），其余读失败直接报错，绝不以空文本覆盖。
+    let text = match std::fs::read_to_string(config_path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(KernelError::Config(format!(
+                "config {} not found",
+                config_path.display()
+            )))
+        }
+        Err(e) => {
+            return Err(KernelError::Config(format!(
+                "read config {}: {e}",
+                config_path.display()
+            )))
+        }
+    };
+    let new_text = remove_channel_block(&text, name)
+        .ok_or_else(|| KernelError::Config(format!("channel '{name}' not found in config")))?;
+    let backup = backup_path(config_path);
+    if let Err(e) = write_private_file(&backup, &text) {
+        tracing::warn!("bind: backup config to {} failed: {e}", backup.display());
+    }
+    crate::config::Config::set_kernel_config_at(config_path, &new_text)?;
+    Ok(())
+}
+
+/// 删除 name 块，返回新文本；未找到返回 None。块区间含 `[channels.*]`
+/// 子表（`find_channel_blocks` 已保证归属）；块前的一个分隔空行一并
+/// 吸收，避免留下连续空行。
+fn remove_channel_block(text: &str, name: &str) -> Option<String> {
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    for (start, end, bname) in find_channel_blocks(text) {
+        if bname.as_deref() == Some(name) {
+            let mut start = start;
+            if start > 0 && lines[start - 1].trim().is_empty() {
+                start -= 1;
+            }
+            let mut out = String::new();
+            for l in &lines[..start] {
+                out.push_str(l);
+            }
+            for l in &lines[end..] {
+                out.push_str(l);
+            }
+            return Some(out);
+        }
+    }
+    None
+}
 
 /// 写含 secret 的私有文件：unix 下 0600（备份含 `app_secret` 明文，不能落
 /// umask 默认的 0644）；Windows 无 unix mode 语义，按用户目录默认 ACL

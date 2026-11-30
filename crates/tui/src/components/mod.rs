@@ -2,6 +2,7 @@
 
 pub mod banner;
 pub mod bind_dialog;
+pub mod channel_manager_dialog;
 pub mod chat_view;
 pub mod completion_list;
 pub mod dialog;
@@ -19,6 +20,7 @@ pub mod wrap_paragraph;
 
 pub use banner::{BannerComponent, BannerData};
 pub use bind_dialog::BindDialog;
+pub use channel_manager_dialog::ChannelManagerDialog;
 pub use chat_view::ChatViewComponent;
 pub use completion_list::CompletionList;
 pub use dialog::{SelectDialog, SelectDialogComponent};

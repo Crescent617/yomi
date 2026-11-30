@@ -149,12 +149,20 @@ pub enum ReqMethod {
     Restart,
 
     // ── 扫码绑定（/bind feishu）─────────────────────────────────────
-    /// 申请绑定链接：返回 `{ bind_id, url, expires_in_secs, poll_interval_ms }`。
+    /// 申请绑定链接：返回 `{ bind_id, url, expires_in_secs, poll_interval_ms,
+    /// channel_name }`。
     ChannelBindBegin {
         /// 目标平台，当前仅 "feishu"
         platform: String,
         /// feishu（默认）| lark 国际版
         domain: Option<String>,
+        /// 目标通道名；缺省自动编号（feishu-bot、feishu-bot-2…）。
+        /// 与现有块重名时需 `force`。
+        #[serde(default)]
+        name: Option<String>,
+        /// 允许覆盖同名通道的凭据（re-bind）；仅配显式 name 有意义。
+        #[serde(default)]
+        force: bool,
     },
     /// 轮询绑定状态：`{ status: waiting|success|expired|failed, app_id?,
     /// owner_open_id?, error?, poll_interval_ms }`。success 时凭据已写入
@@ -165,6 +173,14 @@ pub enum ReqMethod {
     /// 取消并丢弃绑定会话。
     ChannelBindCancel {
         bind_id: String,
+    },
+    /// 列出 config 级渠道条目（`[[channels]]`，含 disabled），供 /bind
+    /// 管理面板。返回 `Vec<ChannelConfigEntry>`。
+    ChannelListConfig,
+    /// 文本级删除指定 `[[channels]]` 块（留 `.bind-bak` 备份）并触发
+    /// daemon 重启；未知 name 报 rpc_error。
+    ChannelRemove {
+        name: String,
     },
 
     // ── Files ────────────────────────────────────────────────────────────

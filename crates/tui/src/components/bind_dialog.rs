@@ -1,4 +1,4 @@
-//! 扫码绑定弹窗（/bind）：展示绑定链接与轮询状态，q/Esc 关闭。
+//! 授权绑定弹窗（/channels）：展示绑定链接与轮询状态，Esc 返回渠道面板。
 
 use tuirealm::{
     command::{Cmd, CmdResult},
@@ -8,13 +8,18 @@ use tuirealm::{
     ratatui::{
         layout::Rect,
         style::Style,
+        text::Line,
         widgets::{Clear, Paragraph},
         Frame,
     },
     state::{State, StateValue},
 };
 
-use crate::{attr, msg::BindView, msg::Msg, theme::colors};
+use crate::{
+    attr,
+    msg::{BindView, Msg},
+    theme::colors,
+};
 
 use super::dialog::{dialog_block, dialog_inner_area};
 
@@ -39,7 +44,7 @@ impl BindDialog {
         self.active = true;
     }
 
-    /// 状态更新：url 为空时保留已有链接，只刷新 status/detail
+    /// 状态更新：url 为空时保留已有链接与通道名，只刷新 status/detail
     pub fn update(&mut self, view: BindView) {
         if view.url.is_empty() {
             if let Some(v) = &mut self.view {
@@ -62,7 +67,51 @@ impl BindDialog {
     fn render_dialog(&self, frame: &mut Frame, area: Rect) {
         let Some(view) = &self.view else { return };
         let dialog_width = area.width.min(72);
-        let dialog_height = 9.min(area.height.saturating_sub(2));
+        let max_height = area.height.saturating_sub(2);
+        // dialog_inner_area 水平各留 1：内容预算宽度
+        let inner_width = (dialog_width.saturating_sub(2) as usize).max(20);
+
+        let status_line = match view.status.as_str() {
+            "waiting" => match &view.detail {
+                Some(d) => format!("Waiting for authorization… ({d})"),
+                None => "Waiting for authorization…".to_string(),
+            },
+            "success" => "✅ Bound. daemon restarting to apply config…".to_string(),
+            "restarting" => {
+                "🔄 daemon restarting (bind likely succeeded) — reconnect to verify".to_string()
+            }
+            "expired" => "❌ Link expired — run /channels again".to_string(),
+            "pending_apply" => format!(
+                "⏳ Authorized; writing credentials failed (retrying): {}",
+                view.detail.as_deref().unwrap_or("")
+            ),
+            "failed" => format!("❌ Bind failed: {}", view.detail.as_deref().unwrap_or("")),
+            _ => view.status.clone(),
+        };
+
+        // 按内宽折行（Paragraph 无 wrap，长行会被裁剪）
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        lines.push(Line::from(
+            "Open this link in your browser to authorize (bot auto-created):",
+        ));
+        if !view.channel_name.is_empty() {
+            lines.push(
+                Line::from(format!("will be saved as: {}", view.channel_name))
+                    .style(Style::default().fg(colors::text_muted())),
+            );
+        }
+        lines.push(Line::from(""));
+        for chunk in chunk_str(&view.url, inner_width) {
+            lines.push(Line::from(format!("  {chunk}")));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(status_line));
+        lines.push(Line::from(""));
+        lines.push(
+            Line::from("[c] copy link   Esc back").style(Style::default().fg(colors::text_muted())),
+        );
+
+        let dialog_height = (lines.len() as u16 + 2).min(max_height);
         let dialog_area = Rect {
             x: area.x + (area.width.saturating_sub(dialog_width)) / 2,
             y: area.y + (area.height.saturating_sub(dialog_height)) / 2,
@@ -72,29 +121,7 @@ impl BindDialog {
         frame.render_widget(Clear, dialog_area);
         let block = dialog_block("Bind Feishu Channel");
         let inner = dialog_inner_area(dialog_area);
-
-        let status_line = match view.status.as_str() {
-            "waiting" => match &view.detail {
-                Some(d) => format!("Waiting for QR scan authorization… ({d})"),
-                None => "Waiting for QR scan authorization…".to_string(),
-            },
-            "success" => "✅ Bound. daemon restarting to apply config…".to_string(),
-            "restarting" => {
-                "🔄 daemon restarting (bind likely succeeded) — reconnect to verify".to_string()
-            }
-            "expired" => "❌ Link expired — run /bind again".to_string(),
-            "pending_apply" => format!(
-                "⏳ Authorized; writing credentials failed (retrying): {}",
-                view.detail.as_deref().unwrap_or("")
-            ),
-            "failed" => format!("❌ Bind failed: {}", view.detail.as_deref().unwrap_or("")),
-            _ => view.status.clone(),
-        };
-        let content = format!(
-            "Open this link in the Feishu mobile app to bind (bot auto-created):\n\n  {}\n\n{}\n\nPress q to close",
-            view.url, status_line
-        );
-        let para = Paragraph::new(content).style(Style::default().fg(colors::text_primary()));
+        let para = Paragraph::new(lines).style(Style::default().fg(colors::text_primary()));
         frame.render_widget(para, inner);
         frame.render_widget(block, dialog_area);
     }
@@ -104,6 +131,17 @@ impl Default for BindDialog {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 按显示宽度硬折行（URL 为 ASCII，按字节切即可）。
+fn chunk_str(s: &str, width: usize) -> Vec<String> {
+    if s.is_empty() {
+        return vec![String::new()];
+    }
+    s.as_bytes()
+        .chunks(width)
+        .map(|c| String::from_utf8_lossy(c).into_owned())
+        .collect()
 }
 
 impl Component for BindDialog {
@@ -166,9 +204,21 @@ impl AppComponent<Msg, crate::msg::UserEvent> for BindDialog {
             return None;
         }
         match *ev {
+            // c：复制绑定链接到剪贴板（结果由 app 弹 notification）
+            Event::Keyboard(KeyEvent {
+                code: Key::Char('c'),
+                modifiers: KeyModifiers::NONE,
+            }) => {
+                if let Some(view) = &self.view {
+                    if !view.url.is_empty() {
+                        return Some(Msg::CopyText(view.url.clone()));
+                    }
+                }
+                None
+            }
             Event::Keyboard(
                 KeyEvent {
-                    code: Key::Char('q') | Key::Esc,
+                    code: Key::Esc,
                     modifiers: KeyModifiers::NONE,
                 }
                 | KeyEvent {

@@ -119,11 +119,16 @@ impl KernelServer {
                     ),
                 }
             }
-            ReqMethod::ChannelBindBegin { platform, domain } => rpc_body(
+            ReqMethod::ChannelBindBegin {
+                platform,
+                domain,
+                name,
+                force,
+            } => rpc_body(
                 "channel_bind_begin_failed",
                 self.kernel
                     .bind_sessions
-                    .begin(&platform, domain.as_deref())
+                    .begin(&platform, domain.as_deref(), name.as_deref(), force)
                     .await
                     .and_then(|b| {
                         serde_json::to_value(b)
@@ -168,6 +173,66 @@ impl KernelServer {
                 self.kernel.bind_sessions.cancel(&bind_id);
                 RespBody::Ok {
                     result: serde_json::Value::Null,
+                }
+            }
+            ReqMethod::ChannelListConfig => {
+                let path = self
+                    .config_path
+                    .clone()
+                    .unwrap_or_else(crate::config::Config::write_path);
+                let joined = tokio::task::spawn_blocking(move || {
+                    crate::channels::bind::list_channel_configs(&path)
+                })
+                .await;
+                rpc_body(
+                    "channel_list_config_failed",
+                    match joined {
+                        Ok(Ok(entries)) => serde_json::to_value(entries)
+                            .map_err(|e| crate::types::KernelError::Serde(e.to_string())),
+                        Ok(Err(e)) => Err(e),
+                        Err(e) => Err(crate::types::KernelError::Config(format!(
+                            "list channels task join: {e}"
+                        ))),
+                    },
+                )
+            }
+            ReqMethod::ChannelRemove { name } => {
+                // 先取消同名在途会话，防止渠道删除后又被在途 QR 流程写回。
+                self.kernel.bind_sessions.cancel_by_channel_name(&name);
+                let path = self
+                    .config_path
+                    .clone()
+                    .unwrap_or_else(crate::config::Config::write_path);
+                let joined = tokio::task::spawn_blocking(move || {
+                    crate::channels::bind::remove_channel(&path, &name)
+                })
+                .await;
+                match joined {
+                    Ok(Ok(())) => {
+                        // 删除成功即重启使配置生效（用户单次动作，无需
+                        // mark_restart_signalled 幂等）；应答送达后重启由
+                        // schedule_daemon_restart 保证。
+                        match &self.restart_tx {
+                            Some(restart_tx) => {
+                                if let Err(e) = schedule_daemon_restart(restart_tx) {
+                                    tracing::warn!(
+                                        "channel remove: request daemon restart failed: {e}"
+                                    );
+                                }
+                            }
+                            None => {
+                                tracing::warn!(
+                                    "channel remove: this server cannot restart the daemon; \
+                                     the removal applies on the next restart"
+                                );
+                            }
+                        }
+                        RespBody::Ok {
+                            result: serde_json::Value::Null,
+                        }
+                    }
+                    Ok(Err(e)) => rpc_error("channel_remove_failed", e.to_string()),
+                    Err(e) => rpc_error("channel_remove_failed", format!("remove task join: {e}")),
                 }
             }
             ReqMethod::ReadFile {

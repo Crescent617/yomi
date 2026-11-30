@@ -156,6 +156,53 @@ async fn test_config_wire_round_trip() {
 }
 
 #[tokio::test]
+async fn test_channel_list_and_remove_wire_round_trip() {
+    let root = TempDir::new().unwrap();
+    let config_path = root.path().join("config.toml");
+    let original = "[agent]\ndefault_model = \"m\"\n\n[[channels]]\nname = \"feishu-bot\"\nenabled = true\nadmin_users = [\"ou_a\"]\n\n[channels.platform]\ntype = \"feishu\"\napp_id = \"cli_a\"\napp_secret = \"sec_a\"\n\n[[channels]]\nname = \"feishu-bot-2\"\nenabled = false\n\n[channels.platform]\ntype = \"feishu\"\napp_id = \"cli_b\"\napp_secret = \"sec_b\"\n";
+    std::fs::write(&config_path, original).unwrap();
+    let (restart_tx, mut restart_rx) = tokio::sync::mpsc::channel(1);
+    let (client, _socket_dir, shutdown) =
+        setup_with_config_path(Some(config_path.clone()), Some(restart_tx)).await;
+
+    // list：config 级条目含 disabled 块
+    let list = client.channel_list_config().await.unwrap();
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].name, "feishu-bot");
+    assert!(list[0].enabled);
+    assert_eq!(list[0].platform_type, "feishu");
+    assert_eq!(list[0].app_id, "cli_a");
+    assert_eq!(list[0].admin_users, vec!["ou_a"]);
+    assert_eq!(list[1].name, "feishu-bot-2");
+    assert!(!list[1].enabled);
+
+    // remove 未知 name → 错误、不重启、配置不变
+    let err = client
+        .channel_remove("nope".to_string())
+        .await
+        .expect_err("unknown channel should fail");
+    assert!(err.to_string().contains("not found"), "{err}");
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+
+    // remove 成功：块消失（含子表）、其余逐字节保留、备份留存、触发重启
+    client
+        .channel_remove("feishu-bot".to_string())
+        .await
+        .unwrap();
+    let text = std::fs::read_to_string(&config_path).unwrap();
+    assert!(!text.contains("cli_a") && text.contains("cli_b"));
+    assert!(text.starts_with("[agent]\ndefault_model = \"m\"\n"));
+    let backup = std::fs::read_to_string(root.path().join("config.toml.bind-bak")).unwrap();
+    assert_eq!(backup, original);
+    tokio::time::timeout(std::time::Duration::from_secs(1), restart_rx.recv())
+        .await
+        .expect("restart request timeout")
+        .expect("restart channel closed");
+
+    shutdown.cancel();
+}
+
+#[tokio::test]
 async fn test_get_rules_wire_round_trip() {
     let (client, tmp, shutdown) = setup().await;
     let sid = SessionId::new();

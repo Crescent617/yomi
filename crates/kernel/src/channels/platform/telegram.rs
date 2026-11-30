@@ -3,11 +3,13 @@ use teloxide_core::net::Download;
 use teloxide_core::requests::{Request, Requester};
 use teloxide_core::types::{ChatId, InputFile, MessageEntityKind, ParseMode, Recipient};
 use teloxide_core::Bot;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use crate::channels::{ChannelError, ChannelEvent, ChannelMessage, PlatformAdapter};
+use crate::channels::{
+    ChannelError, ChannelEvent, ChannelMessage, ChannelRuntimeState, ChannelStatus, PlatformAdapter,
+};
 
 pub struct TelegramAdapter {
     bot: Bot,
@@ -441,6 +443,20 @@ impl PlatformAdapter for TelegramAdapter {
         incoming: mpsc::Sender<ChannelEvent>,
         cancel: CancellationToken,
     ) -> Result<(), ChannelError> {
+        self.run_receiver_with_status(
+            incoming,
+            cancel,
+            watch::channel(ChannelRuntimeState::default()).0,
+        )
+        .await
+    }
+
+    async fn run_receiver_with_status(
+        &self,
+        incoming: mpsc::Sender<ChannelEvent>,
+        cancel: CancellationToken,
+        state: watch::Sender<ChannelRuntimeState>,
+    ) -> Result<(), ChannelError> {
         // Skip the update backlog: Telegram keeps unconfirmed updates for
         // up to 24h and the polling offset lives only in memory, so a
         // restart would otherwise replay the last unconfirmed batch —
@@ -467,6 +483,10 @@ impl PlatformAdapter for TelegramAdapter {
 
             match result {
                 Ok(updates) => {
+                    let _ = state.send(ChannelRuntimeState {
+                        status: ChannelStatus::Online,
+                        last_error: None,
+                    });
                     let mut messages = Vec::new();
                     for update in updates {
                         offset = offset.max(i64::from(update.id.0) + 1);
@@ -539,6 +559,10 @@ impl PlatformAdapter for TelegramAdapter {
                 }
                 Err(e) => {
                     debug!(error = %e, "Telegram getUpdates failed, retrying");
+                    let _ = state.send(ChannelRuntimeState {
+                        status: ChannelStatus::Error,
+                        last_error: Some(format!("getUpdates failed: {e}")),
+                    });
                     tokio::select! {
                         () = cancel.cancelled() => break,
                         () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {},

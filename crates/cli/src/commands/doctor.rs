@@ -128,14 +128,19 @@ pub async fn run(global: &GlobalArgs) -> Result<()> {
                 }
                 for info in &infos {
                     // 连接健康只以 daemon Hello 为准（见上）；渠道行纯信息
-                    // 展示（STATUS_CONNECTING=receiver 在收 / Idle=已退出），
+                    // 展示（Online=已连上 / Connecting=握手或重连中 / Idle=已退出），
                     // 不参与门禁判定。
-                    let note = match info.status {
+                    let state = match info.status {
+                        kernel::channels::ChannelStatus::Online => "online",
                         kernel::channels::ChannelStatus::Error => "error",
-                        kernel::channels::ChannelStatus::Connecting => "receiving",
-                        kernel::channels::ChannelStatus::Idle => "not receiving",
+                        kernel::channels::ChannelStatus::Connecting => "connecting",
+                        kernel::channels::ChannelStatus::Idle => "stopped",
                     };
-                    checks.push(check(Level::Ok, &format!("channel:{}", info.name), note));
+                    let note = match &info.last_error {
+                        Some(err) => format!("{state}: {err}"),
+                        None => state.to_string(),
+                    };
+                    checks.push(check(Level::Ok, &format!("channel:{}", info.name), &note));
                 }
             }
             Err(e) => checks.push(check(Level::Warn, "channels", format!("query failed: {e}"))),

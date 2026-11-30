@@ -34,14 +34,14 @@ use serde_json::json;
 use std::num::NonZeroUsize;
 use tokio_tungstenite::tungstenite;
 
-use tokio::sync::mpsc;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, watch, Mutex};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use crate::channels::feishu_events::{build_ping, FRAME_TIMEOUT, PING_INTERVAL};
 use crate::channels::{
-    ChannelError, ChannelEvent, DocPermissionRequest, PlatformAdapter, MAX_RETRY_DELAY,
+    ChannelError, ChannelEvent, ChannelRuntimeState, ChannelStatus, DocPermissionRequest,
+    PlatformAdapter, MAX_RETRY_DELAY,
 };
 
 const FEISHU_BASE_URL: &str = "https://open.feishu.cn";
@@ -557,9 +557,13 @@ impl FeishuAdapter {
             .map_err(|e| api_err("ws endpoint parse", e))?;
 
         if resp["code"].as_i64().unwrap_or(-1) != 0 {
+            let code = resp["code"].as_i64().unwrap_or(-1);
+            let msg = resp["msg"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
             return Err(ChannelError::Platform(format!(
-                "ws endpoint error: {}",
-                resp["msg"].as_str().unwrap_or("unknown")
+                "ws endpoint error (code {code}): {msg}"
             )));
         }
 
@@ -727,7 +731,27 @@ impl PlatformAdapter for FeishuAdapter {
         incoming: mpsc::Sender<ChannelEvent>,
         cancel: CancellationToken,
     ) -> Result<(), ChannelError> {
+        self.run_receiver_with_status(
+            incoming,
+            cancel,
+            watch::channel(ChannelRuntimeState::default()).0,
+        )
+        .await
+    }
+
+    async fn run_receiver_with_status(
+        &self,
+        incoming: mpsc::Sender<ChannelEvent>,
+        cancel: CancellationToken,
+        state: watch::Sender<ChannelRuntimeState>,
+    ) -> Result<(), ChannelError> {
         let mut retry = std::time::Duration::from_secs(5);
+        let report_error = |e: &ChannelError| {
+            let _ = state.send(ChannelRuntimeState {
+                status: ChannelStatus::Error,
+                last_error: Some(e.to_string()),
+            });
+        };
 
         loop {
             if cancel.is_cancelled() {
@@ -738,6 +762,7 @@ impl PlatformAdapter for FeishuAdapter {
                 Ok(ep) => ep,
                 Err(e) => {
                     error!(error = %e, "ws endpoint failed, retrying");
+                    report_error(&e);
                     tokio::select! {
                         () = cancel.cancelled() => break,
                         () = tokio::time::sleep(retry) => {},
@@ -750,11 +775,17 @@ impl PlatformAdapter for FeishuAdapter {
             let ws_stream = match crate::utils::http::connect_wss(&url).await {
                 Ok(stream) => {
                     info!("Feishu ws connected");
+                    let _ = state.send(ChannelRuntimeState {
+                        status: ChannelStatus::Online,
+                        last_error: None,
+                    });
                     retry = std::time::Duration::from_secs(5);
                     stream
                 }
                 Err(e) => {
+                    let e = ChannelError::Platform(format!("ws connect failed: {e}"));
                     error!(error = %e, "ws connect failed, retrying");
+                    report_error(&e);
                     tokio::select! {
                         () = cancel.cancelled() => break,
                         () = tokio::time::sleep(retry) => {},
@@ -837,6 +868,13 @@ impl PlatformAdapter for FeishuAdapter {
             }
 
             ping.abort();
+            // 已建立的连接断开：回到连接中，直到下一次握手成功或报错。
+            if !cancel.is_cancelled() {
+                let _ = state.send(ChannelRuntimeState {
+                    status: ChannelStatus::Connecting,
+                    last_error: Some("connection lost, reconnecting".into()),
+                });
+            }
         }
 
         Ok(())

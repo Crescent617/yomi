@@ -3473,7 +3473,7 @@ async fn channel_new_thread_runs_task_in_session_keyed_by_anchor() {
         "mock".to_string(),
         ChannelInstance {
             config: config.clone(),
-            status: Arc::new(AtomicU8::new(STATUS_IDLE)),
+            state: tokio::sync::watch::channel(ChannelRuntimeState::default()).1,
             adapter: Arc::clone(&adapter),
         },
     );
@@ -3549,7 +3549,7 @@ async fn channel_new_thread_runs_task_in_session_keyed_by_anchor() {
                 },
                 ..config.clone()
             },
-            status: Arc::new(AtomicU8::new(STATUS_IDLE)),
+            state: tokio::sync::watch::channel(ChannelRuntimeState::default()).1,
             adapter: Arc::clone(&adapter),
         },
     );
@@ -3926,7 +3926,8 @@ fn format_runtime_status_lines() {
         Some(6),
         &[ChannelInfo {
             name: "feishu".to_string(),
-            status: ChannelStatus::Connecting,
+            status: ChannelStatus::Online,
+            last_error: None,
         }],
     );
     assert!(body.contains("up 3h"), "{body}");
@@ -3946,6 +3947,7 @@ fn format_runtime_status_lines() {
         &[ChannelInfo {
             name: "tg".to_string(),
             status: ChannelStatus::Idle,
+            last_error: None,
         }],
     );
     assert!(body.contains("tg (stopped)"), "{body}");

@@ -825,11 +825,11 @@ pub(crate) fn format_runtime_status(
     cron_jobs: Option<usize>,
     channels: &[crate::channels::ChannelInfo],
 ) -> String {
-    // ChannelStatus 的实际状态机：receiver 任务存活期间恒为
-    // Connecting（启动值），干净退出才翻 Idle，出错翻 Error（见
-    // hub/mod.rs 的 status_recv 写入点）——所以存活映射 "up"。
+    // 状态由适配器经 watch 实时上报：传输层连上为 Online，内部重试/
+    // 初始握手为 Connecting，receiver 退出为 Idle/Error。
     let state = |s: &crate::channels::ChannelStatus| match s {
-        crate::channels::ChannelStatus::Connecting => "up",
+        crate::channels::ChannelStatus::Online => "up",
+        crate::channels::ChannelStatus::Connecting => "connecting",
         crate::channels::ChannelStatus::Idle => "stopped",
         crate::channels::ChannelStatus::Error => "error",
     };

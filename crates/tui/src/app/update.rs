@@ -466,6 +466,20 @@ impl Model {
                     };
                     Some(Msg::InputChanged(content))
                 }
+                Msg::CopyText(text) => {
+                    // 写剪贴板是快操作（macOS/Windows 即时，Wayland
+                    // data-control 非阻塞），直接同步调用
+                    let result = arboard::Clipboard::new().and_then(|mut c| c.set_text(text));
+                    match result {
+                        Ok(()) => self
+                            .show_notification(&Notification::success("copied to clipboard", 2000)),
+                        Err(e) => self.show_notification(&Notification::error(
+                            format!("copy failed: {e}"),
+                            3000,
+                        )),
+                    }
+                    None
+                }
                 // History picker messages
                 Msg::ShowHistoryPicker => {
                     // Convert history to picker items (most recent first)
@@ -617,32 +631,73 @@ impl Model {
                     self.state.should_redraw = true;
                     None
                 }
-                Msg::CommandBind(platform) => {
-                    let platform = platform.unwrap_or_else(|| "feishu".to_string());
-                    // 重入：取消上一轮轮询，并通知 daemon 丢弃旧会话
-                    if let Some(old) = self.bind_flow.take() {
-                        old.cancel.cancel();
-                        if let Some(old_id) = old.bind_id {
-                            let coord = Arc::clone(&self.kernel);
-                            tokio::spawn(async move {
-                                if let Err(e) = coord.channel_bind_cancel(old_id).await {
-                                    tracing::debug!("bind cancel notify failed: {e}");
-                                }
-                            });
-                        }
+                Msg::CommandBind { name, force } => {
+                    self.start_bind_flow("feishu".to_string(), name, force);
+                    None
+                }
+                Msg::CommandChannelManager => {
+                    self.cancel_bind_flow();
+                    spawn_load_channel_manager(Arc::clone(&self.kernel), self.cmd_tx.clone());
+                    None
+                }
+                Msg::ChannelManagerRefresh => {
+                    // 面板打开期间的定时刷新：不取消在途绑定，原地更新列表
+                    spawn_load_channel_manager(Arc::clone(&self.kernel), self.cmd_tx.clone());
+                    None
+                }
+                Msg::ChannelManagerLoaded(view) => {
+                    if let Err(e) = self.app.attr(
+                        &Id::ChannelManager,
+                        Attribute::Custom(attr::DIALOG_SHOW),
+                        AttrValue::Payload(tuirealm::props::PropPayload::Any(Box::new(view))),
+                    ) {
+                        tracing::warn!("Failed to show channel manager: {e}");
                     }
-                    let cancel = tokio_util::sync::CancellationToken::new();
-                    self.bind_flow = Some(super::types::BindFlow {
-                        cancel: cancel.clone(),
-                        bind_id: None,
-                        dialog_open: false,
+                    self.set_focus(&Id::ChannelManager);
+                    self.state.should_redraw = true;
+                    None
+                }
+                Msg::ChannelManagerRemove(name) => {
+                    let coord = Arc::clone(&self.kernel);
+                    let tx = self.cmd_tx.clone();
+                    tokio::spawn(async move {
+                        match coord.channel_remove(name.clone()).await {
+                            Ok(()) => {
+                                // daemon 随即重启断连；面板直接关闭
+                                let _ = tx.send(Msg::CloseChannelManager);
+                                let _ = tx.send(Msg::Notification(Notification::info(
+                                    format!("channel {name} removed — daemon restarting"),
+                                    5000,
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(Msg::ChannelManagerRemoveFailed(e.to_string()));
+                            }
+                        }
                     });
-                    spawn_bind_flow(
-                        Arc::clone(&self.kernel),
-                        self.cmd_tx.clone(),
-                        cancel,
-                        platform,
-                    );
+                    None
+                }
+                Msg::ChannelManagerRemoveFailed(err) => {
+                    if let Err(e) = self.app.attr(
+                        &Id::ChannelManager,
+                        Attribute::Custom(attr::CHANNEL_MANAGER_ERROR),
+                        AttrValue::Payload(tuirealm::props::PropPayload::Any(Box::new(err))),
+                    ) {
+                        tracing::warn!("Failed to report channel remove error: {e}");
+                    }
+                    self.state.should_redraw = true;
+                    None
+                }
+                Msg::CloseChannelManager => {
+                    if let Err(e) = self.app.attr(
+                        &Id::ChannelManager,
+                        Attribute::Custom(attr::DIALOG_HIDE),
+                        AttrValue::Flag(true),
+                    ) {
+                        tracing::warn!("Failed to hide channel manager: {e}");
+                    }
+                    self.set_focus(&Id::InputBox);
+                    self.state.should_redraw = true;
                     None
                 }
                 Msg::BindUpdate(view) => {
@@ -1113,18 +1168,11 @@ impl Model {
                 Msg::CloseBindDialog => {
                     // 停掉后台轮询任务、通知 daemon 丢弃会话，
                     // 之后迟到的 BindUpdate 因流程回收被丢弃
-                    if let Some(flow) = self.bind_flow.take() {
-                        flow.cancel.cancel();
-                        if let Some(bind_id) = flow.bind_id {
-                            let coord = Arc::clone(&self.kernel);
-                            tokio::spawn(async move {
-                                if let Err(e) = coord.channel_bind_cancel(bind_id).await {
-                                    tracing::debug!("bind cancel notify failed: {e}");
-                                }
-                            });
-                        }
-                    }
-                    // Hide bind dialog and return focus to input box
+                    let return_to_channels = self
+                        .bind_flow
+                        .as_ref()
+                        .is_some_and(|f| f.return_to_channels);
+                    self.cancel_bind_flow();
                     if let Err(e) = self.app.attr(
                         &Id::BindDialog,
                         Attribute::Custom(attr::DIALOG_HIDE),
@@ -1132,8 +1180,12 @@ impl Model {
                     ) {
                         tracing::warn!("Failed to hide bind dialog: {}", e);
                     }
-                    self.set_focus(&Id::InputBox);
                     self.state.should_redraw = true;
+                    if return_to_channels {
+                        // 从 /channels 进入的授权流程：退回面板并刷新列表
+                        return Some(Msg::CommandChannelManager);
+                    }
+                    self.set_focus(&Id::InputBox);
                     None
                 }
                 _ => None,
@@ -1142,6 +1194,104 @@ impl Model {
             None
         }
     }
+
+    /// 取消在途绑定流程：停掉轮询任务并通知 kernel 丢弃会话。
+    fn cancel_bind_flow(&mut self) {
+        if let Some(old) = self.bind_flow.take() {
+            old.cancel.cancel();
+            if let Some(old_id) = old.bind_id {
+                let coord = Arc::clone(&self.kernel);
+                tokio::spawn(async move {
+                    if let Err(e) = coord.channel_bind_cancel(old_id).await {
+                        tracing::debug!("bind cancel notify failed: {e}");
+                    }
+                });
+            }
+        }
+    }
+
+    /// 启动（或重入替换）一轮授权绑定流程：取消上一轮轮询并通知
+    /// daemon 丢弃旧会话，随后 begin + 弹窗 + 后台轮询。
+    fn start_bind_flow(&mut self, platform: String, name: Option<String>, force: bool) {
+        self.cancel_bind_flow();
+        let cancel = tokio_util::sync::CancellationToken::new();
+        self.bind_flow = Some(super::types::BindFlow {
+            cancel: cancel.clone(),
+            bind_id: None,
+            dialog_open: false,
+            return_to_channels: true,
+        });
+        spawn_bind_flow(
+            Arc::clone(&self.kernel),
+            self.cmd_tx.clone(),
+            cancel,
+            platform,
+            name,
+            force,
+        );
+    }
+}
+
+/// 拉取 config 级渠道列表并合并运行时状态，供 `/channels` 管理面板展示。
+/// config 启用但当前进程尚未运行的条目显示为 `offline`（daemon 未启动
+/// 或待重启加载）。
+fn spawn_load_channel_manager(
+    coord: Arc<dyn KernelApi>,
+    tx: tokio::sync::mpsc::UnboundedSender<Msg>,
+) {
+    tokio::spawn(async move {
+        let configs = coord.channel_list_config().await;
+        // 运行时状态查询失败不阻塞面板（状态列退化为 offline）
+        let runtime = coord.list_channels().await.unwrap_or_default();
+        match configs {
+            Ok(configs) => {
+                let entries: Vec<crate::msg::ChannelEntry> = configs
+                    .into_iter()
+                    .map(|c| {
+                        let found = runtime.iter().find(|r| r.name == c.name);
+                        let runtime_status = found.map(|r| match r.status {
+                            kernel::channels::ChannelStatus::Online => "online",
+                            kernel::channels::ChannelStatus::Connecting => "connecting",
+                            kernel::channels::ChannelStatus::Idle => "stopped",
+                            kernel::channels::ChannelStatus::Error => "error",
+                        });
+                        let status = match (c.enabled, runtime_status) {
+                            (false, _) => "disabled",
+                            (true, Some(s)) => s,
+                            (true, None) => "offline",
+                        }
+                        .to_string();
+                        crate::msg::ChannelEntry {
+                            name: c.name,
+                            platform_type: c.platform_type,
+                            app_id: c.app_id,
+                            enabled: c.enabled,
+                            admin_users: c.admin_users,
+                            status,
+                            last_error: found.and_then(|r| r.last_error.clone()),
+                        }
+                    })
+                    .collect();
+                let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+                let suggested_name = kernel::channels::bind::suggest_channel_name(&names, "feishu");
+                if tx
+                    .send(Msg::ChannelManagerLoaded(crate::msg::ChannelManagerView {
+                        entries,
+                        suggested_name,
+                    }))
+                    .is_err()
+                {
+                    tracing::debug!("cmd channel closed, dropping manager view");
+                }
+            }
+            Err(e) => {
+                let _ = tx.send(Msg::Notification(Notification::error(
+                    format!("list channels failed: {e}"),
+                    5000,
+                )));
+            }
+        }
+    });
 }
 
 /// `/bind` 流程的后台任务：向 daemon 申请绑定链接并弹出初始视图，
@@ -1152,9 +1302,11 @@ fn spawn_bind_flow(
     tx: tokio::sync::mpsc::UnboundedSender<Msg>,
     cancel: tokio_util::sync::CancellationToken,
     platform: String,
+    name: Option<String>,
+    force: bool,
 ) {
     tokio::spawn(async move {
-        let view = match coord.channel_bind_begin(platform, None).await {
+        let view = match coord.channel_bind_begin(platform, None, name, force).await {
             Ok(begun) => {
                 if cancel.is_cancelled() {
                     let _ = coord.channel_bind_cancel(begun.bind_id).await;
@@ -1171,6 +1323,7 @@ fn spawn_bind_flow(
                 crate::msg::BindView {
                     bind_id: begun.bind_id,
                     url: begun.url,
+                    channel_name: begun.channel_name,
                     status: "waiting".into(),
                     detail: None,
                 }
@@ -1182,6 +1335,7 @@ fn spawn_bind_flow(
                 crate::msg::BindView {
                     bind_id: String::new(),
                     url: String::new(),
+                    channel_name: String::new(),
                     status: "failed".into(),
                     detail: Some(e.to_string()),
                 }
@@ -1201,8 +1355,9 @@ async fn bind_poll_loop(
     tx: tokio::sync::mpsc::UnboundedSender<Msg>,
     cancel: tokio_util::sync::CancellationToken,
     bind_id: String,
-    interval: std::time::Duration,
+    mut interval: std::time::Duration,
 ) {
+    let mut attempt: u32 = 0;
     loop {
         tokio::select! {
             () = cancel.cancelled() => break,
@@ -1211,14 +1366,25 @@ async fn bind_poll_loop(
         if cancel.is_cancelled() {
             break;
         }
+        attempt += 1;
         match coord.channel_bind_poll(bind_id.clone()).await {
             Ok(p) => {
+                tracing::debug!(
+                    bind_id = %bind_id,
+                    attempt,
+                    status = %p.status,
+                    hint = ?p.error,
+                    "bind poll"
+                );
+                // slow_down 等响应可动态调高轮询间隔
+                interval = std::time::Duration::from_millis(p.poll_interval_ms.max(1000));
                 let done = matches!(p.status.as_str(), "success" | "expired" | "failed");
                 let detail = p.error.clone().or(p.app_id.clone());
                 if tx
                     .send(Msg::BindUpdate(crate::msg::BindView {
                         bind_id: bind_id.clone(),
-                        url: String::new(), // 由弹窗保留
+                        url: String::new(),          // 由弹窗保留
+                        channel_name: String::new(), // 由弹窗保留
                         status: p.status,
                         detail,
                     }))
@@ -1237,6 +1403,7 @@ async fn bind_poll_loop(
                     let _ = tx.send(Msg::BindUpdate(crate::msg::BindView {
                         bind_id: bind_id.clone(),
                         url: String::new(),
+                        channel_name: String::new(),
                         status: "failed".into(),
                         detail: Some(
                             "bind session lost (daemon restarted) — run /bind again".into(),
@@ -1252,6 +1419,7 @@ async fn bind_poll_loop(
                     let _ = tx.send(Msg::BindUpdate(crate::msg::BindView {
                         bind_id: bind_id.clone(),
                         url: String::new(),
+                        channel_name: String::new(),
                         status: "restarting".into(),
                         detail: None,
                     }));
@@ -1260,6 +1428,7 @@ async fn bind_poll_loop(
                     let _ = tx.send(Msg::BindUpdate(crate::msg::BindView {
                         bind_id: bind_id.clone(),
                         url: String::new(),
+                        channel_name: String::new(),
                         status: "waiting".into(),
                         detail: Some(format!("poll error (retrying): {e}")),
                     }));

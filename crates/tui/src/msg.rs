@@ -13,9 +13,32 @@ pub struct BindView {
     /// 轮询更新凭它过滤跨会话的迟到消息（关闭后立刻重绑的场景）。
     pub bind_id: String,
     pub url: String,
+    /// 解析后的落盘通道名（begin 视图携带；轮询更新为空串，由弹窗保留）。
+    pub channel_name: String,
     /// waiting / success / expired / failed / restarting
     pub status: String,
     pub detail: Option<String>,
+}
+
+/// 渠道管理面板的一行（/channels）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelEntry {
+    pub name: String,
+    pub platform_type: String,
+    pub app_id: String,
+    pub enabled: bool,
+    pub admin_users: Vec<String>,
+    /// 合并后的展示状态：online / connecting / error / offline / stopped / disabled
+    pub status: String,
+    /// 最近一次平台/连接错误（明细视图展示）
+    pub last_error: Option<String>,
+}
+
+/// 管理面板打开载荷：config 级列表 + 命名输入框的预填建议名。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelManagerView {
+    pub entries: Vec<ChannelEntry>,
+    pub suggested_name: String,
 }
 
 /// User event type for tuirealm
@@ -106,6 +129,8 @@ pub enum Msg {
     // Async clipboard read
     ReadClipboard,
     ClipboardText(String),
+    /// 写剪贴板（如 /bind 弹窗按 c 复制链接），结果以 notification 反馈
+    CopyText(String),
 
     // History: raw submitted text + the actual message to process.
     // Emitted whenever the user presses Enter; the raw text goes into input history.
@@ -143,9 +168,21 @@ pub enum Msg {
         context_window: u32,
     },
 
-    // 扫码绑定 (/bind)
-    CommandBind(Option<String>), // /bind [platform] - 申请绑定链接并弹窗
-    BindUpdate(BindView),        // 绑定状态更新（链接/轮询状态）
+    // 渠道授权绑定（由管理面板触发）
+    /// 面板内新增（`name=None` 自动编号）或换绑（`force=true` 覆盖同名）
+    CommandBind {
+        name: Option<String>,
+        force: bool,
+    },
+    BindUpdate(BindView), // 绑定状态更新（链接/轮询状态）
+
+    // 渠道管理面板 (/channels)
+    CommandChannelManager,                    // 打开面板（先异步加载列表）
+    ChannelManagerRefresh,                    // 面板打开期间定时刷新状态
+    ChannelManagerLoaded(ChannelManagerView), // 列表加载完成/原地刷新
+    ChannelManagerRemove(String),             // 面板确认删除 → 执行
+    ChannelManagerRemoveFailed(String),       // 删除失败 → 面板错误行并解锁
+    CloseChannelManager,                      // 关闭面板（恢复焦点到输入框）
 
     // Context window (/ctx)
     CommandCtx(Option<String>), // /ctx [value|reset] - query or set the session override

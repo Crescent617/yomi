@@ -8,7 +8,7 @@
 use crate::permission::Level;
 use crate::types::{ContentBlock, Result as KernelResult, SessionId};
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) mod utils;
@@ -111,12 +111,23 @@ impl From<ChannelError> for crate::types::KernelError {
 
 // ── Types ────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelStatus {
+    #[default]
     Idle,
     Connecting,
+    /// 传输层已实际连上平台（飞书 ws 握手成功 / Telegram 轮询成功）。
+    Online,
     Error,
+}
+
+/// 渠道运行时状态快照（连接状态 + 最近一次错误原因）。
+/// 适配器内部重试时通过 `watch` 实时更新，供 `/channels` 面板展示。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelRuntimeState {
+    pub status: ChannelStatus,
+    pub last_error: Option<String>,
 }
 
 /// One external platform channel instance (e.g. a Feishu app)
@@ -676,6 +687,10 @@ impl CardAction {
 pub struct ChannelInfo {
     pub name: String,
     pub status: ChannelStatus,
+    /// 最近一次连接/平台错误（凭据无效、网络失败等）；正常在线或
+    /// 未启动时为 None。wire 纯增量字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
 }
 
 /// The kind of a channel session mapping (the `kind` column).
@@ -1020,6 +1035,18 @@ pub trait PlatformAdapter: Send + Sync {
         incoming: mpsc::Sender<ChannelEvent>,
         cancel: CancellationToken,
     ) -> Result<(), ChannelError>;
+
+    /// 与 [`run_receiver`](Self::run_receiver) 相同，但允许内部自管重试
+    /// 循环的适配器通过 `state` 实时上报 `Online` / `Connecting` / `Error`
+    /// 及错误详情。默认实现直接委托 `run_receiver`，终态由 hub 统一写入。
+    async fn run_receiver_with_status(
+        &self,
+        incoming: mpsc::Sender<ChannelEvent>,
+        cancel: CancellationToken,
+        _state: watch::Sender<ChannelRuntimeState>,
+    ) -> Result<(), ChannelError> {
+        self.run_receiver(incoming, cancel).await
+    }
 
     /// Send a message (text, image, etc.) back to the platform.
     ///

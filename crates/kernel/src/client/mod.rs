@@ -341,18 +341,27 @@ pub trait KernelApi: Send + Sync {
     ) -> Result<String>;
 
     // ── 扫码绑定（/bind feishu）────────────────────────────────────
-    /// 申请绑定链接，返回 `(bind_id, url, expires_in_secs, poll_interval_ms)`。
+    /// 申请绑定链接。`name` 缺省自动编号；显式 name 重名需 `force`。
     async fn channel_bind_begin(
         &self,
         platform: String,
         domain: Option<String>,
+        name: Option<String>,
+        force: bool,
     ) -> Result<crate::channels::bind::BindBegin>;
     /// 轮询绑定状态；success 时凭据已写配置并触发 daemon 重启。
     async fn channel_bind_poll(&self, bind_id: String) -> Result<crate::channels::bind::BindPoll>;
     /// 取消绑定会话。
     async fn channel_bind_cancel(&self, bind_id: String) -> Result<()>;
+    /// config 级渠道列表（`[[channels]]`，含 disabled），供管理面板。
+    async fn channel_list_config(&self) -> Result<Vec<crate::channels::bind::ChannelConfigEntry>>;
+    /// 删除指定通道（文本级移除 `[[channels]]` 块）并触发 daemon 重启。
+    async fn channel_remove(&self, name: String) -> Result<()>;
 
     // ── Channels ───────────────────────────────────────────────────────
+    /// 运行时渠道状态列表（channel hub 内存态），供 /bind 管理面板
+    /// 合并展示；config 级列表走 `channel_list_config`。
+    async fn list_channels(&self) -> Result<Vec<crate::channels::ChannelInfo>>;
     /// Open a platform thread in `chat_id` and run `text` in a fresh
     /// session bound to it. Returns the session id, anchor message id
     /// and thread jump link.

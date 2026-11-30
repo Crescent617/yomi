@@ -3,7 +3,6 @@ use crate::kernel::Kernel;
 
 use crate::types::{ContentBlock, Result, SessionId};
 use dashmap::DashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -39,14 +38,9 @@ use crate::channels::hub_routing::{command_reply_anchor, resolve_reply_in_thread
 
 use crate::channels::{
     ask::AskCardRegistry, obs::ObsTracker, ChannelConfig, ChannelEvent, ChannelInfo,
-    ChannelMessage, ChannelStatus, ChannelStore, PlatformAdapter, SessionRouting,
+    ChannelMessage, ChannelRuntimeState, ChannelStatus, ChannelStore, PlatformAdapter,
+    SessionRouting,
 };
-
-const STATUS_IDLE: u8 = 0;
-
-const STATUS_CONNECTING: u8 = 1;
-
-const STATUS_ERROR: u8 = 3;
 
 /// Watchdog sweep interval for dead-session status cards.
 const WATCHDOG_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_mins(1);
@@ -80,17 +74,17 @@ const LIVE_CARD_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::fro
 /// A running channel instance.
 pub(crate) struct ChannelInstance {
     pub(crate) config: ChannelConfig,
-    status: Arc<AtomicU8>,
+    state: tokio::sync::watch::Receiver<ChannelRuntimeState>,
     pub(crate) adapter: Arc<dyn PlatformAdapter>,
 }
 
 impl ChannelInstance {
-    /// 测试用构造（`status` 字段刻意保持私有，测试走这里）。
+    /// 测试用构造（`state` 字段刻意保持私有，测试走这里）。
     #[cfg(test)]
     pub(crate) fn test_instance(config: ChannelConfig, adapter: Arc<dyn PlatformAdapter>) -> Self {
         Self {
             config,
-            status: Arc::new(AtomicU8::new(STATUS_IDLE)),
+            state: tokio::sync::watch::channel(ChannelRuntimeState::default()).1,
             adapter,
         }
     }
@@ -240,7 +234,10 @@ impl ChannelHub {
         }
 
         let adapter = build_adapter(&config.platform)?;
-        let status = Arc::new(AtomicU8::new(STATUS_CONNECTING));
+        let (state_tx, state_rx) = tokio::sync::watch::channel(ChannelRuntimeState {
+            status: ChannelStatus::Connecting,
+            last_error: None,
+        });
 
         let (incoming_tx, incoming_rx) = mpsc::channel::<ChannelEvent>(256);
         let sub_cancel = token.child_token();
@@ -251,18 +248,27 @@ impl ChannelHub {
         let name_recv = name.clone();
 
         // Spawn the adapter receiver
-        let status_recv = Arc::clone(&status);
         let recv_handle = tokio::spawn(async move {
-            match adapter_clone.run_receiver(incoming_tx, cancel_clone).await {
+            let result = adapter_clone
+                .run_receiver_with_status(incoming_tx, cancel_clone, state_tx.clone())
+                .await;
+            let terminal = match result {
                 Ok(()) => {
                     info!(channel = %name_recv, "receiver exited cleanly");
-                    status_recv.store(STATUS_IDLE, Ordering::Relaxed);
+                    ChannelRuntimeState {
+                        status: ChannelStatus::Idle,
+                        last_error: None,
+                    }
                 }
                 Err(e) => {
                     error!(channel = %name_recv, error = %e, "receiver error");
-                    status_recv.store(STATUS_ERROR, Ordering::Relaxed);
+                    ChannelRuntimeState {
+                        status: ChannelStatus::Error,
+                        last_error: Some(e.to_string()),
+                    }
                 }
-            }
+            };
+            let _ = state_tx.send(terminal);
         });
 
         let adapter_gate = Arc::clone(&adapter);
@@ -661,7 +667,7 @@ impl ChannelHub {
 
         let instance = ChannelInstance {
             config,
-            status: Arc::clone(&status),
+            state: state_rx,
             adapter,
         };
 
@@ -842,13 +848,11 @@ impl ChannelHub {
             .iter()
             .map(|entry| {
                 let instance = entry.value();
+                let state = instance.state.borrow();
                 ChannelInfo {
                     name: instance.config.name.clone(),
-                    status: match instance.status.load(Ordering::Relaxed) {
-                        STATUS_CONNECTING => ChannelStatus::Connecting,
-                        STATUS_ERROR => ChannelStatus::Error,
-                        _ => ChannelStatus::Idle,
-                    },
+                    status: state.status.clone(),
+                    last_error: state.last_error.clone(),
                 }
             })
             .collect()

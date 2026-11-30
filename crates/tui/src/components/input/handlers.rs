@@ -95,7 +95,8 @@ impl InputComponent {
                 Some(Msg::CommandCtx(arg))
             }
             "/compact" => Some(Msg::CommandCompact),
-            "/bind" => Some(Msg::CommandBind(parts.get(1).map(|s| (*s).to_string()))),
+            // /channels 打开渠道管理面板，新增/命名/删除/换绑/明细均在面板内完成
+            "/channels" => Some(Msg::CommandChannelManager),
             "/rewind" => Some(Msg::CommandRewind),
             "/undo" => Some(Msg::CommandUndo),
             "/help" => Some(Msg::CommandHelp),
