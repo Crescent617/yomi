@@ -79,6 +79,33 @@ async fn load_all_indexes_only_top_level_skills() {
 }
 
 #[tokio::test]
+async fn load_all_respects_configured_scan_depth() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    write_skill(&root.join("top"), "level 1");
+    write_skill(&root.join("group/child"), "level 2");
+    write_skill(&root.join("group/sub/deep"), "level 3");
+
+    let default_scan = SkillScanner::new(vec![root.to_path_buf()]).load_all().await;
+    assert_eq!(skill_names(&default_scan), vec!["top"]);
+
+    let depth_two = SkillScanner::new(vec![root.to_path_buf()])
+        .with_max_depth(2)
+        .load_all()
+        .await;
+    assert_eq!(skill_names(&depth_two), vec!["group:child", "top"]);
+
+    let depth_three = SkillScanner::new(vec![root.to_path_buf()])
+        .with_max_depth(3)
+        .load_all()
+        .await;
+    assert_eq!(
+        skill_names(&depth_three),
+        vec!["group:child", "group:sub:deep", "top"]
+    );
+}
+
+#[tokio::test]
 async fn load_all_skips_broken_entries_instead_of_failing_the_folder() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();

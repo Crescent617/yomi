@@ -184,6 +184,39 @@ async fn duplicate_folders_are_deduped_keeping_last_occurrence() {
 }
 
 #[tokio::test]
+async fn configured_max_depth_indexes_grouped_skills_with_layered_override() {
+    let global_root = tempfile::tempdir().unwrap();
+    write_skill(&global_root.path().join("group/skill"), "global nested");
+    let workspace_root = tempfile::tempdir().unwrap();
+    write_skill(
+        &workspace_root.path().join("group/skill"),
+        "workspace nested",
+    );
+    write_skill(
+        &workspace_root.path().join("group/extra"),
+        "workspace extra",
+    );
+
+    // 默认深度 1：只索引顶层（本例无顶层 skill）。
+    let default_loader = SkillLoader::new();
+    assert_eq!(default_loader.max_depth(), 1);
+    let folders = || {
+        vec![
+            global_root.path().to_path_buf(),
+            workspace_root.path().to_path_buf(),
+        ]
+    };
+    assert!(default_loader.load(folders()).await.is_empty());
+
+    // 深度 2：分组下的 skill 进入索引，工作区同名原地覆盖全局，新增追加在后。
+    let deep_loader = SkillLoader::with_max_depth(2);
+    let skills = deep_loader.load(folders()).await;
+    assert_eq!(names(&skills), vec!["group:skill", "group:extra"]);
+    assert_eq!(skills[0].description, "workspace nested");
+    assert_eq!(skills[1].description, "workspace extra");
+}
+
+#[tokio::test]
 async fn manual_skills_are_dropped() {
     let root = tempfile::tempdir().unwrap();
     write_skill(&root.path().join("auto"), "auto");

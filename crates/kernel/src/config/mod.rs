@@ -46,6 +46,8 @@ pub mod env_names {
 
     /// Skill folders (comma-separated paths)
     pub const SKILL_FOLDERS: &str = env_name!("SKILL_FOLDERS");
+    /// Skill directory scan depth below each skill root (default: 1)
+    pub const SKILL_SCAN_DEPTH: &str = env_name!("SKILL_SCAN_DEPTH");
 
     /// Auto-approve level for tool permissions (safe | caution | dangerous)
     pub const AUTO_APPROVE: &str = env_name!("AUTO_APPROVE");
@@ -272,6 +274,10 @@ pub struct Config {
     /// Skill 目录列表，按优先级从低到高排列（同名 skill 由靠后的目录胜出）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skill_folders: Option<Vec<String>>,
+    /// Skill 目录扫描深度（相对各 skill 根目录向下深入的目录层数，默认 1：
+    /// 只索引顶层 `<name>/SKILL.md`；设为 2 可同时索引 `<分组>/<name>/SKILL.md`）。
+    /// `YOMI_SKILL_SCAN_DEPTH` overrides.
+    pub skill_scan_depth: usize,
     /// Experimental feature flags
     pub features: FeaturesConfig,
     /// Maximum number of checkpoints to retain per session (default: 5)
@@ -302,6 +308,7 @@ impl Default for Config {
             data_dir,
             log_dir: None,
             skill_folders: None,
+            skill_scan_depth: crate::skill::DEFAULT_SKILL_SCAN_DEPTH,
             features: FeaturesConfig::default(),
             max_checkpoints: 5,
             gc: GcConfig::default(),
@@ -685,6 +692,11 @@ impl Config {
         // Skill folders (comma-separated)
         if let Some(folders) = env_var(env_names::SKILL_FOLDERS) {
             self.skill_folders = Some(folders.split(',').map(String::from).collect());
+        }
+
+        // Skill directory scan depth below each skill root
+        if let Some(depth) = env_parse::<usize>(env_names::SKILL_SCAN_DEPTH) {
+            self.skill_scan_depth = depth;
         }
 
         // Auto-approve level (safe | caution | dangerous)
