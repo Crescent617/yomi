@@ -8,7 +8,7 @@ use tuirealm::{
     ratatui::{
         layout::Rect,
         style::Style,
-        widgets::{Clear, Paragraph},
+        widgets::{Clear, Paragraph, Wrap},
         Frame,
     },
     state::{State, StateValue},
@@ -62,7 +62,8 @@ impl BindDialog {
     fn render_dialog(&self, frame: &mut Frame, area: Rect) {
         let Some(view) = &self.view else { return };
         let dialog_width = area.width.min(72);
-        let dialog_height = 9.min(area.height.saturating_sub(2));
+        // 链接按 ~68 列折行预留两行，状态行（含错误详情）也可能折行
+        let dialog_height = 11.min(area.height.saturating_sub(2));
         let dialog_area = Rect {
             x: area.x + (area.width.saturating_sub(dialog_width)) / 2,
             y: area.y + (area.height.saturating_sub(dialog_height)) / 2,
@@ -94,7 +95,9 @@ impl BindDialog {
             "Open this link in the Feishu mobile app to bind (bot auto-created):\n\n  {}\n\n{}\n\nPress q to close",
             view.url, status_line
         );
-        let para = Paragraph::new(content).style(Style::default().fg(colors::text_primary()));
+        let para = Paragraph::new(content)
+            .style(Style::default().fg(colors::text_primary()))
+            .wrap(Wrap { trim: false });
         frame.render_widget(para, inner);
         frame.render_widget(block, dialog_area);
     }

@@ -31,8 +31,10 @@ function stopPoll() {
 export async function startBind(platform: string): Promise<void> {
   stopPoll();
   const generation = ++bindGeneration;
-  // 重入：取消上一轮 daemon 会话，避免旧会话挂到 TTL 才被清理
+  // 重入：取消上一轮 daemon 会话并立即撤下旧卡片——否则 begin 失败时
+  // 旧卡片成僵尸（session 已取消、轮询已停，却永远显示 waiting）。
   const prev = bindState.card;
+  bindState.card = null;
   if (prev) void channelBindCancel(prev.bindId).catch(() => {});
   const begun = await channelBindBegin(platform);
   if (generation !== bindGeneration) {
@@ -68,12 +70,20 @@ export async function startBind(platform: string): Promise<void> {
         card.detail = "bind session lost (daemon restarted) — run /bind again";
         return;
       }
-      if (msg.toLowerCase().includes("connection")) {
+      // 只匹配 daemon 连接中断（绑定成功触发的重启）——平台侧网络抖动
+      // 的 reqwest 错误（"Connection refused/reset"）不得误判，落入下方
+      // 瞬时分支继续轮询。
+      if (
+        msg.includes("connection_closed") ||
+        msg.includes("Connection to kernel daemon")
+      ) {
         card.status = "restarting";
         return;
       }
       card.detail = `poll error (retrying): ${msg}`;
     }
+    // await 期间流程可能已被取代/关闭——不得覆盖新流程的定时器句柄
+    if (bindState.card?.bindId !== begun.bind_id) return;
     pollTimer = setTimeout(() => void tick(), interval);
   };
   pollTimer = setTimeout(() => void tick(), interval);
@@ -83,7 +93,7 @@ export function closeBindCard(): void {
   const card = bindState.card;
   stopPoll();
   bindState.card = null;
-  if (card && card.status === "waiting") {
-    void channelBindCancel(card.bindId).catch(() => {});
-  }
+  // 任何状态下关闭都通知 daemon 丢弃会话（与 TUI 一致）——pending_apply
+  // 时凭据还在 daemon 内存里，不取消要挂到 TTL 才被清理。
+  if (card) void channelBindCancel(card.bindId).catch(() => {});
 }
