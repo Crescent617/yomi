@@ -159,13 +159,19 @@ pub struct Model {
     pub(crate) active_subagents: std::collections::HashSet<String>,
     /// Background shell processes currently running for this session.
     pub(crate) background_shell_count: usize,
-    /// 进行中的 /bind 流程（弹窗 + 后台轮询）。None 表示无绑定流程，
+    /// 进行中的绑定流程（弹窗 + 后台轮询）。None 表示无绑定流程，
     /// 迟到的 `Msg::BindUpdate` 一律丢弃（已关闭的弹窗不得被重新弹出）。
     pub(crate) bind_flow: Option<BindFlow>,
+    /// 绑定流程代际计数器——每次启动递增，快照进 `BindFlow`、
+    /// 盖戳到 `BindView`，用于丢弃重入前旧流程迟到的视图。
+    pub(crate) bind_generation: u64,
 }
 
-/// /channels 授权流程的会话状态
+/// 绑定流程的会话状态
 pub(crate) struct BindFlow {
+    /// 流程代际（`Model.bind_generation` 的快照）——`BindUpdate` 凭它丢弃
+    /// 重入前旧流程迟到的视图。
+    pub generation: u64,
     /// 取消后台轮询任务；弹窗关闭或重入时取消
     pub cancel: tokio_util::sync::CancellationToken,
     /// begin 成功后的绑定会话 id——跨会话的迟到轮询更新凭它过滤；
