@@ -24,7 +24,6 @@
   import ChatInput from "./ChatInput.svelte";
   import QuoteSelectionPopover from "./QuoteSelectionPopover.svelte";
   import BtwCard from "./BtwCard.svelte";
-  import BindCard from "./BindCard.svelte";
   import LoadingPlaceholder from "../ui/LoadingPlaceholder.svelte";
   import PopoverPanel from "../ui/PopoverPanel.svelte";
   import FilePreview from "../editor/FilePreview.svelte";
@@ -68,6 +67,9 @@
   import PermissionSelector from "./PermissionSelector.svelte";
 
   import { buildContentBlocks } from "../../types";
+  import { createSlashCompletion } from "../../slash-completion.svelte";
+  import { SLASH_COMMANDS } from "../../commands";
+  import SlashCommandMenu from "./SlashCommandMenu.svelte";
   import {
     guiPreferences,
     scheduleGuiPreferencesSave,
@@ -164,6 +166,17 @@
   let homeInput = $state("");
   let submitting = $state(false);
   let homeFileAttachments = $state<string[]>([]);
+
+  // 首页输入框的斜杠补全：与会话内 ChatInput 共用同一状态机与下拉组件。
+  const homeSlash = createSlashCompletion();
+
+  /** 首页可执行的会话无关命令（其余命令需要会话上下文）。 */
+  const KNOWN_COMMANDS = new Set(SLASH_COMMANDS.map(([cmd]) => cmd));
+
+  function acceptHomeCommand(cmd: string) {
+    homeInput = `${cmd} `;
+    homeSlash.detect(homeInput);
+  }
 
   // ── home inline images (clipboard paste) ──
   let modelSelectorRef: ReturnType<typeof ModelSelector> | undefined = $state();
@@ -321,6 +334,19 @@
     if (submitting || !homeInput.trim()) return;
 
     const baseText = homeInput.trim();
+
+    // 首页斜杠命令：已知会话命令提示先开会话；
+    // 未知的 "/xxx" 保持原行为（建会话后作为消息发出）。
+    if (baseText.startsWith("/")) {
+      const cmd = baseText.split(/\s+/)[0].toLowerCase();
+      if (KNOWN_COMMANDS.has(cmd)) {
+        showNotification(
+          "该命令需在会话内使用——先发一条消息创建会话",
+          "warning",
+        );
+        return;
+      }
+    }
 
     let level = permission_level;
     if (!level) {
@@ -665,6 +691,14 @@
   function handleHomeKeydown(e: KeyboardEvent) {
     // Ignore key events while IME is composing or right after composition ends
     if (e.isComposing || homeComposing) {
+      return;
+    }
+
+    // 斜杠补全菜单优先消费方向键/Tab/回车/Escape
+    const nav = homeSlash.keydown(e);
+    if (nav.consumed) {
+      e.preventDefault();
+      if (nav.accept) acceptHomeCommand(nav.accept);
       return;
     }
 
@@ -1143,10 +1177,22 @@
           <!-- Input card -->
           <div
             class="relative rounded-lg border border-border bg-card/70 shadow-sm focus-within:shadow-md focus-within:ring-1 focus-within:ring-ring transition-all"
+            onfocusout={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node))
+                homeSlash.close();
+            }}
           >
+            {#if homeSlash.show && homeSlash.commands.length > 0}
+              <SlashCommandMenu
+                commands={homeSlash.commands}
+                selected={homeSlash.selected}
+                onSelect={acceptHomeCommand}
+              />
+            {/if}
             <div class="p-4">
               <textarea
                 bind:value={homeInput}
+                oninput={() => homeSlash.detect(homeInput)}
                 onkeydown={handleHomeKeydown}
                 onpaste={handleHomePaste}
                 oncompositionstart={() => (homeComposing = true)}
@@ -1462,7 +1508,6 @@
           >
             <MessageList />
             <BtwCard sessionId={activeSession.id} />
-            <BindCard />
           </div>
           <div class="shrink-0 w-full">
             <div class="mx-auto w-full max-w-4xl px-4 lg:px-6">
