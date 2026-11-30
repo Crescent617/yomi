@@ -80,7 +80,7 @@ impl TelegramAdapter {
     async fn download_photo(&self, file_id: &str) -> Result<String, ChannelError> {
         let file = self
             .bot
-            .get_file(file_id)
+            .get_file(teloxide_core::types::FileId(file_id.to_owned()))
             .send()
             .await
             .map_err(|e| ChannelError::Platform(format!("get_file failed: {e}")))?;
@@ -184,7 +184,7 @@ impl TelegramAdapter {
             // travel with the message for post-gate download (see
             // `ChannelMessage::image_keys`).
             if let Some(photo) = msg.photo().and_then(|p| p.last()) {
-                image_keys.push(photo.file.id.clone());
+                image_keys.push(photo.file.id.to_string());
             }
         }
 
