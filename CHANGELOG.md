@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.35] - 2026-11-30
+
+### Added
+
+- 图形界面 `/bind` 绑定卡片在等待扫码期间显示二维码：用飞书手机 App 直接扫码即可授权，链接与复制按钮保留在下方。
+- 图形界面首页输入框输入 `/` 会弹出命令补全（方向键或 Tab 选中、回车确认、Esc 收起）；`/bind` 在首页可直接执行，无需先建会话。其余会话命令在首页会提示先创建会话。
+
 ## [0.11.34] - 2026-11-30
 
 ### Added
