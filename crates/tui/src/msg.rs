@@ -12,6 +12,9 @@ pub struct BindView {
     /// 所属绑定会话 id；begin 失败的视图为空串。
     /// 轮询更新凭它过滤跨会话的迟到消息（关闭后立刻重绑的场景）。
     pub bind_id: String,
+    /// 产生该视图的 /bind 流程代际——重入 /bind 后，旧流程迟到的
+    /// begin 视图不得落到新流程上（begin 视图会无条件覆盖 `bind_id`）。
+    pub generation: u64,
     pub url: String,
     /// waiting / success / expired / failed / restarting
     pub status: String,

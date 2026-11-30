@@ -632,7 +632,10 @@ impl Model {
                         }
                     }
                     let cancel = tokio_util::sync::CancellationToken::new();
+                    self.bind_generation += 1;
+                    let generation = self.bind_generation;
                     self.bind_flow = Some(super::types::BindFlow {
+                        generation,
                         cancel: cancel.clone(),
                         bind_id: None,
                         dialog_open: false,
@@ -642,6 +645,7 @@ impl Model {
                         self.cmd_tx.clone(),
                         cancel,
                         platform,
+                        generation,
                     );
                     None
                 }
@@ -649,6 +653,22 @@ impl Model {
                     // 无进行中的流程（弹窗已关/已取消）——丢弃迟到的轮询更新，
                     // 否则已关闭的弹窗会被重新弹出。
                     let flow = self.bind_flow.as_mut()?;
+                    // 代际过滤：begin 视图会无条件覆盖 bind_id，重入 /bind
+                    // 前旧流程迟到的视图不得落到新流程上。旧会话可能从未
+                    // 收到取消通知（重入时旧流程 bind_id 尚未回填），丢弃
+                    // 视图时顺手回收——cancel 幂等，已取消的会话是 no-op。
+                    if view.generation != flow.generation {
+                        if !view.bind_id.is_empty() {
+                            let coord = Arc::clone(&self.kernel);
+                            let bind_id = view.bind_id.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = coord.channel_bind_cancel(bind_id).await {
+                                    tracing::debug!("stale bind view cancel failed: {e}");
+                                }
+                            });
+                        }
+                        return None;
+                    }
                     if view.bind_id.is_empty() || !view.url.is_empty() {
                         // begin 结果视图（失败带错误 / 成功带链接）：弹出弹窗
                         if !view.bind_id.is_empty() {
@@ -1152,6 +1172,7 @@ fn spawn_bind_flow(
     tx: tokio::sync::mpsc::UnboundedSender<Msg>,
     cancel: tokio_util::sync::CancellationToken,
     platform: String,
+    generation: u64,
 ) {
     tokio::spawn(async move {
         let view = match coord.channel_bind_begin(platform, None).await {
@@ -1167,9 +1188,11 @@ fn spawn_bind_flow(
                     cancel.clone(),
                     begun.bind_id.clone(),
                     interval,
+                    generation,
                 ));
                 crate::msg::BindView {
                     bind_id: begun.bind_id,
+                    generation,
                     url: begun.url,
                     status: "waiting".into(),
                     detail: None,
@@ -1181,6 +1204,7 @@ fn spawn_bind_flow(
                 }
                 crate::msg::BindView {
                     bind_id: String::new(),
+                    generation,
                     url: String::new(),
                     status: "failed".into(),
                     detail: Some(e.to_string()),
@@ -1202,6 +1226,7 @@ async fn bind_poll_loop(
     cancel: tokio_util::sync::CancellationToken,
     bind_id: String,
     interval: std::time::Duration,
+    generation: u64,
 ) {
     loop {
         tokio::select! {
@@ -1218,6 +1243,7 @@ async fn bind_poll_loop(
                 if tx
                     .send(Msg::BindUpdate(crate::msg::BindView {
                         bind_id: bind_id.clone(),
+                        generation,
                         url: String::new(), // 由弹窗保留
                         status: p.status,
                         detail,
@@ -1236,6 +1262,7 @@ async fn bind_poll_loop(
                 if msg.contains("unknown bind session") {
                     let _ = tx.send(Msg::BindUpdate(crate::msg::BindView {
                         bind_id: bind_id.clone(),
+                        generation,
                         url: String::new(),
                         status: "failed".into(),
                         detail: Some(
@@ -1251,6 +1278,7 @@ async fn bind_poll_loop(
                 if restarting {
                     let _ = tx.send(Msg::BindUpdate(crate::msg::BindView {
                         bind_id: bind_id.clone(),
+                        generation,
                         url: String::new(),
                         status: "restarting".into(),
                         detail: None,
@@ -1259,6 +1287,7 @@ async fn bind_poll_loop(
                     tracing::warn!("bind poll failed: {e}");
                     let _ = tx.send(Msg::BindUpdate(crate::msg::BindView {
                         bind_id: bind_id.clone(),
+                        generation,
                         url: String::new(),
                         status: "waiting".into(),
                         detail: Some(format!("poll error (retrying): {e}")),
