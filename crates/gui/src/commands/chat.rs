@@ -392,7 +392,7 @@ pub async fn channel_bind_begin(
 ) -> Result<kernel::channels::bind::BindBegin, GuiError> {
     let coord = state.kernel_snapshot();
     coord
-        .channel_bind_begin(platform, domain)
+        .channel_bind_begin(platform, domain, None, false)
         .await
         .map_err(GuiError::kernel)
 }
