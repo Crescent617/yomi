@@ -178,7 +178,7 @@ pub enum ReqMethod {
     /// 管理面板。返回 `Vec<ChannelConfigEntry>`。
     ChannelListConfig,
     /// 文本级删除指定 `[[channels]]` 块（留 `.bind-bak` 备份）并触发
-    /// daemon 重启；未知 name 报 rpc_error。
+    /// daemon 重启；未知 name 报 `rpc_error`。
     ChannelRemove {
         name: String,
     },
