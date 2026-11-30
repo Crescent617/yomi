@@ -32,16 +32,18 @@ struct SkillFrontmatter {
 #[derive(Debug, Clone)]
 pub struct SkillScanner {
     folders: Vec<PathBuf>,
+    max_depth: usize,
 }
 
 /// Directory (relative to a session's working directory) scanned for workspace skills.
 pub const WORKSPACE_SKILLS_DIR: &str = ".agents/skills";
 
-/// Scan depth below a skill root: only the top level is indexed
-/// (`foo/SKILL.md`); nested SKILL.md files (`suite/child/SKILL.md`) never
-/// enter the index — a suite's top-level SKILL.md routes to its children,
-/// which load on demand via the `skill` tool or `read`.
-pub const MAX_SCAN_DEPTH: usize = 1;
+/// Default scan depth below a skill root (`Config::skill_scan_depth`): only
+/// the top level is indexed (`foo/SKILL.md`). Nested SKILL.md files
+/// (`suite/child/SKILL.md`) stay out of the index unless a deeper scan depth
+/// is configured — by default a suite's top-level SKILL.md routes to its
+/// children, which load on demand via the `skill` tool or `read`.
+pub const DEFAULT_SKILL_SCAN_DEPTH: usize = 1;
 
 /// Resolve the workspace skills directory for `cwd`, if it exists.
 pub async fn workspace_skill_dir(cwd: &Path) -> Option<PathBuf> {
@@ -72,7 +74,19 @@ fn is_skill_file(path: &Path) -> bool {
 
 impl SkillScanner {
     pub const fn new(folders: Vec<PathBuf>) -> Self {
-        Self { folders }
+        Self {
+            folders,
+            max_depth: DEFAULT_SKILL_SCAN_DEPTH,
+        }
+    }
+
+    /// Set how many directory levels below each root may be descended into
+    /// (`1` indexes `<root>/foo/SKILL.md`, `2` also indexes
+    /// `<root>/group/foo/SKILL.md`, and so on).
+    #[must_use]
+    pub const fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
     }
 
     /// Load all skills from configured folders.
@@ -85,7 +99,7 @@ impl SkillScanner {
 
         for folder in &self.folders {
             if tokio::fs::try_exists(folder).await.unwrap_or(false) {
-                Self::load_from_folder(folder, &mut skills).await;
+                self.load_from_folder(folder, &mut skills).await;
             } else {
                 tracing::warn!("Skill folder does not exist: {}", folder.display());
             }
@@ -94,13 +108,13 @@ impl SkillScanner {
         skills
     }
 
-    /// Load skills from a single folder; only top-level `SKILL.md` files are
-    /// indexed (see [`MAX_SCAN_DEPTH`]).
+    /// Load skills from a single folder, descending at most `self.max_depth`
+    /// directory levels below `root_folder`.
     ///
     /// Anything broken along the way (unreadable directory, failed stat,
     /// malformed SKILL.md) is logged and skipped so one bad entry cannot take
     /// down the rest.
-    async fn load_from_folder(root_folder: &Path, skills: &mut Vec<Arc<Skill>>) {
+    async fn load_from_folder(&self, root_folder: &Path, skills: &mut Vec<Arc<Skill>>) {
         let mut stack = vec![(root_folder.to_path_buf(), 0usize)];
         while let Some((current, depth)) = stack.pop() {
             let mut entries = match tokio::fs::read_dir(&current).await {
@@ -128,7 +142,7 @@ impl SkillScanner {
                 let path = entry.path();
                 // `metadata` (not `entry.file_type`) so symlinks are followed:
                 // skills are commonly linked in from dotfiles repos. Cycles
-                // are bounded by MAX_SCAN_DEPTH. Dangling links fail here and
+                // are bounded by `max_depth`. Dangling links fail here and
                 // are skipped with a warning.
                 let file_type = match tokio::fs::metadata(&path).await {
                     Ok(metadata) => metadata.file_type(),
@@ -139,7 +153,7 @@ impl SkillScanner {
                 };
 
                 if file_type.is_dir() {
-                    if depth < MAX_SCAN_DEPTH {
+                    if depth < self.max_depth {
                         stack.push((path, depth + 1));
                     }
                 } else if file_type.is_file() && is_skill_file(&path) {
