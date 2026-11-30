@@ -40,5 +40,5 @@ description: 一句话说清什么时候该用这个 skill（触发词都放这�
 
 - frontmatter 本体（`---` 包裹）必填；`description` 解析上不强制（缺省为空串），但空 description 的 skill 在索引里没有触发词、等于自我隐身；`disable-model-invocation: true` 可选（不进索引，只能按名/路径手动加载）。
 - name 由路径推导，不写进 frontmatter：`<根>/foo/SKILL.md` → `foo`；嵌套 `<根>/suite/child/SKILL.md` → `suite:child`。
-- 只索引各层根目录下的第一级（`foo/SKILL.md`）；更深的嵌套不进索引，由父级 SKILL.md 在正文里路由（指引 agent 去读子文件）。
+- 默认只索引各层根目录下的第一级（`foo/SKILL.md`）；更深的嵌套不进索引，由父级 SKILL.md 在正文里路由（指引 agent 去读子文件）。想按用途分组平铺（如 `<根>/分组/foo/SKILL.md` → `分组:foo`），可在 `config.toml` 设 `skill_scan_depth = 2`（或 env `YOMI_SKILL_SCAN_DEPTH`），重启 daemon 生效；注意套件类 skill 的子项也会一并进入索引。
 - 伴生文件（脚本、reference、模板）放 skill 目录内，正文里给相对路径。
