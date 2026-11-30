@@ -1,17 +1,26 @@
 <script lang="ts">
-  import { onDestroy, onMount } from "svelte";
   import { fly } from "svelte/transition";
   import { X, Copy, Check } from "lucide-svelte";
+  import { renderSVG } from "uqr";
   import { showNotification } from "../../state.svelte";
   import { hasOpenModal } from "../../modal-stack";
   import { bindState, closeBindCard } from "../../bind.svelte";
 
   /**
-   * `/bind` 扫码绑定浮卡：展示绑定链接与轮询状态，关闭即取消绑定。
+   * `/bind` 扫码绑定浮卡：展示绑定二维码、链接与轮询状态，关闭即取消绑定。
    * 非模态、锚定对话区右上，与 BtwCard 同一定位与关闭约定。
    */
   let card = $derived(bindState.card);
   let copied = $state(false);
+
+  // 二维码只在等待扫码时展示：授权后（pending_apply/success）链接已用完，
+  // 过期后扫码无意义。uqr 输出的 SVG 自带白色底与纯黑模块，深色主题下
+  // 也能正常识别。
+  let qrDataUrl = $derived(
+    card && card.status === "waiting"
+      ? `data:image/svg+xml;charset=utf-8,${encodeURIComponent(renderSVG(card.url, { ecc: "M", border: 2 }))}`
+      : null,
+  );
 
   const statusText: Record<string, string> = {
     waiting: "Waiting for QR scan authorization…",
@@ -49,8 +58,12 @@
     if (e.key === "Escape" && card && !hasOpenModal()) closeBindCard();
   }
 
-  onMount(() => window.addEventListener("keydown", handleKeydown));
-  onDestroy(() => window.removeEventListener("keydown", handleKeydown));
+  // 用 $effect 注册/清理监听：SSR 不执行 user effect，而 onDestroy 回调
+  // 在 SSR 收尾时会被调用（首页也会渲染本卡片），直接碰 window 会炸。
+  $effect(() => {
+    window.addEventListener("keydown", handleKeydown);
+    return () => window.removeEventListener("keydown", handleKeydown);
+  });
 </script>
 
 {#if card}
@@ -77,8 +90,18 @@
 
     <div class="px-3 pb-3 pt-2 text-sm">
       <p class="mb-2 text-muted-foreground">
-        Open this link in the Feishu mobile app to bind (bot auto-created):
+        Scan the QR code with the Feishu app to bind (bot auto-created):
       </p>
+      {#if qrDataUrl}
+        <div class="mb-2 flex justify-center rounded-md bg-white p-2">
+          <img
+            src={qrDataUrl}
+            alt="绑定二维码"
+            class="h-44 w-44"
+            draggable="false"
+          />
+        </div>
+      {/if}
       <div
         class="mb-2 flex items-center gap-2 rounded-md border border-subtle bg-secondary/40 px-2 py-1.5"
       >
