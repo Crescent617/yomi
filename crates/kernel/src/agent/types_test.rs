@@ -177,6 +177,15 @@ fn rendered_system_prompt_substitutes_every_placeholder_occurrence() {
     );
 }
 
+#[test]
+fn with_skill_scan_depth_rebuilds_shared_skill_loader() {
+    let shared = shared_with(BTreeMap::new(), "default", None);
+    assert_eq!(shared.skill_loader.max_depth(), 1);
+
+    let shared = shared.with_skill_scan_depth(2);
+    assert_eq!(shared.skill_loader.max_depth(), 2);
+}
+
 /// 活状态镜像机制钉（2026-09-21 R2 评审 Major）：watch 接收端与
 /// 事件循环解耦——transition 同步可达，不经过任何中间同步者。
 #[tokio::test]

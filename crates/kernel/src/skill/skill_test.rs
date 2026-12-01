@@ -79,6 +79,33 @@ async fn load_all_indexes_only_top_level_skills() {
 }
 
 #[tokio::test]
+async fn load_all_respects_configured_scan_depth() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    write_skill(&root.join("top"), "level 1");
+    write_skill(&root.join("group/child"), "level 2");
+    write_skill(&root.join("group/sub/deep"), "level 3");
+
+    let default_scan = SkillScanner::new(vec![root.to_path_buf()]).load_all().await;
+    assert_eq!(skill_names(&default_scan), vec!["top"]);
+
+    let depth_two = SkillScanner::new(vec![root.to_path_buf()])
+        .with_max_depth(2)
+        .load_all()
+        .await;
+    assert_eq!(skill_names(&depth_two), vec!["group:child", "top"]);
+
+    let depth_three = SkillScanner::new(vec![root.to_path_buf()])
+        .with_max_depth(3)
+        .load_all()
+        .await;
+    assert_eq!(
+        skill_names(&depth_three),
+        vec!["group:child", "group:sub:deep", "top"]
+    );
+}
+
+#[tokio::test]
 async fn load_all_skips_broken_entries_instead_of_failing_the_folder() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path();
@@ -162,6 +189,43 @@ async fn load_all_follows_symlinks() {
     let skills = SkillScanner::new(vec![root.to_path_buf()]).load_all().await;
 
     assert_eq!(skill_names(&skills), vec!["flat", "linked-dir"]);
+}
+
+/// A symlink cycling back to an ancestor must not re-expand the same tree
+/// once per remaining depth level (`loop:real`, `loop:loop:real`, ...).
+#[cfg(unix)]
+#[tokio::test]
+async fn load_all_dedups_symlink_cycles() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    write_skill(&root.join("real"), "the only real skill");
+    std::os::unix::fs::symlink(root, root.join("loop")).unwrap();
+
+    let skills = SkillScanner::new(vec![root.to_path_buf()])
+        .with_max_depth(3)
+        .load_all()
+        .await;
+
+    assert_eq!(skill_names(&skills), vec!["real"]);
+}
+
+/// Two links to one directory index it once (under whichever link the
+/// directory walk reaches first), not once per link name.
+#[cfg(unix)]
+#[tokio::test]
+async fn load_all_indexes_a_directory_reached_via_two_links_once() {
+    let outside = tempfile::tempdir().unwrap();
+    write_skill(&outside.path().join("target"), "linked skill");
+
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    std::os::unix::fs::symlink(outside.path().join("target"), root.join("link-a")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("target"), root.join("link-b")).unwrap();
+
+    let skills = SkillScanner::new(vec![root.to_path_buf()]).load_all().await;
+
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].description, "linked skill");
 }
 
 #[tokio::test]

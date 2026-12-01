@@ -596,6 +596,13 @@ impl AgentShared {
         self
     }
 
+    /// Set the skill directory scan depth (rebuilds the shared skill loader).
+    #[must_use]
+    pub fn with_skill_scan_depth(mut self, max_depth: usize) -> Self {
+        self.skill_loader = crate::skill::SkillLoader::with_max_depth(max_depth);
+        self
+    }
+
     /// Resolve the current provider and model config for the given session.
     /// Reads `model_key` from the session store, falls back to `default_model`
     /// (also when the stored key no longer exists in the registry).

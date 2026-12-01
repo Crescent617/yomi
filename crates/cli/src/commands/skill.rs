@@ -25,10 +25,15 @@ pub async fn list(global: &GlobalArgs) -> Result<()> {
         kernel::skill::workspace_skill_dir(&std::env::current_dir()?).await,
     );
 
-    // 与会话装配同一语义：分层合并后只显示胜者（同名 skill 高优先级层胜出）
-    let skills = SkillLoader::new().load(skill_folders.clone()).await;
+    // 与会话装配同一语义：按配置的扫描深度分层合并，只显示胜者（同名 skill 高优先级层胜出）
+    let skills = SkillLoader::with_max_depth(config.skill_scan_depth)
+        .load(skill_folders.clone())
+        .await;
     // 手动 skill 不进索引——统计并提示（先于空表判断，全是手动项时不能谎报为空）
-    let all = SkillScanner::new(skill_folders).load_all().await;
+    let all = SkillScanner::new(skill_folders)
+        .with_max_depth(config.skill_scan_depth)
+        .load_all()
+        .await;
     let indexed: std::collections::HashSet<_> = skills.iter().map(|s| &s.name).collect();
     let manual_names: std::collections::HashSet<_> = all
         .iter()
