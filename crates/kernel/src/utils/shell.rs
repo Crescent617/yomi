@@ -229,10 +229,20 @@ fn detect_impl(
 ) -> AgentShell {
     if let Some(path) = override_path.filter(|p| !p.is_empty()) {
         let path = PathBuf::from(path);
-        return AgentShell {
+        let candidate = AgentShell {
             kind: kind_from_name(&path),
             path,
         };
+        // 覆盖也要过探针：Windows 上的冒名 shim（Scoop busybox 等）对嵌
+        // 套引号命令会创建进程失败，"存在"不代表"能用"。失败则落回正常
+        // 探测，而不是让每条命令都在调用时才炸。
+        if probe(&candidate) {
+            return candidate;
+        }
+        tracing::warn!(
+            shell = %candidate.path.display(),
+            "YOMI_SHELL candidate failed the probe; falling back to detection"
+        );
     }
 
     let (sep, path_delim) = match platform {

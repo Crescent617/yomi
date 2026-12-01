@@ -150,7 +150,7 @@ fn restart_signalled_is_one_shot() {
             platform: BindPlatform::Feishu,
             device_code: String::new(),
             base_url: String::new(),
-            expires_at: Instant::now() + Duration::from_secs(60),
+            expires_at: Instant::now() + Duration::from_mins(1),
             poll_interval: Duration::from_secs(5),
             outcome: Some(BindOutcome::Success {
                 app_id: "cli_a".into(),
@@ -177,7 +177,7 @@ fn store_outcome_first_writer_wins() {
             platform: BindPlatform::Feishu,
             device_code: String::new(),
             base_url: String::new(),
-            expires_at: Instant::now() + Duration::from_secs(60),
+            expires_at: Instant::now() + Duration::from_mins(1),
             poll_interval: Duration::from_secs(5),
             outcome: None,
             restart_signalled: false,

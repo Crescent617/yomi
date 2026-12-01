@@ -316,3 +316,18 @@ fn windows_all_impostors_fall_through_to_cmd() {
     assert_eq!(shell.kind, ShellKind::Cmd);
     assert_eq!(shell.path, PathBuf::from(r"C:\Windows\System32\cmd.exe"));
 }
+
+#[test]
+fn windows_override_failing_probe_falls_back_to_detection() {
+    // YOMI_SHELL 指向的 shim 跑不过实战探针（冒名 bash）：不能直接采用，
+    // 落回正常探测链。
+    let shell = detect_impl(
+        Platform::Windows,
+        Some(OsString::from(r"D:\tools\bash.exe")),
+        &env_of(&[("PATH", r"C:\Tools")]),
+        &fake_fs(&[r"D:\tools\bash.exe", r"C:\Tools\pwsh.exe"]),
+        &|candidate| candidate.path != std::path::Path::new(r"D:\tools\bash.exe"),
+    );
+    assert_eq!(shell.kind, ShellKind::PowerShell);
+    assert_eq!(shell.path, PathBuf::from(r"C:\Tools\pwsh.exe"));
+}
