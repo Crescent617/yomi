@@ -101,7 +101,7 @@ KIMI_AGENT_API_KEY = "sk-..."
 | `data_dir` | string | 数据目录（支持 `~`） | `"~/.yomi"` |
 | `log_dir` | string | 日志目录 | `<data_dir>/logs` |
 | `skill_folders` | string[] | 技能目录，按优先级从低到高排列：同名 skill 由靠后的目录胜出 | `~/.agents/skills`、`<data_dir>/skills` |
-| `skill_scan_depth` | integer | 技能目录扫描深度（相对各 skill 根目录向下的目录层数）：`1` 只索引 `<根>/<技能>/SKILL.md`，`2` 同时索引 `<根>/<分组>/<技能>/SKILL.md`（名为 `分组:技能`），以此类推；改后需重启 daemon | `1` |
+| `skill_scan_depth` | integer | 技能目录扫描深度（相对各 skill 根目录向下的目录层数）：`1` 只索引 `<根>/<技能>/SKILL.md`，`2` 同时索引 `<根>/<分组>/<技能>/SKILL.md`（名为 `分组:技能`），以此类推；`0` 会被钳制为 `1` 并告警；改后需重启 daemon | `1` |
 | `max_checkpoints` | integer | 每会话检查点上限 | `5` |
 | `socket_auth_hash` | string | daemon socket 鉴权哈希（`blake3:<hex>`，`yomi daemon auth-hash --generate` 生成）；仅 ws/wss 监听校验，unix socket 靠文件权限；未配置 = 无鉴权 | — |
 

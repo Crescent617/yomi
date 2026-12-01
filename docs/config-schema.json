@@ -516,9 +516,9 @@
       ]
     },
     "skill_scan_depth": {
-      "description": "Skill 目录扫描深度（相对各 skill 根目录向下深入的目录层数，默认 1：\n只索引顶层 `<name>/SKILL.md`；设为 2 可同时索引 `<分组>/<name>/SKILL.md`）。\n`YOMI_SKILL_SCAN_DEPTH` overrides.",
+      "description": "Skill 目录扫描深度（相对各 skill 根目录向下深入的目录层数，默认 1：\n只索引顶层 `<name>/SKILL.md`；设为 2 可同时索引 `<分组>/<name>/SKILL.md`）。\n0 会让索引为空，`finalize()` 将其钳制回 1 并告警。\n`YOMI_SKILL_SCAN_DEPTH` overrides.",
       "format": "uint",
-      "minimum": 0,
+      "minimum": 1,
       "type": "integer"
     },
     "socket_auth_hash": {

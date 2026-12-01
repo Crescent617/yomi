@@ -115,7 +115,25 @@ impl SkillScanner {
     /// malformed SKILL.md) is logged and skipped so one bad entry cannot take
     /// down the rest.
     async fn load_from_folder(&self, root_folder: &Path, skills: &mut Vec<Arc<Skill>>) {
+        // Symlinks are followed (skills are commonly linked in from dotfiles
+        // repos), so a link pointing at a parent directory would otherwise
+        // re-expand the same tree once per remaining depth level. A
+        // canonicalized visited set bounds the walk to each real directory
+        // once, whatever `max_depth` says.
+        let mut visited = std::collections::HashSet::new();
         let mut stack = vec![(root_folder.to_path_buf(), 0usize)];
+        match tokio::fs::canonicalize(root_folder).await {
+            Ok(canonical) => {
+                visited.insert(canonical);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to canonicalize skill root {}: {}",
+                    root_folder.display(),
+                    e
+                );
+            }
+        }
         while let Some((current, depth)) = stack.pop() {
             let mut entries = match tokio::fs::read_dir(&current).await {
                 Ok(entries) => entries,
@@ -141,9 +159,8 @@ impl SkillScanner {
                 };
                 let path = entry.path();
                 // `metadata` (not `entry.file_type`) so symlinks are followed:
-                // skills are commonly linked in from dotfiles repos. Cycles
-                // are bounded by `max_depth`. Dangling links fail here and
-                // are skipped with a warning.
+                // skills are commonly linked in from dotfiles repos. Dangling
+                // links fail here and are skipped with a warning.
                 let file_type = match tokio::fs::metadata(&path).await {
                     Ok(metadata) => metadata.file_type(),
                     Err(e) => {
@@ -154,7 +171,19 @@ impl SkillScanner {
 
                 if file_type.is_dir() {
                     if depth < self.max_depth {
-                        stack.push((path, depth + 1));
+                        // Dedup by canonical path: a symlink cycle (or two
+                        // links to one directory) must not re-expand the same
+                        // real directory under a second name.
+                        match tokio::fs::canonicalize(&path).await {
+                            Ok(canonical) => {
+                                if visited.insert(canonical) {
+                                    stack.push((path, depth + 1));
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!("Failed to canonicalize {}: {}", path.display(), e);
+                            }
+                        }
                     }
                 } else if file_type.is_file() && is_skill_file(&path) {
                     match Self::load_skill(&path, root_folder).await {
