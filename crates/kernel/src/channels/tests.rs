@@ -1,5 +1,26 @@
 use super::*;
 
+/// `ChannelInfo` 的 wire 兼容兜底：旧形状（缺 `online` / `last_error`）
+/// 必须能解开，且 `ChannelStatus` 只序列化出 base 就有的三个值——
+/// 「真连上」走纯增量字段，不往既有响应载荷的枚举里加变体。
+#[test]
+fn channel_info_decodes_old_shape_and_status_stays_three_valued() {
+    let info: ChannelInfo =
+        serde_json::from_str(r#"{"name":"feishu","status":"connecting"}"#).unwrap();
+    assert_eq!(info.name, "feishu");
+    assert_eq!(info.status, ChannelStatus::Connecting);
+    assert!(!info.online);
+    assert_eq!(info.last_error, None);
+
+    for (status, wire) in [
+        (ChannelStatus::Idle, "idle"),
+        (ChannelStatus::Connecting, "connecting"),
+        (ChannelStatus::Error, "error"),
+    ] {
+        assert_eq!(serde_json::to_value(status).unwrap(), wire);
+    }
+}
+
 #[test]
 fn test_check_access_disabled() {
     let config = ChannelConfig {

@@ -3926,7 +3926,8 @@ fn format_runtime_status_lines() {
         Some(6),
         &[ChannelInfo {
             name: "feishu".to_string(),
-            status: ChannelStatus::Online,
+            status: ChannelStatus::Connecting,
+            online: true,
             last_error: None,
         }],
     );
@@ -3947,6 +3948,7 @@ fn format_runtime_status_lines() {
         &[ChannelInfo {
             name: "tg".to_string(),
             status: ChannelStatus::Idle,
+            online: false,
             last_error: None,
         }],
     );

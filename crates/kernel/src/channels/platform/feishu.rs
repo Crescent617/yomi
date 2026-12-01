@@ -749,6 +749,7 @@ impl PlatformAdapter for FeishuAdapter {
         let report_error = |e: &ChannelError| {
             let _ = state.send(ChannelRuntimeState {
                 status: ChannelStatus::Error,
+                online: false,
                 last_error: Some(e.to_string()),
             });
         };
@@ -776,7 +777,8 @@ impl PlatformAdapter for FeishuAdapter {
                 Ok(stream) => {
                     info!("Feishu ws connected");
                     let _ = state.send(ChannelRuntimeState {
-                        status: ChannelStatus::Online,
+                        status: ChannelStatus::Connecting,
+                        online: true,
                         last_error: None,
                     });
                     retry = std::time::Duration::from_secs(5);
@@ -872,6 +874,7 @@ impl PlatformAdapter for FeishuAdapter {
             if !cancel.is_cancelled() {
                 let _ = state.send(ChannelRuntimeState {
                     status: ChannelStatus::Connecting,
+                    online: false,
                     last_error: Some("connection lost, reconnecting".into()),
                 });
             }

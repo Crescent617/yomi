@@ -1269,11 +1269,16 @@ fn spawn_load_channel_manager(
                     .into_iter()
                     .map(|c| {
                         let found = runtime.iter().find(|r| r.name == c.name);
-                        let runtime_status = found.map(|r| match r.status {
-                            kernel::channels::ChannelStatus::Online => "online",
-                            kernel::channels::ChannelStatus::Connecting => "connecting",
-                            kernel::channels::ChannelStatus::Idle => "stopped",
-                            kernel::channels::ChannelStatus::Error => "error",
+                        let runtime_status = found.map(|r| {
+                            if r.online {
+                                "online"
+                            } else {
+                                match r.status {
+                                    kernel::channels::ChannelStatus::Connecting => "connecting",
+                                    kernel::channels::ChannelStatus::Idle => "stopped",
+                                    kernel::channels::ChannelStatus::Error => "error",
+                                }
+                            }
                         });
                         let status = match (c.enabled, runtime_status) {
                             (false, _) => "disabled",

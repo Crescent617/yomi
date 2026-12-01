@@ -484,7 +484,8 @@ impl PlatformAdapter for TelegramAdapter {
             match result {
                 Ok(updates) => {
                     let _ = state.send(ChannelRuntimeState {
-                        status: ChannelStatus::Online,
+                        status: ChannelStatus::Connecting,
+                        online: true,
                         last_error: None,
                     });
                     let mut messages = Vec::new();
@@ -561,6 +562,7 @@ impl PlatformAdapter for TelegramAdapter {
                     debug!(error = %e, "Telegram getUpdates failed, retrying");
                     let _ = state.send(ChannelRuntimeState {
                         status: ChannelStatus::Error,
+                        online: false,
                         last_error: Some(format!("getUpdates failed: {e}")),
                     });
                     tokio::select! {

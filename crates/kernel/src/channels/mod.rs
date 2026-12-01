@@ -117,16 +117,18 @@ pub enum ChannelStatus {
     #[default]
     Idle,
     Connecting,
-    /// 传输层已实际连上平台（飞书 ws 握手成功 / Telegram 轮询成功）。
-    Online,
     Error,
 }
 
-/// 渠道运行时状态快照（连接状态 + 最近一次错误原因）。
+/// 渠道运行时状态快照（连接状态 + 是否真连上 + 最近一次错误原因）。
 /// 适配器内部重试时通过 `watch` 实时更新，供 `/channels` 面板展示。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChannelRuntimeState {
     pub status: ChannelStatus,
+    /// 传输层已实际连上平台（飞书 ws 握手成功 / Telegram 轮询成功）。
+    /// 「真连上」是正交于 `status` 的布尔位而非枚举值：`ChannelStatus`
+    /// 嵌在既有 wire 响应载荷里，新增枚举值会破坏旧客户端解析。
+    pub online: bool,
     pub last_error: Option<String>,
 }
 
@@ -687,6 +689,10 @@ impl CardAction {
 pub struct ChannelInfo {
     pub name: String,
     pub status: ChannelStatus,
+    /// 传输层已实际连上平台（飞书 ws 握手成功 / Telegram 轮询成功）。
+    /// wire 纯增量字段：缺省 false，旧客户端按 `status` 展示即可。
+    #[serde(default)]
+    pub online: bool,
     /// 最近一次连接/平台错误（凭据无效、网络失败等）；正常在线或
     /// 未启动时为 None。wire 纯增量字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1037,14 +1043,23 @@ pub trait PlatformAdapter: Send + Sync {
     ) -> Result<(), ChannelError>;
 
     /// 与 [`run_receiver`](Self::run_receiver) 相同，但允许内部自管重试
-    /// 循环的适配器通过 `state` 实时上报 `Online` / `Connecting` / `Error`
+    /// 循环的适配器通过 `state` 实时上报 `online` / `Connecting` / `Error`
     /// 及错误详情。默认实现直接委托 `run_receiver`，终态由 hub 统一写入。
+    ///
+    /// 注意：用默认实现的适配器从不报 `online`，`/channels` 面板会一直
+    /// 显示「连接中」——和「假在线」同构的静默失真，只是方向相反。自带
+    /// 重试循环的适配器应覆写本方法上报真实状态；这里打一条 warn 让
+    /// 失真至少有迹可循。
     async fn run_receiver_with_status(
         &self,
         incoming: mpsc::Sender<ChannelEvent>,
         cancel: CancellationToken,
         _state: watch::Sender<ChannelRuntimeState>,
     ) -> Result<(), ChannelError> {
+        tracing::warn!(
+            "adapter does not report runtime status; channel will show 'connecting' \
+             until the receiver exits (override run_receiver_with_status to fix)"
+        );
         self.run_receiver(incoming, cancel).await
     }
 

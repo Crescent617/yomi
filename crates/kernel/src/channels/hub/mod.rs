@@ -236,6 +236,7 @@ impl ChannelHub {
         let adapter = build_adapter(&config.platform)?;
         let (state_tx, state_rx) = tokio::sync::watch::channel(ChannelRuntimeState {
             status: ChannelStatus::Connecting,
+            online: false,
             last_error: None,
         });
 
@@ -257,6 +258,7 @@ impl ChannelHub {
                     info!(channel = %name_recv, "receiver exited cleanly");
                     ChannelRuntimeState {
                         status: ChannelStatus::Idle,
+                        online: false,
                         last_error: None,
                     }
                 }
@@ -264,6 +266,7 @@ impl ChannelHub {
                     error!(channel = %name_recv, error = %e, "receiver error");
                     ChannelRuntimeState {
                         status: ChannelStatus::Error,
+                        online: false,
                         last_error: Some(e.to_string()),
                     }
                 }
@@ -852,6 +855,7 @@ impl ChannelHub {
                 ChannelInfo {
                     name: instance.config.name.clone(),
                     status: state.status.clone(),
+                    online: state.online,
                     last_error: state.last_error.clone(),
                 }
             })

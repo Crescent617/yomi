@@ -825,13 +825,18 @@ pub(crate) fn format_runtime_status(
     cron_jobs: Option<usize>,
     channels: &[crate::channels::ChannelInfo],
 ) -> String {
-    // 状态由适配器经 watch 实时上报：传输层连上为 Online，内部重试/
+    // 状态由适配器经 watch 实时上报：传输层连上为 online，内部重试/
     // 初始握手为 Connecting，receiver 退出为 Idle/Error。
-    let state = |s: &crate::channels::ChannelStatus| match s {
-        crate::channels::ChannelStatus::Online => "up",
-        crate::channels::ChannelStatus::Connecting => "connecting",
-        crate::channels::ChannelStatus::Idle => "stopped",
-        crate::channels::ChannelStatus::Error => "error",
+    let state = |c: &crate::channels::ChannelInfo| {
+        if c.online {
+            "up"
+        } else {
+            match c.status {
+                crate::channels::ChannelStatus::Connecting => "connecting",
+                crate::channels::ChannelStatus::Idle => "stopped",
+                crate::channels::ChannelStatus::Error => "error",
+            }
+        }
     };
     let mut lines = vec![
         format!(
@@ -850,7 +855,7 @@ pub(crate) fn format_runtime_status(
     if !channels.is_empty() {
         let list = channels
             .iter()
-            .map(|c| format!("{} ({})", c.name, state(&c.status)))
+            .map(|c| format!("{} ({})", c.name, state(c)))
             .collect::<Vec<_>>()
             .join(", ");
         lines.push(format!("- **Channels**: {list}"));
