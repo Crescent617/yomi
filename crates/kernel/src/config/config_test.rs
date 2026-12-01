@@ -693,3 +693,41 @@ fn socket_auth_hash_env_overrides_file() {
 
     std::env::remove_var(env_names::SOCKET_AUTH_HASH);
 }
+
+#[test]
+fn skill_scan_depth_defaults_to_one_and_parses_from_toml() {
+    assert_eq!(Config::default().skill_scan_depth, 1);
+
+    let parsed: Config = toml::from_str("").unwrap();
+    assert_eq!(parsed.skill_scan_depth, 1);
+
+    let parsed: Config = toml::from_str("skill_scan_depth = 2").unwrap();
+    assert_eq!(parsed.skill_scan_depth, 2);
+}
+
+#[test]
+fn skill_scan_depth_env_overrides_file() {
+    let _guard = ENV_TEST_LOCK.lock().unwrap();
+
+    std::env::set_var(env_names::SKILL_SCAN_DEPTH, "3");
+    let mut config: Config = toml::from_str("skill_scan_depth = 2").unwrap();
+    config.apply_env_overrides();
+    assert_eq!(config.skill_scan_depth, 3);
+
+    std::env::remove_var(env_names::SKILL_SCAN_DEPTH);
+}
+
+/// `skill_scan_depth = 0`（文件或 env 拼出来的）会让索引静默清空；
+/// finalize 钳制回默认值并告警。
+#[test]
+fn skill_scan_depth_zero_is_clamped_to_default_in_finalize() {
+    let mut config: Config = toml::from_str("skill_scan_depth = 0").unwrap();
+    assert_eq!(config.skill_scan_depth, 0);
+
+    config.finalize();
+
+    assert_eq!(
+        config.skill_scan_depth,
+        crate::skill::DEFAULT_SKILL_SCAN_DEPTH
+    );
+}

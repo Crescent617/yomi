@@ -455,6 +455,7 @@ impl Kernel {
         task_store: Option<Arc<crate::tools::task::TaskStore>>,
         compactor: Option<crate::compactor::Compactor>,
         skill_folders: Vec<std::path::PathBuf>,
+        skill_scan_depth: usize,
         enable_cron: bool,
         channel_store: Option<Arc<dyn crate::channels::ChannelStore>>,
         models: Vec<crate::provider::ModelConfig>,
@@ -540,6 +541,7 @@ impl Kernel {
         )
         .with_cron(cron_store.clone(), Arc::clone(&cron_scheduler))
         .with_config_auto_approve(config_auto_approve)
+        .with_skill_scan_depth(skill_scan_depth)
         .with_persist_pool(persist_pool);
 
         let agent_shared = match todo_interceptor {

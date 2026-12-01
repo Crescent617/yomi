@@ -231,6 +231,7 @@ pub async fn build_kernel(config: &Config, enable_cron: bool) -> Result<Arc<Kern
         Some(task_store),
         Some(config.agent.compactor.clone()),
         skill_folders,
+        config.skill_scan_depth,
         enable_cron,
         if config.channels.is_empty() {
             None
