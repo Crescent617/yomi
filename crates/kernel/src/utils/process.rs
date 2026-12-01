@@ -1,21 +1,24 @@
 //! 子进程树生命周期管理：spawn 收口与整体收尾。
 //!
 //! 所有需要「超时/取消时把整棵树收干净」的 spawn 点统一走
-//! [`spawn_in_new_tree`] + [`kill_tree`]；只知 pid 的外部管理面
+//! [`spawn_in_new_tree`] + [`terminate_tree`]；只知 pid 的外部管理面
 //! （后台任务 tracker）走 [`terminate_tree_by_pid`]。平台各一个正解：
 //!
 //! - unix：`setsid` 让子进程成为新进程组组长（pgid == 子 pid），
 //!   按组发信号，连 `sleep 60 &` 型后裔一起收——只杀直接子进程会让
-//!   后裔继续持有管道/资源；
+//!   后裔继续持有管道/资源；收尾先 SIGTERM 等宽限期
+//!   （超时 [`TERMINATE_GRACE`] / 取消 [`CANCEL_GRACE`]），仍在才 SIGKILL；
 //! - windows：子进程挂进配置了 `KILL_ON_JOB_CLOSE` 的 Job Object，
-//!   [`kill_tree`] 走 `TerminateJobObject`；[`ProcessTree`] drop 关闭
-//!   句柄时内核回收 job 内残余进程，daemon 退出同理（句柄被系统收
-//!   走）。job 创建/挂载失败时降级为只杀主进程（日志 debug）。
+//!   [`terminate_tree`] 走 `TerminateJobObject`（无温和档）；
+//!   [`ProcessTree`] drop 关闭句柄时内核回收 job 内残余进程，daemon
+//!   退出同理（句柄被系统收走）。job 创建/挂载失败时降级为只杀主
+//!   进程（日志 debug）。
 //!
 //! 平台语义差异（有意为之）：windows 上命令结束后残留的后裔会被
 //! job 回收；unix 上按现状保留（session 不归我们管）。
 
 use std::io;
+use std::time::Duration;
 
 // POSIX `setsid(2)`/`kill(2)`：与 libc 同 linker 命名空间，unix 上
 // 始终已链接，手动声明以避免 libc/nix 依赖。
@@ -29,6 +32,8 @@ extern "C" {
 const SIGKILL: i32 = 9;
 #[cfg(unix)]
 const SIGTERM: i32 = 15;
+#[cfg(unix)]
+const ESRCH: i32 = 3;
 
 #[cfg(windows)]
 mod windows_job;
@@ -143,17 +148,46 @@ pub fn spawn_in_new_tree(
     }
 }
 
-/// 强杀整棵树并收割主进程：unix 按进程组 SIGKILL（组不存在或已退出
-/// 则静默 ESRCH）；windows `TerminateJobObject`，无 job 时退化为只杀
-/// 主进程。
-pub async fn kill_tree(child: &mut tokio::process::Child, tree: &ProcessTree) {
+/// 超时/异常收尾的宽限期：先 SIGTERM 让程序自行清理（半写文件、锁文件），
+/// 到期仍未退出才 SIGKILL。
+pub const TERMINATE_GRACE: Duration = Duration::from_secs(3);
+
+/// 用户取消的宽限期。有人在等这个结果（按了停止），清理时间短一些：
+/// 只给能秒退的程序机会，剩下的直接强杀。
+pub const CANCEL_GRACE: Duration = Duration::from_secs(1);
+
+/// SIGKILL 之后收割僵尸的等待上限。正常情况下瞬间完成；进程卡在不可中断
+/// 睡眠（D 状态）时不能把收尾方一起挂住。
+const REAP_GRACE: Duration = Duration::from_secs(1);
+
+/// 收掉整棵树并收割主进程。unix：先向进程组发 SIGTERM，最多等
+/// `grace`（超时用 [`TERMINATE_GRACE`]、用户取消用 [`CANCEL_GRACE`]）；
+/// 主进程退出或宽限期满后对组补 SIGKILL（组不存在静默 ESRCH），再收割。
+/// windows：Job Object 无温和档，`TerminateJobObject` 一步到位，无 job 时
+/// 退化为只杀主进程。
+pub async fn terminate_tree(
+    child: &mut tokio::process::Child,
+    tree: &ProcessTree,
+    grace: Duration,
+) {
     #[cfg(unix)]
     {
         if tree.pgid > 0 {
             // SAFETY: 对进程组发信号，pid 无效时返回 ESRCH，无副作用。
+            unsafe { kill(-tree.pgid, SIGTERM) };
+        }
+        // 主进程走了也可能留下忽略 TERM 的后裔（持锁、持管道）；补
+        // SIGKILL 让整组清零，不留孤儿。
+        let reaped = tokio::time::timeout(grace, child.wait()).await.is_ok();
+        if tree.pgid > 0 {
+            // SAFETY: 同上。
             unsafe { kill(-tree.pgid, SIGKILL) };
         }
-        let _ = child.wait().await; // 收割僵尸
+        if !reaped {
+            // 收割通常瞬间完成；进程卡在不可中断睡眠里时不能把调用方一起
+            // 挂死，超时就交给 OS/init 兜底。
+            let _ = tokio::time::timeout(REAP_GRACE, child.wait()).await;
+        }
     }
     #[cfg(windows)]
     {
@@ -166,11 +200,15 @@ pub async fn kill_tree(child: &mut tokio::process::Child, tree: &ProcessTree) {
     }
 }
 
-/// 按 pid 终止整棵树（只知 pid 的管理面用，如后台任务 tracker）：
-/// unix 假定 pid 是 [`spawn_in_new_tree`] 拉起的进程组组长，向全组发
-/// SIGTERM；windows 用 `taskkill /T /F`（该工具按树强杀，无温和档）。
-/// 平台温和度不同，调用方语义统一为「请整棵树尽快退场」。
-pub fn terminate_tree_by_pid(pid: u32) -> io::Result<()> {
+/// 按 pid 终止整棵树（只知 pid 的管理面用，如后台任务 tracker、会话
+/// 删除、daemon 停机）：unix 假定 pid 是 [`spawn_in_new_tree`] 拉起的进程
+/// 组组长，先向全组 SIGTERM，宽限期内组没散就补 SIGKILL——只发 TERM 的
+/// 版本对忽略 TERM 的进程等于没杀，任务会永远挂在 tracker 里。windows
+/// 用 `taskkill /T /F`（按树强杀，无温和档）。
+///
+/// 组长已成僵尸（尚未被本进程收割）时 `kill(-pgid, 0)` 仍报成功，宽限
+/// 会走满——代价上界就是 [`TERMINATE_GRACE`]。
+pub async fn terminate_tree_by_pid(pid: u32) -> io::Result<()> {
     // unix 上 kill(0, sig) 打的是「调用方自身进程组」——tracker 在
     // child.id() 缺失时会存入 0，这里兜底防自残。
     if pid == 0 {
@@ -185,18 +223,35 @@ pub fn terminate_tree_by_pid(pid: u32) -> io::Result<()> {
         if unsafe { kill(-(pid as i32), SIGTERM) } == -1 {
             return Err(io::Error::last_os_error());
         }
+        // 组散尽（ESRCH）即结束；宽限期满仍在就强杀。`kill(pid, 0)` 只
+        // 探测存在性，不投递信号。
+        let deadline = std::time::Instant::now() + TERMINATE_GRACE;
+        while std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            // SAFETY: 同上；信号 0 不投递。
+            if unsafe { kill(-(pid as i32), 0) } == -1 {
+                // EPERM 表示组还在（只是无权发信号），只有 ESRCH 才是没了。
+                if io::Error::last_os_error().raw_os_error() == Some(ESRCH) {
+                    return Ok(());
+                }
+            }
+        }
+        // SAFETY: 宽限期满，整组强杀。
+        unsafe { kill(-(pid as i32), SIGKILL) };
         Ok(())
     }
     #[cfg(windows)]
     {
-        let mut taskkill = std::process::Command::new("taskkill");
+        // 异步跑：会话删除/daemon 停机现在会并发收多个任务，阻塞调用会
+        // 占满 runtime 的 worker。
+        let mut taskkill = tokio::process::Command::new("taskkill");
         taskkill
             .args(["/PID", &pid.to_string(), "/T", "/F"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        no_console_window_std(&mut taskkill);
-        let status = taskkill.status()?;
+        no_console_window(&mut taskkill);
+        let status = taskkill.status().await?;
         if status.success() {
             Ok(())
         } else {
