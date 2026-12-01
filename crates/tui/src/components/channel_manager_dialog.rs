@@ -89,9 +89,11 @@ impl ChannelManagerDialog {
         self.active = true;
     }
 
-    /// 定时刷新原地合并：保留选中行与模式；若选中渠道已被外部移除，
-    /// 收敛选中下标并退回列表态，避免明细/确认指向不存在的渠道。
+    /// 定时刷新原地合并：按名字保留选中行（外部增删导致列表位移时选中
+    /// 不漂到别的渠道上）与模式；若选中渠道已被外部移除，收敛选中下标
+    /// 并退回列表态，避免明细/确认指向不存在的渠道。
     fn refresh(&mut self, view: ChannelManagerView) {
+        let selected_name = self.selected_entry().map(|e| e.name.clone());
         self.entries = view.entries;
         self.suggested_name = view.suggested_name;
         if self.entries.is_empty() {
@@ -101,7 +103,9 @@ impl ChannelManagerDialog {
             }
             return;
         }
-        self.selected = self.selected.min(self.entries.len() - 1);
+        self.selected = selected_name
+            .and_then(|name| self.entries.iter().position(|e| e.name == name))
+            .unwrap_or_else(|| self.selected.min(self.entries.len() - 1));
     }
 
     fn hide(&mut self) {
@@ -127,15 +131,7 @@ impl ChannelManagerDialog {
 
     fn render_dialog(&self, frame: &mut Frame, area: Rect) {
         let dialog_width = area.width.min(76);
-        let dialog_area = Rect {
-            x: area.x + (area.width.saturating_sub(dialog_width)) / 2,
-            y: area.y + (area.height.saturating_sub(self.dialog_height(area.height))) / 2,
-            width: dialog_width,
-            height: self.dialog_height(area.height),
-        };
-        frame.render_widget(Clear, dialog_area);
-        let inner = dialog_inner_area(dialog_area);
-
+        let inner_width = (dialog_width.saturating_sub(2) as usize).max(1);
         let (title, lines) = if self.mode == Mode::Detail {
             if let Some(e) = self.selected_entry() {
                 (format!("Channel: {}", e.name), Self::detail_lines(e))
@@ -146,19 +142,32 @@ impl ChannelManagerDialog {
             ("Manage Channels".to_string(), self.list_lines())
         };
 
+        // 高度按折行后的实际行数估算（Wrap 会把超宽行折多行）：定高会把
+        // 长 last_error 的尾巴和键位提示裁掉。
+        let max_height = area.height.saturating_sub(2);
+        let dialog_height = if self.mode == Mode::Detail && self.selected_entry().is_some() {
+            let rows: usize = lines
+                .iter()
+                .map(|l| l.width().max(1).div_ceil(inner_width))
+                .sum();
+            (rows as u16 + 2).min(max_height)
+        } else {
+            // 上下边框 2 + 列表（至少 1 行空态）+ 空行 1 + 底行 1 + 余量 1
+            let rows = self.entries.len().max(1) as u16;
+            (rows + 5).min(max_height)
+        };
+        let dialog_area = Rect {
+            x: area.x + (area.width.saturating_sub(dialog_width)) / 2,
+            y: area.y + (area.height.saturating_sub(dialog_height)) / 2,
+            width: dialog_width,
+            height: dialog_height,
+        };
+        frame.render_widget(Clear, dialog_area);
+        let inner = dialog_inner_area(dialog_area);
+
         let para = Paragraph::new(lines).wrap(Wrap { trim: false });
         frame.render_widget(para, inner);
         frame.render_widget(dialog_block(&title), dialog_area);
-    }
-
-    fn dialog_height(&self, area_height: u16) -> u16 {
-        let max_height = area_height.saturating_sub(2);
-        if self.mode == Mode::Detail && self.selected_entry().is_some() {
-            return 15.min(max_height);
-        }
-        // 上下边框 2 + 列表（至少 1 行空态）+ 空行 1 + 底行 1 + 余量 1
-        let rows = self.entries.len().max(1) as u16;
-        (rows + 5).min(max_height)
     }
 
     fn detail_lines(e: &ChannelEntry) -> Vec<Line<'static>> {
@@ -392,6 +401,23 @@ impl Component for ChannelManagerDialog {
                     }
                 }
             }
+            Attribute::Custom(attr::CHANNEL_MANAGER_LOAD_FAILED) => {
+                if let AttrValue::Payload(payload) = value {
+                    if let Some(any_ref) = payload.as_any() {
+                        if let Some(err) = any_ref.downcast_ref::<String>() {
+                            // 首次加载失败：面板还没开过，带错误行开出来
+                            // （只发 toast 的话用户对着输入框无所适从）；
+                            // 刷新失败：保留现有列表，叠加错误行。
+                            if !self.active {
+                                self.entries.clear();
+                                self.mode = Mode::List;
+                                self.active = true;
+                            }
+                            self.error = Some(err.clone());
+                        }
+                    }
+                }
+            }
             _ => self.props.set(attr, value),
         }
     }
@@ -579,8 +605,24 @@ impl AppComponent<Msg, crate::msg::UserEvent> for ChannelManagerDialog {
                 }
                 _ => None,
             },
-            // Naming 已在上方提前处理；Busy 锁定按键
-            Mode::Naming(_) | Mode::Busy => None,
+            // Naming 已在上方提前处理。Busy 只锁操作键——删除在途（daemon
+            // 重启断连可能拖到超时）时允许 Esc/Ctrl-C 关面板，结果随后续
+            // 通知到达。
+            Mode::Naming(_) => None,
+            Mode::Busy => match key {
+                KeyEvent {
+                    code: Key::Esc,
+                    modifiers: KeyModifiers::NONE,
+                }
+                | KeyEvent {
+                    code: Key::Char('c'),
+                    modifiers: KeyModifiers::CONTROL,
+                } => {
+                    self.hide();
+                    Some(Msg::CloseChannelManager)
+                }
+                _ => None,
+            },
             Mode::ConfirmDelete | Mode::ConfirmRebind => {
                 let is_delete = self.mode == Mode::ConfirmDelete;
                 if let KeyEvent {

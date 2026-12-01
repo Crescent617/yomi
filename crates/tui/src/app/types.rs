@@ -165,6 +165,10 @@ pub struct Model {
     /// 绑定流程代际计数器——每次启动递增，快照进 `BindFlow`、
     /// 盖戳到 `BindView`，用于丢弃重入前旧流程迟到的视图。
     pub(crate) bind_generation: u64,
+    /// 渠道面板「应当开着」的意图标记：`/channels` 置位、关闭/进入绑定
+    /// 流程清除。加载是异步的，迟到的 `ChannelManagerLoaded` 凭它丢弃——
+    /// 否则面板关了又会被迟到的响应重新弹出并抢走焦点。
+    pub(crate) channel_manager_open: bool,
 }
 
 /// 绑定流程的会话状态

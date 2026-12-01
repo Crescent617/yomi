@@ -164,6 +164,10 @@ pub const PICKER_QUERY: &str = "picker_query";
 /// Attribute for reporting a channel-remove failure to the manager dialog
 /// (payload: error message string; unlocks the list and shows the error line).
 pub const CHANNEL_MANAGER_ERROR: &str = "channel_manager_error";
+/// Attribute for reporting a channel-list load failure to the manager dialog
+/// (payload: error message string; opens the panel with an error line when
+/// the initial load failed, or overlays the error line on a refresh failure).
+pub const CHANNEL_MANAGER_LOAD_FAILED: &str = "channel_manager_load_failed";
 
 // =============================================================================
 // Todo List

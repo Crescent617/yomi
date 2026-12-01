@@ -91,6 +91,7 @@ impl Model {
             background_shell_count: 0,
             bind_flow: None,
             bind_generation: 0,
+            channel_manager_open: false,
         };
         model.refresh_mailbox();
         Ok(model)

@@ -632,11 +632,14 @@ impl Model {
                     None
                 }
                 Msg::CommandBind { name, force } => {
+                    // 面板隐藏进入授权流程——迟到的面板加载响应不得再弹出
+                    self.channel_manager_open = false;
                     self.start_bind_flow("feishu".to_string(), name, force);
                     None
                 }
                 Msg::CommandChannelManager => {
                     self.cancel_bind_flow();
+                    self.channel_manager_open = true;
                     spawn_load_channel_manager(Arc::clone(&self.kernel), self.cmd_tx.clone());
                     None
                 }
@@ -646,12 +649,32 @@ impl Model {
                     None
                 }
                 Msg::ChannelManagerLoaded(view) => {
+                    // 面板已关闭/已进入绑定流程——丢弃迟到的加载响应，
+                    // 不得重新弹出并抢走焦点
+                    if !self.channel_manager_open {
+                        return None;
+                    }
                     if let Err(e) = self.app.attr(
                         &Id::ChannelManager,
                         Attribute::Custom(attr::DIALOG_SHOW),
                         AttrValue::Payload(tuirealm::props::PropPayload::Any(Box::new(view))),
                     ) {
                         tracing::warn!("Failed to show channel manager: {e}");
+                    }
+                    self.set_focus(&Id::ChannelManager);
+                    self.state.should_redraw = true;
+                    None
+                }
+                Msg::ChannelManagerLoadFailed(err) => {
+                    if !self.channel_manager_open {
+                        return None;
+                    }
+                    if let Err(e) = self.app.attr(
+                        &Id::ChannelManager,
+                        Attribute::Custom(attr::CHANNEL_MANAGER_LOAD_FAILED),
+                        AttrValue::Payload(tuirealm::props::PropPayload::Any(Box::new(err))),
+                    ) {
+                        tracing::warn!("Failed to report channel load error: {e}");
                     }
                     self.set_focus(&Id::ChannelManager);
                     self.state.should_redraw = true;
@@ -678,6 +701,15 @@ impl Model {
                     None
                 }
                 Msg::ChannelManagerRemoveFailed(err) => {
+                    // Busy 期间面板可能已被 Esc 关掉——错误行之外再补一条
+                    // 通知，失败不至于无声无息。
+                    if !self.channel_manager_open {
+                        let _ = self.cmd_tx.send(Msg::Notification(Notification::error(
+                            format!("remove channel failed: {err}"),
+                            5000,
+                        )));
+                        return None;
+                    }
                     if let Err(e) = self.app.attr(
                         &Id::ChannelManager,
                         Attribute::Custom(attr::CHANNEL_MANAGER_ERROR),
@@ -689,6 +721,7 @@ impl Model {
                     None
                 }
                 Msg::CloseChannelManager => {
+                    self.channel_manager_open = false;
                     if let Err(e) = self.app.attr(
                         &Id::ChannelManager,
                         Attribute::Custom(attr::DIALOG_HIDE),
@@ -1310,9 +1343,10 @@ fn spawn_load_channel_manager(
                 }
             }
             Err(e) => {
-                let _ = tx.send(Msg::Notification(Notification::error(
-                    format!("list channels failed: {e}"),
-                    5000,
+                // 面板内错误行（首开失败会把面板带出来）；面板已关则由
+                // 意图标记丢弃，不再 toast 骚扰。
+                let _ = tx.send(Msg::ChannelManagerLoadFailed(format!(
+                    "list channels failed: {e}"
                 )));
             }
         }

@@ -6,7 +6,7 @@ use kernel::checkpoint::Checkpoint;
 use kernel::event::Event as AppEvent;
 use kernel::types::ContentBlock;
 
-/// 绑定弹窗的视图状态（/bind）
+/// 绑定弹窗的视图状态（/channels 面板发起）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BindView {
     /// 所属绑定会话 id；begin 失败的视图为空串。
@@ -132,7 +132,7 @@ pub enum Msg {
     // Async clipboard read
     ReadClipboard,
     ClipboardText(String),
-    /// 写剪贴板（如 /bind 弹窗按 c 复制链接），结果以 notification 反馈
+    /// 写剪贴板（如绑定弹窗按 c 复制链接），结果以 notification 反馈
     CopyText(String),
 
     // History: raw submitted text + the actual message to process.
@@ -183,6 +183,7 @@ pub enum Msg {
     CommandChannelManager,                    // 打开面板（先异步加载列表）
     ChannelManagerRefresh,                    // 面板打开期间定时刷新状态
     ChannelManagerLoaded(ChannelManagerView), // 列表加载完成/原地刷新
+    ChannelManagerLoadFailed(String),         // 列表加载失败 → 面板内错误行（首开带出面板）
     ChannelManagerRemove(String),             // 面板确认删除 → 执行
     ChannelManagerRemoveFailed(String),       // 删除失败 → 面板错误行并解锁
     CloseChannelManager,                      // 关闭面板（恢复焦点到输入框）

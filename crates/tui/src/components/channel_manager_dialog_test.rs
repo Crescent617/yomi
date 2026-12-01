@@ -162,6 +162,70 @@ fn refresh_preserves_selection_and_mode_and_clamps() {
     assert_eq!(d.selected, 0);
 }
 
+/// 外部增删导致列表位移时，刷新按名字保留选中行，不漂到别的渠道上。
+#[test]
+fn refresh_keeps_selection_by_name_when_list_shifts() {
+    let mut d = dialog();
+    d.on(&key(Key::Char('j')));
+    assert_eq!(
+        d.selected_entry().map(|e| e.name.as_str()),
+        Some("feishu-bot-2")
+    );
+
+    // 外部在前面插了一个渠道：feishu-bot-2 位移到下标 2
+    d.refresh(ChannelManagerView {
+        entries: vec![entry("aaa-new"), entry("feishu-bot"), entry("feishu-bot-2")],
+        suggested_name: "feishu-bot-3".into(),
+    });
+    assert_eq!(d.selected, 2);
+    assert_eq!(
+        d.selected_entry().map(|e| e.name.as_str()),
+        Some("feishu-bot-2")
+    );
+}
+
+/// Busy（删除在途）不再锁死全部键：Esc 关面板，操作结果随后续通知到达。
+#[test]
+fn busy_allows_esc_to_close() {
+    let mut d = dialog();
+    d.on(&key(Key::Char('d')));
+    d.on(&key(Key::Char('y')));
+    assert!(matches!(d.mode, Mode::Busy));
+    assert!(matches!(
+        d.on(&key(Key::Esc)),
+        Some(Msg::CloseChannelManager)
+    ));
+    assert!(!d.is_active());
+}
+
+/// 首次加载失败：面板带错误行开出来（只发 toast 用户会对着输入框发愣）；
+/// 刷新失败：保留现有列表叠加错误行。
+#[test]
+fn load_failure_opens_panel_with_error_line() {
+    let mut d = ChannelManagerDialog::new();
+    assert!(!d.is_active());
+    d.attr(
+        Attribute::Custom(attr::CHANNEL_MANAGER_LOAD_FAILED),
+        AttrValue::Payload(tuirealm::props::PropPayload::Any(Box::new(
+            "daemon unreachable".to_string(),
+        ))),
+    );
+    assert!(d.is_active());
+    assert_eq!(d.error.as_deref(), Some("daemon unreachable"));
+    assert!(d.entries.is_empty());
+
+    // 刷新失败：列表保留
+    let mut d = dialog();
+    d.attr(
+        Attribute::Custom(attr::CHANNEL_MANAGER_LOAD_FAILED),
+        AttrValue::Payload(tuirealm::props::PropPayload::Any(Box::new(
+            "timeout".to_string(),
+        ))),
+    );
+    assert_eq!(d.entries.len(), 2);
+    assert_eq!(d.error.as_deref(), Some("timeout"));
+}
+
 #[test]
 fn tick_triggers_throttled_refresh_except_when_naming_or_busy() {
     let mut d = dialog();
@@ -175,6 +239,15 @@ fn tick_triggers_throttled_refresh_except_when_naming_or_busy() {
 
     // 命名输入期间 Tick 不触发刷新
     d.on(&key(Key::Char('a')));
+    for _ in 0..=REFRESH_TICKS {
+        assert!(d.on(&Event::Tick).is_none());
+    }
+
+    // Busy（删除在途）期间 Tick 同样不触发刷新
+    let mut d = dialog();
+    d.on(&key(Key::Char('d')));
+    d.on(&key(Key::Char('y')));
+    assert!(matches!(d.mode, Mode::Busy));
     for _ in 0..=REFRESH_TICKS {
         assert!(d.on(&Event::Tick).is_none());
     }
