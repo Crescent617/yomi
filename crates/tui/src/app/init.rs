@@ -370,14 +370,13 @@ impl Model {
         )?;
 
         // Mount channel manager dialog (hidden by default; Tick drives
-        // throttled status refresh while the panel is open)
+        // throttled status refresh while the panel is open). Any 已包含
+        // Tick——tuirealm 按 sub 逐条派发不按 target 合并，再叠一条 Tick
+        // 订阅会让组件每 tick 收两次，3s 节流实际缩成 1.5s。
         app.mount(
             Id::ChannelManager,
             Box::new(crate::components::ChannelManagerDialog::new()),
-            vec![
-                Sub::new(EventClause::Tick, SubClause::Always),
-                Sub::new(EventClause::Any, SubClause::Always),
-            ],
+            vec![Sub::new(EventClause::Any, SubClause::Always)],
         )?;
 
         // Mount todo list component (floating panel)
