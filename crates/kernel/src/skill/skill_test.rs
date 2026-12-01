@@ -191,6 +191,43 @@ async fn load_all_follows_symlinks() {
     assert_eq!(skill_names(&skills), vec!["flat", "linked-dir"]);
 }
 
+/// A symlink cycling back to an ancestor must not re-expand the same tree
+/// once per remaining depth level (`loop:real`, `loop:loop:real`, ...).
+#[cfg(unix)]
+#[tokio::test]
+async fn load_all_dedups_symlink_cycles() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    write_skill(&root.join("real"), "the only real skill");
+    std::os::unix::fs::symlink(root, root.join("loop")).unwrap();
+
+    let skills = SkillScanner::new(vec![root.to_path_buf()])
+        .with_max_depth(3)
+        .load_all()
+        .await;
+
+    assert_eq!(skill_names(&skills), vec!["real"]);
+}
+
+/// Two links to one directory index it once (under whichever link the
+/// directory walk reaches first), not once per link name.
+#[cfg(unix)]
+#[tokio::test]
+async fn load_all_indexes_a_directory_reached_via_two_links_once() {
+    let outside = tempfile::tempdir().unwrap();
+    write_skill(&outside.path().join("target"), "linked skill");
+
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    std::os::unix::fs::symlink(outside.path().join("target"), root.join("link-a")).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("target"), root.join("link-b")).unwrap();
+
+    let skills = SkillScanner::new(vec![root.to_path_buf()]).load_all().await;
+
+    assert_eq!(skills.len(), 1);
+    assert_eq!(skills[0].description, "linked skill");
+}
+
 #[tokio::test]
 async fn load_all_parses_disable_model_invocation_flag() {
     let root = tempfile::tempdir().unwrap();

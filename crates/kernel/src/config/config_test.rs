@@ -716,3 +716,18 @@ fn skill_scan_depth_env_overrides_file() {
 
     std::env::remove_var(env_names::SKILL_SCAN_DEPTH);
 }
+
+/// `skill_scan_depth = 0`（文件或 env 拼出来的）会让索引静默清空；
+/// finalize 钳制回默认值并告警。
+#[test]
+fn skill_scan_depth_zero_is_clamped_to_default_in_finalize() {
+    let mut config: Config = toml::from_str("skill_scan_depth = 0").unwrap();
+    assert_eq!(config.skill_scan_depth, 0);
+
+    config.finalize();
+
+    assert_eq!(
+        config.skill_scan_depth,
+        crate::skill::DEFAULT_SKILL_SCAN_DEPTH
+    );
+}

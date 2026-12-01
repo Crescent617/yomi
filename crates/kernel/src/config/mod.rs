@@ -276,7 +276,9 @@ pub struct Config {
     pub skill_folders: Option<Vec<String>>,
     /// Skill 目录扫描深度（相对各 skill 根目录向下深入的目录层数，默认 1：
     /// 只索引顶层 `<name>/SKILL.md`；设为 2 可同时索引 `<分组>/<name>/SKILL.md`）。
+    /// 0 会让索引为空，`finalize()` 将其钳制回 1 并告警。
     /// `YOMI_SKILL_SCAN_DEPTH` overrides.
+    #[schemars(range(min = 1))]
     pub skill_scan_depth: usize,
     /// Experimental feature flags
     pub features: FeaturesConfig,
@@ -491,6 +493,16 @@ impl Config {
                     .map(|p| p.to_string_lossy().to_string())
                     .collect(),
             );
+        }
+
+        // `skill_scan_depth = 0`（手滑或脚本拼出的 env）会让 skill 索引静默
+        // 清空——钳制回 1 并给出告警，而不是让用户面对空索引无线索。
+        if self.skill_scan_depth == 0 {
+            tracing::warn!(
+                "skill_scan_depth = 0 indexes no skills at all; clamping to {}",
+                crate::skill::DEFAULT_SKILL_SCAN_DEPTH
+            );
+            self.skill_scan_depth = crate::skill::DEFAULT_SKILL_SCAN_DEPTH;
         }
 
         // Ensure models array is non-empty (use default model if empty)
