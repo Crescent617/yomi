@@ -659,6 +659,52 @@ fn stream_cleaner_keeps_cross_chunk_state() {
     assert_eq!(out.trim_end_matches('\n'), "p:5999");
 }
 
+/// 读日志末尾：从中间切进去时丢掉被截断的首行，短行不拼半截。
+#[tokio::test]
+async fn read_log_tail_starts_at_a_line_boundary() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let log = dir.path().join("yomi_sh-tail.log");
+    let body: String = (0..500).fold(String::new(), |mut out, i| {
+        out.push_str(&format!("line-{i:03}\n"));
+        out
+    });
+    tokio::fs::write(&log, &body).await.unwrap();
+
+    let tail = super::read_log_tail(&log, 200).await.unwrap();
+    assert!(tail.len() <= 200, "tail must stay bounded: {}", tail.len());
+    // 首行必须完整：不能出现 `ne-451` 这种半截。
+    assert!(tail.starts_with("line-"), "{tail:.40}");
+    assert!(tail.ends_with("line-499\n"), "{tail:.40}");
+
+    // 文件比上限小：整份返回。
+    let whole = super::read_log_tail(&log, 100_000).await.unwrap();
+    assert_eq!(whole, body);
+
+    // 空日志没有可给的进展。
+    tokio::fs::write(&log, "").await.unwrap();
+    assert!(super::read_log_tail(&log, 200).await.is_none());
+}
+
+/// detach 文案带最后一段输出，且整体不超输出预算。
+#[test]
+fn detach_notice_includes_tail_within_budget() {
+    let path = Path::new("/tmp/yomi_sh-task.log");
+    let notice = super::detach_notice("sh-1", 42, path, Some("building 9/10\n"), 4000);
+    assert!(notice.contains("detached to background"), "{notice}");
+    assert!(notice.contains("building 9/10"), "{notice}");
+
+    // 没有输出时不硬凑一个空小节。
+    let plain = super::detach_notice("sh-1", 42, path, None, 4000);
+    assert!(!plain.contains("last output"), "{plain}");
+    let blank = super::detach_notice("sh-1", 42, path, Some("  \n"), 4000);
+    assert!(!blank.contains("last output"), "{blank}");
+
+    // 预算不够时尾部被截断，整体仍受控。
+    let tail = "x".repeat((super::DETACH_TAIL_BYTES).min(1000));
+    let squeezed = super::detach_notice("sh-1", 42, path, Some(&tail), 300);
+    assert!(squeezed.len() <= 320, "got {} bytes", squeezed.len());
+}
+
 /// 日志读不出来（被外部删、temp 不可写）时如实说明，不当成「没有输出」。
 #[tokio::test]
 async fn finish_sync_reports_missing_log() {

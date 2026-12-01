@@ -395,11 +395,13 @@ impl ShellTool {
             Ok(Err(e)) => Err(e.to_string()),
             Err(e) => Err(format!("task join failed: {e}")),
         };
-        let (output, images) =
+        let (output, cut, images) =
             match read_run_output(&output_path, &working_dir, max_tool_output_length).await {
-                Some((body, _, images)) => (body, images),
+                Some((body, cut, images)) => (body, cut, images),
+                // 读不出来时按「有用例外的」处理：留着文件，别把仅存的线索删了。
                 None => (
                     "Output unavailable: run log is unreadable.".to_string(),
+                    true,
                     Vec::new(),
                 ),
             };
@@ -407,6 +409,11 @@ impl ShellTool {
         let text = crate::tools::format_shell_message(&task_id, text);
         let mut contents = vec![crate::types::ContentBlock::Text { text }];
         contents.extend(image_blocks_to_content(images));
+
+        // 与 sync 同一口径：结果没被截断就不留日志（可能含敏感输出）。
+        if !cut {
+            let _ = tokio::fs::remove_file(&output_path).await;
+        }
 
         drop(tracker_guard);
         if let Err(error) = input_bus.publish(session_id.clone(), AgentInput::Steer(contents)) {
@@ -473,11 +480,15 @@ impl ShellTool {
                     .as_ref()
                     .ok_or_else(|| KernelError::tool("Shell tool context missing"))?;
                 tracing::info!(task = %task_id, pid, "shell command detached after front wait");
-                let text = format!(
-                    "Task {task_id} still running after {}s — detached to background (PID: {pid}).\nOutput file: {}\n{}\nThe result will be sent as a notification when it finishes.",
-                    FRONT_WAIT.as_secs(),
-                    output_path.display(),
-                    crate::tools::ASYNC_LAUNCH_GUIDE
+                // 附上最后一段输出：模型据此判断是「构建到 80%，继续等」
+                // 还是「卡住了，停掉」。
+                let tail = read_log_tail(&output_path, DETACH_TAIL_BYTES).await;
+                let text = detach_notice(
+                    &task_id,
+                    pid,
+                    &output_path,
+                    tail.as_deref(),
+                    max_tool_output_length,
                 );
                 Self::hand_off(
                     ctx,
@@ -756,6 +767,62 @@ async fn read_log_body(path: &std::path::Path, budget: usize) -> Option<(String,
         String::new()
     };
     Some((format!("{head}\n... [truncated] ...\n{tail}"), true))
+}
+
+/// detach 时回给模型的进展上限。够看清「跑到哪一步」，又不挤占结果预算。
+const DETACH_TAIL_BYTES: usize = 2 * 1024;
+
+/// detach 的返回文案：任务信息 + 日志尾部。尾部只是「还在跑、大概跑到
+/// 哪」，不替代最终结果。
+fn detach_notice(
+    task_id: &str,
+    pid: u32,
+    output_path: &std::path::Path,
+    tail: Option<&str>,
+    max_tool_output_length: usize,
+) -> String {
+    let head = format!(
+        "Task {task_id} still running after {}s — detached to background (PID: {pid}).\nOutput file: {}\n{}\nThe result will be sent as a notification when it finishes.",
+        FRONT_WAIT.as_secs(),
+        output_path.display(),
+        crate::tools::ASYNC_LAUNCH_GUIDE
+    );
+    let Some(tail) = tail.filter(|tail| !tail.trim().is_empty()) else {
+        return head;
+    };
+    let budget = max_tool_output_length.saturating_sub(head.len());
+    if budget == 0 {
+        return head;
+    }
+    format!(
+        "{head}\n\n--- last output (may be incomplete) ---\n{}",
+        format_stream(tail, budget)
+    )
+}
+
+/// 读日志末尾最多 `max_bytes` 字节（从中间切进去时丢掉被截断的首行）。
+async fn read_log_tail(path: &std::path::Path, max_bytes: usize) -> Option<String> {
+    let mut file = tokio::fs::File::open(path).await.ok()?;
+    let len = file.metadata().await.ok()?.len() as usize;
+    if len == 0 {
+        return None;
+    }
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 {
+        file.seek(std::io::SeekFrom::Start(start as u64))
+            .await
+            .ok()?;
+    }
+    let text = read_exact_prefix(&mut file, len - start).await;
+    if start == 0 {
+        return Some(text);
+    }
+    // 首行多半是从半截开始的，丢掉；只剩半行时不如不给。
+    let text = match text.find('\n') {
+        Some(index) => text[index + 1..].to_string(),
+        None => String::new(),
+    };
+    (!text.is_empty()).then_some(text)
 }
 
 /// 顺序读最多 `limit` 字节（短读即返回实际读到的量，不留 NUL 空洞）。
