@@ -101,7 +101,8 @@ impl BindDialog {
             );
         }
         lines.push(Line::from(""));
-        for chunk in chunk_str(&view.url, inner_width) {
+        // 行首缩进 2 列，chunk 预算要相应减 2，否则每行末 2 列被裁。
+        for chunk in chunk_str(&view.url, inner_width.saturating_sub(2)) {
             lines.push(Line::from(format!("  {chunk}")));
         }
         lines.push(Line::from(""));
@@ -133,16 +134,33 @@ impl Default for BindDialog {
     }
 }
 
-/// 按显示宽度硬折行（URL 为 ASCII，按字节切即可）。
+/// 按字符数硬折行。URL 通常全是 ASCII，但按 char 边界切才能保证
+/// 多字节字符不被 `from_utf8_lossy` 切成替换字符。
 fn chunk_str(s: &str, width: usize) -> Vec<String> {
     if s.is_empty() {
         return vec![String::new()];
     }
-    s.as_bytes()
-        .chunks(width)
-        .map(|c| String::from_utf8_lossy(c).into_owned())
-        .collect()
+    let width = width.max(1);
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut count = 0usize;
+    for ch in s.chars() {
+        if count == width {
+            chunks.push(std::mem::take(&mut current));
+            count = 0;
+        }
+        current.push(ch);
+        count += 1;
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
+
+#[cfg(test)]
+#[path = "bind_dialog_test.rs"]
+mod tests;
 
 impl Component for BindDialog {
     fn view(&mut self, frame: &mut Frame, area: Rect) {
