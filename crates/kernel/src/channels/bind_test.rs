@@ -7,7 +7,8 @@ const BLOCK: &str = "[[channels]]\nname = \"feishu-bot\"\nenabled = true\nadmin_
 
 #[test]
 fn upsert_appends_to_empty() {
-    let (out, act) = upsert_channel("", "feishu-bot", BLOCK);
+    let (out, act) =
+        upsert_credentials("", "feishu-bot", "feishu", "cli_a", "sec_a", Some("ou_x")).unwrap();
     assert_eq!(act, "appended");
     assert!(out.starts_with("[[channels]]"));
     assert!(out.contains("app_id = \"cli_a\""));
@@ -16,30 +17,132 @@ fn upsert_appends_to_empty() {
 #[test]
 fn upsert_replaces_same_name_preserving_rest() {
     let cfg = format!("# head\n[agent]\ndefault_model = \"m\"\n\n{BLOCK}\n[tasks]\nx = 1\n");
-    let new_block = BLOCK.replace("cli_a", "cli_b");
-    let (out, act) = upsert_channel(&cfg, "feishu-bot", &new_block);
+    let (out, act) =
+        upsert_credentials(&cfg, "feishu-bot", "feishu", "cli_b", "sec_b", None).unwrap();
     assert_eq!(act, "replaced");
     assert!(out.contains("cli_b") && !out.contains("cli_a"));
+    assert!(out.contains("sec_b") && !out.contains("sec_a"));
     assert!(out.starts_with("# head\n[agent]\ndefault_model = \"m\"\n"));
     assert!(out.contains("[tasks]\nx = 1\n"));
     assert_eq!(out.matches("[channels.platform]").count(), 1);
 }
 
+/// 换绑只重写 platform 子表的 type/app_id/app_secret：enabled、访问控制、
+/// 自定义键与注释全部保留（整块替换会把它们冲掉、被 disable 的渠道还会
+/// 自动上线）。
+#[test]
+fn upsert_rebind_preserves_access_control_and_comments() {
+    let cfg = "# my bot\n[[channels]]\nname = \"feishu-bot\"\nenabled = false\nadmin_users = [\"ou_x\"]\nallowed_chats = [\"oc_1\"]\nrequire_mention = false\n# 平台凭据\n[channels.platform]\ntype = \"feishu\"\napp_id = \"cli_a\"\napp_secret = \"sec_a\"\ndomain = \"lark\"\n";
+    let (out, act) = upsert_credentials(
+        cfg,
+        "feishu-bot",
+        "feishu",
+        "cli_b",
+        "sec_b",
+        Some("ou_new"),
+    )
+    .unwrap();
+    assert_eq!(act, "replaced");
+    // 凭据更新
+    assert!(out.contains("app_id = \"cli_b\"") && out.contains("app_secret = \"sec_b\""));
+    // 其余逐字节保留：enabled=false 不被翻回 true、访问控制与注释不丢、
+    // admin_users 不被新 owner 覆盖、平台子表的额外键（domain）不动
+    assert!(out.contains("enabled = false"));
+    assert!(out.contains("admin_users = [\"ou_x\"]") && !out.contains("ou_new"));
+    assert!(out.contains("allowed_chats = [\"oc_1\"]"));
+    assert!(out.contains("require_mention = false"));
+    assert!(out.contains("# my bot") && out.contains("# 平台凭据"));
+    assert!(out.contains("domain = \"lark\""));
+}
+
+/// 块内没有 `[channels.platform]` 子表（手改残缺的块）：块尾补一个，
+/// 其余内容不动。
+#[test]
+fn upsert_rebind_without_platform_table_appends_one() {
+    let cfg = "[[channels]]\nname = \"feishu-bot\"\nenabled = true\n";
+    let (out, act) =
+        upsert_credentials(cfg, "feishu-bot", "feishu", "cli_b", "sec_b", None).unwrap();
+    assert_eq!(act, "replaced");
+    assert!(out.contains("enabled = true"));
+    assert!(out.contains("[channels.platform]"));
+    assert!(out.contains("type = \"feishu\""));
+    assert!(out.contains("app_id = \"cli_b\"") && out.contains("app_secret = \"sec_b\""));
+}
+
+/// platform 子表缺 app_secret 行：补进子表而不是丢键。
+#[test]
+fn upsert_rebind_inserts_missing_keys_into_platform_table() {
+    let cfg = "[[channels]]\nname = \"feishu-bot\"\n\n[channels.platform]\ntype = \"feishu\"\napp_id = \"cli_a\"\n\n[channels.platform.extra]\nk = 1\n";
+    let (out, _) = upsert_credentials(cfg, "feishu-bot", "feishu", "cli_b", "sec_b", None).unwrap();
+    assert!(out.contains("app_id = \"cli_b\""));
+    assert!(out.contains("app_secret = \"sec_b\""));
+    // 插入位置在 platform 子表内、兄弟子表之前
+    let secret_pos = out.find("app_secret").unwrap();
+    let extra_pos = out.find("[channels.platform.extra]").unwrap();
+    assert!(secret_pos < extra_pos, "{out}");
+    assert!(out.contains("[channels.platform.extra]\nk = 1\n"));
+}
+
+/// 块尾行没有换行符时，补键不能粘连到上一行。
+#[test]
+fn upsert_rebind_appends_keys_without_gluing_lines() {
+    let cfg = "[[channels]]\nname = \"feishu-bot\"\n[channels.platform]\ntype = \"feishu\"";
+    let (out, _) = upsert_credentials(cfg, "feishu-bot", "feishu", "cli_b", "sec_b", None).unwrap();
+    assert!(
+        out.contains("type = \"feishu\"\napp_id = \"cli_b\"\n"),
+        "{out}"
+    );
+    toml::from_str::<toml::Value>(&out).unwrap();
+}
+
+/// 行尾注释的 name 写法（`name = "x"  # 注释`）：列表与 upsert 都认，
+/// 不再退化成追加同名块。
+#[test]
+fn upsert_rebind_with_trailing_comment_name_replaces_in_place() {
+    let cfg = "[[channels]]\nname = \"feishu-bot\"  # 主机器人\n\n[channels.platform]\ntype = \"feishu\"\napp_id = \"cli_a\"\napp_secret = \"sec_a\"\n";
+    let (out, act) =
+        upsert_credentials(cfg, "feishu-bot", "feishu", "cli_b", "sec_b", None).unwrap();
+    assert_eq!(act, "replaced");
+    assert!(out.contains("app_id = \"cli_b\""));
+    assert_eq!(out.matches("[[channels]]").count(), 1);
+    assert!(out.contains("# 主机器人"));
+}
+
+/// toml 看得见、文本扫描定位不到的块写法（单行表）：拒绝追加同名块，
+/// 报错指引人手改。
+#[test]
+fn upsert_unlocatable_toml_name_errors_instead_of_duplicating() {
+    let cfg = "channels = [{name = \"feishu-bot\", enabled = true, platform = {type = \"feishu\", app_id = \"cli_a\", app_secret = \"sec_a\"}}]\n";
+    let err = upsert_credentials(cfg, "feishu-bot", "feishu", "cli_b", "sec_b", None).unwrap_err();
+    assert!(err.to_string().contains("not recognized"), "{err}");
+}
+
 #[test]
 fn upsert_idempotent() {
-    let (once, _) = upsert_channel("", "feishu-bot", BLOCK);
-    let (twice, act) = upsert_channel(&once, "feishu-bot", BLOCK);
+    let (once, _) =
+        upsert_credentials("", "feishu-bot", "feishu", "cli_a", "sec_a", Some("ou_x")).unwrap();
+    let (twice, act) = upsert_credentials(
+        &once,
+        "feishu-bot",
+        "feishu",
+        "cli_a",
+        "sec_a",
+        Some("ou_x"),
+    )
+    .unwrap();
     assert_eq!(once, twice);
     assert_eq!(act, "replaced");
 }
 
 #[test]
 fn upsert_different_name_appends() {
-    let (once, _) = upsert_channel("", "feishu-bot", BLOCK);
-    let other = BLOCK.replace("feishu-bot", "feishu-2");
-    let (out, act) = upsert_channel(&once, "feishu-2", &other);
+    let (once, _) =
+        upsert_credentials("", "feishu-bot", "feishu", "cli_a", "sec_a", Some("ou_x")).unwrap();
+    let (out, act) =
+        upsert_credentials(&once, "feishu-2", "feishu", "cli_b", "sec_b", None).unwrap();
     assert_eq!(act, "appended");
     assert!(out.contains("feishu-bot") && out.contains("feishu-2"));
+    assert!(out.contains("cli_a") && out.contains("cli_b"));
 }
 
 #[test]
@@ -74,7 +177,17 @@ fn apply_credentials_backs_up_existing_config() {
     let path = dir.join("config.toml");
     std::fs::write(&path, "[agent]\ndefault_model = \"m\"\n").unwrap();
 
-    apply_credentials(&path, "feishu-bot", "feishu", "cli_x", "sec_x", None).unwrap();
+    apply_credentials(
+        &path,
+        "feishu-bot",
+        "feishu",
+        "cli_x",
+        "sec_x",
+        None,
+        true,
+        None,
+    )
+    .unwrap();
     let backup = std::fs::read_to_string(dir.join("config.toml.bind-bak")).unwrap();
     assert_eq!(backup, "[agent]\ndefault_model = \"m\"\n");
 
@@ -105,7 +218,17 @@ fn backup_file_is_private() {
     let path = dir.join("config.toml");
     std::fs::write(&path, "[agent]\ndefault_model = \"m\"\n").unwrap();
 
-    apply_credentials(&path, "feishu-bot", "feishu", "cli_x", "sec_x", None).unwrap();
+    apply_credentials(
+        &path,
+        "feishu-bot",
+        "feishu",
+        "cli_x",
+        "sec_x",
+        None,
+        true,
+        None,
+    )
+    .unwrap();
     let mode = std::fs::metadata(dir.join("config.toml.bind-bak"))
         .unwrap()
         .permissions()
@@ -127,10 +250,12 @@ fn find_channel_blocks_edge_cases() {
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].2.as_deref(), Some("a"));
 
-    // 无尾换行时替换不吞内容
-    let (out, act) = upsert_channel(text, "a", "[[channels]]\nname = \"a\"\nenabled = false\n");
+    // 无尾换行 + 无 platform 子表时原位重写不吞内容、补表不粘连
+    let (out, act) = upsert_credentials(text, "a", "feishu", "cli_x", "sec_x", None).unwrap();
     assert_eq!(act, "replaced");
-    assert!(out.contains("enabled = false") && !out.contains("enabled = true"));
+    assert!(out.contains("enabled = true"));
+    assert!(out.contains("true\n\n[channels.platform]"), "{out}");
+    toml::from_str::<toml::Value>(&out).unwrap();
 
     // 前置无 name 的块 + 命名块，替换只动命名块
     let text = "[[channels]]\nenabled = true\n\n[[channels]]\nname = \"b\"\nenabled = true\n";
@@ -149,6 +274,8 @@ fn restart_signalled_is_one_shot() {
         BindSession {
             platform: BindPlatform::Feishu,
             channel_name: "feishu-bot".into(),
+            name_was_present: false,
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             device_code: String::new(),
             base_url: String::new(),
             expires_at: Instant::now() + Duration::from_secs(60),
@@ -177,6 +304,8 @@ fn store_outcome_first_writer_wins() {
         BindSession {
             platform: BindPlatform::Feishu,
             channel_name: "feishu-bot".into(),
+            name_was_present: false,
+            cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             device_code: String::new(),
             base_url: String::new(),
             expires_at: Instant::now() + Duration::from_secs(60),
@@ -241,7 +370,17 @@ fn apply_credentials_read_failure_does_not_clobber() {
     std::fs::write(&path, "[agent]\ndefault_model = \"m\"\n").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
 
-    let err = apply_credentials(&path, "feishu-bot", "feishu", "cli_x", "sec_x", None).unwrap_err();
+    let err = apply_credentials(
+        &path,
+        "feishu-bot",
+        "feishu",
+        "cli_x",
+        "sec_x",
+        None,
+        true,
+        None,
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("read config"), "unexpected: {err}");
 
     // 恢复原权限后确认内容未被覆盖
@@ -266,6 +405,8 @@ fn apply_credentials_writes_and_replaces() {
         "cli_x",
         "sec_x",
         Some("ou_owner"),
+        true,
+        None,
     )
     .unwrap();
     assert_eq!(act, "appended");
@@ -275,11 +416,89 @@ fn apply_credentials_writes_and_replaces() {
     assert!(text.contains("admin_users = [\"ou_owner\"]"));
     assert!(text.contains("default_model = \"m\""));
 
-    let act = apply_credentials(&path, "feishu-bot", "feishu", "cli_y", "sec_y", None).unwrap();
+    // 换绑（expect_fresh=false）：只重写 platform 凭据，admin_users 等
+    // 访问控制保留——整块替换会把它们冲掉。
+    let act = apply_credentials(
+        &path,
+        "feishu-bot",
+        "feishu",
+        "cli_y",
+        "sec_y",
+        None,
+        false,
+        None,
+    )
+    .unwrap();
     assert_eq!(act, "replaced");
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("cli_y") && !text.contains("cli_x"));
-    assert!(!text.contains("admin_users"));
+    assert!(text.contains("admin_users = [\"ou_owner\"]"));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// 并发撞名守卫：begin 时名字不存在（expect_fresh=true），落盘时已被
+/// 另一个会话抢先写入——拒绝覆盖，双方都得到明确结果而不是互相覆盖。
+#[test]
+fn apply_credentials_refuses_to_overwrite_concurrent_bind() {
+    let dir = std::env::temp_dir().join(format!("bind-test-{}", ulid::Ulid::new()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    apply_credentials(
+        &path,
+        "feishu-bot",
+        "feishu",
+        "cli_a",
+        "sec_a",
+        None,
+        true,
+        None,
+    )
+    .unwrap();
+
+    let err = apply_credentials(
+        &path,
+        "feishu-bot",
+        "feishu",
+        "cli_b",
+        "sec_b",
+        None,
+        true,
+        None,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("concurrent"), "{err}");
+    // 先到者的凭据原样保留
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("cli_a") && !text.contains("cli_b"));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// cancel 旗标在写盘锁内检查：会话被取消后（含 `ChannelRemove` 联动），
+/// 已出队的落盘任务不再写回。
+#[test]
+fn apply_credentials_aborts_when_cancelled() {
+    let dir = std::env::temp_dir().join(format!("bind-test-{}", ulid::Ulid::new()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(&path, "[agent]\ndefault_model = \"m\"\n").unwrap();
+
+    let cancelled = std::sync::atomic::AtomicBool::new(true);
+    let err = apply_credentials(
+        &path,
+        "feishu-bot",
+        "feishu",
+        "cli_a",
+        "sec_a",
+        None,
+        true,
+        Some(&cancelled),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("cancelled"), "{err}");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("cli_a"));
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -288,29 +507,40 @@ fn apply_credentials_writes_and_replaces() {
 
 #[test]
 fn resolve_auto_numbers_from_empty() {
-    let name = resolve_channel_name("", BindPlatform::Feishu, None, false).unwrap();
+    let (name, present) = resolve_channel_name("", BindPlatform::Feishu, None, false).unwrap();
     assert_eq!(name, "feishu-bot");
+    assert!(!present);
 }
 
 #[test]
 fn resolve_auto_skips_occupied_and_disabled() {
     // disabled 块同样占位（扫 config 而非运行时状态）
     let text = "[[channels]]\nname = \"feishu-bot\"\nenabled = false\n\n[[channels]]\nname = \"feishu-bot-2\"\nenabled = true\n";
-    let name = resolve_channel_name(text, BindPlatform::Feishu, None, false).unwrap();
+    let (name, _) = resolve_channel_name(text, BindPlatform::Feishu, None, false).unwrap();
     assert_eq!(name, "feishu-bot-3");
 }
 
 #[test]
 fn resolve_auto_fills_gap() {
     let text = "[[channels]]\nname = \"feishu-bot\"\n\n[[channels]]\nname = \"feishu-bot-3\"\n";
-    let name = resolve_channel_name(text, BindPlatform::Feishu, None, false).unwrap();
+    let (name, _) = resolve_channel_name(text, BindPlatform::Feishu, None, false).unwrap();
+    assert_eq!(name, "feishu-bot-2");
+}
+
+/// 自动编号把 toml 视角的名字也计入占用（行尾注释写法不再被跳过）。
+#[test]
+fn resolve_auto_counts_toml_only_names_as_occupied() {
+    let text = "[[channels]]\nname = 'feishu-bot'\n";
+    let (name, _) = resolve_channel_name(text, BindPlatform::Feishu, None, false).unwrap();
     assert_eq!(name, "feishu-bot-2");
 }
 
 #[test]
 fn resolve_explicit_valid() {
-    let name = resolve_channel_name("", BindPlatform::Feishu, Some("my-bot-2"), false).unwrap();
+    let (name, present) =
+        resolve_channel_name("", BindPlatform::Feishu, Some("my-bot-2"), false).unwrap();
     assert_eq!(name, "my-bot-2");
+    assert!(!present);
 }
 
 #[test]
@@ -335,9 +565,21 @@ fn resolve_explicit_collision_needs_force() {
     let err =
         resolve_channel_name(text, BindPlatform::Feishu, Some("feishu-bot"), false).unwrap_err();
     assert!(err.to_string().contains("already exists"), "{err}");
-    // force 放行（re-bind 换凭据，落盘原位替换）
-    let name = resolve_channel_name(text, BindPlatform::Feishu, Some("feishu-bot"), true).unwrap();
+    // force 放行（re-bind 换凭据，落盘原位替换）；已存在标记供并发守卫用
+    let (name, present) =
+        resolve_channel_name(text, BindPlatform::Feishu, Some("feishu-bot"), true).unwrap();
     assert_eq!(name, "feishu-bot");
+    assert!(present);
+}
+
+/// force 换绑一个 toml 看得见、文本扫描定位不到的块（单行表写法）：
+/// begin 边界直接拒绝，而不是扫完码落盘时退化成追加同名块。
+#[test]
+fn resolve_force_unlocatable_block_errors_at_begin() {
+    let text = "channels = [{name = \"feishu-bot\", platform = {type = \"feishu\"}}]\n";
+    let err =
+        resolve_channel_name(text, BindPlatform::Feishu, Some("feishu-bot"), true).unwrap_err();
+    assert!(err.to_string().contains("not recognized"), "{err}");
 }
 
 // ── 文本级删除（remove_channel_block / remove_channel）──────────────
@@ -440,6 +682,8 @@ fn cancel_by_channel_name_drops_matching_sessions() {
             BindSession {
                 platform: BindPlatform::Feishu,
                 channel_name: ch.into(),
+                name_was_present: false,
+                cancelled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 device_code: String::new(),
                 base_url: String::new(),
                 expires_at: Instant::now() + Duration::from_secs(60),

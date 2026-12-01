@@ -439,6 +439,15 @@ async fn main() -> Result<()> {
 
     let args = Args::parse();
 
+    // `-c/--config` 统一提升为 YOMI_CONFIG（原仅 daemon start 导出）：
+    // kernel 内的配置写路径（bind 落盘、渠道列表/删除、GetConfig 兜底）
+    // 都经 `Config::write_path()` 读这个 env——不导出的话 `-c alt.toml`
+    // 时渠道面板列的/删的/写的会是默认路径那份配置。子进程里的 yomi
+    // 也因此找到同一份配置。
+    if let Some(config) = &args.tui.global.config {
+        std::env::set_var(kernel::config::env_names::CONFIG, config);
+    }
+
     match args.command {
         Some(Commands::Tui(tui_args)) => tui::run(tui_args).await,
         Some(Commands::Run(args)) => commands::run::run(args).await,

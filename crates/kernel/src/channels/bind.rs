@@ -8,12 +8,19 @@
 //! 凭据只在内存流转，不写日志。
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::types::{KernelError, Result};
+
+/// config 读-改-写的进程内互斥：`apply_credentials` 与 `remove_channel`
+/// 都是「读全文 → 改 → 原子写」，不串行的话并发两方各自基于旧快照写回，
+/// 后到者静默丢掉先到者的更新。跨进程并发（两个本地模式 CLI 同时写）
+/// 不在此锁覆盖范围——正常部署里 daemon 是唯一写者。
+static CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 #[path = "bind_test.rs"]
@@ -62,6 +69,14 @@ pub struct BindSession {
     /// 落盘目标通道名——begin 时解析固化（显式指定或自动编号），
     /// apply 不再回读平台缺省名。
     channel_name: String,
+    /// begin 解析时该名字是否已存在于 config（force 换绑）。落盘时据此
+    /// 识别并发绑定撞名：begin 时不存在、落盘时却存在 = 另一个会话抢先
+    /// 落盘，拒绝覆盖（否则双方凭据互相覆盖且都显示成功）。
+    name_was_present: bool,
+    /// cancel 旗标：`cancel`/`cancel_by_channel_name` 置位。已进入
+    /// `spawn_blocking` 的落盘任务在写盘锁内检查它，取消后的写回被拦截
+    /// （仅删会话记录挡不住已出队的阻塞任务）。
+    cancelled: Arc<AtomicBool>,
     device_code: String,
     base_url: String,
     expires_at: Instant,
@@ -189,7 +204,8 @@ impl BindSessions {
                 )))
             }
         };
-        let channel_name = resolve_channel_name(&config_text, platform, name, force)?;
+        let (channel_name, name_was_present) =
+            resolve_channel_name(&config_text, platform, name, force)?;
 
         let base = domain.accounts_base();
         http_call(base, "init", &[]).await?;
@@ -242,6 +258,8 @@ impl BindSessions {
         let session = BindSession {
             platform,
             channel_name: channel_name.clone(),
+            name_was_present,
+            cancelled: Arc::new(AtomicBool::new(false)),
             device_code,
             base_url: base.to_string(),
             expires_at: Instant::now() + Duration::from_secs(expires_in),
@@ -404,7 +422,15 @@ impl BindSessions {
     /// poll 在落盘窗口内会看到 `Granted`/`PendingApply` 而加入重试——同内容
     /// 原子写幂等，后写覆盖先写，结果一致。
     async fn apply_outcome(&self, bind_id: &str, interval: Duration) -> BindPoll {
-        let (channel_name, platform_type, app_id, app_secret, owner_open_id) = {
+        let (
+            channel_name,
+            name_was_present,
+            cancelled,
+            platform_type,
+            app_id,
+            app_secret,
+            owner_open_id,
+        ) = {
             let sessions = self.sessions.lock().unwrap();
             let Some(s) = sessions.get(bind_id) else {
                 return outcome_to_poll(
@@ -427,6 +453,8 @@ impl BindSessions {
                     },
                 ) => (
                     s.channel_name.clone(),
+                    s.name_was_present,
+                    Arc::clone(&s.cancelled),
                     s.platform.platform_type(),
                     app_id.clone(),
                     app_secret.clone(),
@@ -452,6 +480,8 @@ impl BindSessions {
                 &app_id,
                 &app_secret,
                 owner_open_id.as_deref(),
+                !name_was_present,
+                Some(&cancelled),
             );
             (app_id, app_secret, owner_open_id, r)
         })
@@ -494,18 +524,27 @@ impl BindSessions {
         poll
     }
 
-    /// 取消并丢弃绑定会话。
+    /// 取消并丢弃绑定会话。置位 cancel 旗标：已进入 `spawn_blocking`
+    /// 的落盘任务会在写盘锁内看到它并中止（见 `apply_credentials`）。
     pub fn cancel(&self, bind_id: &str) {
-        self.sessions.lock().unwrap().remove(bind_id);
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(s) = sessions.remove(bind_id) {
+            s.cancelled.store(true, Ordering::SeqCst);
+        }
     }
 
     /// 丢弃指定通道名的全部在途会话（`ChannelRemove` 前调用，防止
-    /// 渠道删除后又被在途 QR 流程写回）。
+    /// 渠道删除后又被在途 QR 流程写回；与 `remove_channel` 共用
+    /// `CONFIG_WRITE_LOCK`，写回要么先于删除完成、要么被旗标拦截）。
     pub fn cancel_by_channel_name(&self, channel_name: &str) {
-        self.sessions
-            .lock()
-            .unwrap()
-            .retain(|_, s| s.channel_name != channel_name);
+        self.sessions.lock().unwrap().retain(|_, s| {
+            if s.channel_name == channel_name {
+                s.cancelled.store(true, Ordering::SeqCst);
+                false
+            } else {
+                true
+            }
+        });
     }
 
     /// 置位「已触发 daemon 重启」标记，仅第一次调用返回 true——
@@ -641,10 +680,18 @@ fn outcome_to_poll(outcome: &BindOutcome, interval: Duration) -> BindPoll {
     }
 }
 
-/// 把绑定凭据写入 config.toml 的 `[[channels]]` 块（同名原位替换，其余
-/// 内容与注释逐字节保留），随后触发 daemon 重启。写前留 `config.toml.bind-bak`
-/// 备份。`channel_name` 与 `platform_type` 由调用方从绑定平台派生。
-/// 返回替换/追加动作。
+/// 把绑定凭据写入 config.toml 的 `[[channels]]` 块，随后触发 daemon 重启。
+/// 写前留 `config.toml.bind-bak` 备份。`channel_name` 与 `platform_type`
+/// 由调用方从绑定平台派生。返回替换/追加动作。
+///
+/// 同名块已存在（force 换绑）时**只原位重写** `[channels.platform]` 子表的
+/// `type`/`app_id`/`app_secret`——`enabled`、allow/block 列表、`admin_users`
+/// 等访问控制与块内注释逐字节保留（整块替换会把它们一起冲掉，被 disable
+/// 的渠道还会换绑后自动上线）。
+///
+/// `expect_fresh`（begin 时名字尚不存在）为真而落盘时名字已出现 = 另一个
+/// 绑定会话抢先落盘，拒绝覆盖并报错。`cancelled` 旗标在写盘锁内检查，
+/// 取消（含 `ChannelRemove` 联动）后不再写回。
 pub fn apply_credentials(
     config_path: &std::path::Path,
     channel_name: &str,
@@ -652,7 +699,15 @@ pub fn apply_credentials(
     app_id: &str,
     app_secret: &str,
     admin_open_id: Option<&str>,
+    expect_fresh: bool,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<&'static str> {
+    let _write_guard = CONFIG_WRITE_LOCK.lock().unwrap();
+    if cancelled.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(KernelError::Config(format!(
+            "bind session for channel '{channel_name}' was cancelled; credentials not written"
+        )));
+    }
     // 仅「文件不存在」按空配置处理；读失败（权限/IO）直接报错，绝不
     // 以空文本为基础覆盖用户配置。
     let text = match std::fs::read_to_string(config_path) {
@@ -665,14 +720,23 @@ pub fn apply_credentials(
             )))
         }
     };
-    let block = render_channel_block(
+    let appeared_meanwhile = expect_fresh
+        && (text_channel_names(&text).contains(channel_name)
+            || toml_channel_names(&text).contains(channel_name));
+    if appeared_meanwhile {
+        return Err(KernelError::Config(format!(
+            "channel '{channel_name}' appeared in config while binding (concurrent \
+             bind?); refusing to overwrite — bind again to pick a fresh name"
+        )));
+    }
+    let (new_text, action) = upsert_credentials(
+        &text,
         channel_name,
         platform_type,
         app_id,
         app_secret,
         admin_open_id,
-    );
-    let (new_text, action) = upsert_channel(&text, channel_name, &block);
+    )?;
     // 备份是安全网不是硬门槛：失败（如只读目录）只告警不阻断——
     // 真正的写入仍走 atomic_write，不会撕裂。
     let backup = backup_path(config_path);
@@ -728,18 +792,48 @@ fn auto_channel_name(existing: &std::collections::HashSet<String>, base: &str) -
     }
 }
 
+/// toml 视角的 `[[channels]]` 名称集合（与 `list_channel_configs` 同源）。
+/// 文本扫描（`find_channel_blocks`）认不出的写法（行尾注释、字面字符串
+/// 等）由它兜底——两个视角取并集，避免「列表看得见、upsert 认不出」的
+/// 双解析漂移。config 已损坏（toml 解析失败）时返回空集：文本扫描仍
+/// 可用，写盘前的 `validate_editable_config` 会拦住坏配置。
+fn toml_channel_names(text: &str) -> std::collections::HashSet<String> {
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        return std::collections::HashSet::new();
+    };
+    value
+        .get("channels")
+        .and_then(|c| c.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|ch| ch.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 文本扫描视角的 `[[channels]]` 名称集合（upsert/remove 能定位的块）。
+fn text_channel_names(text: &str) -> std::collections::HashSet<String> {
+    find_channel_blocks(text)
+        .into_iter()
+        .filter_map(|(_, _, name)| name)
+        .collect()
+}
+
 /// 解析落盘通道名：显式 name 校验合法性、重名需 force（re-bind）；
-/// 缺省按现有块（含 disabled）自动编号。
+/// 缺省按现有块（含 disabled）自动编号。占用集合取文本扫描与 toml
+/// 解析的并集。返回 `(名字, begin 时是否已存在)`——后者供落盘时的
+/// 并发撞名守卫使用。
 fn resolve_channel_name(
     config_text: &str,
     platform: BindPlatform,
     requested: Option<&str>,
     force: bool,
-) -> Result<String> {
-    let existing: std::collections::HashSet<String> = find_channel_blocks(config_text)
-        .into_iter()
-        .filter_map(|(_, _, name)| name)
-        .collect();
+) -> Result<(String, bool)> {
+    let text_names = text_channel_names(config_text);
+    let toml_names = toml_channel_names(config_text);
+    let existing: std::collections::HashSet<String> =
+        text_names.union(&toml_names).cloned().collect();
     match requested {
         Some(name) => {
             if !valid_channel_name(name) {
@@ -748,17 +842,26 @@ fn resolve_channel_name(
                      hyphens, starting with a letter or digit, max 32 chars)"
                 )));
             }
-            if existing.contains(name) && !force {
+            let present = existing.contains(name);
+            if present && !force {
                 return Err(KernelError::Config(format!(
                     "channel '{name}' already exists (choose another name, or \
                      re-bind with force to overwrite its credentials)"
                 )));
             }
-            Ok(name.to_string())
+            // toml 看得见、文本扫描定位不到的块写法（如单行表），force
+            // 换绑会在落盘时退化成追加同名块——在 begin 边界就拒绝。
+            if present && !text_names.contains(name) {
+                return Err(KernelError::Config(format!(
+                    "channel '{name}' exists in config but its [[channels]] block \
+                     is not recognized by the text scanner; edit config.toml manually"
+                )));
+            }
+            Ok((name.to_string(), present))
         }
-        None => Ok(auto_channel_name(
-            &existing,
-            &platform.default_channel_name(),
+        None => Ok((
+            auto_channel_name(&existing, &platform.default_channel_name()),
+            false,
         )),
     }
 }
@@ -846,6 +949,9 @@ pub fn list_channel_configs(config_path: &std::path::Path) -> Result<Vec<Channel
 /// `[channels.*]` 子表），其余内容与注释逐字节保留；写前留
 /// `.bind-bak` 备份。块不存在时报错。
 pub fn remove_channel(config_path: &std::path::Path, name: &str) -> Result<()> {
+    // 与 apply_credentials 同一把写锁：删除与在途落盘串行，要么删在
+    // 写后（渠道消失），要么写被 cancel 旗标拦在删除之后。
+    let _write_guard = CONFIG_WRITE_LOCK.lock().unwrap();
     // 读径与 apply_credentials 同一纪律：仅 NotFound 可容忍（报
     // 「config 不存在」），其余读失败直接报错，绝不以空文本覆盖。
     let text = match std::fs::read_to_string(config_path) {
@@ -978,8 +1084,11 @@ fn block_name(block_lines: &[&str]) -> Option<String> {
             let rest = rest.trim_start();
             if let Some(rest) = rest.strip_prefix('=') {
                 let rest = rest.trim();
-                if rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2 {
-                    return Some(rest[1..rest.len() - 1].to_string());
+                // 取到闭合引号为止，容忍行尾注释/空白（`name = "x"  # 注释`）。
+                if let Some(inner) = rest.strip_prefix('"') {
+                    if let Some(end) = inner.find('"') {
+                        return Some(inner[..end].to_string());
+                    }
                 }
             }
         }
@@ -987,22 +1096,42 @@ fn block_name(block_lines: &[&str]) -> Option<String> {
     None
 }
 
-/// 返回 (新文本, 动作)。动作 ∈ {"replaced", "appended"}。
-fn upsert_channel(text: &str, name: &str, new_block: &str) -> (String, &'static str) {
+/// 同名块存在则原位重写平台凭据（`replaced`），否则渲染新块追加
+/// （`appended`）。动作 ∈ {"replaced", "appended"}。
+///
+/// toml 视角存在、文本扫描却定位不到的 name 直接报错——追加会产生
+/// 同名重复块，`start_all` 对重复名静默 skip，换绑将永久无效却报成功。
+fn upsert_credentials(
+    text: &str,
+    name: &str,
+    platform_type: &str,
+    app_id: &str,
+    app_secret: &str,
+    admin_open_id: Option<&str>,
+) -> Result<(String, &'static str)> {
     let lines: Vec<&str> = text.split_inclusive('\n').collect();
     for (start, end, bname) in find_channel_blocks(text) {
         if bname.as_deref() == Some(name) {
+            let block: String = lines[start..end].concat();
+            let rewritten = rewrite_channel_credentials(&block, platform_type, app_id, app_secret);
             let mut out = String::new();
             for l in &lines[..start] {
                 out.push_str(l);
             }
-            out.push_str(new_block);
+            out.push_str(&rewritten);
             for l in &lines[end..] {
                 out.push_str(l);
             }
-            return (out, "replaced");
+            return Ok((out, "replaced"));
         }
     }
+    if toml_channel_names(text).contains(name) {
+        return Err(KernelError::Config(format!(
+            "channel '{name}' exists in config but its [[channels]] block is not \
+             recognized by the text scanner; edit config.toml manually"
+        )));
+    }
+    let block = render_channel_block(name, platform_type, app_id, app_secret, admin_open_id);
     let sep = if text.is_empty() || text.ends_with("\n\n") {
         ""
     } else if text.ends_with('\n') {
@@ -1010,7 +1139,71 @@ fn upsert_channel(text: &str, name: &str, new_block: &str) -> (String, &'static 
     } else {
         "\n\n"
     };
-    (format!("{text}{sep}{new_block}"), "appended")
+    Ok((format!("{text}{sep}{block}"), "appended"))
+}
+
+/// 块内原位重写 `[channels.platform]` 子表的 `type`/`app_id`/`app_secret`
+/// （缺失的键补进子表；没有子表则在块尾补一个），其余行逐字节保留。
+fn rewrite_channel_credentials(
+    block: &str,
+    platform_type: &str,
+    app_id: &str,
+    app_secret: &str,
+) -> String {
+    let mut lines: Vec<String> = block.split_inclusive('\n').map(str::to_string).collect();
+    let Some(table_start) = lines.iter().position(|l| l.trim() == "[channels.platform]") else {
+        // 块内没有 platform 子表（手改残缺的块）：块尾补一个。
+        let mut out = block.to_string();
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "\n[channels.platform]\ntype = \"{platform_type}\"\napp_id = \"{app_id}\"\napp_secret = \"{app_secret}\"\n"
+        ));
+        return out;
+    };
+    // 子表区间：表头下一行到下一个表头（`[channels.*]` 兄弟子表也算）或块尾。
+    let table_end = lines[table_start + 1..]
+        .iter()
+        .position(|l| is_header(l.trim()))
+        .map_or(lines.len(), |i| table_start + 1 + i);
+
+    let mut missing: Vec<(&str, &str)> = vec![
+        ("type", platform_type),
+        ("app_id", app_id),
+        ("app_secret", app_secret),
+    ];
+    for line in &mut lines[table_start + 1..table_end] {
+        let hit = {
+            let s = line.trim_start();
+            if s.starts_with('#') {
+                None
+            } else {
+                missing.iter().position(|(key, _)| {
+                    s.strip_prefix(key)
+                        .is_some_and(|r| r.trim_start().starts_with('='))
+                })
+            }
+        };
+        if let Some(i) = hit {
+            let (key, value) = missing.remove(i);
+            *line = format!("{key} = \"{value}\"\n");
+        }
+    }
+    // 缺失键插在子表末尾（保持既有键的原位不动）。块尾行缺换行时先补
+    // 换行，否则插入的键会粘连到上一行。
+    if !missing.is_empty() && table_end == lines.len() {
+        if let Some(last) = lines.last_mut() {
+            if !last.ends_with('\n') {
+                last.push('\n');
+            }
+        }
+    }
+    let insert_at = table_end;
+    for (offset, (key, value)) in missing.into_iter().enumerate() {
+        lines.insert(insert_at + offset, format!("{key} = \"{value}\"\n"));
+    }
+    lines.concat()
 }
 
 async fn http_call(

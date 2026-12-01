@@ -54,12 +54,8 @@ pub async fn run(cmd: DaemonCommands, global: &GlobalArgs) -> Result<()> {
                 return Ok(());
             }
 
-            if let Some(config_path) = &global.config {
-                // Honor -c/--config; also persist it to the env so a
-                // self-respawn after a restart request (which inherits env
-                // but not CLI args) loads the same config file.
-                std::env::set_var(kernel::config::env_names::CONFIG, config_path);
-            }
+            // -c/--config 已在 main 入口统一导出为 YOMI_CONFIG（env 随
+            // 自重启的 respawn 继承，重启后仍加载同一配置文件）。
             let (kernel, config, config_file) =
                 kernel::init_kernel(global.config.as_ref(), true).await?;
             let config_file = config_file.or_else(|| Some(kernel::config::Config::write_path()));
