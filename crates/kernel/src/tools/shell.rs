@@ -1,6 +1,5 @@
 use crate::agent::AgentInput;
 use crate::comms::InputBus;
-use crate::const_concat;
 use crate::tools::helper::truncate::truncate_keep_edges;
 use crate::tools::{Tool, ToolExecCtx};
 use crate::types::{KernelError, Result, SessionId, ToolOutput};
@@ -15,7 +14,9 @@ use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::Duration;
 use tokio::fs::File;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader,
+};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -27,6 +28,30 @@ static ANSI_REGEX: LazyLock<Regex> =
 #[inline]
 fn strip_ansi(text: &str) -> Cow<'_, str> {
     ANSI_REGEX.replace_all(text, "")
+}
+
+/// 归一化命令输出：去 ANSI 转义，再折叠 `\r` 覆盖段（进度条只留最后
+/// 一帧）。`git clone`/`curl` 一类每帧用 `\r` 回车重画而不换行，不折叠
+/// 就会留下一条塞满重复文本的巨长行，把真正有用的输出挤掉。
+fn clean_stream(text: &str) -> Cow<'_, str> {
+    let stripped = strip_ansi(text);
+    if !stripped.contains('\r') {
+        return stripped;
+    }
+    let mut out = String::with_capacity(stripped.len());
+    for (i, line) in stripped.split('\n').enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        // 行尾 `\r`（CRLF）先剥掉，否则「取最后一段」会得到空串。
+        out.push_str(
+            line.trim_end_matches('\r')
+                .rsplit('\r')
+                .next()
+                .unwrap_or_default(),
+        );
+    }
+    Cow::Owned(out)
 }
 
 pub const SHELL_TOOL_NAME: &str = "shell";
@@ -83,19 +108,30 @@ impl ShellTool {
     }
 
     fn log_path(task_id: &str) -> std::path::PathBuf {
-        std::env::temp_dir().join(format!("yomi_{task_id}.log"))
+        std::env::temp_dir().join(format!(
+            "{}{task_id}.log",
+            crate::utils::spawn::SHELL_LOG_PREFIX
+        ))
     }
 }
 
-/// 工具描述为平台无关的静态文本：解释器种类与路径随机器变，由 base
-/// prompt 的 Environment 段（prompt/mod.rs）按会话告知模型，工具文档
-/// 本身全平台一致（跨机器 prompt 缓存与快照稳定）。
-const DESC: &str = const_concat!(
-    "Execute a shell command. Use it only for tasks that genuinely require the shell; for reading, editing, or searching files, prefer the dedicated read, edit, and grep tools. Do not run dangerous operations (e.g. git push, rm -rf) without explicit user request. Commands run non-interactively (stdin is closed, no terminal attached), so interactive prompts (e.g. sudo password, ssh confirmation) fail immediately instead of waiting for input.\n\nUse `background: true` for long-running commands (servers, scripts of unknown duration) so you can monitor output in real time; short commands should run synchronously. ",
-    crate::tools::ASYNC_LAUNCH_GUIDE,
-    " The PID in the launch message can be used to kill the process.",
-    " A command can also return images to you: print `yomi://image/<path>` alone on a line and the image content is attached to the result."
-);
+/// 工具描述为平台无关文本：解释器种类与路径随机器变，由 base prompt 的
+/// Environment 段（`prompt/mod.rs`）按会话告知模型，工具文档本身全平台
+/// 一致（跨机器 prompt 缓存与快照稳定）。等待上限与默认寿命直接取自
+/// 常量——文档与实现不留两份真值。
+static DESC: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        concat!(
+            "Execute a shell command; use it only when genuinely needed — prefer read, edit, and grep for file work. Do not run dangerous operations (e.g. git push, rm -rf) unless the user asked. Commands run non-interactively (stdin closed, no terminal): sudo/password/ssh-confirmation prompts fail immediately.\n\n",
+            "stdout and stderr are captured together; stderr lines are prefixed `[stderr] `. Set `background: true` only when you don't need the result now (servers, unknown-duration scripts). A synchronous call waits at most {}s, then detaches to the background — the result arrives later as a notification. ",
+            "{}",
+            " To stop a background task, kill its whole process group: `kill -TERM -- -<pid>` (unix) or `taskkill /T /F /PID <pid>` (Windows) — a bare `kill <pid>` orphans children.",
+            " Print `yomi://image/<path>` alone on a line to attach that image file to the result."
+        ),
+        FRONT_WAIT.as_secs(),
+        crate::tools::ASYNC_LAUNCH_GUIDE,
+    )
+});
 
 #[async_trait]
 impl Tool for ShellTool {
@@ -104,7 +140,7 @@ impl Tool for ShellTool {
     }
 
     fn desc(&self) -> &str {
-        DESC
+        DESC.as_str()
     }
 
     fn schema(&self) -> Value {
@@ -117,7 +153,10 @@ impl Tool for ShellTool {
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Timeout in seconds. For synchronous mode (default), default is 300s. For background mode, run forever if not specified.",
+                    "description": format!(
+                        "Maximum seconds the command may run before it is killed. Synchronous default {}s; background default: no limit.",
+                        SYNC_DEFAULT_LIFETIME.as_secs(),
+                    ),
                     "minimum": 1
                 },
                 "background": {
@@ -256,7 +295,132 @@ impl ShellTool {
         cmd.arg(wrapped);
     }
 
-    /// Execute command synchronously and return output directly
+    /// 拉起命令并开始记录。sync 与 background 共用同一条管线：进程独立
+    /// 进程组、输出逐行落 temp 日志，区别只在调用方等不等它。
+    ///
+    /// 日志文件是输出回传的唯一载体，先在启动命令**之前**建好：temp 不可
+    /// 写就直接报错，而不是让命令跑完却拿不到任何输出。
+    async fn start_run(
+        command: &str,
+        working_dir: &std::path::Path,
+        session_id: &str,
+        data_dir: Option<&std::path::Path>,
+        lifetime_secs: Option<u64>,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+    ) -> Result<ShellRun> {
+        let task_id = Self::gen_task_id();
+        let output_path = Self::log_path(&task_id);
+        let log = crate::utils::spawn::open_log_file(&output_path)
+            .await
+            .map_err(|error| {
+                KernelError::tool(format!(
+                    "Cannot create run log {}: {error}",
+                    output_path.display()
+                ))
+            })?;
+
+        let mut cmd = Self::build_command(command, working_dir, session_id, data_dir);
+        let (child, tree) = crate::utils::process::spawn_in_new_tree(&mut cmd)?;
+        let pid = child.id().unwrap_or(0);
+        let done = tokio::spawn(wait_for_child(
+            child,
+            tree,
+            lifetime_secs,
+            log,
+            cancel_token,
+        ));
+        Ok(ShellRun {
+            task_id,
+            pid,
+            output_path,
+            done,
+        })
+    }
+
+    /// sync 的收尾：取日志正文（有界），按输出预算截断，附结局行。超时
+    /// 与取消不再丢弃已产生的输出——进程死了，日志还在。
+    async fn finish_sync(
+        working_dir: &std::path::Path,
+        output_path: &std::path::Path,
+        joined: std::result::Result<Result<RunOutcome>, tokio::task::JoinError>,
+        max_tool_output_length: usize,
+    ) -> Result<ToolOutput> {
+        let outcome = match joined {
+            Ok(inner) => inner?,
+            Err(e) => return Err(KernelError::tool(format!("Process error: {e}"))),
+        };
+        let footer = format!("\n\n---\n[{}]", outcome.headline());
+
+        // 日志读不出来（被外部删、读失败）：如实说明，并按错误上报——输出
+        // 丢了的结果不能报成「一切正常、只是没有输出」。
+        let Some((body, cut, images)) =
+            read_run_output(output_path, working_dir, max_tool_output_length).await
+        else {
+            let text = format!("{footer}\nOutput unavailable: run log is unreadable.");
+            return Ok(with_images(text, Vec::new(), true));
+        };
+
+        let log_note = format!("\nLog file: {}", output_path.display());
+        let budget = max_tool_output_length.saturating_sub(footer.len());
+        let mut content = format_stream(&body, budget);
+        let text = if cut || content.len() < body.len() {
+            // 提示行也占预算：确定要截断后按剩下的空间重排一次。
+            content = format_stream(&body, budget.saturating_sub(log_note.len()));
+            format!("{content}{footer}{log_note}")
+        } else {
+            // 未截断时日志没有留存价值，且可能含敏感输出。
+            let _ = tokio::fs::remove_file(output_path).await;
+            format!("{content}{footer}")
+        };
+        Ok(with_images(text, images, outcome.is_error()))
+    }
+
+    /// 后台收尾：把结果（含 `yomi://image/` 图片）作为 Steer 送回会话。
+    async fn publish_run_result(
+        input_bus: Arc<InputBus>,
+        session_id: SessionId,
+        run: ShellRun,
+        working_dir: std::path::PathBuf,
+        max_tool_output_length: usize,
+        tracker_guard: crate::agent::BgTaskGuard,
+    ) {
+        let ShellRun {
+            task_id,
+            output_path,
+            done,
+            ..
+        } = run;
+        let flat: std::result::Result<RunOutcome, String> = match done.await {
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(e)) => Err(e.to_string()),
+            Err(e) => Err(format!("task join failed: {e}")),
+        };
+        let (output, images) =
+            match read_run_output(&output_path, &working_dir, max_tool_output_length).await {
+                Some((body, _, images)) => (body, images),
+                None => (
+                    "Output unavailable: run log is unreadable.".to_string(),
+                    Vec::new(),
+                ),
+            };
+        let text = format_background_result(flat, &output_path, &output, max_tool_output_length);
+        let text = crate::tools::format_shell_message(&task_id, text);
+        let mut contents = vec![crate::types::ContentBlock::Text { text }];
+        contents.extend(image_blocks_to_content(images));
+
+        drop(tracker_guard);
+        if let Err(error) = input_bus.publish(session_id.clone(), AgentInput::Steer(contents)) {
+            tracing::warn!(
+                session = %session_id.0,
+                task = %task_id,
+                error = %error,
+                "failed to publish shell result"
+            );
+        }
+    }
+
+    /// Execute command synchronously: wait in the foreground, and detach to
+    /// the background if it outlives [`FRONT_WAIT`].
     async fn exec_sync(
         &self,
         command: &str,
@@ -266,96 +430,75 @@ impl ShellTool {
         session_id: &str,
         max_tool_output_length: usize,
     ) -> Result<ToolOutput> {
-        let mut cmd = Self::build_command(command, working_dir, session_id, self.data_dir());
-        let timeout_duration = Duration::from_secs(timeout_secs.unwrap_or(300));
-
-        // drain 上限给足截断所需素材：输出预算的两倍（截断保头尾），
-        // 至少为引擎默认 cap。超 cap 的流全文落盘（引擎惰性创建：
-        // 未超 cap 零 IO），路径写进 footer 供 read/grep 工具回查。
-        let drain_cap = max_tool_output_length
-            .saturating_mul(2)
-            .max(crate::utils::spawn::DRAIN_CAP);
-        let overflow = Some(crate::utils::spawn::OverflowLog {
-            dir: std::env::temp_dir(),
-            stem: format!("yomi_{}", Self::gen_task_id()),
-        });
-        let captured = match crate::utils::spawn::spawn_captured_with_cap(
-            &mut cmd,
-            None,
-            timeout_duration,
-            cancel_token.as_ref(),
-            drain_cap,
-            overflow,
+        let lifetime = timeout_secs.unwrap_or(SYNC_DEFAULT_LIFETIME.as_secs());
+        let run = Self::start_run(
+            command,
+            working_dir,
+            session_id,
+            self.data_dir(),
+            Some(lifetime),
+            cancel_token,
         )
-        .await
-        {
-            Ok(c) => c,
-            Err(e) => return Err(KernelError::tool(format!("Process error: {e}"))),
+        .await?;
+        let ShellRun {
+            task_id,
+            pid,
+            output_path,
+            mut done,
+        } = run;
+
+        // 有通知通道、且寿命长于前台等待，才有可交接的余量。subagent 也有
+        // 自己的 InputBus：结果以「新一轮 turn」的形式到达，再由 conductor
+        // 转运给 parent（与 `background: true` 同一套路径）。
+        let handoff = self
+            .ctx
+            .as_ref()
+            .and_then(|ctx| ctx.input_bus.clone())
+            .filter(|_| lifetime > FRONT_WAIT.as_secs());
+        let Some(input_bus) = handoff else {
+            let joined = done.await;
+            return Self::finish_sync(working_dir, &output_path, joined, max_tool_output_length)
+                .await;
         };
 
-        if captured.cancelled {
-            tracing::info!("Shell command cancelled: {}", command);
-            return Ok(ToolOutput::error("Command cancelled"));
-        }
-        if captured.timed_out {
-            tracing::warn!(
-                "Shell command timed out after {}s: {}",
-                timeout_duration.as_secs(),
-                command
-            );
-            return Ok(ToolOutput::error("Command timed out"));
-        }
-
-        // exit_code 为 None 仅见于 unix 信号终止（超时/取消已在上面
-        // 分支返回；windows 的 job 强杀同）。
-        let status = match (captured.exit_code, captured.signal) {
-            (Some(code), _) => format!("exit code: {code}"),
-            (None, Some(sig)) => format!("killed by signal {sig}"),
-            (None, None) => "killed by signal".to_string(),
-        };
-        let success = captured.exit_code == Some(0);
-
-        if success {
-            tracing::debug!("Shell command completed successfully ({status})");
-        } else {
-            tracing::warn!("Shell command failed ({status})");
-        }
-
-        let stdout_raw = String::from_utf8_lossy(&captured.stdout);
-        let stderr_raw = String::from_utf8_lossy(&captured.stderr);
-        let stdout = strip_ansi(&stdout_raw);
-        let stderr = strip_ansi(&stderr_raw);
-
-        // `yomi://image/` marker（协议见 utils::image_marker 模块文档）：
-        // 在截断前提取，marker 行不会被保头尾截掉；图片不占文本预算。
-        // 相对路径按本次调用的 working_dir 解析。
-        let collected =
-            crate::utils::image_marker::collect_image_markers(&stdout, working_dir).await;
-
-        let log_note = format_log_note(&captured.log_files);
-        let footer = format!(
-            "\n\n---\n[{status}] Command {}.{log_note}",
-            if success { "completed" } else { "failed" }
-        );
-
-        let total_budget = max_tool_output_length.saturating_sub(footer.len());
-        let content = format_sync_output(&collected.text, &stderr, total_budget);
-
-        let output_text = format!("{content}{footer}");
-        if collected.images.is_empty() {
-            Ok(ToolOutput::text(output_text))
-        } else {
-            let mut contents = vec![crate::types::ToolOutputBlock::Text { text: output_text }];
-            contents.extend(collected.images);
-            Ok(ToolOutput {
-                contents,
-                is_error: false,
-            })
+        match timeout(FRONT_WAIT, &mut done).await {
+            Ok(joined) => {
+                Self::finish_sync(working_dir, &output_path, joined, max_tool_output_length).await
+            }
+            Err(_) => {
+                // 还在跑：交接给后台跟踪，结果以 Steer 通知送回。进程与
+                // 日志都还在，输出不丢；调用方立刻拿到 task 信息。
+                let ctx = self
+                    .ctx
+                    .as_ref()
+                    .ok_or_else(|| KernelError::tool("Shell tool context missing"))?;
+                tracing::info!(task = %task_id, pid, "shell command detached after front wait");
+                let text = format!(
+                    "Task {task_id} still running after {}s — detached to background (PID: {pid}).\nOutput file: {}\n{}\nThe result will be sent as a notification when it finishes.",
+                    FRONT_WAIT.as_secs(),
+                    output_path.display(),
+                    crate::tools::ASYNC_LAUNCH_GUIDE
+                );
+                Self::hand_off(
+                    ctx,
+                    input_bus,
+                    session_id,
+                    command,
+                    ShellRun {
+                        task_id,
+                        pid,
+                        output_path,
+                        done,
+                    },
+                    working_dir,
+                    max_tool_output_length,
+                );
+                Ok(ToolOutput::text(text))
+            }
         }
     }
 
     /// Execute command in background and send its completion as a steer message.
-    #[allow(clippy::too_many_arguments)]
     async fn exec_async(
         &self,
         command: &str,
@@ -365,157 +508,400 @@ impl ShellTool {
         session_id: &str,
         max_tool_output_length: usize,
     ) -> Result<ToolOutput> {
+        // 后台模式靠 Steer 投递结果：没有 InputBus 的调用方（嵌入式、
+        // 测试）无处投递，只能用同步路径。
         let ctx = self
             .ctx
             .as_ref()
-            .ok_or_else(|| KernelError::tool("Background mode requires context"))?;
+            .and_then(|ctx| ctx.input_bus.clone().map(|bus| (ctx, bus)))
+            .ok_or_else(|| KernelError::tool("Background mode not supported here"))?;
+        let (ctx, input_bus) = ctx;
 
-        // Check if input_bus is available (subagents don't have this)
-        let input_bus = ctx
-            .input_bus
-            .clone()
-            .ok_or_else(|| KernelError::tool("Background mode not supported in subagents"))?;
+        let run = Self::start_run(
+            command,
+            working_dir,
+            session_id,
+            Some(&ctx.data_dir),
+            timeout_secs,
+            cancel_token,
+        )
+        .await?;
+        let text = format!(
+            "Task {} started (PID: {}).\nOutput file: {}\n{}\nYou will be notified when it completes.",
+            run.task_id,
+            run.pid,
+            run.output_path.display(),
+            crate::tools::ASYNC_LAUNCH_GUIDE
+        );
+        Self::hand_off(
+            ctx,
+            input_bus,
+            session_id,
+            command,
+            run,
+            working_dir,
+            max_tool_output_length,
+        );
+        Ok(ToolOutput::text(text))
+    }
 
-        let task_id = Self::gen_task_id();
-        let output_path = Self::log_path(&task_id);
-        let output_path_str = output_path.to_string_lossy().to_string();
-
-        // Start the process and get PID immediately
-        let mut cmd = Self::build_command(command, working_dir, session_id, Some(&ctx.data_dir));
-        let (child, tree) = crate::utils::process::spawn_in_new_tree(&mut cmd)?;
-
-        let pid = child.id().unwrap_or(0);
-        let tracker_guard = ctx
+    /// 交给后台：登记 tracker（决定会话删除/daemon 停机时收谁），完成
+    /// 后把结果作为 Steer 投递。`background: true` 与 sync 转后台共用
+    /// 这一条尾段。
+    fn hand_off(
+        ctx: &ShellToolCtx,
+        input_bus: Arc<InputBus>,
+        session_id: &str,
+        command: &str,
+        run: ShellRun,
+        working_dir: &std::path::Path,
+        max_tool_output_length: usize,
+    ) {
+        let guard = ctx
             .background_tasks
             .start_shell(crate::agent::BackgroundShellTask {
-                task_id: task_id.clone(),
+                task_id: run.task_id.clone(),
                 session_id: SessionId::from(session_id.to_string()),
-                pid,
+                pid: run.pid,
                 command: command.to_string(),
-                output_path: output_path_str.clone(),
+                output_path: run.output_path.to_string_lossy().to_string(),
                 started_at: chrono::Utc::now(),
             });
+        tokio::spawn(Self::publish_run_result(
+            input_bus,
+            SessionId::from(session_id.to_string()),
+            run,
+            working_dir.to_path_buf(),
+            max_tool_output_length,
+            guard,
+        ));
+    }
+}
 
-        let task_id_clone = task_id.clone();
-        let output_path_clone = output_path;
-        let command_clone = command.to_string();
-        let session_id = session_id.to_string();
+/// 前台等待上限：sync 调用最多阻塞这么久，之后转后台继续跑，结果以
+/// Steer 通知送回。与命令寿命（`timeout`）是两件事。
+const FRONT_WAIT: Duration = Duration::from_mins(5);
 
-        tokio::spawn(async move {
-            let result = wait_for_child(
-                child,
-                tree,
-                command_clone,
-                output_path_clone.clone(),
-                timeout_secs,
-                cancel_token,
-            )
-            .await;
+/// sync 未显式给 `timeout` 时的寿命上限。失控命令总要有个回收点——没有
+/// 它，一条死循环会一直活到会话删除或 daemon 停机。
+const SYNC_DEFAULT_LIFETIME: Duration = Duration::from_hours(1);
 
-            let output = match tokio::fs::read_to_string(&output_path_clone).await {
-                Ok(log) => extract_log_body(&log).to_string(),
-                Err(e) => {
-                    tracing::warn!("Failed to read background task output: {e}");
-                    String::new()
-                }
-            };
-            let text = format_background_result(
-                result,
-                &output_path_clone,
-                &output,
-                max_tool_output_length,
-            );
-            let text = crate::tools::format_shell_message(task_id_clone, text);
+/// 一次已经拉起并开始记录的运行：进程、日志与完成句柄。sync 与
+/// background 共用同一条管线，区别只在调用方等不等它。
+///
+/// 调用方的 future 被丢弃（工具批被 abort）时 `done` 随之 drop，但任务照
+/// 跑：命令继续写日志，收尾靠取消 token 或寿命上限；没有人读它，日志就
+/// 留到 sweep。
+struct ShellRun {
+    task_id: String,
+    pid: u32,
+    output_path: std::path::PathBuf,
+    done: tokio::task::JoinHandle<Result<RunOutcome>>,
+}
 
-            drop(tracker_guard);
-            if let Err(e) = input_bus.publish(
-                SessionId::from(session_id.clone()),
-                AgentInput::Steer(vec![crate::types::ContentBlock::Text { text }]),
-            ) {
-                tracing::warn!("Failed to publish shell async result: {}", e);
+/// marker 收集到的图片块 → Steer 用的内容块（与工具结果同一种图片
+/// 表示，见 `tools::executor` 的同名转换）。
+fn image_blocks_to_content(
+    images: Vec<crate::types::ToolOutputBlock>,
+) -> Vec<crate::types::ContentBlock> {
+    images
+        .into_iter()
+        .filter_map(|block| match block {
+            crate::types::ToolOutputBlock::Image { url, .. } => {
+                Some(crate::types::ContentBlock::ImageUrl {
+                    image_url: crate::types::ImageUrl { url, detail: None },
+                })
             }
-        });
-
-        Ok(ToolOutput::text(format!(
-            "Task {task_id} started (PID: {pid}).\nOutput file: {output_path_str}\n{}\nYou will be notified when it completes.",
-            crate::tools::ASYNC_LAUNCH_GUIDE
-        )))
-    }
+            crate::types::ToolOutputBlock::Text { .. } => None,
+        })
+        .collect()
 }
 
-/// sync 路径输出超 cap 全文落盘后的引用说明（与 background 路径的
-/// 「`Log file:`」词汇一致——同一份输出约定，模型见到路径可用 read /
-/// grep 工具回查）。
-fn format_log_note(log_files: &[(std::path::PathBuf, u64)]) -> String {
-    if log_files.is_empty() {
-        return String::new();
-    }
-    let list = log_files
-        .iter()
-        .map(|(path, bytes)| format!("{} ({bytes} bytes)", path.display()))
-        .collect::<Vec<_>>()
-        .join("; ");
-    format!("\nLog file: {list} (full output, truncated above)")
-}
-
-fn format_background_result<E: std::fmt::Display>(
-    result: std::result::Result<(i32, bool, bool), E>,
+fn format_background_result(
+    result: std::result::Result<RunOutcome, String>,
     output_path: &std::path::Path,
     output: &str,
     max_output_length: usize,
 ) -> String {
     let status = match result {
-        Ok((_code, _timed_out, true)) => "[Task cancelled]".to_string(),
-        Ok((_code, true, _cancelled)) => "[Task timed_out]".to_string(),
-        Ok((0, false, false)) => "[Task completed] Exit code: 0".to_string(),
-        Ok((code, false, false)) => format!("[Task failed] Exit code: {code}"),
-        Err(error) => format!("[Task failed] Error: {error}"),
+        Ok(outcome) => outcome.headline(),
+        Err(error) => format!("failed: {error}"),
     };
-
-    let header = format!("{status} · Log file: {}", output_path.display());
+    let header = format!("[{status}] · Log file: {}", output_path.display());
 
     let output = output.trim();
     if output.is_empty() {
         return format!("{header}\n[No output]");
     }
 
-    let budget = max_output_length.saturating_sub(header.len());
-    format!("{header}\n[output]\n{}", format_stream(output, budget))
+    let prefix = format!("{header}\n[output]\n");
+    let budget = max_output_length.saturating_sub(prefix.len());
+    format!("{prefix}{}", format_stream(output, budget))
 }
 
-/// Extract the command output from a background task log, stripping the
-/// `# Command:`/`# Timeout:` header and the trailing `# Exit:`/`# Task ...`
-/// footer lines written by `wait_for_child`.
-fn extract_log_body(log: &str) -> &str {
-    let mut body = log;
+/// 拼工具结果：正文一块，图片块跟在后面。
+fn with_images(
+    text: String,
+    images: Vec<crate::types::ToolOutputBlock>,
+    is_error: bool,
+) -> ToolOutput {
+    let mut contents = vec![crate::types::ToolOutputBlock::Text { text }];
+    contents.extend(images);
+    ToolOutput { contents, is_error }
+}
 
-    // Strip leading header lines ("# Command: ...", optional "# Timeout: ...").
-    while let Some(rest) = body.strip_prefix("# ") {
-        match rest.find('\n') {
-            Some(pos) => body = &rest[pos + 1..],
-            None => return "",
+/// 收尾公共段：读日志（有界）并提取 `yomi://image/` 图片。`None` 表示
+/// 日志不可读（temp 不可写或被外部删掉）——调用方要如实说明，不能把它
+/// 当成「命令没有输出」。
+async fn read_run_output(
+    output_path: &std::path::Path,
+    working_dir: &std::path::Path,
+    budget: usize,
+) -> Option<(String, bool, Vec<crate::types::ToolOutputBlock>)> {
+    let (body, cut) = read_log_body(output_path, budget).await?;
+    let collected = crate::utils::image_marker::collect_image_markers(&body, working_dir).await;
+    let mut images = collected.images;
+    if cut {
+        // 正文只剩头尾：中间段的 marker 行扫不到，单独扫一遍全文件补上。
+        // 去重用 marker 行原文——同一张图被打印多次不该挤掉别的图。
+        let seen: std::collections::HashSet<String> = body
+            .lines()
+            .filter(|line| line.starts_with(crate::utils::image_marker::IMAGE_MARKER_PREFIX))
+            .map(str::to_string)
+            .collect();
+        images.extend(markers_from_log(output_path, working_dir, &seen).await);
+        images.truncate(crate::utils::image_marker::MAX_IMAGES_PER_RESULT);
+    }
+    Some((collected.text, cut, images))
+}
+
+/// 流式扫日志补收集 marker 行（只读前缀匹配的行，内存有界）。`seen` 是
+/// 已从正文收下的 marker 行原文，同一条不再重复加载。
+async fn markers_from_log(
+    output_path: &std::path::Path,
+    working_dir: &std::path::Path,
+    seen: &std::collections::HashSet<String>,
+) -> Vec<crate::types::ToolOutputBlock> {
+    let Ok(file) = tokio::fs::File::open(output_path).await else {
+        return Vec::new();
+    };
+    let prefix = crate::utils::image_marker::IMAGE_MARKER_PREFIX;
+    let limit = crate::utils::image_marker::MAX_IMAGES_PER_RESULT;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut text = String::new();
+    let mut found = 0usize;
+    let mut loaded: std::collections::HashSet<String> = std::collections::HashSet::new();
+    while found < limit {
+        let len = match read_segment(&mut reader, &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(len) => len,
+        };
+        // 顶到上限又没有换行的碎片是巨行的中段，不可能是完整的 marker 行。
+        if len == MAX_SEGMENT_BYTES && !buf.ends_with(b"\n") {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_end_matches('\n');
+        if !line.starts_with(prefix) || seen.contains(line) || !loaded.insert(line.to_string()) {
+            continue;
+        }
+        found += 1;
+        text.push_str(line);
+        text.push('\n');
+    }
+    if text.is_empty() {
+        return Vec::new();
+    }
+    crate::utils::image_marker::collect_image_markers(&text, working_dir)
+        .await
+        .images
+}
+
+/// 读日志正文，最多取 `budget` 字节（头尾各半）：日志可能是几百 MB 的
+/// 构建输出，整份读进内存会打爆 daemon。返回 (正文, 是否截断)；文件
+/// 读不出来是 `None`。
+async fn read_log_body(path: &std::path::Path, budget: usize) -> Option<(String, bool)> {
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(error) => {
+            tracing::warn!("failed to open shell log {}: {error}", path.display());
+            return None;
+        }
+    };
+    let len = match file.metadata().await {
+        Ok(meta) => meta.len() as usize,
+        Err(_) => 0,
+    };
+    if len <= budget {
+        let mut buf = Vec::with_capacity(len);
+        if let Err(error) = file.read_to_end(&mut buf).await {
+            tracing::warn!("failed to read shell log {}: {error}", path.display());
+            return None;
+        }
+        return Some((String::from_utf8_lossy(&buf).to_string(), false));
+    }
+
+    // 超大：头尾各取一半（头是启动信息，尾是错误行），中间用标记代替。
+    let head_budget = budget / 2;
+    let tail_budget = budget - head_budget;
+    let head = read_exact_prefix(&mut file, head_budget).await;
+    let tail = if file
+        .seek(std::io::SeekFrom::End(-(tail_budget as i64)))
+        .await
+        .is_ok()
+    {
+        read_exact_prefix(&mut file, tail_budget).await
+    } else {
+        String::new()
+    };
+    Some((format!("{head}\n... [truncated] ...\n{tail}"), true))
+}
+
+/// 顺序读最多 `limit` 字节（短读即返回实际读到的量，不留 NUL 空洞）。
+async fn read_exact_prefix(file: &mut tokio::fs::File, limit: usize) -> String {
+    let mut buf = vec![0u8; limit];
+    let mut filled = 0;
+    while filled < limit {
+        match file.read(&mut buf[filled..]).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => filled += n,
         }
     }
-    // Strip the blank line separating the header from the output.
-    if let Some(rest) = body.strip_prefix('\n') {
-        body = rest;
+    String::from_utf8_lossy(&buf[..filled]).to_string()
+}
+
+/// 单段文本的上限。`read_until(b'\n')` 碰到不换行的巨行（`base64 -w0`、
+/// 只靠 `\r` 刷新的进度条、`printf 'a%.0s' {1..1e9}`）会把整行读进内存，
+/// 再经 `from_utf8_lossy` + `clean_stream` 复制两三份——一条命令就能把
+/// daemon 撑爆。按上限切段，长行切成若干段顺序发出，正文顺序不变。
+const MAX_SEGMENT_BYTES: usize = 8 * 1024;
+
+/// 把字节流整理成可读文本，跨段保留状态：半个多字节字符、未成行的尾巴
+/// 都留到下一段再处理。成行后交给 [`clean_stream`]（去 ANSI、只留最后
+/// 一个 `\r` 帧）。
+///
+/// 不保留状态的版本会把 8 KiB 边界当行尾：进度条每段吐半帧再首尾相接，
+/// 多字节字符被切成替换字符，颜色转义被拦腰截断。
+struct StreamCleaner {
+    /// 还没凑齐的多字节字符（< 4 字节）。
+    utf8_tail: Vec<u8>,
+    /// 当前未成行的文本（已解码）。
+    line: String,
+}
+
+impl StreamCleaner {
+    fn new() -> Self {
+        Self {
+            utf8_tail: Vec::new(),
+            line: String::new(),
+        }
     }
 
-    // Strip trailing footer lines ("# Task ...", "# Exit: ...") and the blank
-    // line separating them from the output.
-    while let Some(pos) = body.rfind('\n') {
-        let last_line = &body[pos + 1..];
-        if last_line.is_empty() || last_line.starts_with("# ") {
-            body = &body[..pos];
+    /// 收一段字节，返回此刻可以发出的文本（可能为空）。
+    fn push(&mut self, bytes: &[u8]) -> String {
+        let decoded = self.decode(bytes);
+        self.line.push_str(&decoded);
+        self.drain_lines()
+    }
+
+    /// 流结束：残留的半行不再等换行，直接交出去。
+    fn finish(&mut self) -> String {
+        if !self.utf8_tail.is_empty() {
+            let tail = std::mem::take(&mut self.utf8_tail);
+            let text = String::from_utf8_lossy(&tail).into_owned();
+            self.line.push_str(&text);
+        }
+        let rest = std::mem::take(&mut self.line);
+        if rest.is_empty() {
+            String::new()
         } else {
-            break;
+            clean_stream(&rest).into_owned()
         }
     }
 
-    body
+    fn decode(&mut self, bytes: &[u8]) -> String {
+        let mut data = std::mem::take(&mut self.utf8_tail);
+        data.extend_from_slice(bytes);
+        match std::str::from_utf8(&data) {
+            Ok(text) => text.to_string(),
+            Err(error) => {
+                let valid = error.valid_up_to();
+                let head = String::from_utf8_lossy(&data[..valid]).into_owned();
+                // 尾部是「还没传完」的多字节序列就留到下一段；真·非法
+                // 字节（`cat` 二进制、GBK 文本）就地按替换字符收下，不留账。
+                if error.error_len().is_none() {
+                    self.utf8_tail = data[valid..].to_vec();
+                    return head;
+                }
+                format!("{head}{}", String::from_utf8_lossy(&data[valid..]))
+            }
+        }
+    }
+
+    /// 成行的发出去；未成行的尾巴先按最后一个 `\r` 折叠（进度条只有最后
+    /// 一帧有意义），仍超上限（一整行巨行）就按上限切开，内存不随行长
+    /// 增长。
+    fn drain_lines(&mut self) -> String {
+        let mut out = String::new();
+        while let Some(index) = self.line.find('\n') {
+            let line: String = self.line.drain(..=index).collect();
+            out.push_str(&clean_stream(&line));
+        }
+        if self.line.len() > MAX_SEGMENT_BYTES {
+            match self.line.rfind('\r') {
+                // 进度条：前面的帧已被覆盖，整段丢掉，只留最后一帧。
+                Some(cr) => {
+                    self.line.drain(..=cr);
+                }
+                // 一整行巨行（没有回车可折叠）：按上限切开先吐出去。
+                None => {
+                    let cut = floor_char_boundary(&self.line, MAX_SEGMENT_BYTES);
+                    let head: String = self.line.drain(..cut).collect();
+                    out.push_str(&clean_stream(&head));
+                }
+            }
+        }
+        out
+    }
 }
 
-/// Format a single stream with optional truncation and label.
+/// 不超过 `limit` 的最大字符边界（调用方已保证流里没有断掉的多字节序列）。
+fn floor_char_boundary(text: &str, limit: usize) -> usize {
+    let mut end = limit.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// 读下一段文本：优先停在换行处（含换行符），最长 [`MAX_SEGMENT_BYTES`]。
+/// 返回 0 表示 EOF。被上限截断的段不保证以 `\n` 结尾，调用方按「不完整
+/// 行」处理即可。
+async fn read_segment<R>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::Result<usize>
+where
+    R: AsyncBufRead + Unpin,
+{
+    buf.clear();
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(buf.len());
+        }
+        let room = MAX_SEGMENT_BYTES - buf.len();
+        let (take, stops_at_newline) = match available.iter().position(|&byte| byte == b'\n') {
+            Some(index) => (index + 1, true),
+            None => (available.len(), false),
+        };
+        let take = take.min(room);
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        if stops_at_newline || buf.len() >= MAX_SEGMENT_BYTES {
+            return Ok(buf.len());
+        }
+    }
+}
+
 fn format_stream(text: &str, budget: usize) -> String {
     if text.len() > budget {
         truncate_keep_edges(text, budget, "\n... [truncated] ...\n")
@@ -524,172 +910,205 @@ fn format_stream(text: &str, budget: usize) -> String {
     }
 }
 
-/// Assemble the result body from the captured streams. The `[stdout]` /
-/// `[stderr]` labels (and their newlines) only appear when both streams
-/// have content and need disambiguating; a single non-empty stream is
-/// returned bare.
-fn format_sync_output(stdout: &str, stderr: &str, budget: usize) -> String {
-    match (!stdout.is_empty(), !stderr.is_empty()) {
-        (true, true) => {
-            let per_stream = budget / 2;
-            format!(
-                "[stdout]\n{}\n\n[stderr]\n{}",
-                format_stream(stdout, per_stream),
-                format_stream(stderr, per_stream)
-            )
+/// 一次运行的结局。信号与被杀的区分单独成态：`OOM`/外部 kill 的排查
+/// 线索只有信号号。
+#[derive(Clone, Copy, Debug)]
+enum RunOutcome {
+    /// 自己退出（含非零）：退出码就是脚本的答案。
+    Exited { code: i32 },
+    /// 被信号打死。
+    Signalled { signal: i32 },
+    /// 活到寿命上限，被内核收走。
+    TimedOut,
+    /// 用户取消。
+    Cancelled,
+}
+
+impl RunOutcome {
+    /// 结局的一句话（sync 的 footer 与后台的 header 共用同一口径）。
+    fn headline(self) -> String {
+        match self {
+            Self::Exited { code } => format!("exit code: {code}"),
+            Self::Signalled { signal } => format!("killed by signal {signal}"),
+            Self::TimedOut => "timed out".to_string(),
+            Self::Cancelled => "cancelled".to_string(),
         }
-        (true, false) => format_stream(stdout, budget),
-        (false, true) => format_stream(stderr, budget),
-        (false, false) => String::new(),
+    }
+
+    /// 工具结果是否算错误：取消、超时、被信号打死都算；普通非零退出不
+    /// 算——`grep` 无匹配、`git diff --exit-code` 都是正常回答。
+    fn is_error(self) -> bool {
+        !matches!(self, Self::Exited { .. })
     }
 }
 
 /// Parse a successful `child.wait()` result.
 fn parse_wait_result(
     result: std::result::Result<std::process::ExitStatus, std::io::Error>,
-) -> Result<(i32, bool, bool)> {
+) -> Result<RunOutcome> {
     match result {
-        Ok(status) => Ok((status.code().unwrap_or(-1), false, false)),
-        Err(e) => Err(KernelError::tool(format!("Process error: {e}"))),
-    }
-}
-
-/// Handle a timed-out `child.wait()` result.
-async fn handle_timeout_result(
-    result: std::result::Result<
-        std::result::Result<std::process::ExitStatus, std::io::Error>,
-        tokio::time::error::Elapsed,
-    >,
-    child: &mut tokio::process::Child,
-    tree: &crate::utils::process::ProcessTree,
-) -> Result<(i32, bool, bool)> {
-    match result {
-        Ok(result) => parse_wait_result(result),
-        Err(_) => {
-            crate::utils::process::kill_tree(child, tree).await;
-            Ok((-1, true, false))
+        Ok(status) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt as _;
+                if let Some(signal) = status.signal() {
+                    return Ok(RunOutcome::Signalled { signal });
+                }
+            }
+            Ok(RunOutcome::Exited {
+                code: status.code().unwrap_or(-1),
+            })
         }
+        Err(e) => Err(KernelError::tool(format!("Process error: {e}"))),
     }
 }
 
 async fn wait_for_child(
     mut child: tokio::process::Child,
     tree: crate::utils::process::ProcessTree,
-    command: String,
-    output_path: std::path::PathBuf,
     timeout_secs: Option<u64>,
+    log: File,
     cancel_token: Option<tokio_util::sync::CancellationToken>,
-) -> Result<(i32, bool, bool)> {
+) -> Result<RunOutcome> {
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
 
-    let mut file = crate::utils::spawn::open_log_file(&output_path).await?;
-    file.write_all(format!("# Command: {command}\n").as_bytes())
-        .await?;
-    if let Some(t) = timeout_secs {
-        file.write_all(format!("# Timeout: {t}s\n").as_bytes())
-            .await?;
-    }
-    file.write_all(b"\n").await?;
-    drop(file);
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(1000);
+    let writer = tokio::spawn(append_to_log(log, rx));
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(1000);
-    let out_path = output_path.clone();
-
-    let writer = tokio::spawn(async move {
-        match File::options().append(true).open(&out_path).await {
-            Ok(mut file) => {
-                while let Some(line) = rx.recv().await {
-                    if file.write_all(line.as_bytes()).await.is_err() {
+    let tx_out = tx.clone();
+    let mut out_reader = tokio::spawn(async move {
+        // 非 UTF-8 字节（`cat` 二进制、GBK 文本）按替换字符收下，整条流
+        // 照样排空：用 `lines()` 会报错停下，管道不排空即挂死。
+        let mut reader = BufReader::new(stdout);
+        let mut buf = vec![0u8; MAX_SEGMENT_BYTES];
+        let mut cleaner = StreamCleaner::new();
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let text = cleaner.push(&buf[..n]);
+                    if !text.is_empty() && tx_out.send(text).await.is_err() {
                         break;
                     }
                 }
             }
-            Err(e) => {
-                tracing::error!("Failed to open output file for writing: {e}");
-            }
         }
-    });
-
-    let tx_out = tx.clone();
-    let out_reader = tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let cleaned = strip_ansi(&line);
-            if tx_out.send(format!("{cleaned}\n")).await.is_err() {
-                break;
-            }
+        let tail = cleaner.finish();
+        if !tail.is_empty() {
+            let _ = tx_out.send(tail).await;
         }
     });
 
     let tx_err = tx.clone();
-    let err_reader = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let cleaned = strip_ansi(&line);
-            if tx_err.send(format!("[stderr] {cleaned}\n")).await.is_err() {
-                break;
+    let mut err_reader = tokio::spawn(async move {
+        let mut reader = BufReader::new(stderr);
+        let mut buf = vec![0u8; MAX_SEGMENT_BYTES];
+        let mut cleaner = StreamCleaner::new();
+        loop {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let text = cleaner.push(&buf[..n]);
+                    if !text.is_empty() && tx_err.send(format!("[stderr] {text}")).await.is_err() {
+                        break;
+                    }
+                }
             }
+        }
+        let tail = cleaner.finish();
+        if !tail.is_empty() {
+            let _ = tx_err.send(format!("[stderr] {tail}")).await;
         }
     });
 
-    let result = if let Some(secs) = timeout_secs {
-        let timeout_fut = timeout(Duration::from_secs(secs), child.wait());
-        match cancel_token {
-            Some(token) => {
-                tokio::select! {
-                    biased;
-                    () = token.cancelled() => {
-                        crate::utils::process::kill_tree(&mut child, &tree).await;
-                        Ok((-1, false, true))
-                    }
-                    result = timeout_fut => handle_timeout_result(result, &mut child, &tree).await,
-                }
-            }
-            None => handle_timeout_result(timeout_fut.await, &mut child, &tree).await,
-        }
-    } else {
-        match cancel_token {
-            Some(token) => {
-                tokio::select! {
-                    biased;
-                    () = token.cancelled() => {
-                        crate::utils::process::kill_tree(&mut child, &tree).await;
-                        Ok((-1, false, true))
-                    }
-                    result = child.wait() => parse_wait_result(result),
-                }
-            }
-            None => parse_wait_result(child.wait().await),
-        }
+    let outcome = match cancel_token {
+        // 取消优先：用户按了停止就不必再等寿命判据。
+        Some(token) => tokio::select! {
+            biased;
+            () = token.cancelled() => Ok(cancel_run(&mut child, &tree).await),
+            result = wait_with_lifetime(&mut child, &tree, timeout_secs) => result,
+        },
+        None => wait_with_lifetime(&mut child, &tree, timeout_secs).await,
     };
 
-    let _ = tokio::join!(out_reader, err_reader);
+    // 主进程已死，后裔可能仍持有管道（setsid 逃逸的服务）：读任务等不到
+    // EOF。给一段宽限后 abort——调用方要的是这条命令的结果，不是后裔。
+    let drained = tokio::time::timeout(crate::utils::spawn::DRAIN_GRACE, async {
+        let _ = (&mut out_reader).await;
+        let _ = (&mut err_reader).await;
+    })
+    .await;
+    if drained.is_err() {
+        out_reader.abort();
+        err_reader.abort();
+    }
     drop(tx);
     let _ = writer.await;
 
-    let (code, timed_out, cancelled) = result?;
+    outcome
+}
 
-    match File::options().append(true).open(&output_path).await {
-        Ok(mut file) => {
-            if cancelled {
-                let _ = file.write_all(b"\n# Task cancelled\n").await;
-            } else if timed_out {
-                let timeout_str = timeout_secs.map_or_else(|| "unknown".into(), |s| format!("{s}"));
-                let _ = file
-                    .write_all(format!("\n# Task timed out after {timeout_str}s\n").as_bytes())
-                    .await;
-            }
-            let _ = file
-                .write_all(format!("\n# Exit: {code}\n").as_bytes())
-                .await;
-        }
-        Err(e) => {
-            tracing::error!("Failed to append exit code: {e}");
+/// 等进程结束：给了寿命就带上限，到点收整棵树并记 [`RunOutcome::TimedOut`]。
+async fn wait_with_lifetime(
+    child: &mut tokio::process::Child,
+    tree: &crate::utils::process::ProcessTree,
+    lifetime_secs: Option<u64>,
+) -> Result<RunOutcome> {
+    let Some(secs) = lifetime_secs else {
+        return parse_wait_result(child.wait().await);
+    };
+    match timeout(Duration::from_secs(secs), child.wait()).await {
+        Ok(result) => parse_wait_result(result),
+        Err(_) => {
+            crate::utils::process::terminate_tree(
+                child,
+                tree,
+                crate::utils::process::TERMINATE_GRACE,
+            )
+            .await;
+            Ok(RunOutcome::TimedOut)
         }
     }
+}
 
-    Ok((code, timed_out, cancelled))
+/// 用户取消：短宽限收树，记 [`RunOutcome::Cancelled`]。
+async fn cancel_run(
+    child: &mut tokio::process::Child,
+    tree: &crate::utils::process::ProcessTree,
+) -> RunOutcome {
+    crate::utils::process::terminate_tree(child, tree, crate::utils::process::CANCEL_GRACE).await;
+    RunOutcome::Cancelled
+}
+
+/// 单个运行日志的体积上限。内存有界不够：`yes`、死循环打印这类命令能把
+/// temp 目录写到满盘、波及整机，而日志要留到 sweep（7 天）才清。
+const MAX_LOG_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 把收到的片段追加进日志。超过 [`MAX_LOG_BYTES`] 后停写并留一行说明；
+/// 写失败或已封顶都继续排空 `rx`——子进程写满管道会阻塞。
+async fn append_to_log(mut file: File, mut rx: tokio::sync::mpsc::Receiver<String>) {
+    let mut written: u64 = 0;
+    let mut alive = true;
+    while let Some(chunk) = rx.recv().await {
+        if !alive {
+            continue;
+        }
+        if written + chunk.len() as u64 > MAX_LOG_BYTES {
+            let note = format!(
+                "\n... [log capped at {} MiB; further output dropped] ...\n",
+                MAX_LOG_BYTES / (1024 * 1024)
+            );
+            let _ = file.write_all(note.as_bytes()).await;
+            alive = false;
+            continue;
+        }
+        if file.write_all(chunk.as_bytes()).await.is_ok() {
+            written += chunk.len() as u64;
+        } else {
+            alive = false;
+        }
+    }
 }
 
 #[cfg(test)]

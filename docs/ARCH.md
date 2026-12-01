@@ -250,7 +250,8 @@ graph TD
 
 - **run 与旁问属会话**：`AgentInput::Cancel`（Esc / 通道 /stop / RPC 同路径）取消当前 run + abort 在飞旁问 + 清 mailbox。
 - **subagent 树随父取消**：conductor spawn 子 agent 时，其 cancel token 派生自父 agent token（`child_token()`），父取消级联整棵子树；级联覆盖 spawn 时父仍在 active 的子——prepare 竞态窗口内幸存的子由 `subagent_claims` 回收 + conductor 孤儿转运兜底，答案不蒸发。
-- **后台 shell / 异步 subagent 属会话但不属 turn**：后台 = 活得比当前 turn 长，是有意设计；计数与展示走 `BgTaskTracker`。daemon 退出时：普通 shell 由 `kill_on_drop` 兜底，后台 shell 已脱离句柄（独立进程组），靠显式 `kill_tree` / OS 回收兜底。
+- **后台 shell / 异步 subagent 属会话但不属 turn**：后台 = 活得比当前 turn 长，是有意设计；计数与展示走 `BgTaskTracker`。daemon 退出时：普通 shell 由 `kill_on_drop` 兜底，后台 shell 已脱离句柄（独立进程组），靠显式 `terminate_tree` / OS 回收兜底。
+- **sync shell 可以转后台**：前台等待上限 300s（`shell::FRONT_WAIT`），到点命令未死即登记进 `BgTaskTracker` 继续跑、结果以 Steer 送回——所以一次 sync 调用也可能活得比 turn 长。`timeout` 只表示命令寿命（sync 默认 3600s，background 不传则无限）。
 - **会话删除 = 该会话的一切不要了**：`delete_session` 先 cancel 在跑 run（级联子树）+ 杀掉该会话全部后台 shell 进程树，再删 store 行。
 - **cron job 归 daemon/调度器**：跨会话存活、跨重启恢复是特性，与任何会话的生命周期无关。
 

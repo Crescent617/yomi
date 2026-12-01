@@ -260,7 +260,7 @@ impl Kernel {
         else {
             return false;
         };
-        match crate::utils::process::terminate_tree_by_pid(task.pid) {
+        match crate::utils::process::terminate_tree_by_pid(task.pid).await {
             Ok(()) => true,
             Err(e) => {
                 tracing::warn!(pid = task.pid, error = %e, "failed to terminate background shell tree");
@@ -651,17 +651,10 @@ impl Kernel {
                             conductor.tombstone_session(sid);
                             let _ =
                                 input_bus.publish(sid.clone(), crate::agent::AgentInput::Cancel);
-                            for task in agent_shared.background_tasks.shell_tasks_for(sid) {
-                                if let Err(e) =
-                                    crate::utils::process::terminate_tree_by_pid(task.pid)
-                                {
-                                    tracing::warn!(
-                                        pid = task.pid,
-                                        error = %e,
-                                        "gc: failed to terminate background shell tree"
-                                    );
-                                }
-                            }
+                            terminate_shell_tasks(
+                                agent_shared.background_tasks.shell_tasks_for(sid),
+                            )
+                            .await;
                         }
                         tracing::info!(
                             sessions = report.sessions.len(),
@@ -693,13 +686,14 @@ impl Kernel {
     }
 
     /// Gracefully stop the kernel and all background tasks（outside-in
-    /// 三段式）：① 关入口——cancel intake token（conductor spawn 闸、
+    /// 四段式）：① 关入口——cancel intake token（conductor spawn 闸、
     /// 通道三环、cron 触发、RPC 起 run 同时关闭），run 集合从此只减
     /// 不增；② 排空——取消全部 agent 并等它们真正退出（
     /// `conductor::shutdown_all_agents`，turn 收尾含 hook 链总上界
     /// 35s；此刻 shutdown 尚未 cancel，obs forwarder / 通道投递链全
     /// 部存活，终态事件正常投递，状态卡 morph 进终态而不是冻结在
-    /// "运行中"）；③ 拆除——
+    /// "运行中"）；③ 收后台——按进程组收掉仍登记的 shell（run 排空后
+    /// 没人再等它们）；④ 拆除——
     /// cancel 全部后台（conductor 停分发、持久化池开始 drain），等持
     /// 久化池排空（10s 上界，超时 warn——单 key 排空的 30s 上界在
     /// `persist_pool::wait_drained`，两者互参），最后关 bus（排空期
@@ -712,7 +706,20 @@ impl Kernel {
         self.intake.cancel();
         // ② 排空在跑 run。
         self.stop_active_runs().await;
-        // ③ 拆除。
+        // ③ 收掉仍登记的后台 shell：run 排空后它们不再有人等，daemon 退出
+        // 会让句柄随 runtime 一起丢（只剩 kill_on_drop 收组长），必须显式
+        // 按进程组收干净——否则后裔成孤儿、tracker 账目永远挂着。
+        let background_shells = self.agent_shared.background_tasks.shell_tasks();
+        if !background_shells.is_empty() {
+            tracing::info!(
+                count = background_shells.len(),
+                "terminating tracked background shells on shutdown"
+            );
+        }
+        // 并发收：单个任务最坏要走满宽限期（3s），串行 N 个会把停机拖成
+        // 3N 秒，而 release_daemon_guard 排在最后、重启进程在等锁。
+        terminate_shell_tasks(background_shells).await;
+        // ④ 拆除。
         self.shutdown.cancel();
         // 等 conductor 兜底臂静止再关 bus（二轮评审 Should-fix）：只被
         // 臂杀死的 run（②最后一拍后落入 active 的 spawn），其 Stopped
@@ -2059,17 +2066,7 @@ impl Kernel {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
         }
-        for task in self.list_background_shells(session_id) {
-            if !self.kill_background_shell(session_id, &task.task_id).await {
-                // list-then-kill 竞态：进程恰在两者之间退出——属正常，
-                // 不必 warn。
-                tracing::debug!(
-                    session = %session_id.0,
-                    task = %task.task_id,
-                    "delete_session: background shell already gone"
-                );
-            }
-        }
+        terminate_shell_tasks(self.list_background_shells(session_id)).await;
         // Cascade the channel routing rows with the session — a dangling
         // mapping would keep routing (and watch state) alive for a dead
         // session. (`get_or_create_session` also self-heals at the point
@@ -2554,6 +2551,28 @@ fn agent_state_phase(state: AgentState) -> &'static str {
         AgentState::Compacting => "compacting",
         AgentState::WindingDown => "winding_down",
         AgentState::Idle => "idle",
+    }
+}
+
+/// 并发按进程组收掉一批后台 shell：单个最坏走满宽限期（3s），串行 N 个会
+/// 拖成 3N 秒。进程恰在「列出来」与「终止」之间退出的，`kill` 报 ESRCH，
+/// 属正常，只记 debug。
+async fn terminate_shell_tasks(tasks: Vec<crate::agent::BackgroundShellTask>) {
+    let mut handles = Vec::with_capacity(tasks.len());
+    for task in tasks {
+        handles.push(tokio::spawn(async move {
+            if let Err(error) = crate::utils::process::terminate_tree_by_pid(task.pid).await {
+                tracing::debug!(
+                    pid = task.pid,
+                    task = %task.task_id,
+                    error = %error,
+                    "background shell already gone"
+                );
+            }
+        }));
+    }
+    for handle in handles {
+        let _ = handle.await;
     }
 }
 

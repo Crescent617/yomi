@@ -3,6 +3,8 @@
 use std::io::Write as _;
 use std::time::Duration;
 
+use super::{sweep_stale_logs, LOG_RETENTION};
+
 use super::{spawn_captured, SpawnError, DRAIN_CAP};
 
 /// 进程型用例的统一超时：不取 5s 短上界——macOS 对**新文件首次
@@ -200,27 +202,29 @@ async fn drain_grace_expiry_keeps_partial_capture() {
 #[tokio::test]
 async fn flood_capture_keeps_head_and_tail() {
     let dir = tempfile::TempDir::new().unwrap();
-    // 5000 行、每行 "line-N"：总量约 40KB，cap 给 1000。
+    // 20000 行、每行 "line-N"：总量约 150KB，超出 DRAIN_CAP。
     let script = sh_script(
         &dir,
         "flood",
-        "i=1; while [ $i -le 5000 ]; do echo line-$i; i=$((i+1)); done\n",
+        "i=1; while [ $i -le 20000 ]; do echo line-$i; i=$((i+1)); done\n",
     );
     let mut cmd = tokio::process::Command::new(&script);
-    let c =
-        super::spawn_captured_with_cap(&mut cmd, None, Duration::from_secs(30), None, 1000, None)
-            .await
-            .unwrap();
+    let c = spawn_captured(&mut cmd, None, Duration::from_secs(30), None)
+        .await
+        .unwrap();
     assert_eq!(c.exit_code, Some(0));
     let out = String::from_utf8_lossy(&c.stdout);
-    assert!(c.stdout.len() <= 1000, "captured {} bytes", c.stdout.len());
-    assert!(out.starts_with("line-1\n"), "head lost: {out:.50}");
-    assert!(out.ends_with("line-5000\n"), "tail lost: {out:.50}");
     assert!(
-        !out.contains("line-2500"),
+        c.stdout.len() <= DRAIN_CAP,
+        "captured {} bytes",
+        c.stdout.len()
+    );
+    assert!(out.starts_with("line-1\n"), "head lost: {out:.50}");
+    assert!(out.ends_with("line-20000\n"), "tail lost: {out:.50}");
+    assert!(
+        !out.contains("line-10000"),
         "middle should be dropped: {out:.100}"
     );
-    assert!(c.log_files.is_empty(), "no overflow log configured");
 }
 
 /// 输出未超 cap：内容与无界捕获一致（head 即全部，tail 为空）。
@@ -229,12 +233,10 @@ async fn under_cap_capture_is_byte_exact() {
     let dir = tempfile::TempDir::new().unwrap();
     let script = sh_script(&dir, "small", "echo aaa\necho bbb\n");
     let mut cmd = tokio::process::Command::new(&script);
-    let c = super::spawn_captured_with_cap(
+    let c = spawn_captured(
         &mut cmd,
         None,
         Duration::from_secs(SPAWN_TEST_TIMEOUT),
-        None,
-        1000,
         None,
     )
     .await
@@ -242,127 +244,25 @@ async fn under_cap_capture_is_byte_exact() {
     assert_eq!(String::from_utf8_lossy(&c.stdout), "aaa\nbbb\n");
 }
 
-/// 配置溢出落盘 + 输出超 cap：生成自第一字节完整的日志文件；未超的
-/// 流不建文件；unix 权限 0600。
-#[tokio::test]
-async fn overflow_writes_complete_log_file() {
+#[test]
+fn sweep_stale_logs_only_removes_expired_shell_logs() {
     let dir = tempfile::TempDir::new().unwrap();
-    let script = sh_script(
-        &dir,
-        "flood",
-        "i=1; while [ $i -le 5000 ]; do echo line-$i; i=$((i+1)); done\n",
-    );
-    let mut cmd = tokio::process::Command::new(&script);
-    let overflow = super::OverflowLog {
-        dir: dir.path().to_path_buf(),
-        stem: "task".to_string(),
-    };
-    let c = super::spawn_captured_with_cap(
-        &mut cmd,
-        None,
-        Duration::from_secs(30),
-        None,
-        1000,
-        Some(overflow),
-    )
-    .await
-    .unwrap();
-    assert_eq!(c.exit_code, Some(0));
-
-    assert_eq!(c.log_files.len(), 1, "only stdout floods");
-    let (path, written) = &c.log_files[0];
-    assert_eq!(path.file_name().unwrap(), "task_stdout.log");
-    let content = std::fs::read_to_string(path).unwrap();
-    assert!(content.starts_with("line-1\n"), "file head lost");
-    assert!(content.ends_with("line-5000\n"), "file tail lost");
-    assert!(content.contains("line-2500\n"), "file middle lost");
-    assert_eq!(*written, content.len() as u64, "written counter");
-    // 内存捕获仍受 cap 约束。
-    assert!(c.stdout.len() <= 1000);
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "log file must be owner-only");
+    let stale = dir.path().join("yomi_sh-old.log");
+    let fresh = dir.path().join("yomi_sh-new.log");
+    let other = dir.path().join("yomi_other.log");
+    for path in [&stale, &fresh, &other] {
+        std::fs::write(path, b"x").unwrap();
     }
-}
+    let long_ago = std::time::SystemTime::now() - LOG_RETENTION - Duration::from_mins(1);
+    std::fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(long_ago)
+        .unwrap();
 
-/// 配置溢出落盘但输出未超 cap：零 IO，不建文件。
-#[tokio::test]
-async fn under_cap_creates_no_log_file() {
-    let dir = tempfile::TempDir::new().unwrap();
-    let script = sh_script(&dir, "small", "echo hi\n");
-    let mut cmd = tokio::process::Command::new(&script);
-    let overflow = super::OverflowLog {
-        dir: dir.path().to_path_buf(),
-        stem: "task".to_string(),
-    };
-    let c = super::spawn_captured_with_cap(
-        &mut cmd,
-        None,
-        Duration::from_secs(SPAWN_TEST_TIMEOUT),
-        None,
-        1000,
-        Some(overflow),
-    )
-    .await
-    .unwrap();
-    assert!(c.log_files.is_empty());
-    assert!(!dir.path().join("task_stdout.log").exists());
-    assert!(!dir.path().join("task_stderr.log").exists());
-}
-
-/// overflow 首次打开失败即永久禁用、绝不重试（drain 直测，无进程无
-/// 墙钟）：缓冲丢中段后若重试，写出的文件缺段却仍会被引用为「full
-/// output」。同步点 = `StreamCapture.total`：open 尝试在同一把锁内
-/// 先于 total 自增——total 到位即失败已处理完，旗标/时序竞态不存在。
-#[tokio::test]
-async fn overflow_open_failure_disables_without_retry() {
-    use tokio::io::AsyncWriteExt as _;
-
-    let dir = tempfile::TempDir::new().unwrap();
-    let blocked = dir.path().join("task_stdout.log");
-    std::fs::create_dir(&blocked).unwrap(); // 占位成目录：open 必败
-
-    let (mut w, r) = tokio::io::duplex(64 * 1024);
-    let state = std::sync::Arc::new(tokio::sync::Mutex::new(super::StreamCapture::default()));
-    let drain = tokio::spawn(super::drain(
-        r,
-        std::sync::Arc::clone(&state),
-        500,
-        Some(blocked.clone()),
-    ));
-    let wait_total = |want: u64| {
-        let state = std::sync::Arc::clone(&state);
-        async move {
-            for _ in 0..200 {
-                if state.lock().await.total >= want {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            panic!("drain did not reach total={want}");
-        }
-    };
-
-    // 第一块即越 cap：open 必败 → 禁用。total=900 到位时失败已处理完。
-    w.write_all(&vec![b'x'; 900]).await.unwrap();
-    wait_total(900).await;
-    // 解锁路径：若重试存在，下一块起将成功建出文件。
-    std::fs::remove_dir(&blocked).unwrap();
-    w.write_all(b"more").await.unwrap();
-    wait_total(904).await;
-    drop(w);
-    drain.await.unwrap();
-
-    let s = state.lock().await;
-    assert!(s.log.is_none(), "disabled overflow must not retry");
-    assert!(
-        !blocked.exists(),
-        "retry would have created the log after the unblock"
-    );
-    // 内存捕获照旧 head+tail 截断（无日志可引时输出本身仍是诚实的）。
-    assert_eq!(s.total, 904);
-    assert!(s.buf.head.len() + s.buf.tail.len() <= 500);
+    assert_eq!(sweep_stale_logs(dir.path()), 1);
+    assert!(!stale.exists(), "expired shell log must be removed");
+    assert!(fresh.exists(), "fresh shell log must be kept");
+    assert!(other.exists(), "non-shell temp file must be untouched");
 }
