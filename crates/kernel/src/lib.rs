@@ -112,6 +112,12 @@ pub async fn init_kernel(
     config.validate()?;
 
     let kernel = build_kernel(&config, enable_cron).await?;
+    // 每个进程只 init 一次 kernel（daemon / GUI 自起 daemon 共用本函数）：
+    // 在这里清 temp 里的历史 shell 日志，前端不必各自记得做一次。
+    let swept = crate::utils::spawn::sweep_stale_logs(&std::env::temp_dir());
+    if swept > 0 {
+        tracing::info!("swept {swept} stale shell log(s) from temp dir");
+    }
     Ok((kernel, config, config_file))
 }
 
