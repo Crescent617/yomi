@@ -191,9 +191,10 @@ hook 相同；命名约束字符集同 tools（字母开头 `[a-zA-Z0-9_-]`）�
 `input_value`，选择在 `option`/`options`，复选在 `checked`，日期
 时间选择器另带 `timezone`。飞书以后加组件类型这里不用改内核。
 `value` 里的 `option`/`checked` 折叠是早期行为，新脚本读 `inputs`。
-路由键仍写在 `value.action`：表单提交在提交按钮的 value 上，独立
-输入框用它自己的 value 属性，下拉与勾选框在 `behaviors` 回调的 value
-里；`value` 为空的内核不转发。
+路由键写在组件的 `behaviors` 回调 value 里（表单提交是提交按钮的
+`behaviors` 加 `form_action_type: "submit"`）；只写组件顶层 `value`
+不会触发，`value` 为空的内核也不转发。最小可用卡片示例见
+`yomi doc card-triggers`。
 
 **改卡**：`token` 是回调 token，点击后 30 分钟内可用「延时更新消息
 卡片」接口原地改卡；窗口期外用 `message_id` 调「更新消息卡片」接口
