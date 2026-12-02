@@ -405,13 +405,15 @@ impl ShellTool {
                     Vec::new(),
                 ),
             };
-        let text = format_background_result(flat, &output_path, &output, max_tool_output_length);
+        let (text, keep_log) =
+            format_background_result(flat, &output_path, &output, max_tool_output_length);
         let text = crate::tools::format_shell_message(&task_id, text);
         let mut contents = vec![crate::types::ContentBlock::Text { text }];
         contents.extend(image_blocks_to_content(images));
 
         // 与 sync 同一口径：结果没被截断就不留日志（可能含敏感输出）。
-        if !cut {
+        // 「没截断」按最终渲染判断——正文读全了但排版放不下时日志还得留。
+        if !cut && !keep_log {
             let _ = tokio::fs::remove_file(&output_path).await;
         }
 
@@ -628,26 +630,34 @@ fn image_blocks_to_content(
         .collect()
 }
 
+/// 后台结果的文案。第二项表示日志文件要保留：正文按预算放得下时不留
+/// 日志文件，文案里也就不给路径（文件随后就删）。
 fn format_background_result(
     result: std::result::Result<RunOutcome, String>,
     output_path: &std::path::Path,
     output: &str,
     max_output_length: usize,
-) -> String {
+) -> (String, bool) {
     let status = match result {
         Ok(outcome) => outcome.headline(),
         Err(error) => format!("failed: {error}"),
     };
-    let header = format!("[{status}] · Log file: {}", output_path.display());
 
     let output = output.trim();
     if output.is_empty() {
-        return format!("{header}\n[No output]");
+        return (format!("[{status}]\n[No output]"), false);
     }
 
-    let prefix = format!("{header}\n[output]\n");
-    let budget = max_output_length.saturating_sub(prefix.len());
-    format!("{prefix}{}", format_stream(output, budget))
+    // 先按带日志路径的表头排版：放不下才需要保留日志。
+    let prefix = format!(
+        "[{status}] · Log file: {}\n[output]\n",
+        output_path.display()
+    );
+    let body = format_stream(output, max_output_length.saturating_sub(prefix.len()));
+    if body.len() < output.len() {
+        return (format!("{prefix}{body}"), true);
+    }
+    (format!("[{status}]\n[output]\n{body}"), false)
 }
 
 /// 拼工具结果：正文一块，图片块跟在后面。
