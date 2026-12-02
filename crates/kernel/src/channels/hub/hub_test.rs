@@ -349,6 +349,7 @@ async fn settings_card_cfg_ctx_callback_and_reset_all() {
         message_id: None,
         token: None,
         value,
+        inputs: None,
     };
 
     // 点 25% 档 → 覆盖 = 模型默认 × 25%。
@@ -393,6 +394,7 @@ async fn settings_card_cfg_ctx_callback_and_reset_all() {
             message_id: None,
             token: None,
             value: serde_json::json!({"action": "cfg_ctx", "scope": "oc_1", "option": "65.5k (50%)"}),
+            inputs: None,
         },
     )
     .await;
@@ -531,6 +533,7 @@ async fn settings_card_thread_scope() {
         message_id: None,
         token: None,
         value,
+        inputs: None,
     };
 
     // cfg_model：materialize thread session 并写入；chat mapping 不动。
@@ -750,6 +753,7 @@ async fn settings_card_cfg_watch_callback() {
         message_id: None,
         token: None,
         value,
+        inputs: None,
     };
 
     // on → kind 翻转；卡片路径零消息（无 ack——说明由卡片刷新承担）。
@@ -879,6 +883,7 @@ async fn settings_card_cfg_watch_callback() {
             message_id: None,
             token: None,
             value: serde_json::json!({"action": "cfg_watch", "scope": "oc_cfgw", "dm": false, "option": "on"}),
+            inputs: None,
         },
     )
     .await;
@@ -6279,6 +6284,7 @@ async fn settings_card_thread_clear_semantics() {
         message_id: None,
         token: None,
         value,
+        inputs: None,
     };
 
     // (a) 纯 default：default 伪选项与 Reset all 都是 no-op——不建行。
@@ -11325,6 +11331,7 @@ async fn mailbox_command_show_retract_clear_and_card_actions() {
             message_id: Some("om_card".to_string()),
             token: None,
             value: serde_json::json!({"action": "mb_retract", "sid": sid.0, "item": item_id.as_str()}),
+            inputs: None,
         },
     )
     .await;
@@ -11353,6 +11360,7 @@ async fn mailbox_command_show_retract_clear_and_card_actions() {
             message_id: Some("om_card".to_string()),
             token: None,
             value: serde_json::json!({"action": "mb_refresh", "sid": sid.0}),
+            inputs: None,
         },
     )
     .await;

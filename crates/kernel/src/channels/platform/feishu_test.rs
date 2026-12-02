@@ -2498,6 +2498,139 @@ async fn card_action_trigger_event_frame_is_forwarded() {
 }
 
 #[tokio::test]
+async fn card_action_carries_form_values_verbatim() {
+    // 表单提交：字段值全在 action.form_value，整块 action 原文进 inputs。
+    // 表单值不折进 value——value 仍是发卡时写的静态值。
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let payload = json!({
+        "schema": "2.0",
+        "header": { "event_type": "card.action.trigger" },
+        "event": {
+            "operator": { "open_id": "ou_admin" },
+            "action": {
+                "value": { "action": "ext_figma" },
+                "tag": "button",
+                "name": "submit",
+                "form_value": { "figma_token": "figd_xxx" }
+            },
+            "context": { "open_chat_id": "oc_chat", "open_message_id": "om_card" },
+            "token": "c-tok"
+        }
+    });
+
+    super::FeishuAdapter::forward_card_action(&payload, &tx)
+        .await
+        .unwrap();
+
+    let crate::channels::ChannelEvent::CardAction(action) =
+        rx.try_recv().expect("card action forwarded")
+    else {
+        panic!("expected CardAction");
+    };
+    let inputs = action.inputs.expect("action object rides along");
+    assert_eq!(inputs["form_value"]["figma_token"], "figd_xxx");
+    assert_eq!(inputs["tag"], "button");
+    assert_eq!(action.value, json!({ "action": "ext_figma" }));
+}
+
+#[tokio::test]
+async fn card_action_carries_standalone_input_verbatim() {
+    // 独立 input（不在 form 里）的值在 action.input_value。
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let payload = json!({
+        "schema": "2.0",
+        "header": { "event_type": "card.action.trigger" },
+        "event": {
+            "operator": { "open_id": "ou_admin" },
+            "action": {
+                "value": { "action": "ext_kimi" },
+                "tag": "input",
+                "name": "access_token",
+                "input_value": "k-xxx"
+            }
+        }
+    });
+
+    super::FeishuAdapter::forward_card_action(&payload, &tx)
+        .await
+        .unwrap();
+
+    let crate::channels::ChannelEvent::CardAction(action) =
+        rx.try_recv().expect("card action forwarded")
+    else {
+        panic!("expected CardAction");
+    };
+    assert_eq!(action.inputs.expect("inputs")["input_value"], "k-xxx");
+    assert_eq!(action.value, json!({ "action": "ext_kimi" }));
+}
+
+#[tokio::test]
+async fn card_action_keeps_legacy_option_fold() {
+    // select/checker：选中状态照旧折进 value（内建设置卡按 value.option 读），
+    // 同时原文里也有——两条路径并存，折叠是 legacy 不是新约定。
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let payload = json!({
+        "schema": "2.0",
+        "header": { "event_type": "card.action.trigger" },
+        "event": {
+            "operator": { "open_id": "ou_admin" },
+            "action": {
+                "value": { "action": "cfg_ctx", "scope": "oc_1" },
+                "tag": "select_static",
+                "name": "ctx",
+                "option": "65.5k (50%)"
+            }
+        }
+    });
+
+    super::FeishuAdapter::forward_card_action(&payload, &tx)
+        .await
+        .unwrap();
+
+    let crate::channels::ChannelEvent::CardAction(action) =
+        rx.try_recv().expect("card action forwarded")
+    else {
+        panic!("expected CardAction");
+    };
+    assert_eq!(
+        action.value,
+        json!({ "action": "cfg_ctx", "scope": "oc_1", "option": "65.5k (50%)" })
+    );
+    assert_eq!(action.inputs.expect("inputs")["option"], "65.5k (50%)");
+}
+
+#[tokio::test]
+async fn card_action_keeps_legacy_checked_fold() {
+    // checker：勾选状态同样照旧折进 value，原文里也有一份。
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let payload = json!({
+        "schema": "2.0",
+        "header": { "event_type": "card.action.trigger" },
+        "event": {
+            "operator": { "open_id": "ou_admin" },
+            "action": {
+                "value": { "action": "cfg_watch", "scope": "oc_1" },
+                "tag": "checker",
+                "name": "dm",
+                "checked": true
+            }
+        }
+    });
+
+    super::FeishuAdapter::forward_card_action(&payload, &tx)
+        .await
+        .unwrap();
+
+    let crate::channels::ChannelEvent::CardAction(action) =
+        rx.try_recv().expect("card action forwarded")
+    else {
+        panic!("expected CardAction");
+    };
+    assert_eq!(action.value["checked"], json!(true));
+    assert_eq!(action.inputs.expect("inputs")["checked"], json!(true));
+}
+
+#[tokio::test]
 async fn card_action_without_operator_is_ignored() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     let payload = json!({

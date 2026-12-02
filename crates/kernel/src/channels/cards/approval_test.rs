@@ -146,6 +146,7 @@ fn card_action(operator: &str, value: serde_json::Value) -> CardAction {
         message_id: None,
         token: None,
         value,
+        inputs: None,
     }
 }
 
