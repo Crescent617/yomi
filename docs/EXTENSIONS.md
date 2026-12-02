@@ -167,11 +167,14 @@ tool error 喂回 agent。示例：`examples/tools/stock_quote/`（python，
 ## 飞书卡片触发器
 
 `<data_dir>/channels/feishu_card_triggers/<名>` 一个带执行位的文件
-就是一只触发器：卡片按钮的 value 写 `{"action":"ext_<名>", ...}`，
-用户点击按钮即执行（按名路由，一个按钮一个处理器）。执行位开关与
-hook 相同；命名约束字符集同 tools（字母开头 `[a-zA-Z0-9_-]`），长度
-上限 128（名字不进模型，非 provider 约束）。点击未注册的名字会回
-一条"未知触发器"提示。
+就是一只触发器：组件 `behaviors` 回调 value 写
+`{"action":"ext_<名>", ...}`，用户点击即执行（按名路由，一个组件一个
+处理器）。执行位开关与 hook 相同；命名约束字符集同 tools（字母开头
+`[a-zA-Z0-9_-]`），长度上限 128。点击未注册的名字会回一条"未知触发器"
+提示。
+
+发卡不用 yomi 参与：用同一个 bot 的任意方式发卡即可（如 lark-cli
+发 interactive 消息），回调按应用投递，天然回到 daemon。
 
 发卡不用 yomi 参与：用同一个 bot 的任意方式发卡即可（如 lark-cli
 发 interactive 消息），按钮回调按应用投递，天然回到 daemon。
@@ -186,20 +189,17 @@ hook 相同；命名约束字符集同 tools（字母开头 `[a-zA-Z0-9_-]`）�
  "inputs":{"tag":"button","name":"submit","form_value":{"reason":"…"}}}
 ```
 
-**输入类组件**：`inputs` 是回调里 `action` 对象的原文，内核不解读——
-表单内组件的值在 `form_value`（键是组件 `name`），独立输入框在
-`input_value`，选择在 `option`/`options`，复选在 `checked`，日期
-时间选择器另带 `timezone`。飞书以后加组件类型这里不用改内核。
-`value` 里的 `option`/`checked` 折叠是早期行为，新脚本读 `inputs`。
-路由键写在组件的 `behaviors` 回调 value 里（表单提交是提交按钮的
-`behaviors` 加 `form_action_type: "submit"`）；只写组件顶层 `value`
-不会触发，`value` 为空的内核也不转发。最小可用卡片示例见
+**输入类组件**：`inputs` 是回调 `action` 对象的原文，内核不解读——
+表单值在 `form_value`（键是组件 `name`），独立输入框在 `input_value`，
+选择在 `option`/`options`，复选在 `checked`，日期时间选择器另带
+`timezone`；飞书以后加组件类型这里不用改内核。触发靠组件 `behaviors`
+里的 callback value（表单提交是提交按钮的 `behaviors` 加
+`form_action_type: "submit"`），组件顶层 `value` 不触发。示例卡片见
 `yomi doc card-triggers`。
 
 **改卡**：`token` 是回调 token，点击后 30 分钟内可用「延时更新消息
 卡片」接口原地改卡；窗口期外用 `message_id` 调「更新消息卡片」接口
-（须发卡应用的身份）。改卡与校验走 lark-cli / OpenAPI，应用身份由
-脚本自备。`value` 全文透传——发卡时塞进去的 id、状态都在
+（须发卡应用的身份）。`value` 全文透传——发卡时塞进去的 id、状态都在
 里面；要关联会话自己把 sid 塞进 value，脚本再调
 `yomi session send`。
 
@@ -209,11 +209,11 @@ at-least-once，有副作用的脚本自行幂等。
 
 **权限与安全**：点击不过 channel 用户闸（`blocked_users` /
 `allowed_users` / `chat_users` 不拦 `ext_`）——权限归触发器脚本自管，拿
-`operator_open_id` 自行判断。`value` 与 `inputs` 都是聊天成员可影响的
-输入，脚本把它们当不可信数据（别直接拼进 shell 命令 / SQL）。
-凭证可以经 `inputs` 进 stdin（取决于发卡方怎么设计卡片）：内核不把它
-写进日志，脚本自行保证不打印、不落明文——脚本的 stdout/stderr 会进
-触发器日志（stderr 截 64KB），别 `echo` stdin；按钮 `value` 也别放凭证。
+`operator_open_id` 自行判断。`value` 与 `inputs` 都是聊天成员可影响
+的内容，当不可信数据处理（别直接拼进 shell 命令 / SQL）。凭证可以经
+`inputs` 进 stdin：内核不把它写进日志，脚本自行保证不打印、不落明文
+——脚本的 stdout/stderr 会进触发器日志（stderr 截 64KB），别 `echo`
+stdin；按钮 `value` 也别放凭证。
 
 ## 与 skill 的分工
 

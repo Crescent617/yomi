@@ -37,22 +37,15 @@ ext.md）并列：同一 spawn 引擎、同一目录与环境变量约定，注�
    的触发器；内建卡片面（审批/mb_/cfg_ 等）闸不变。实现为
    `CardAction::bypasses_user_gate` 单点判断。
 8. 输入类组件的值整块透传（2026-12-02，hrli 拍板）：回调 `action`
-   对象原文进 stdin 的 `inputs`，不逐字段镜像 `form_value`/
-   `input_value`/`option`——形状归飞书，飞书加组件类型不用改内核，
-   与决策 3「value 全文 opaque 透传」同一原则。`value` 里的
-   `option`/`checked` 折叠保留（内建设置卡按 `value.option` 读），
-   标为 legacy：用户填写的内容不再往 `value` 里折——`value` 在
-   触发器、审批与 obs 的多条日志里整段打印，凭证折进去就外泄。
-   日志与 `Debug` 只打 `inputs` 的顶层键名，不打值；卡片回调在两
-   条容错路径（event 帧、ws text 帧）上按字节数记，不记原文。
-   另一个候选是 `inputs` 里剥掉 `value` 键（只留用户填的东西）；不
-   采用的理由：原文可对照飞书文档逐字核验，内核也不做编辑。
-   路由键仍在 `value.action`——`value` 为空的回调不转发，这一点
-   随本决策写进用户文档。回调必须挂在组件的 `behaviors` 里（表单
-   是提交按钮的 `behaviors` + `form_action_type: "submit"`）；组件
-   顶层 `value` 在卡片 2.0 里不触发（2026-12-02 实测，示例卡片已
-   写进 `yomi doc card-triggers`）。独立输入框按文档会以
-   `input_value` 回传，实机未测通，文档已改为推荐 form。
+   对象原文进 stdin 的 `inputs`，不逐字段镜像——形状归飞书，加组件
+   类型不用改内核，与决策 3 同一原则。`value` 里的 `option`/`checked`
+   折叠保留（内建设置卡在读），标为 legacy；用户填的内容不再往
+   `value` 里折——`value` 在触发器、审批与 obs 的日志里整段打印。
+   日志与 `Debug` 只打 `inputs` 顶层键名，两条容错路径（event 帧、
+   ws text 帧）按字节数记。另一个候选是剥掉 `inputs` 里的 `value`
+   键，不采用：原文可对照飞书文档核验，内核不做编辑。
+   触发条件（实测）：回调必须挂在组件 `behaviors` 里，组件顶层
+   `value` 不触发；`value` 为空的回调不转发。示例卡片写进用户文档。
 
 ## 事件流
 
