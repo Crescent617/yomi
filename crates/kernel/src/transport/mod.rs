@@ -416,14 +416,25 @@ impl Listener {
                 let auth = auth.clone();
                 let ws_stream = tokio_tungstenite::accept_hdr_async(
                     stream,
-                    move |req: &Request, resp: Response| {
+                    move |req: &Request, mut resp: Response| {
+                        // 凭据两个来源，任一通过即可：
+                        // `Authorization: Bearer`（CLI/GUI 等能设头的客户端），
+                        // 子协议 `yomi.auth.<token>`（浏览器唯一能带走 token
+                        // 的通道）。两个都试，避免坏头压掉有效子协议。
+                        let headers = req.headers();
+                        let header_token = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(auth::bearer_token);
+                        let offered_subprotocols = headers
+                            .get(header::SEC_WEBSOCKET_PROTOCOL)
+                            .and_then(|v| v.to_str().ok());
+                        let subprotocol_token =
+                            offered_subprotocols.and_then(auth::subprotocol_token);
                         if let Some(verify) = &auth {
-                            let presented = req
-                                .headers()
-                                .get(header::AUTHORIZATION)
-                                .and_then(|v| v.to_str().ok())
-                                .and_then(auth::bearer_token);
-                            if !presented.is_some_and(|token| verify(token)) {
+                            let accepted = header_token.is_some_and(|token| verify(token))
+                                || subprotocol_token.is_some_and(|token| verify(token));
+                            if !accepted {
                                 let mut err: ErrorResponse = Response::builder()
                                     .status(StatusCode::UNAUTHORIZED)
                                     .body(Some(
@@ -438,6 +449,20 @@ impl Listener {
                                 );
                                 return Err(err);
                             }
+                        }
+                        // 客户端列了子协议就必须回显一个，否则浏览器判失败。
+                        if offered_subprotocols.is_some_and(auth::offers_subprotocol) {
+                            resp.headers_mut().insert(
+                                header::SEC_WEBSOCKET_PROTOCOL,
+                                HeaderValue::from_static(auth::SUPPORTED_SUBPROTOCOL),
+                            );
+                        } else if subprotocol_token.is_some() {
+                            // 只带了 `yomi.auth.*`、没 offer `yomi.v1`：
+                            // 浏览器会因为收不到回显而断开，留一行线索。
+                            tracing::debug!(
+                                "subprotocol auth offered without `{}`; browsers will reject the handshake",
+                                auth::SUPPORTED_SUBPROTOCOL
+                            );
                         }
                         Ok(resp)
                     },

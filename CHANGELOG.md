@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 浏览器可以直连 daemon 的 ws 监听：鉴权 token 可放在子协议 `yomi.auth.<token>` 里（浏览器无法给 WebSocket 设请求头），服务端回显 `yomi.v1`；带 `Authorization` 头的客户端行为不变。
+
 ## [0.11.37] - 2026-12-02
 
 ### Added
