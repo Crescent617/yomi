@@ -167,17 +167,14 @@ tool error 喂回 agent。示例：`examples/tools/stock_quote/`（python，
 ## 飞书卡片触发器
 
 `<data_dir>/channels/feishu_card_triggers/<名>` 一个带执行位的文件
-就是一只触发器：组件 `behaviors` 回调 value 写
-`{"action":"ext_<名>", ...}`，用户点击即执行（按名路由，一个组件一个
-处理器）。执行位开关与 hook 相同；命名约束字符集同 tools（字母开头
-`[a-zA-Z0-9_-]`），长度上限 128。点击未注册的名字会回一条"未知触发器"
-提示。
+就是一只触发器：卡片组件 `behaviors` 里写 `{"action":"ext_<名>"}`，用户
+点击即执行（按名路由，一个组件一个处理器）。执行位开关与 hook 相同；
+命名约束字符集同 tools（字母开头 `[a-zA-Z0-9_-]`），长度上限 128。点击
+未注册的名字会回一条"未知触发器"提示。
 
-发卡不用 yomi 参与：用同一个 bot 的任意方式发卡即可（如 lark-cli
-发 interactive 消息），回调按应用投递，天然回到 daemon。
-
-发卡不用 yomi 参与：用同一个 bot 的任意方式发卡即可（如 lark-cli
-发 interactive 消息），按钮回调按应用投递，天然回到 daemon。
+发卡不用 yomi 参与：用同一个 bot 的任意方式发卡即可（如 lark-cli 发
+interactive 消息），回调按应用投递，天然回到 daemon。卡片怎么写、三种
+组件的触发方式与最小可用示例，见 `yomi doc card-triggers`。
 
 **stdin**（单行 JSON，契约只增不改）：
 
@@ -189,13 +186,9 @@ tool error 喂回 agent。示例：`examples/tools/stock_quote/`（python，
  "inputs":{"tag":"button","name":"submit","form_value":{"reason":"…"}}}
 ```
 
-**输入类组件**：`inputs` 是回调 `action` 对象的原文，内核不解读——
-表单值在 `form_value`（键是组件 `name`），独立输入框在 `input_value`
-（靠回车提交，没有可点的提交按钮），选择在 `option`/`options`，复选在
-`checked`，日期时间选择器另带 `timezone`；飞书以后加组件类型这里不用
-改内核。触发靠组件 `behaviors` 里的 callback value（表单提交是提交
-按钮的 `behaviors` 加 `form_action_type: "submit"`），组件顶层 `value`
-不触发。示例卡片见 `yomi doc card-triggers`。
+`inputs` 是回调 `action` 对象的原文（表单值 `form_value`、独立输入框
+`input_value`、选择 `option`/`options`、复选 `checked`），形状归飞书、
+内核不解读。
 
 **改卡**：`token` 是回调 token，点击后 30 分钟内可用「延时更新消息
 卡片」接口原地改卡；窗口期外用 `message_id` 调「更新消息卡片」接口
@@ -213,7 +206,7 @@ at-least-once，有副作用的脚本自行幂等。
 的内容，当不可信数据处理（别直接拼进 shell 命令 / SQL）。凭证可以经
 `inputs` 进 stdin：内核不把它写进日志，脚本自行保证不打印、不落明文
 ——脚本的 stdout/stderr 会进触发器日志（stderr 截 64KB），别 `echo`
-stdin；按钮 `value` 也别放凭证。
+stdin；组件的 `value` 也别放凭证。
 
 ## 与 skill 的分工
 
