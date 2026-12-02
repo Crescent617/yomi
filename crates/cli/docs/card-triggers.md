@@ -27,12 +27,39 @@ cron_`；无前缀归审批）。名字约束：字母开头、仅 `[a-zA-Z0-9_-
 回调按应用投递回 daemon。value 其余字段由发卡方自定义，kernel 不
 解读、全文透传。
 
-**每个会回调的组件都要带 value**：路由键在 `value.action`，回调里
-`value` 为空的内核不转发（只留一条 warn）。写法按组件不同：表单提交
-写在同一张卡里绑定提交事件的按钮上；独立输入框用它自己的 `value`
-属性（组件自带提交按钮，点它才回传）；下拉、勾选框写在组件
-`behaviors` 回调的 value 里。三处都是 `{"action":"ext_<名>"}`，不写就
-不会触发脚本。
+**回调写在组件的 `behaviors` 里**：路由键是 `behaviors[].value.action =
+"ext_<名>"`，回调里 `value` 为空的内核不转发（只留一条 warn）。表单
+提交是提交按钮的 `behaviors` 加 `form_action_type: "submit"`；下拉、
+勾选框用组件自己的 `behaviors`。组件顶层的 `value` 只是随回调捎带的
+数据，卡片 2.0 里它不负责触发——只写顶层 `value` 的卡点下去没有任何
+回调（2026-12-02 实测）。
+
+最小可用卡片（表单 + 密码框 + 提交按钮，实测可触发）：
+
+```json
+{
+  "schema": "2.0",
+  "config": {"update_multi": true},
+  "header": {"title": {"tag": "plain_text", "content": "🔑 填个值"}},
+  "body": {"elements": [
+    {"tag": "markdown", "content": "在密码框里填值后提交。"},
+    {"tag": "form", "name": "f", "elements": [
+      {"tag": "input", "name": "token", "input_type": "password", "required": true,
+       "placeholder": {"tag": "plain_text", "content": "粘贴 token"},
+       "label": {"tag": "plain_text", "content": "Token"}},
+      {"tag": "button", "name": "submit", "type": "primary",
+       "text": {"tag": "plain_text", "content": "提交"},
+       "form_action_type": "submit",
+       "behaviors": [{"type": "callback", "value": {"action": "ext_collect"}}]}
+    ]}
+  ]}
+}
+```
+
+发卡：同一 bot 调 `POST /open-apis/im/v1/messages`，`msg_type=interactive`，
+`content` 是上面 JSON 的字符串。点完后脚本能从 `inputs.form_value`
+拿到各字段值。独立输入框（不在 form 里）按飞书文档会以 `input_value`
+回传，但 2026-12-02 的实机上点了没有回调，收集值请用 form。
 
 ## stdin schema
 

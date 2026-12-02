@@ -48,8 +48,11 @@ ext.md）并列：同一 spawn 引擎、同一目录与环境变量约定，注�
    另一个候选是 `inputs` 里剥掉 `value` 键（只留用户填的东西）；不
    采用的理由：原文可对照飞书文档逐字核验，内核也不做编辑。
    路由键仍在 `value.action`——`value` 为空的回调不转发，这一点
-   随本决策写进用户文档（表单提交按钮、独立 input 的 value 属性、
-   下拉与勾选框的 `behaviors` 都要挂 `ext_` value）。
+   随本决策写进用户文档。回调必须挂在组件的 `behaviors` 里（表单
+   是提交按钮的 `behaviors` + `form_action_type: "submit"`）；组件
+   顶层 `value` 在卡片 2.0 里不触发（2026-12-02 实测，示例卡片已
+   写进 `yomi doc card-triggers`）。独立输入框按文档会以
+   `input_value` 回传，实机未测通，文档已改为推荐 form。
 
 ## 事件流
 
