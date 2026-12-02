@@ -16,11 +16,15 @@
 //! {"event":"card_trigger","name":"publish","channel":"feishu",
 //!  "operator_open_id":"ou_...","operator_union_id":null,
 //!  "chat_id":"oc_...","message_id":"om_...","token":"c-...",
-//!  "value":{"action":"ext_publish","id":1}}
+//!  "value":{"action":"ext_publish","id":1},
+//!  "inputs":{"tag":"button","form_value":{"reason":"..."}}}
 //! ```
 //! `token` 是回调 token（飞书延时更新卡片用，30 分钟有效，可能为
 //! null）；窗口期外改卡用 `message_id` + im API（须发卡应用身份）。
-//! 凭证不进 stdin——脚本自行经 lark-cli / `OpenAPI` 回连。
+//! `inputs` 是平台回调的 `action` 对象原文：表单值、输入框文本、
+//! 选择项都在里面，形状归飞书，内核不解读。凭证可以经它进 stdin
+//! （取决于发卡方怎么设计卡片）——内核保证它不进日志，脚本自行保证
+//! 不打印、不落明文、不拼进命令行。
 //!
 //! 语义：通知型，无否决。exit 0 成功；非零/超时/spawn 故障只 warn
 //! 留痕。30s 固定超时，at-least-once（副作用脚本自行幂等）。无会话
@@ -138,6 +142,9 @@ struct TriggerInput<'a> {
     message_id: Option<&'a str>,
     token: Option<&'a str>,
     value: &'a serde_json::Value,
+    /// 平台回调的 `action` 对象原文（飞书：`form_value`/`input_value`/
+    /// `option`/`checked`/`timezone`/`tag`/`name` 都在里面）。
+    inputs: Option<&'a serde_json::Value>,
 }
 
 /// 执行触发器：通知型，结果只留痕（debug/warn）。env/cwd 语义与
@@ -155,6 +162,7 @@ async fn run(data_dir: &Path, channel: &str, name: &str, path: &Path, action: &C
         message_id: action.message_id.as_deref(),
         token: action.token.as_deref(),
         value: &action.value,
+        inputs: action.inputs.as_ref(),
     };
     let stdin = match serde_json::to_vec(&payload) {
         Ok(j) => j,

@@ -182,13 +182,23 @@ hook 相同；命名约束字符集同 tools（字母开头 `[a-zA-Z0-9_-]`）�
 {"event":"card_trigger","name":"publish","channel":"feishu",
  "operator_open_id":"ou_…","operator_union_id":null,
  "chat_id":"oc_…","message_id":"om_…","token":"c-…",
- "value":{"action":"ext_publish","id":1}}
+ "value":{"action":"ext_publish","id":1},
+ "inputs":{"tag":"button","name":"submit","form_value":{"reason":"…"}}}
 ```
+
+**输入类组件**：`inputs` 是回调里 `action` 对象的原文，内核不解读——
+表单内组件的值在 `form_value`（键是组件 `name`），独立输入框在
+`input_value`，选择在 `option`/`options`，复选在 `checked`，日期
+时间选择器另带 `timezone`。飞书以后加组件类型这里不用改内核。
+`value` 里的 `option`/`checked` 折叠是早期行为，新脚本读 `inputs`。
+路由键仍写在 `value.action`：表单提交在提交按钮的 value 上，独立
+输入框用它自己的 value 属性，下拉与勾选框在 `behaviors` 回调的 value
+里；`value` 为空的内核不转发。
 
 **改卡**：`token` 是回调 token，点击后 30 分钟内可用「延时更新消息
 卡片」接口原地改卡；窗口期外用 `message_id` 调「更新消息卡片」接口
-（须发卡应用的身份）。凭证不进 stdin，脚本自行经 lark-cli /
-OpenAPI 调用。`value` 全文透传——发卡时塞进去的 id、状态都在
+（须发卡应用的身份）。改卡与校验走 lark-cli / OpenAPI，应用身份由
+脚本自备。`value` 全文透传——发卡时塞进去的 id、状态都在
 里面；要关联会话自己把 sid 塞进 value，脚本再调
 `yomi session send`。
 
@@ -198,8 +208,11 @@ at-least-once，有副作用的脚本自行幂等。
 
 **权限与安全**：点击不过 channel 用户闸（`blocked_users` /
 `allowed_users` / `chat_users` 不拦 `ext_`）——权限归触发器脚本自管，拿
-`operator_open_id` 自行判断。`value` 是聊天成员可影响的输入，脚本
-把它当不可信数据（别直接拼进 shell 命令 / SQL）。
+`operator_open_id` 自行判断。`value` 与 `inputs` 都是聊天成员可影响的
+输入，脚本把它们当不可信数据（别直接拼进 shell 命令 / SQL）。
+凭证可以经 `inputs` 进 stdin（取决于发卡方怎么设计卡片）：内核不把它
+写进日志，脚本自行保证不打印、不落明文——脚本的 stdout/stderr 会进
+触发器日志（stderr 截 64KB），别 `echo` stdin；按钮 `value` 也别放凭证。
 
 ## 与 skill 的分工
 

@@ -20,8 +20,9 @@ ext.md）并列：同一 spawn 引擎、同一目录与环境变量约定，注�
 3. stdin 提供"足够改卡的信息"（hrli 原话）：`message_id`（任意
    时刻 im API 改卡）+ 回调 `token`（30 分钟内延时更新卡片）两
    路径。`card_sender` 明确不要——实际部署里发卡人恒为 yomi 自己
-   的 bot，省掉 click 路径上的一次补拉。凭证不进 stdin，脚本经
-   lark-cli / OpenAPI 自理。
+   的 bot，省掉 click 路径上的一次补拉。改卡凭据（应用身份）不进
+   stdin，脚本经 lark-cli / OpenAPI 自理；用户填在卡片里的值另
+   说，见决策 8。
 4. 回调同步响应不做：飞书回调响应窗口 3 秒，与 30s spawn 超时
    不兼容；维持 ws 帧先 ACK，脚本走 API 改卡（延时更新 token 30
    分钟有效，覆盖 30s 超时有余）。
@@ -35,12 +36,26 @@ ext.md）并列：同一 spawn 引擎、同一目录与环境变量约定，注�
    （`operator_open_id` 进 stdin）——白名单不该挡住想服务闸外用户
    的触发器；内建卡片面（审批/mb_/cfg_ 等）闸不变。实现为
    `CardAction::bypasses_user_gate` 单点判断。
+8. 输入类组件的值整块透传（2026-12-02，hrli 拍板）：回调 `action`
+   对象原文进 stdin 的 `inputs`，不逐字段镜像 `form_value`/
+   `input_value`/`option`——形状归飞书，飞书加组件类型不用改内核，
+   与决策 3「value 全文 opaque 透传」同一原则。`value` 里的
+   `option`/`checked` 折叠保留（内建设置卡按 `value.option` 读），
+   标为 legacy：用户填写的内容不再往 `value` 里折——`value` 在
+   触发器、审批与 obs 的多条日志里整段打印，凭证折进去就外泄。
+   日志与 `Debug` 只打 `inputs` 的顶层键名，不打值；卡片回调在两
+   条容错路径（event 帧、ws text 帧）上按字节数记，不记原文。
+   另一个候选是 `inputs` 里剥掉 `value` 键（只留用户填的东西）；不
+   采用的理由：原文可对照飞书文档逐字核验，内核也不做编辑。
+   路由键仍在 `value.action`——`value` 为空的回调不转发，这一点
+   随本决策写进用户文档（表单提交按钮、独立 input 的 value 属性、
+   下拉与勾选框的 `behaviors` 都要挂 `ext_` value）。
 
 ## 事件流
 
 ```
 飞书 ws（card 帧 / event 帧）
- → forward_card_action        # 增提 union_id、token；value 仍 opaque
+ → forward_card_action        # 增提 union_id、token、inputs；value 仍 opaque
  → ChannelEvent::CardAction
  → hub 用户闸（ext_ 豁免）      # 权限归脚本自管，见决策 7
  → ns 前缀路由 `ext_` 分支     # 与 mb_*/ask_*/cfg_* 等并列
@@ -58,8 +73,14 @@ ext.md）并列：同一 spawn 引擎、同一目录与环境变量约定，注�
 {"event":"card_trigger","name":"publish","channel":"feishu",
  "operator_open_id":"ou_…","operator_union_id":null,
  "chat_id":"oc_…","message_id":"om_…","token":"c-…",
- "value":{"action":"ext_publish","id":1}}
+ "value":{"action":"ext_publish","id":1},
+ "inputs":{"tag":"button","name":"submit","form_value":{"reason":"…"}}}
 ```
+
+`inputs` = 回调 `action` 对象原文（决策 8）：回调里 `action` 不是对象
+（畸形回调）或整个缺失时为 `null`，否则原样透传，飞书放什么就是什么；
+`value` = 按钮静态值 + legacy 的 `option`/`checked` 折叠。`inputs`
+里含一份原始 `value`，与顶层那份的关系写在 `yomi doc card-triggers`。
 
 env：`YOMI_EVENT=card_trigger`、`YOMI_DATA_DIR`、
 `YOMI_STATE_DIR=state/channels/feishu_card_triggers/<名>/`；

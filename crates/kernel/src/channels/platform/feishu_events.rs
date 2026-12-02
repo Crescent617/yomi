@@ -99,15 +99,16 @@ impl FeishuAdapter {
                 let text = String::from_utf8_lossy(payload);
                 match msg_type {
                     MSG_TYPE_EVENT => {
-                        debug!(payload = %text, "event payload");
-                        // The frame is already ACKed — a parse failure
-                        // loses the event for good, so at least log it.
+                        // 帧已 ACK：解析失败就永久丢事件。原文不整段
+                        // 记——卡片回调可容忍走事件帧交付，正文里会是
+                        // 用户填的表单值。
+                        debug!(bytes = text.len(), "event payload");
                         if let Err(e) = self.parse_event(&text, incoming).await {
                             warn!(error = %e, "event parse failed, event lost");
                         }
                     }
                     MSG_TYPE_CARD => {
-                        debug!(payload = %text, "card callback payload");
+                        debug!(bytes = text.len(), "card callback payload");
                         if let Err(e) = Self::forward_card_action_str(&text, incoming).await {
                             warn!(error = %e, "card action parse failed, action lost");
                         }
@@ -657,9 +658,10 @@ impl FeishuAdapter {
     /// Forward a card button callback as a [`ChannelEvent::CardAction`].
     /// The real `card.action.trigger` payload is a v2 envelope
     /// (`{schema, header, event: {operator, action, context, token}}`) —
-    /// a bare callback body is tolerated as well. The button value rides
-    /// along opaquely — the hub validates its shape
-    /// (`{"action": "approve"|"deny", "id": N}`).
+    /// a bare callback body is tolerated as well. The callback's
+    /// `action` object rides along verbatim as `inputs` (the hub and
+    /// triggers read what the component type puts there); `value` is
+    /// the static button value, plus the legacy `option`/`checked` fold.
     pub(crate) async fn forward_card_action(
         payload: &serde_json::Value,
         incoming: &mpsc::Sender<ChannelEvent>,
@@ -669,16 +671,19 @@ impl FeishuAdapter {
         } else {
             payload
         };
-        // Select/checker components report the chosen state NEXT TO the
-        // static button value (verified: `option` = chosen option value,
-        // `checked` = post-click state) — fold them into the value so
-        // handlers read a single JSON document.
-        let mut value = body["action"]["value"].clone();
+        let raw = &body["action"];
+        // Legacy fold: select/checker report the chosen state NEXT TO
+        // the static button value (`option` = chosen option value,
+        // `checked` = post-click state). Built-in cards read
+        // `value.option` (cards/settings.rs), so the fold stays — but
+        // user input is never folded in beyond these two: the raw
+        // object is passed through as `inputs` instead.
+        let mut value = raw["value"].clone();
         if value.is_object() {
-            if let Some(opt) = body["action"]["option"].as_str() {
+            if let Some(opt) = raw["option"].as_str() {
                 value["option"] = serde_json::json!(opt);
             }
-            if let Some(checked) = body["action"]["checked"].as_bool() {
+            if let Some(checked) = raw["checked"].as_bool() {
                 value["checked"] = serde_json::json!(checked);
             }
         }
@@ -694,14 +699,23 @@ impl FeishuAdapter {
                 .map(str::to_string),
             token: body["token"].as_str().map(str::to_string),
             value,
+            inputs: raw.is_object().then(|| raw.clone()),
         };
         if action.operator_open_id.is_empty() || action.value.is_null() {
-            warn!(payload = %payload, "card action missing operator or value, ignored");
+            // 不带回调原文：表单值可能装着用户填的凭证（密码框），
+            // 这里曾经把整个 payload 打进 WARN 日志。
+            warn!(
+                chat_id = ?action.chat_id,
+                message_id = ?action.message_id,
+                inputs = ?action.inputs.as_ref().map(crate::channels::input_keys),
+                "card action missing operator or value, ignored"
+            );
             return Ok(());
         }
         info!(
             operator = %action.operator_open_id,
-            value = %action.value,
+            action = action.value["action"].as_str().unwrap_or_default(),
+            inputs = ?action.inputs.as_ref().map(crate::channels::input_keys),
             "card action received"
         );
         if incoming

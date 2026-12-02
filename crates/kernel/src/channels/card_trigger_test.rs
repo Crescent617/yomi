@@ -44,6 +44,7 @@ fn action(value: serde_json::Value) -> CardAction {
         message_id: Some("om_card".to_string()),
         token: Some("c-tok".to_string()),
         value,
+        inputs: None,
     }
 }
 
@@ -176,6 +177,7 @@ async fn run_feeds_contract_and_sanitizes_env() {
             "message_id": "om_card",
             "token": "c-tok",
             "value": {"action": "ext_publish", "id": 1},
+            "inputs": null,
         })
     );
     assert_eq!(
@@ -195,6 +197,39 @@ async fn run_feeds_contract_and_sanitizes_env() {
         std::path::PathBuf::from(pwd.trim()).canonicalize().unwrap(),
         tmp.path().canonicalize().unwrap()
     );
+}
+
+#[tokio::test]
+async fn run_passes_inputs_verbatim() {
+    // 表单值/输入框文本按平台原文进 stdin——内核不挑字段，也不改写。
+    let tmp = tempfile::tempdir().unwrap();
+    let script = tmp.path().join("probe");
+    write_probe_script(&script);
+
+    let inputs = serde_json::json!({
+        "tag": "button",
+        "name": "submit",
+        "form_value": {"figma_token": "figd_secret"},
+        "timezone": null,
+    });
+    let mut act = action(serde_json::json!({"action": "ext_figma"}));
+    act.inputs = Some(inputs.clone());
+    run(tmp.path(), "feishu", "figma", &script, &act).await;
+
+    let stdin: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(
+            tmp.path()
+                .join("state")
+                .join("channels")
+                .join(DIR_NAME)
+                .join("figma")
+                .join("stdin.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stdin["inputs"], inputs);
+    assert_eq!(stdin["value"], serde_json::json!({"action": "ext_figma"}));
 }
 
 #[tokio::test]

@@ -481,6 +481,7 @@ fn card_action_ext_prefix_bypasses_user_gate() {
         message_id: None,
         token: None,
         value,
+        inputs: None,
     };
     assert!(action(serde_json::json!({"action": "ext_publish"})).bypasses_user_gate());
     // 空名也豁免过闸——但豁免≠spawn：dispatch 的 valid_name 会拒掉它
@@ -497,6 +498,38 @@ fn card_action_ext_prefix_bypasses_user_gate() {
     ] {
         assert!(!action(v.clone()).bypasses_user_gate(), "{v}");
     }
+}
+
+#[test]
+fn card_action_debug_redacts_secrets() {
+    // inputs 可能装着用户填的凭证、token 是改卡授权：Debug 只露有无与键名。
+    let action = CardAction {
+        operator_open_id: "ou_1".to_string(),
+        operator_union_id: None,
+        chat_id: None,
+        message_id: None,
+        token: Some("c-secret-token".to_string()),
+        value: serde_json::json!({"action": "ext_figma"}),
+        inputs: Some(serde_json::json!({
+            "tag": "button",
+            "form_value": {"figma_token": "figd_secret"}
+        })),
+    };
+    let dbg = format!("{action:?}");
+    assert!(!dbg.contains("figd_secret"), "input value leaked: {dbg}");
+    assert!(!dbg.contains("c-secret-token"), "token leaked: {dbg}");
+    assert!(dbg.contains("form_value"), "input shape kept: {dbg}");
+    assert!(dbg.contains("token: true"), "token presence kept: {dbg}");
+}
+
+#[test]
+fn input_keys_lists_top_level_shape() {
+    let inputs = serde_json::json!({"tag": "button", "form_value": {}});
+    let mut keys = input_keys(&inputs);
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["form_value", "tag"]);
+    // 畸形回调（非对象）按无键处理，不 panic
+    assert!(input_keys(&serde_json::json!("oops")).is_empty());
 }
 
 #[test]

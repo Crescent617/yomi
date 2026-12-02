@@ -637,7 +637,7 @@ pub struct DocPermissionRequest {
 }
 
 /// A card button callback (`card.action.trigger`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CardAction {
     pub operator_open_id: String,
     /// Union id of the operator, when the platform provides it.
@@ -651,8 +651,43 @@ pub struct CardAction {
     /// Callback token (feishu: delayed card update, 30 min TTL), when
     /// the platform provides it.
     pub token: Option<String>,
-    /// Button value, e.g. `{"action": "approve"|"deny", "id": N}`.
+    /// Button value, e.g. `{"action": "approve"|"deny", "id": N}`, plus
+    /// the legacy `option`/`checked` fold for select/checker clicks.
     pub value: serde_json::Value,
+    /// Platform interaction payload verbatim — feishu: the callback's
+    /// `action` object. It carries what the user entered per component
+    /// type (`form_value`, `input_value`, `option`/`options`,
+    /// `checked`, `timezone`, `tag`, `name`) next to the static
+    /// `value`. Opaque to the kernel: the shape belongs to the
+    /// platform, so new component types need no kernel change. May
+    /// hold credentials a user typed — never log its values, only
+    /// [`input_keys`].
+    pub inputs: Option<serde_json::Value>,
+}
+
+/// 手写 `Debug`：`inputs` 可能装着用户填的凭证（表单密码框）、`token`
+/// 是 30 分钟内可改这张卡的授权，两者都只打有无。新增字段记得补进来。
+impl std::fmt::Debug for CardAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CardAction")
+            .field("operator_open_id", &self.operator_open_id)
+            .field("operator_union_id", &self.operator_union_id)
+            .field("chat_id", &self.chat_id)
+            .field("message_id", &self.message_id)
+            .field("token", &self.token.is_some())
+            .field("value", &self.value)
+            .field("inputs", &self.inputs.as_ref().map(input_keys))
+            .finish()
+    }
+}
+
+/// `inputs` 的顶层键名：日志与 `Debug` 只暴露形状，不暴露值——表单值
+/// 可能含用户填写的凭证。非对象输入（畸形回调）按无键处理。
+pub(crate) fn input_keys(inputs: &serde_json::Value) -> Vec<&str> {
+    inputs
+        .as_object()
+        .map(|o| o.keys().map(String::as_str).collect())
+        .unwrap_or_default()
 }
 
 impl CardAction {

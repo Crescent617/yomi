@@ -813,7 +813,9 @@ impl PlatformAdapter for FeishuAdapter {
                                 }
                             }
                             Ok(tungstenite::Message::Text(text)) => {
-                                debug!(text = %text, "ws text msg");
+                                // 卡回调也会走 text 帧（handle_text），
+                                // 原文里有用户填的值：只记长度。
+                                debug!(bytes = text.len(), "ws text msg");
                                 if let Err(e) = self.handle_text(&text, &incoming).await {
                                     warn!(error = %e, "handle text failed");
                                 }

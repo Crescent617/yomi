@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 飞书卡片触发器的 stdin 新增 `inputs` 字段：带表单、输入框、下拉等输入组件的卡片，用户填的值现在能交给触发器脚本（此前只有按钮上写死的 value）。
+
+### Fixed
+
+- 卡片回调不再把整段回调原文写进日志：表单里填的 Token 之类凭证不会落进 daemon 日志。
+
 ## [0.11.36] - 2026-12-01
 
 ### Changed

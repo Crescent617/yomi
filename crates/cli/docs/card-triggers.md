@@ -27,6 +27,13 @@ cron_`；无前缀归审批）。名字约束：字母开头、仅 `[a-zA-Z0-9_-
 回调按应用投递回 daemon。value 其余字段由发卡方自定义，kernel 不
 解读、全文透传。
 
+**每个会回调的组件都要带 value**：路由键在 `value.action`，回调里
+`value` 为空的内核不转发（只留一条 warn）。写法按组件不同：表单提交
+写在同一张卡里绑定提交事件的按钮上；独立输入框用它自己的 `value`
+属性（组件自带提交按钮，点它才回传）；下拉、勾选框写在组件
+`behaviors` 回调的 value 里。三处都是 `{"action":"ext_<名>"}`，不写就
+不会触发脚本。
+
 ## stdin schema
 
 单行 compact JSON（`snake_case`，稳定契约只增不改）：
@@ -43,6 +50,33 @@ cron_`；无前缀归审批）。名字约束：字母开头、仅 `[a-zA-Z0-9_-
 | `message_id` | string\|null | 卡片消息 id（改卡定位） |
 | `token` | string\|null | 回调 token（延时更新卡片，30 分钟有效） |
 | `value` | object | 按钮 value 全文（含 `action` 键本身） |
+| `inputs` | object\|null | 回调 `action` 对象原文（见下节） |
+
+### `inputs`：输入类组件的值
+
+`inputs` 是回调里 `action` 对象的原文，形状归飞书、内核不解读：
+
+| 组件 | 值在 |
+|---|---|
+| `form` 内的任何组件（提交时） | `form_value`（键是组件 `name`） |
+| 独立 `input` | `input_value` |
+| `select_*` / `overflow` / 日期时间选择器 | `option`（选择器另带 `timezone`） |
+| `multi_select_*` | `options` |
+| 独立 `checker` | `checked` |
+
+另带 `tag`（触发的组件类型）、`name`（组件 name）。飞书以后加组件
+类型，这里不加字段也能拿到。`value` 里的 `option`/`checked` 折叠是
+早期行为，保留兼容，新脚本读 `inputs`。
+
+`inputs.value` 是飞书发来的原始按钮值，顶层 `value` 是内核处理过的
+一份（多出 legacy 折叠）；两者平时相同，要原样核对就取 `inputs`。
+
+凭证（Token、密码）可以经 `inputs` 进 stdin——前提是发卡方把密码框
+放进卡片。内核保证它不进日志（日志只记顶层键名），触发器脚本自行
+保证不打印、不落明文、不拼进命令行：脚本的 stdout/stderr 会被记进
+触发器日志（stderr 截 64KB），别 `echo` stdin；按钮的 `value` 也别放
+凭证，它同样会出现在日志与卡片明文里。`inputs` 与 `value` 一样是不可信
+输入：聊天成员能填任意内容，别直接拼进 shell 命令或 SQL。
 
 ## 环境变量
 
@@ -65,7 +99,7 @@ cron_`；无前缀归审批）。名字约束：字母开头、仅 `[a-zA-Z0-9_-
 message_id 路径的发送者规则：**调用身份必须是消息发送者**——bot
 发的卡只能 `--as bot` 改，且 lark-cli profile 必须指向发卡的那个
 app（多 profile 环境 `lark-cli --profile <名> api …` 显式选）。
-凭证不进 stdin，脚本自行经 lark-cli / OpenAPI 调用。
+改卡与校验走 lark-cli / OpenAPI，应用身份由脚本自备，内核不注入。
 
 ## 退出码
 
