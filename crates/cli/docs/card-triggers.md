@@ -55,8 +55,12 @@ cron_`；无前缀归审批）。名字约束：字母开头、仅 `[a-zA-Z0-9_-
 
 调用：`POST /open-apis/im/v1/messages`，`msg_type=interactive`，
 `content` 是上面 JSON 的字符串。点完后脚本从 `inputs.form_value`
-拿到各字段值。独立输入框（不在 form 里）按飞书文档会以 `input_value`
-回传，实机试过点了没有回调，收集值用 form。
+拿到各字段值。
+
+独立输入框（不在 form 里）走 `inputs.input_value`：回调照样挂在
+`behaviors` 上，但提交方式是**回车**，没有可点的提交按钮。组件顶层
+`value` 会渲染一个提交按钮，那个按钮不触发回调；与 `behaviors` 并存
+时按钮消失，回车照常。
 
 ## stdin schema
 
@@ -83,7 +87,7 @@ cron_`；无前缀归审批）。名字约束：字母开头、仅 `[a-zA-Z0-9_-
 | 组件 | 值在 |
 |---|---|
 | `form` 内的任何组件（提交时） | `form_value`（键是组件 `name`） |
-| 独立 `input` | `input_value` |
+| 独立 `input` | `input_value`（回车提交，见上节） |
 | `select_*` / `overflow` / 日期时间选择器 | `option`（选择器另带 `timezone`） |
 | `multi_select_*` | `options` |
 | 独立 `checker` | `checked` |

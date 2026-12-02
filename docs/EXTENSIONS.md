@@ -190,12 +190,12 @@ tool error 喂回 agent。示例：`examples/tools/stock_quote/`（python，
 ```
 
 **输入类组件**：`inputs` 是回调 `action` 对象的原文，内核不解读——
-表单值在 `form_value`（键是组件 `name`），独立输入框在 `input_value`，
-选择在 `option`/`options`，复选在 `checked`，日期时间选择器另带
-`timezone`；飞书以后加组件类型这里不用改内核。触发靠组件 `behaviors`
-里的 callback value（表单提交是提交按钮的 `behaviors` 加
-`form_action_type: "submit"`），组件顶层 `value` 不触发。示例卡片见
-`yomi doc card-triggers`。
+表单值在 `form_value`（键是组件 `name`），独立输入框在 `input_value`
+（靠回车提交，没有可点的提交按钮），选择在 `option`/`options`，复选在
+`checked`，日期时间选择器另带 `timezone`；飞书以后加组件类型这里不用
+改内核。触发靠组件 `behaviors` 里的 callback value（表单提交是提交
+按钮的 `behaviors` 加 `form_action_type: "submit"`），组件顶层 `value`
+不触发。示例卡片见 `yomi doc card-triggers`。
 
 **改卡**：`token` 是回调 token，点击后 30 分钟内可用「延时更新消息
 卡片」接口原地改卡；窗口期外用 `message_id` 调「更新消息卡片」接口
