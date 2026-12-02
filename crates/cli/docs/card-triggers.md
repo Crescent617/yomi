@@ -1,6 +1,6 @@
 # 飞书卡片触发器契约
 
-渠道侧注册表，按名路由：一个按钮一个处理器。执行位开关、符号链接
+渠道侧注册表，按名路由：一个组件一个处理器。执行位开关、符号链接
 跟随与 hook 同约定。
 
 ## 目录布局
@@ -13,28 +13,25 @@ $YOMI_DATA_DIR/channels/feishu_card_triggers/
 
 ## 触发与路由
 
-卡片按钮的 value 写 `{"action":"ext_<名>", ...}`，用户点击即执行对应
-条目。`ext_` 是预留命名空间（内建：`ask_ mb_ act_ bg_ pg_ cfg_
+回调挂在组件的 `behaviors` 上：`behaviors: [{"type": "callback",
+"value": {"action": "ext_<名>"}}]`，用户点击即执行对应条目。表单提交
+是提交按钮的 `behaviors` 加 `form_action_type: "submit"`。组件顶层的
+`value` 不触发回调，只随回调原样捎带——只写顶层 `value` 的卡点下去
+没有任何回调。
+
+`ext_` 是预留命名空间（内建：`ask_ mb_ act_ bg_ pg_ cfg_
 cron_`；无前缀归审批）。名字约束：字母开头、仅 `[a-zA-Z0-9_-]`、
-≤128（长度是自选值非 provider 约束——名字只进按钮 value 与文件
-路径）——名字拼进文件路径，此校验挡路径穿越。点击未注册/非法名字回
-一条 "Unknown card trigger"（非法名不 echo 原文）。无 reload：每次
-点击实时解析，`chmod ±x` 即时生效。点击不过 channel 用户闸
-（`blocked_users`/`allowed_users`/`chat_users` 不拦 `ext_`）：权限策略归脚本，
-拿 `operator_open_id` 自行判断。
+≤128（自选值，非 provider 约束——名字只进 value 与文件路径，此校验
+挡路径穿越）。点击未注册/非法名字回一条 "Unknown card trigger"（非法名
+不 echo 原文）。无 reload：每次点击实时解析，`chmod ±x` 即时生效。点击
+不过 channel 用户闸（`blocked_users`/`allowed_users`/`chat_users` 不拦
+`ext_`）：权限策略归脚本，拿 `operator_open_id` 自行判断。
 
-发卡不用 yomi 参与：同一 bot 任意方式发卡（lark-cli、OpenAPI），
-回调按应用投递回 daemon。value 其余字段由发卡方自定义，kernel 不
-解读、全文透传。
+发卡不用 yomi 参与：同一 bot 任意方式发卡（lark-cli、OpenAPI 均可），
+回调按应用投递回 daemon，`value` 其余字段由发卡方自定义、kernel 不
+解读。`value` 为空的回调不转发，只留一条 warn。
 
-**回调写在组件的 `behaviors` 里**：路由键是 `behaviors[].value.action =
-"ext_<名>"`，回调里 `value` 为空的内核不转发（只留一条 warn）。表单
-提交是提交按钮的 `behaviors` 加 `form_action_type: "submit"`；下拉、
-勾选框用组件自己的 `behaviors`。组件顶层的 `value` 只是随回调捎带的
-数据，卡片 2.0 里它不负责触发——只写顶层 `value` 的卡点下去没有任何
-回调（2026-12-02 实测）。
-
-最小可用卡片（表单 + 密码框 + 提交按钮，实测可触发）：
+最小可用卡片（form + 密码框 + 提交按钮，实测可触发）：
 
 ```json
 {
@@ -56,10 +53,10 @@ cron_`；无前缀归审批）。名字约束：字母开头、仅 `[a-zA-Z0-9_-
 }
 ```
 
-发卡：同一 bot 调 `POST /open-apis/im/v1/messages`，`msg_type=interactive`，
-`content` 是上面 JSON 的字符串。点完后脚本能从 `inputs.form_value`
+调用：`POST /open-apis/im/v1/messages`，`msg_type=interactive`，
+`content` 是上面 JSON 的字符串。点完后脚本从 `inputs.form_value`
 拿到各字段值。独立输入框（不在 form 里）按飞书文档会以 `input_value`
-回传，但 2026-12-02 的实机上点了没有回调，收集值请用 form。
+回传，实机试过点了没有回调，收集值用 form。
 
 ## stdin schema
 
@@ -91,19 +88,18 @@ cron_`；无前缀归审批）。名字约束：字母开头、仅 `[a-zA-Z0-9_-
 | `multi_select_*` | `options` |
 | 独立 `checker` | `checked` |
 
-另带 `tag`（触发的组件类型）、`name`（组件 name）。飞书以后加组件
-类型，这里不加字段也能拿到。`value` 里的 `option`/`checked` 折叠是
-早期行为，保留兼容，新脚本读 `inputs`。
+另带 `tag`（触发的组件类型）与 `name`（组件 name）；飞书以后加组件
+类型，这里不用改内核。`value` 里的 `option`/`checked` 折叠是早期行为
+（内建卡片在读），新脚本读 `inputs`。
 
-`inputs.value` 是飞书发来的原始按钮值，顶层 `value` 是内核处理过的
-一份（多出 legacy 折叠）；两者平时相同，要原样核对就取 `inputs`。
+`inputs.value` 是飞书发的原始按钮值，顶层 `value` 是内核处理过的一份
+（多出 legacy 折叠），要原样核对取 `inputs`。
 
-凭证（Token、密码）可以经 `inputs` 进 stdin——前提是发卡方把密码框
-放进卡片。内核保证它不进日志（日志只记顶层键名），触发器脚本自行
-保证不打印、不落明文、不拼进命令行：脚本的 stdout/stderr 会被记进
-触发器日志（stderr 截 64KB），别 `echo` stdin；按钮的 `value` 也别放
-凭证，它同样会出现在日志与卡片明文里。`inputs` 与 `value` 一样是不可信
-输入：聊天成员能填任意内容，别直接拼进 shell 命令或 SQL。
+凭证可以经 `inputs` 进 stdin（发卡方把密码框放进卡片即可）。内核不把
+它写进日志（只记键名），脚本自己保证不打印、不落明文：脚本的 stdout/
+stderr 会进触发器日志（stderr 截 64KB），别 `echo` stdin；按钮 `value`
+也别放凭证。`inputs` 与 `value` 都是聊天成员可填的内容，不可信，别直接
+拼进 shell 命令或 SQL。
 
 ## 环境变量
 
@@ -125,8 +121,8 @@ cron_`；无前缀归审批）。名字约束：字母开头、仅 `[a-zA-Z0-9_-
 
 message_id 路径的发送者规则：**调用身份必须是消息发送者**——bot
 发的卡只能 `--as bot` 改，且 lark-cli profile 必须指向发卡的那个
-app（多 profile 环境 `lark-cli --profile <名> api …` 显式选）。
-改卡与校验走 lark-cli / OpenAPI，应用身份由脚本自备，内核不注入。
+app（多 profile 环境 `lark-cli --profile <名> api …` 显式选）。应用
+身份由脚本自备，内核不注入。
 
 ## 退出码
 
