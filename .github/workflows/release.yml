@@ -55,8 +55,13 @@ jobs:
   # ==================== Linux 构建 ====================
   # linux 的 CLI 资产与 docker 镜像同源于这一个 job：编一次二进制，
   # 先发 tar.gz 上架（asset 优先于镜像，镜像 push 失败不影响 CLI
-  # 发布），再打包推 GHCR。三个 OS 的 job 各自编译、各自上架自己
-  # 的全部产物，互不干扰；audit 收尾清点。
+  # 发布），x86_64 再打包推 GHCR。三个 OS 的 job 各自编译、各自上架
+  # 自己的全部产物，互不干扰；audit 收尾清点。
+  #
+  # aarch64 走交叉编译（ubuntu x86_64 runner + gcc-aarch64-linux-gnu），
+  # 不用 docker / QEMU——TLS 全栈 rustls（teloxide 0.13 起）后无 C 依赖
+  # 的 TLS 库要为目标平台准备，一个 cross gcc 就够。docker 镜像仍只出
+  # x86_64（多架构镜像需要 buildx+QEMU，等有真实 arm64 镜像需求再说）。
   build-linux:
     name: Build CLI & Docker (linux)
     needs: [check-precondition, create-release]
@@ -64,13 +69,24 @@ jobs:
     permissions:
       contents: write
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            # x86_64 用 clang 避坑 aws-lc（见 Install clang 步）
+            cc: clang
+            cxx: clang++
+          - target: aarch64-unknown-linux-gnu
+            cc: aarch64-linux-gnu-gcc
+            cxx: aarch64-linux-gnu-g++
 
     steps:
       - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-gnu
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
 
@@ -80,33 +96,45 @@ jobs:
           version: "25.x"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      # Linux 用 clang 避坑 aws-lc
-      - name: Install clang
-        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Install cross toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          if [ "${{ matrix.target }}" = "aarch64-unknown-linux-gnu" ]; then
+            sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+          else
+            sudo apt-get install -y clang
+          fi
 
       - name: Build
         shell: bash
-        run: CC=clang CXX=clang++ cargo build --release --target x86_64-unknown-linux-gnu --bin yomi
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+          # 交叉腿指定 linker；同架构腿 cargo 默认走 cc，等价于 CC。
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: ${{ matrix.target == 'aarch64-unknown-linux-gnu' && 'aarch64-linux-gnu-gcc' || '' }}
+        run: cargo build --release --target ${{ matrix.target }} --bin yomi
 
       - name: Package & upload CLI asset
         shell: bash
         run: |
           set -euo pipefail
           VERSION=${GITHUB_REF_NAME#v}
-          OUT="yomi-${VERSION}-x86_64-unknown-linux-gnu"
+          OUT="yomi-${VERSION}-${{ matrix.target }}"
           mkdir -p "$OUT"
-          cp "target/x86_64-unknown-linux-gnu/release/yomi" "$OUT/"
+          cp "target/${{ matrix.target }}/release/yomi" "$OUT/"
           tar czf "$OUT.tar.gz" "$OUT"
 
       # 即建即发（softprops 按 tag 找 create-release 已建的 release
       # 追加 asset，重传覆盖默认开启）。
       - uses: softprops/action-gh-release@v2
         with:
-          files: yomi-*-x86_64-unknown-linux-gnu.tar.gz
+          files: yomi-${{ matrix.target }}.tar.gz
 
-      # ---- docker 镜像（复用上面编出的二进制，不再用 nix 从头编译）----
-
+      # ---- docker 镜像（仅 x86_64；复用上面编出的二进制，不再用 nix 从头编译）----
       - name: Prepare build context
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
           set -euo pipefail
           cp target/x86_64-unknown-linux-gnu/release/yomi docker/yomi
@@ -116,8 +144,10 @@ jobs:
           echo "IMAGE=ghcr.io/${OWNER}/yomi" >> "$GITHUB_ENV"
 
       - uses: docker/setup-buildx-action@v3
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
 
       - name: Login to GHCR
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -125,6 +155,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build & push
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         uses: docker/build-push-action@v6
         env:
           # 不上传 buildx 构建记录 artifact（0 字节、无法解 zip，
@@ -290,6 +321,7 @@ jobs:
           EXPECTED=(
             "yomi-${VERSION}-aarch64-apple-darwin.tar.gz"
             "yomi-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            "yomi-${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
             "yomi-${VERSION}-x86_64-pc-windows-msvc.zip"
             "Yomi_${VERSION}_aarch64.dmg"
             "Yomi_${VERSION}_x64_en-US.msi"

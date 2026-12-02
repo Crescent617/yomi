@@ -63,6 +63,11 @@ gui-build:
 tui-build:
     cargo build --release --bin yomi
 
+# Cross-compile Linux ARM64 binary (requires aarch64-linux-gnu-gcc)
+linux-arm64:
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+      cargo build --release -p cli --target aarch64-unknown-linux-gnu
+
 # Release TUI to homebrew tap (downloads from GitHub release)
 brew-release-tui:
     bash ./scripts/brew-release.sh
