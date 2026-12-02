@@ -19,37 +19,28 @@ fn cancelled() -> RunOutcome {
 
 #[test]
 fn background_shell_messages_include_task_id_once() {
-    let result = format_background_result(Ok(done(0)), Path::new("/tmp/task.log"), "hello", 1000);
+    let (result, keep_log) =
+        format_background_result(Ok(done(0)), Path::new("/tmp/task.log"), "hello", 1000);
 
+    // 放得下就不留日志文件，文案里也就不给路径。
+    assert!(!keep_log, "short output needs no log file");
     assert_eq!(
         format_shell_message("sh_123", result),
-        "[From Shell: sh_123] [exit code: 0] · Log file: /tmp/task.log\n[output]\nhello"
+        "[From Shell: sh_123] [exit code: 0]\n[output]\nhello"
     );
 }
 
 #[test]
 fn format_background_result_states_the_outcome() {
-    let status = |outcome| format_background_result(Ok(outcome), Path::new("t.log"), "o", 1000);
-    assert_eq!(
-        status(done(0)),
-        "[exit code: 0] · Log file: t.log\n[output]\no"
-    );
-    assert_eq!(
-        status(done(7)),
-        "[exit code: 7] · Log file: t.log\n[output]\no"
-    );
+    let status = |outcome| format_background_result(Ok(outcome), Path::new("t.log"), "o", 1000).0;
+    assert_eq!(status(done(0)), "[exit code: 0]\n[output]\no");
+    assert_eq!(status(done(7)), "[exit code: 7]\n[output]\no");
     assert_eq!(
         status(RunOutcome::Signalled { signal: 9 }),
-        "[killed by signal 9] · Log file: t.log\n[output]\no"
+        "[killed by signal 9]\n[output]\no"
     );
-    assert_eq!(
-        status(timed_out()),
-        "[timed out] · Log file: t.log\n[output]\no"
-    );
-    assert_eq!(
-        status(cancelled()),
-        "[cancelled] · Log file: t.log\n[output]\no"
-    );
+    assert_eq!(status(timed_out()), "[timed out]\n[output]\no");
+    assert_eq!(status(cancelled()), "[cancelled]\n[output]\no");
 }
 
 #[test]
@@ -61,7 +52,10 @@ fn format_background_error_result() {
             "",
             1000,
         ),
-        "[failed: process unavailable] · Log file: task.log\n[No output]"
+        (
+            "[failed: process unavailable]\n[No output]".to_string(),
+            false
+        )
     );
 }
 
@@ -69,18 +63,21 @@ fn format_background_error_result() {
 fn format_background_empty_output() {
     assert_eq!(
         format_background_result(Ok(done(0)), Path::new("task.log"), "", 1000,),
-        "[exit code: 0] · Log file: task.log\n[No output]"
+        ("[exit code: 0]\n[No output]".to_string(), false)
     );
 }
 
 #[test]
 fn format_background_truncates_long_output() {
     let output = "a".repeat(5000);
-    let result = format_background_result(Ok(done(0)), Path::new("task.log"), &output, 200);
+    let (result, keep_log) =
+        format_background_result(Ok(done(0)), Path::new("task.log"), &output, 200);
 
+    // 渲染截断了就要留日志，并把路径给出来。
+    assert!(keep_log);
     assert!(result.contains("[truncated]"));
     assert!(result.starts_with("[exit code: 0] · Log file: task.log\n[output]\n"));
-    assert!(result.len() <= 250);
+    assert!(result.len() <= 200, "结果不超预算: {}", result.len());
 }
 
 #[test]
@@ -664,10 +661,11 @@ fn stream_cleaner_keeps_cross_chunk_state() {
 async fn read_log_tail_starts_at_a_line_boundary() {
     let dir = tempfile::TempDir::new().unwrap();
     let log = dir.path().join("yomi_sh-tail.log");
-    let body: String = (0..500).fold(String::new(), |mut out, i| {
-        out.push_str(&format!("line-{i:03}\n"));
-        out
-    });
+    let mut body = String::new();
+    for i in 0..500 {
+        use std::fmt::Write as _;
+        writeln!(body, "line-{i:03}").unwrap();
+    }
     tokio::fs::write(&log, &body).await.unwrap();
 
     let tail = super::read_log_tail(&log, 200).await.unwrap();
