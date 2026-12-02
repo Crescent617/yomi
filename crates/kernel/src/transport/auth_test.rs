@@ -157,3 +157,188 @@ async fn ws_with_auth_accepts_correct_token() {
     client_ping(&addr, Some("s3cret")).await.unwrap();
     server.await.unwrap();
 }
+
+// ── 子协议凭据（浏览器路径） ─────────────────────────────────────────────
+
+use futures::{SinkExt, StreamExt};
+
+#[test]
+fn subprotocol_token_reads_the_offered_list() {
+    assert_eq!(
+        subprotocol_token("yomi.v1, yomi.auth.pw-123"),
+        Some("pw-123")
+    );
+    assert_eq!(subprotocol_token("yomi.auth.pw-123"), Some("pw-123"));
+    // 前后空白与大小写无关的部分都不该被误读。
+    assert_eq!(
+        subprotocol_token("  yomi.v1 ,  yomi.auth. tok "),
+        Some("tok")
+    );
+    assert_eq!(subprotocol_token("yomi.v1"), None);
+    assert_eq!(subprotocol_token("yomi.auth."), None);
+    assert_eq!(subprotocol_token(""), None);
+}
+
+#[test]
+fn subprotocol_offer_detects_the_supported_one() {
+    assert!(offers_subprotocol("yomi.v1"));
+    assert!(offers_subprotocol("yomi.auth.tok, yomi.v1"));
+    assert!(!offers_subprotocol("yomi.auth.tok"));
+    assert!(!offers_subprotocol("yomi.v2"));
+}
+
+/// 浏览器风格的客户端：子协议带 token，可选再带一个 Authorization 头。
+/// 返回 (连接, 服务端回显的子协议)。
+async fn connect_via_subprotocol(
+    addr: &str,
+    offered: &str,
+    bearer: Option<&str>,
+) -> std::io::Result<(
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    Option<String>,
+)> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::http::{header, HeaderValue};
+    let mut request = format!("ws://{addr}").into_client_request().unwrap();
+    request.headers_mut().insert(
+        header::SEC_WEBSOCKET_PROTOCOL,
+        HeaderValue::from_str(offered).unwrap(),
+    );
+    if let Some(token) = bearer {
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+    }
+    let (ws, response) = tokio_tungstenite::connect_async(request)
+        .await
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+    let echoed = response
+        .headers()
+        .get(header::SEC_WEBSOCKET_PROTOCOL)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    Ok((ws, echoed))
+}
+
+async fn client_via_subprotocol(addr: &str, offered: &str) -> std::io::Result<Option<String>> {
+    connect_via_subprotocol(addr, offered, None)
+        .await
+        .map(|(ws, echoed)| {
+            drop(ws);
+            echoed
+        })
+}
+
+#[tokio::test]
+async fn ws_accepts_token_from_subprotocol_and_echoes_protocol() {
+    let verify = auth_verifier(&hash_password("s3cret"));
+    let (addr, listener) = bind_ws(Some(verify)).await;
+    let server = tokio::spawn(async move { listener.accept().await.map(|_| ()) });
+
+    let echoed = client_via_subprotocol(&addr, "yomi.v1, yomi.auth.s3cret")
+        .await
+        .unwrap();
+    assert_eq!(echoed.as_deref(), Some("yomi.v1"));
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn ws_rejects_wrong_token_from_subprotocol() {
+    let verify = auth_verifier(&hash_password("s3cret"));
+    let (addr, listener) = bind_ws(Some(verify)).await;
+    let server = tokio::spawn(async move {
+        assert!(
+            listener.accept().await.is_err(),
+            "handshake must be rejected"
+        );
+    });
+
+    assert!(client_via_subprotocol(&addr, "yomi.v1, yomi.auth.nope")
+        .await
+        .is_err());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn ws_subprotocol_session_carries_wire_frames() {
+    // 握手只是开始：子协议鉴权通过后，连接上跑的是正常 wire 帧。
+    let verify = auth_verifier(&hash_password("s3cret"));
+    let (addr, listener) = bind_ws(Some(verify)).await;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut r, mut w) = stream.into_split();
+        assert_eq!(recv_frame(&mut r).await.unwrap(), WireMsg::Ping);
+        send_frame(&mut w, &WireMsg::Pong).await.unwrap();
+    });
+
+    let (mut ws, echoed) = connect_via_subprotocol(&addr, "yomi.v1, yomi.auth.s3cret", None)
+        .await
+        .unwrap();
+    assert_eq!(echoed.as_deref(), Some("yomi.v1"));
+
+    let payload = serde_json::to_vec(&WireMsg::Ping).unwrap();
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&payload);
+    ws.send(tokio_tungstenite::tungstenite::Message::Binary(
+        frame.into(),
+    ))
+    .await
+    .unwrap();
+
+    let reply = ws.next().await.unwrap().unwrap();
+    let tokio_tungstenite::tungstenite::Message::Binary(reply) = reply else {
+        panic!("expected binary frame, got {reply:?}");
+    };
+    let (len_bytes, body) = reply.split_at(4);
+    let len = u32::from_be_bytes(len_bytes.try_into().unwrap()) as usize;
+    assert_eq!(
+        serde_json::from_slice::<WireMsg>(&body[..len]).unwrap(),
+        WireMsg::Pong
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn ws_without_supported_subprotocol_offered_echoes_nothing() {
+    // 只带凭据不 offer `yomi.v1`：服务端授通过、但不回显，客户端按规范
+    // 判连接失败（浏览器同样如此）——服务端侧留一行 debug 供排障。
+    let verify = auth_verifier(&hash_password("s3cret"));
+    let (addr, listener) = bind_ws(Some(verify)).await;
+    let server = tokio::spawn(async move { listener.accept().await.map(|_| ()) });
+
+    let err = client_via_subprotocol(&addr, "yomi.auth.s3cret")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("no subprotocol"), "{err}");
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn ws_subprotocol_token_wins_over_a_bad_bearer_header() {
+    // 坏头不该压掉有效子协议：两个来源都试，任一通过即放行。
+    let verify = auth_verifier(&hash_password("s3cret"));
+    let (addr, listener) = bind_ws(Some(verify)).await;
+    let server = tokio::spawn(async move { listener.accept().await.map(|_| ()) });
+
+    let (ws, echoed) =
+        connect_via_subprotocol(&addr, "yomi.v1, yomi.auth.s3cret", Some("stale-token"))
+            .await
+            .unwrap();
+    drop(ws);
+    assert_eq!(echoed.as_deref(), Some("yomi.v1"));
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn ws_subprotocol_client_accepted_when_auth_is_off() {
+    let (addr, listener) = bind_ws(None).await;
+    let server = tokio::spawn(async move { listener.accept().await.map(|_| ()) });
+
+    let echoed = client_via_subprotocol(&addr, "yomi.v1, yomi.auth.whatever")
+        .await
+        .unwrap();
+    assert_eq!(echoed.as_deref(), Some("yomi.v1"));
+    server.await.unwrap().unwrap();
+}

@@ -60,6 +60,32 @@ pub(crate) fn bearer_token(value: &str) -> Option<&str> {
         .then(|| token.trim_start())
 }
 
+/// 子协议里携带凭据的前缀。浏览器无法给 ws 升级请求设自定义头，子协议
+/// 是它们唯一能放 token 的通道（不进 URL、不进访问日志）。
+pub(crate) const AUTH_SUBPROTOCOL_PREFIX: &str = "yomi.auth.";
+
+/// 服务端会回显的普通子协议。浏览器发起时若列了子协议，服务端必须回显
+/// 其中一个，否则浏览器直接判连接失败——客户端应与凭据一起 offer 它。
+pub(crate) const SUPPORTED_SUBPROTOCOL: &str = "yomi.v1";
+
+/// `Sec-WebSocket-Protocol` 列表里的凭据（`yomi.auth.<token>`）。
+pub(crate) fn subprotocol_token(value: &str) -> Option<&str> {
+    value.split(',').map(str::trim).find_map(|offered| {
+        offered
+            .strip_prefix(AUTH_SUBPROTOCOL_PREFIX)
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+    })
+}
+
+/// 客户端是否列出了服务端支持的普通子协议（决定要不要回显）。
+pub(crate) fn offers_subprotocol(value: &str) -> bool {
+    value
+        .split(',')
+        .map(str::trim)
+        .any(|offered| offered == SUPPORTED_SUBPROTOCOL)
+}
+
 /// Build a verifier from the configured hash string.
 ///
 /// Accepts `blake3:<hex>` or a bare hex digest; surrounding whitespace and

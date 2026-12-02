@@ -103,7 +103,7 @@ KIMI_AGENT_API_KEY = "sk-..."
 | `skill_folders` | string[] | 技能目录，按优先级从低到高排列：同名 skill 由靠后的目录胜出 | `~/.agents/skills`、`<data_dir>/skills` |
 | `skill_scan_depth` | integer | 技能目录扫描深度（相对各 skill 根目录向下的目录层数）：`1` 只索引 `<根>/<技能>/SKILL.md`，`2` 同时索引 `<根>/<分组>/<技能>/SKILL.md`（名为 `分组:技能`），以此类推；`0` 会被钳制为 `1` 并告警；改后需重启 daemon | `1` |
 | `max_checkpoints` | integer | 每会话检查点上限 | `5` |
-| `socket_auth_hash` | string | daemon socket 鉴权哈希（`blake3:<hex>`，`yomi daemon auth-hash --generate` 生成）；仅 ws/wss 监听校验，unix socket 靠文件权限；未配置 = 无鉴权 | — |
+| `socket_auth_hash` | string | daemon socket 鉴权哈希（`blake3:<hex>`，`yomi daemon auth-hash --generate` 生成）；仅 ws/wss 监听校验，unix socket 靠文件权限；未配置 = 无鉴权。浏览器连不上自定义头，token 走子协议 `yomi.auth.<token>`（服务端回显 `yomi.v1`） | — |
 
 ---
 
@@ -228,7 +228,7 @@ app_secret = "..."
 | `YOMI_SOCKET` | daemon socket 地址 | — |
 | `YOMI_EXTRA_SOCKET` | daemon 额外监听地址（单值，如 `ws://0.0.0.0:57231` 供反代/远端访问，与主 ws 一样按 `socket_auth_hash` 校验） | — |
 | `YOMI_SOCKET_AUTH_HASH` | socket 鉴权哈希（覆盖 `socket_auth_hash`） | — |
-| `YOMI_SOCKET_AUTH` | 客户端连 ws/wss daemon 的明文 token | — |
+| `YOMI_SOCKET_AUTH` | 客户端连 ws/wss daemon 的明文 token（浏览器改用子协议 `yomi.auth.<token>`） | — |
 | `YOMI_GC_RETENTION_DAYS` / `YOMI_GC_AUTO` | 同 `[gc]` 配置 | — |
 | `RUST_LOG` | 日志级别 | — |
 
