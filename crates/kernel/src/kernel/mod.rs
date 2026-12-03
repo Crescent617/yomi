@@ -418,15 +418,26 @@ impl Kernel {
                 .await
             {
                 // 应用失败：实例状态向旧配置回滚 + 磁盘写回上一份生效
-                // 内容；内存快照不 commit（保持旧值）。
+                // 内容；内存快照不 commit（保持旧值）。回滚本身也可能
+                // 失败——错误消息必须如实区分，不许谎称已回滚。
+                let mut rollback_failures = Vec::new();
                 if let Err(re) = hub.reconcile(&self.intake, &plan.old.channels, weak).await {
                     tracing::warn!(error = %re, "reload rollback: channel reconcile failed");
+                    rollback_failures.push(format!("instance rollback failed: {re}"));
                 }
                 if let Err(re) = store.rollback_disk() {
                     tracing::warn!(error = %re, "reload rollback: disk restore failed");
+                    rollback_failures.push(format!("disk rollback failed: {re}"));
+                }
+                if rollback_failures.is_empty() {
+                    return Err(KernelError::config(format!(
+                        "reload apply failed, rolled back to previous config: {e}"
+                    )));
                 }
                 return Err(KernelError::config(format!(
-                    "reload apply failed, rolled back to previous config: {e}"
+                    "reload apply failed: {e}; ROLLBACK INCOMPLETE ({}) — \
+                     running state may diverge from disk, restart recommended",
+                    rollback_failures.join("; ")
                 )));
             }
             applied.push("channels");
