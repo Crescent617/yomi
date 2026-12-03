@@ -385,8 +385,21 @@ impl Kernel {
         let store = &self.config_store;
         let _guard = store.reload_lock().await;
         let plan = store.prepare_reload()?;
+        // 配置文件缺失（被删/从未存在）时按空内容收敛到默认配置——
+        // 语义保留，但必须如实警示：删文件会停掉全部 channel，
+        // 不能无声无息。
+        let file_warning = plan.file_missing.then(|| {
+            format!(
+                "config file {} not found; converged to built-in defaults",
+                store.path().display()
+            )
+        });
         if plan.diff.is_empty() {
-            return Ok(serde_json::json!({ "changed": false }));
+            let mut resp = serde_json::json!({ "changed": false });
+            if let Some(w) = file_warning {
+                resp["warning"] = serde_json::Value::String(w);
+            }
+            return Ok(resp);
         }
 
         let mut restart_required = plan.diff.restart_required.clone();
@@ -447,18 +460,21 @@ impl Kernel {
                 }
                 return Err(KernelError::config(format!(
                     "reload apply failed: {e}; ROLLBACK INCOMPLETE ({}) — \
-                     running state may diverge from disk, restart recommended",
+                     running state may diverge from disk, restart recommended{backup_note}",
                     rollback_failures.join("; ")
                 )));
             }
             applied.push("channels");
         }
 
-        let response = serde_json::json!({
+        let mut response = serde_json::json!({
             "changed": true,
             "applied": applied,
             "pending_restart": plan.diff.pending_restart,
         });
+        if let Some(w) = file_warning {
+            response["warning"] = serde_json::Value::String(w);
+        }
         store.commit(plan);
         Ok(response)
     }

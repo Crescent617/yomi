@@ -9,6 +9,10 @@ use std::time::Duration;
 pub async fn reload(_global: &GlobalArgs) -> Result<()> {
     let kernel = crate::daemon::connect_strict().await?;
     let result = kernel::client::KernelApi::reload(&kernel).await?;
+    // 配置文件缺失时 daemon 收敛到默认配置——如实警示，不无声吞掉。
+    if let Some(warning) = result.get("warning").and_then(serde_json::Value::as_str) {
+        println!("warning: {warning}");
+    }
     if result.get("changed") == Some(&serde_json::Value::Bool(false)) {
         println!("Config unchanged; nothing to reload");
         return Ok(());
