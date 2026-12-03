@@ -39,7 +39,7 @@ async fn build_kernel_applies_configured_skill_scan_depth() {
 
     let mut shallow = hermetic_config();
     shallow.data_dir = tmp.path().join("data-shallow");
-    let kernel = build_kernel(&shallow, false).await.unwrap();
+    let kernel = build_kernel(&shallow, false, None).await.unwrap();
     let prompt = kernel
         .preview_system_prompt(Some(tmp.path().to_string_lossy().into_owned()), None)
         .await
@@ -49,7 +49,7 @@ async fn build_kernel_applies_configured_skill_scan_depth() {
     let mut deep = hermetic_config();
     deep.data_dir = tmp.path().join("data-deep");
     deep.skill_scan_depth = 2;
-    let kernel = build_kernel(&deep, false).await.unwrap();
+    let kernel = build_kernel(&deep, false, None).await.unwrap();
     let prompt = kernel
         .preview_system_prompt(Some(tmp.path().to_string_lossy().into_owned()), None)
         .await

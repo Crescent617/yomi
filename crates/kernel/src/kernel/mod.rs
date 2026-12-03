@@ -138,6 +138,11 @@ pub struct Kernel {
 
 const SESSION_JSONL_CHUNK_BYTES: u64 = 256 * 1024;
 
+/// reload 的 channel 收敛总上限（apply 与 rollback 各算各的）：
+/// 单 channel 最坏 10s 探活 + 5s 停等，串行 N 个也不能无限拖住
+/// reload 锁（set_config 与 /bind 都在等它）。
+const RELOAD_RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
 /// Wall-clock duration until the next local midnight (fallback: 24h).
 /// Recomputed before every auto-gc sleep, so clock changes and OS
 /// suspend/resume self-correct on the next iteration.
@@ -373,10 +378,15 @@ impl Kernel {
     /// 读盘 → 校验 → diff → 分发应用 → 全部成功才替换快照。
     ///
     /// - C 类（data_dir / log_dir / socket 监听与 auth / `[env]` /
-    ///   skill_folders）命中：整体拒绝，返回「需重启」错误，盘与内存都不动；
+    ///   skill_folders）命中：不整体拒绝——这些字段保持生效值，其余
+    ///   照常应用；磁盘保留用户完整意图（重启后生效），响应如实列出
+    ///   `restart_required`；
+    /// - 配置文件缺失：直接报错、保持现状（「按默认收敛」会停掉全部
+    ///   channel，误删文件不能造成这种破坏）；
     /// - channels 变化：`ChannelHub::reconcile` 实例级收敛（凭据重建、
-    ///   增删启停、gate 参数就地热更，飞书 ws 零断连）；应用失败回滚
-    ///   实例状态并把磁盘写回上一份生效配置（内存快照保持旧值）；
+    ///   增删启停、gate 参数就地热更，飞书 ws 零断连），有总时长上限
+    ///   （[`RELOAD_RECONCILE_TIMEOUT`]）；应用失败回滚实例状态并把
+    ///   磁盘写回上一份生效配置（内存快照保持旧值）；
     /// - 其余段：替换快照，P0 的消费方仍读启动副本，如实上报
     ///   `pending_restart`。
     ///
@@ -384,23 +394,7 @@ impl Kernel {
     pub async fn reload_config(&self) -> Result<serde_json::Value> {
         let store = &self.config_store;
         let _guard = store.reload_lock().await;
-        let plan = store.prepare_reload()?;
-        // 配置文件缺失（被删/从未存在）时按空内容收敛到默认配置——
-        // 语义保留，但必须如实警示：删文件会停掉全部 channel，
-        // 不能无声无息。
-        let file_warning = plan.file_missing.then(|| {
-            format!(
-                "config file {} not found; converged to built-in defaults",
-                store.path().display()
-            )
-        });
-        if plan.diff.is_empty() {
-            let mut resp = serde_json::json!({ "changed": false });
-            if let Some(w) = file_warning {
-                resp["warning"] = serde_json::Value::String(w);
-            }
-            return Ok(resp);
-        }
+        let mut plan = store.prepare_reload()?;
 
         let mut restart_required = plan.diff.restart_required.clone();
         // 启动时无 channels 的 daemon 没有 channel store/hub：新增
@@ -410,20 +404,26 @@ impl Kernel {
             && !plan.new_config.channels.is_empty()
         {
             restart_required.push("channels");
+            plan.new_config.channels.clone_from(&plan.old.channels);
         }
-        if !restart_required.is_empty() {
-            // 文件缺失 + C 类字段回落默认恰是误删配置文件的典型形态：
-            // 拒绝消息必须带上缺文件警示，否则用户会被误导去查自己
-            // 根本没改过的字段。
-            let warning = file_warning.map_or_else(String::new, |w| format!("{w}; "));
-            return Err(KernelError::config(format!(
-                "{warning}config changes require a daemon restart (`yomi daemon restart`): {}",
-                restart_required.join(", ")
-            )));
+        // C 类字段回退为生效值：快照只承诺真实生效的部分，磁盘保留
+        // 用户意图（重启后生效）。未变的字段拷了等于没拷。
+        crate::config::revert_restart_fields(&mut plan.new_config, &plan.old);
+
+        // 回退后无任何实际变化：短路。restart_required 仍如实上报——
+        // 盘上的 C 类意图在重启前每次 reload 都会提醒。
+        let snapshot_changed = serde_json::to_value(&plan.new_config).ok()
+            != serde_json::to_value(&*plan.old).ok();
+        if !snapshot_changed {
+            let mut resp = serde_json::json!({ "changed": false });
+            if !restart_required.is_empty() {
+                resp["restart_required"] = serde_json::json!(restart_required);
+            }
+            return Ok(resp);
         }
 
         let mut applied: Vec<&str> = Vec::new();
-        if plan.diff.channels_changed {
+        if plan.new_config.channels != plan.old.channels {
             let hub = self
                 .channel_manager
                 .clone()
@@ -431,17 +431,39 @@ impl Kernel {
             let weak = self.self_weak.get().cloned().ok_or_else(|| {
                 KernelError::config("config reload unavailable: kernel self-reference not set")
             })?;
-            if let Err(e) = hub
-                .reconcile(&self.intake, &plan.new_config.channels, weak.clone())
-                .await
-            {
+            // 总时长上限（review S5）：单 channel 最坏 10s 探活 + 5s
+            // 停等，串行 N 个不能无限拖住 reload 锁（set_config 与
+            // /bind 都在等）。超时按应用失败走回滚；被 drop 的
+            // reconcile future 可能留下未登记的 receiver 任务，错误
+            // 消息如实说明。
+            let apply = hub.reconcile(&self.intake, &plan.new_config.channels, weak.clone());
+            let apply_result = match tokio::time::timeout(RELOAD_RECONCILE_TIMEOUT, apply).await {
+                Ok(r) => r,
+                Err(_) => Err(KernelError::config(format!(
+                    "channel reconcile exceeded the {}s cap; \
+                     some channel operations may still finish in the background",
+                    RELOAD_RECONCILE_TIMEOUT.as_secs()
+                ))),
+            };
+            if let Err(e) = apply_result {
                 // 应用失败：实例状态向旧配置回滚 + 磁盘写回上一份生效
                 // 内容；内存快照不 commit（保持旧值）。回滚本身也可能
                 // 失败——错误消息必须如实区分，不许谎称已回滚。
                 let mut rollback_failures = Vec::new();
-                if let Err(re) = hub.reconcile(&self.intake, &plan.old.channels, weak).await {
-                    tracing::warn!(error = %re, "reload rollback: channel reconcile failed");
-                    rollback_failures.push(format!("instance rollback failed: {re}"));
+                let rollback = hub.reconcile(&self.intake, &plan.old.channels, weak);
+                match tokio::time::timeout(RELOAD_RECONCILE_TIMEOUT, rollback).await {
+                    Ok(Err(re)) => {
+                        tracing::warn!(error = %re, "reload rollback: channel reconcile failed");
+                        rollback_failures.push(format!("instance rollback failed: {re}"));
+                    }
+                    Err(_) => {
+                        tracing::warn!("reload rollback: channel reconcile timed out");
+                        rollback_failures.push(format!(
+                            "instance rollback exceeded the {}s cap",
+                            RELOAD_RECONCILE_TIMEOUT.as_secs()
+                        ));
+                    }
+                    Ok(Ok(())) => {}
                 }
                 // 被拒的盘上内容（用户草稿 / bind 新凭据）由 rollback_disk
                 // 备份成 .bak——路径写进错误消息，用户的编辑成果不丢。
@@ -476,8 +498,8 @@ impl Kernel {
             "applied": applied,
             "pending_restart": plan.diff.pending_restart,
         });
-        if let Some(w) = file_warning {
-            response["warning"] = serde_json::Value::String(w);
+        if !restart_required.is_empty() {
+            response["restart_required"] = serde_json::json!(restart_required);
         }
         store.commit(plan);
         Ok(response)

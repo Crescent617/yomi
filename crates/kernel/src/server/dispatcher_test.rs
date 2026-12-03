@@ -59,7 +59,7 @@ async fn setup_with_restart_tx(
         ..Config::default()
     };
     config.finalize();
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     let server = crate::server::KernelServer::with_lifecycle(Arc::clone(&kernel), restart_tx);
     server.start(&config).await;
     let (addr, listener) = bind_platform(tmp.path()).await;
@@ -291,7 +291,7 @@ async fn setup_ws_auth(
         ..Config::default()
     };
     config.finalize();
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     let server = crate::server::KernelServer::with_lifecycle(kernel, None);
     server.start(&config).await;
     let auth = Some(crate::transport::auth_verifier(
@@ -496,7 +496,7 @@ async fn test_serve_accepts_connections_on_all_listeners() {
         ..Config::default()
     };
     config.finalize();
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     let server = crate::server::KernelServer::with_lifecycle(kernel, None);
     server.start(&config).await;
 
@@ -603,7 +603,7 @@ async fn run_starting_methods_rejected_after_intake_close() {
         ..Config::default()
     };
     config.finalize();
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     let kernel_handle = std::sync::Arc::clone(&kernel);
     let server = crate::server::KernelServer::with_lifecycle(kernel, None);
     server.start(&config).await;

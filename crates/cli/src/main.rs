@@ -238,7 +238,7 @@ enum ConfigCommands {
     },
     /// Print the JSON Schema of the config file (generated from code)
     Schema,
-    /// Hot-reload daemon config from disk (no restart; restart-required changes are rejected)
+    /// Hot-reload daemon config from disk (no restart; restart-required fields keep current values and are reported)
     Reload,
 }
 
