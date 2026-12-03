@@ -369,7 +369,7 @@ impl Kernel {
         let _ = self.self_weak.set(weak);
     }
 
-    /// 配置热更的唯一生效入口（wire `Reload` / `yomi reload`）：
+    /// 配置热更的唯一生效入口（wire `Reload` / `yomi config reload`）：
     /// 读盘 → 校验 → diff → 分发应用 → 全部成功才替换快照。
     ///
     /// - C 类（data_dir / log_dir / socket 监听与 auth / `[env]` /

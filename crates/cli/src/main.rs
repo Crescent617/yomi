@@ -15,7 +15,7 @@ use commands::tui;
 #[command(name = "yomi")]
 #[command(
     about = "Yomi agent kernel CLI — manage sessions, cron, skills, config, channels and the daemon",
-    long_about = "Yomi is an agent kernel: a daemon hosts sessions (TUI, headless runs, channel sessions, cron-triggered runs). This CLI is its control surface, used by humans and by the agent itself for self-management.\n\nTask map:\n  do work now       run (headless) | tui | session send (running session)\n  inspect sessions  session list | cat | search | mailbox | wait\n  schedule work     cron create | list | trigger\n  configure         config show | get | set | schema\n  extend            extension install | list | remove\n  built-in manual   doc (e.g. `yomi doc skills`)",
+    long_about = "Yomi is an agent kernel: a daemon hosts sessions (TUI, headless runs, channel sessions, cron-triggered runs). This CLI is its control surface, used by humans and by the agent itself for self-management.\n\nTask map:\n  do work now       run (headless) | tui | session send (running session)\n  inspect sessions  session list | cat | search | mailbox | wait\n  schedule work     cron create | list | trigger\n  configure         config show | get | set | schema | reload\n  extend            extension install | list | remove\n  built-in manual   doc (e.g. `yomi doc skills`)",
     version
 )]
 struct Args {
@@ -60,8 +60,6 @@ enum Commands {
     Doc(DocArgs),
     /// Show version
     Version,
-    /// Hot-reload daemon config from disk (no restart; restart-required changes are rejected)
-    Reload(GlobalArgs),
     /// Manage daemon (internal use)
     #[command(subcommand)]
     Daemon(commands::daemon::DaemonCommands),
@@ -240,6 +238,8 @@ enum ConfigCommands {
     },
     /// Print the JSON Schema of the config file (generated from code)
     Schema,
+    /// Hot-reload daemon config from disk (no restart; restart-required changes are rejected)
+    Reload,
 }
 
 #[derive(Parser)]
@@ -466,7 +466,6 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Commands::Daemon(cmd)) => commands::daemon::run(cmd, &args.tui.global).await,
-        Some(Commands::Reload(global)) => commands::daemon::reload(&global).await,
         None => tui::run(args.tui).await,
     }
 }
@@ -533,6 +532,7 @@ async fn run_config(args: ConfigArgs) -> Result<()> {
             commands::config::schema();
             Ok(())
         }
+        ConfigCommands::Reload => commands::daemon::reload(&args.global).await,
     }
 }
 
