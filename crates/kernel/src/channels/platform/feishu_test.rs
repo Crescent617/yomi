@@ -3168,6 +3168,32 @@ async fn ws_endpoint_classifies_429_as_transient() {
     assert!(err.transient, "429 must be retryable: {}", err.error);
 }
 
+/// 407 代理鉴权是部署环境问题，与凭据无关，不得锁存。
+#[tokio::test]
+async fn ws_endpoint_classifies_407_as_transient() {
+    let (base, _hits) = fixed_response_stub("407 Proxy Authentication Required", "{}").await;
+    let adapter = super::FeishuAdapter::new("id".into(), "secret".into()).with_base_url(base);
+    let err = adapter.ws_endpoint().await.unwrap_err();
+    assert!(err.transient, "407 must be retryable: {}", err.error);
+}
+
+/// 飞书限流的真实形态：HTTP 200 + 业务码 99991400——不得锁存。
+#[tokio::test]
+async fn ws_endpoint_classifies_rate_limit_business_code_as_transient() {
+    let (base, _hits) = fixed_response_stub(
+        "200 OK",
+        r#"{"code":99991400,"msg":"request trigger frequency limit"}"#,
+    )
+    .await;
+    let adapter = super::FeishuAdapter::new("id".into(), "secret".into()).with_base_url(base);
+    let err = adapter.ws_endpoint().await.unwrap_err();
+    assert!(
+        err.transient,
+        "rate-limit business code must be retryable: {}",
+        err.error
+    );
+}
+
 /// 2xx 但响应缺 code 字段 = 协议被中间层改写，非凭据问题，不得锁存。
 #[tokio::test]
 async fn ws_endpoint_classifies_missing_code_as_transient() {
