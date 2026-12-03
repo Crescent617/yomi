@@ -412,8 +412,12 @@ impl Kernel {
             restart_required.push("channels");
         }
         if !restart_required.is_empty() {
+            // 文件缺失 + C 类字段回落默认恰是误删配置文件的典型形态：
+            // 拒绝消息必须带上缺文件警示，否则用户会被误导去查自己
+            // 根本没改过的字段。
+            let warning = file_warning.map_or_else(String::new, |w| format!("{w}; "));
             return Err(KernelError::config(format!(
-                "config changes require a daemon restart (`yomi daemon restart`): {}",
+                "{warning}config changes require a daemon restart (`yomi daemon restart`): {}",
                 restart_required.join(", ")
             )));
         }
