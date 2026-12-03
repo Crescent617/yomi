@@ -36,15 +36,19 @@ KIMI_AGENT_API_KEY = "sk-..."
 
 ## 修改后如何生效
 
-改完配置文件，用 `yomi config reload` 让运行中的 daemon 热更（不整机重启），不同字段的生效方式分三类：
+改完配置文件，用 `yomi config reload` 让运行中的 daemon 热更（不整机重启）。
+`yomi config status` 会告诉你盘上那份与运行中的差在哪、能不能热更。
 
-| 分类 | 字段 | 生效方式 |
+字段只有两类：
+
+| 分类 | 字段 | reload 行为 |
 | --- | --- | --- |
-| 即时生效 | `[[channels]]` 全段（gate 参数、增删启停、凭据轮换） | reload 时实例级收敛：先探活再切换，凭据改错保留旧连接 |
-| 下次重启完全生效 | `[agent]`、`[tasks]`、`[[models]]`、`[gc]`、`[features]`、`auto_approve`、`max_checkpoints` | reload 只更新快照，响应列在 `pending_restart` |
-| 必须重启 | `data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、`skill_folders`、`skill_scan_depth` | reload 不拒绝：这些字段保持当前生效值并在输出里点名，磁盘保留修改，重启后生效 |
+| 值类 | 其余全部：`[agent]`、`[[models]]`、`[tasks]`、`[gc]`、`[features]`、`[[channels]]`、`auto_approve`、`max_checkpoints` | 立即生效。`[[channels]]` 走实例级收敛：gate 参数就地换、增删启停与凭据轮换走蓝绿重建（先探活再切换，凭据改错保留旧连接） |
+| 资源类 | `data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、`skill_folders`、`skill_scan_depth` | 拒绝并点名，改完 `yomi daemon restart`。这些在进程启动时已构建（数据库句柄、日志订阅、监听器、进程环境、技能扫描器），换不掉 |
 
-失败与回滚：应用失败时内存保持旧配置、磁盘回滚到上一份生效内容，被拒的盘上内容备份为 `config.toml.rejected-<时间>.bak`（路径在错误消息里）。配置文件缺失时 reload 直接报错、保持现状，不会按默认配置收敛。
+没有「部分生效」：命中资源类字段时，值类改动也不落——要么整份生效，要么整份不动。
+daemon 不改你的文件，reload 失败只把原因写进 `yomi config status` 的 `last_error`，
+盘上内容原样留着。
 
 ---
 

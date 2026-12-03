@@ -22,8 +22,7 @@ fn shared_with(
     session_store: Option<Arc<dyn SessionStore>>,
 ) -> AgentShared {
     AgentShared::with_data_dir(
-        Arc::new(models),
-        default_model.to_string(),
+        crate::config::test_store(Arc::new(models), default_model),
         None,
         None,
         None,
@@ -201,4 +200,33 @@ async fn state_watch_reflects_transitions_synchronously() {
     let rx2 = ctx.subscribe();
     ctx.transition_to(AgentState::Idle);
     assert_eq!(*rx2.borrow(), AgentState::Idle);
+}
+
+/// 运行期配置快照接管模型表 / 默认模型 / 审批级别：reload 换快照后，
+/// 这些读取立刻反映新值，不必重启。
+#[test]
+fn shared_reads_models_default_and_approve_level_from_the_store() {
+    let mut models = BTreeMap::new();
+    models.insert("default".to_string(), model("default"));
+    let shared = shared_with(models, "default", None);
+    assert_eq!(shared.default_model_name(), "default");
+    assert!(!shared.models_map().contains_key("alt"));
+
+    // 模拟一次 reload：同一份 store 换上新快照。
+    let mut next_models = BTreeMap::new();
+    next_models.insert("default".to_string(), model("default"));
+    next_models.insert("alt".to_string(), model("alt"));
+    let mut config = crate::config::Config::default();
+    config.models = next_models.values().cloned().collect();
+    config.agent.default_model = "alt".to_string();
+    config.auto_approve = crate::permission::Level::Dangerous;
+    let snapshot = futures::executor::block_on(crate::config::derive(&config)).unwrap();
+
+    shared.config.commit(snapshot);
+    assert!(shared.models_map().contains_key("alt"));
+    assert_eq!(shared.default_model_name(), "alt");
+    assert_eq!(
+        shared.auto_approve_level(),
+        crate::permission::Level::Dangerous
+    );
 }

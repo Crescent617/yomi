@@ -142,7 +142,10 @@ fn find_channel_blocks_edge_cases() {
 
 #[test]
 fn restart_signalled_is_one_shot() {
-    let sessions = BindSessions::new();
+    let sessions = BindSessions::new(crate::config::test_store(
+        std::sync::Arc::new(std::collections::BTreeMap::new()),
+        "test",
+    ));
     let bind_id = "bind_test".to_string();
     sessions.sessions.lock().unwrap().insert(
         bind_id.clone(),
@@ -169,7 +172,10 @@ fn restart_signalled_is_one_shot() {
 
 #[test]
 fn store_outcome_first_writer_wins() {
-    let sessions = BindSessions::new();
+    let sessions = BindSessions::new(crate::config::test_store(
+        std::sync::Arc::new(std::collections::BTreeMap::new()),
+        "test",
+    ));
     let bind_id = "bind_test".to_string();
     sessions.sessions.lock().unwrap().insert(
         bind_id.clone(),

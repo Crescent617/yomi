@@ -155,11 +155,6 @@ pub async fn build_agent_config(config: &Config) -> AgentConfig {
 /// `config.data_dir` is used to resolve relative skill folders and build the agent config.
 /// This function does not discover or load config — callers must do that first.
 ///
-/// `config_file` is the path the caller actually loaded `config` from
-/// (`None` = built from defaults); the config store anchors to it so
-/// reload reads back the same file (review M3). `None` falls back to
-/// [`Config::write_path`] as the future write target.
-///
 /// Returns the fully constructed `Kernel` wrapped in an `Arc`.
 pub async fn build_kernel(
     config: &Config,
@@ -232,23 +227,16 @@ pub async fn build_kernel(
         })
         .collect();
 
-    let agent_config = build_agent_config(config).await;
-
-    // 运行期配置快照：store 路径必须与调用方实际加载的文件同源
-    // （init_kernel 解析出的 config_file 直接传入，review M3——
-    // 不在这里重新 discover：测试与 TUI 直接 build_kernel 时进程
-    // 环境里的 YOMI_CONFIG/~/.yomi 可能与 config 的实际来源无关）。
-    // 无来源文件（全新装机/纯默认）才落到 write_path 作为未来写入
-    // 目标。现有文件内容记为 last_good（reload 应用失败时的磁盘
-    // 回滚源）。
-    let store_path = config_file.map_or_else(Config::write_path, std::path::Path::to_path_buf);
-    let config_store = crate::config::ConfigStore::new(config.clone(), store_path);
+    // 运行期配置快照：派生一次（system_prompt 渲染、模型表校验、feature 拍平），
+    // 之后所有消费方都从 store 现读，不再各自留启动副本。
+    let snapshot = crate::config::derive(config).await?;
+    let config_path = config_file.map_or_else(Config::write_path, std::path::Path::to_path_buf);
+    let config_store = crate::config::ConfigStore::new(snapshot, config_path);
 
     let kernel = Kernel::new(
         &storage,
-        agent_config,
+        config_store,
         Some(task_store),
-        Some(config.agent.compactor.clone()),
         skill_folders,
         config.skill_scan_depth,
         enable_cron,
@@ -257,13 +245,7 @@ pub async fn build_kernel(
         } else {
             Some(storage.channel_store())
         },
-        config.models.clone(),
-        config.tasks.clone(),
-        config.gc.clone(),
-        config.features.update_session_title_enabled(),
-        config.auto_approve,
         daemon_guard,
-        config_store,
     )?;
     kernel.set_self_weak(Arc::downgrade(&kernel));
 

@@ -78,6 +78,10 @@ impl KernelApi for RemoteKernel {
         Ok(serde_json::from_value(value)?)
     }
 
+    async fn config_status(&self) -> Result<crate::config::StatusReport> {
+        self.call_json(ReqMethod::ConfigStatus).await
+    }
+
     async fn restart(&self) -> Result<()> {
         let old_instance_id = self.server_instance_id().await?;
         self.call(ReqMethod::Restart).await?;

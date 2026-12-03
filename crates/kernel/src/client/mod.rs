@@ -104,8 +104,11 @@ pub trait KernelApi: Send + Sync {
     async fn set_config(&self, content: String) -> Result<()>;
     async fn restart(&self) -> Result<()>;
     /// 配置热更（wire `Reload`）：从磁盘重读配置并应用，不整机重启。
-    /// 返回 `{ changed, applied, pending_restart }`。
+    /// 返回 `{ changed, applied }`。
     async fn reload(&self) -> Result<serde_json::Value>;
+
+    /// 盘上与运行中的配置差异（wire `ConfigStatus`）：`yomi config status`。
+    async fn config_status(&self) -> Result<crate::config::StatusReport>;
 
     // ── Files ────────────────────────────────────────────────────────────
     /// Read a byte range of a daemon-side file (see

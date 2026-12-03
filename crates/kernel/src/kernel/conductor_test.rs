@@ -1,5 +1,5 @@
 use super::{pet_activity, Conductor};
-use crate::agent::{AgentConfig, AgentInput, AgentShared};
+use crate::agent::{AgentInput, AgentShared};
 use crate::comms::{EventBus, InputBus};
 use crate::event::{AgentEvent, AgentStatus, Event, InternalEvent, StopReason};
 use crate::notification::{AgentActivity, NotificationBus};
@@ -157,11 +157,10 @@ async fn orphan_harness_with(
     )));
     let conductor = Arc::new(Conductor::new(
         Arc::new(shared),
-        AgentConfig::default(),
+        crate::config::test_store(std::sync::Arc::new(Default::default()), "test"),
         rx,
         Arc::clone(&event_bus),
         Arc::clone(&input_bus),
-        String::new(),
         data_dir,
         Arc::new(NotificationBus::new()),
         tokio_util::sync::CancellationToken::new(),

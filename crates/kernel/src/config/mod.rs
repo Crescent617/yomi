@@ -8,12 +8,14 @@ use crate::utils::path::{default_skill_folders, expand_tilde, DEFAULT_DATA_DIR};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub mod store;
+pub mod effective;
+#[cfg(test)]
+pub(crate) use effective::test_store;
+pub use effective::{derive, diff, ConfigStore, Diff, Snapshot, StatusReport};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Mutex, OnceLock};
-pub use store::{revert_restart_fields, ConfigStore};
 
 static INJECTED_ENV: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
 
@@ -160,7 +162,7 @@ impl std::fmt::Display for ModelProvider {
 }
 
 /// Feature flags for experimental capabilities.
-#[derive(Debug, Clone, Serialize, Deserialize, Default, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default, schemars::JsonSchema)]
 #[serde(default)]
 pub struct FeaturesConfig {
     /// Enable all features unless a feature is explicitly overridden.
@@ -204,7 +206,7 @@ impl FeaturesConfig {
 }
 
 /// Configuration for lightweight model-backed tasks.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct TasksConfig {
     /// Model key used for lightweight tasks. Falls back to the session model when absent.
@@ -216,7 +218,7 @@ pub struct TasksConfig {
 /// These are *policy* settings: what to collect and, for the daemon, how
 /// often. Whether a run actually deletes (`dry_run`) is a per-invocation
 /// flag and deliberately not configurable here.
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct GcConfig {
@@ -805,7 +807,7 @@ fn redact_effective_config(mut config: Config) -> Config {
     config
 }
 
-fn parse_effective_config(content: &str) -> std::result::Result<Config, KernelError> {
+pub(crate) fn parse_effective_config(content: &str) -> std::result::Result<Config, KernelError> {
     let mut config = if content.is_empty() {
         Config::default()
     } else {

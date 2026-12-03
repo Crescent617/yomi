@@ -962,8 +962,7 @@ async fn pre_tool_use_hook_denies_tool_call() {
     }
 
     let shared = Arc::new(AgentShared::with_data_dir(
-        Arc::new(BTreeMap::new()),
-        "test".to_string(),
+        crate::config::test_store(Arc::new(BTreeMap::new()), "test"),
         None,
         None,
         None,
@@ -1878,8 +1877,7 @@ async fn build_turn_hook_agent(session_id: &str) -> TurnHookHarness {
         },
     );
     let mut shared = AgentShared::with_data_dir(
-        Arc::new(models),
-        "test".to_string(),
+        crate::config::test_store(Arc::new(models), "test"),
         None,
         None,
         None,
@@ -2331,8 +2329,7 @@ async fn loop_max_iterations_winds_down_visibly_without_turn_hooks() {
         },
     );
     let mut shared = AgentShared::with_data_dir(
-        Arc::new(models),
-        "test".to_string(),
+        crate::config::test_store(Arc::new(models), "test"),
         None,
         None,
         None,

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
 /// Agent configuration
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 // Independent feature switches; a bool per capability is the intended shape.
 #[allow(clippy::struct_excessive_bools)]
@@ -384,10 +384,6 @@ impl AgentExecutionContext {
 /// Shared resources across agents
 #[derive(Clone)]
 pub struct AgentShared {
-    /// Model registry (key -> `ModelConfig`) for runtime resolution
-    pub models: Arc<BTreeMap<String, ModelConfig>>,
-    /// Default model key for new sessions
-    pub default_model: String,
     /// Task store for task tools (legacy)
     pub task_store: Option<Arc<crate::tools::task::TaskStore>>,
     /// Todo storage for todo list persistence
@@ -439,12 +435,16 @@ pub struct AgentShared {
     /// `KernelServer` on start; tools use it to notify the scheduler of job
     /// changes. Empty when not running under a daemon.
     pub cron_scheduler: Arc<std::sync::Mutex<Option<Arc<crate::cron::CronScheduler>>>>,
-    /// The global config's auto-approve threshold, used as the baseline for
-    /// sessions created internally without an interactive user (e.g. cron).
-    pub config_auto_approve: crate::permission::Level,
+    /// 运行期配置快照的唯一来源：模型表、默认模型、审批级别都从这里现读，
+    /// 所以 `yomi config reload` 之后新建的会话立刻用上新值。构造时注入一次，
+    /// 之后只被 reload 换掉——没有第二份副本可漂移。
+    pub config: crate::config::ConfigStore,
 }
 
 impl AgentShared {
+    /// 测试用构造：给模型表与默认模型（内部合成最小快照），不落盘、无
+    /// `data_dir`。生产路径只有 [`Self::with_data_dir`]。
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         models: Arc<BTreeMap<String, ModelConfig>>,
@@ -460,8 +460,7 @@ impl AgentShared {
         checkpoint_store: Option<Arc<dyn crate::checkpoint::CheckpointStore>>,
     ) -> Self {
         Self::with_data_dir(
-            models,
-            default_model,
+            crate::config::test_store(models, &default_model),
             task_store,
             todo_storage,
             compactor,
@@ -477,8 +476,7 @@ impl AgentShared {
 
     #[allow(clippy::too_many_arguments)]
     pub fn with_data_dir(
-        models: Arc<BTreeMap<String, ModelConfig>>,
-        default_model: String,
+        config: crate::config::ConfigStore,
         task_store: Option<Arc<crate::tools::task::TaskStore>>,
         todo_storage: Option<Arc<dyn crate::storage::TodoStore>>,
         compactor: Option<crate::compactor::Compactor>,
@@ -491,8 +489,7 @@ impl AgentShared {
         data_dir: std::path::PathBuf,
     ) -> Self {
         Self {
-            models,
-            default_model,
+            config,
             task_store,
             todo_storage,
             compactor,
@@ -512,7 +509,6 @@ impl AgentShared {
             persist_pool: None,
             cron_store: None,
             cron_scheduler: Arc::new(std::sync::Mutex::new(None)),
-            config_auto_approve: crate::permission::Level::default(),
         }
     }
 
@@ -555,11 +551,28 @@ impl AgentShared {
         self
     }
 
-    /// Set the global config's auto-approve threshold.
+    /// 当前生效的配置快照。
     #[must_use]
-    pub fn with_config_auto_approve(mut self, level: crate::permission::Level) -> Self {
-        self.config_auto_approve = level;
-        self
+    pub fn snapshot(&self) -> Arc<crate::config::Snapshot> {
+        self.config.get()
+    }
+
+    /// 当前生效的模型表（reload 换快照后立刻反映）。
+    #[must_use]
+    pub fn models_map(&self) -> Arc<BTreeMap<String, ModelConfig>> {
+        Arc::clone(&self.config.get().models)
+    }
+
+    /// 当前生效的默认模型名。
+    #[must_use]
+    pub fn default_model_name(&self) -> String {
+        self.config.get().agent.default_model.clone()
+    }
+
+    /// 当前生效的审批级别（cron / 扩展安装等无交互入口的基线）。
+    #[must_use]
+    pub fn auto_approve_level(&self) -> crate::permission::Level {
+        self.config.get().auto_approve
     }
 
     /// Set the channel manager for external platform integrations.
@@ -614,6 +627,8 @@ impl AgentShared {
         &self,
         session_id: &crate::types::SessionId,
     ) -> Result<(Arc<dyn crate::provider::Provider>, Arc<ModelConfig>), AgentError> {
+        let models = self.models_map();
+        let default_model = self.default_model_name();
         let (stored_key, ctx_override) = match &self.session_store {
             Some(store) => match store.get(session_id).await {
                 Ok(info) => info.map_or((None, None), |i| {
@@ -624,7 +639,7 @@ impl AgentShared {
                         "Failed to read session {} from store while resolving model \
                          (falling back to default_model '{}'): {}",
                         session_id.0,
-                        self.default_model,
+                        default_model,
                         e
                     );
                     (None, None)
@@ -633,32 +648,32 @@ impl AgentShared {
             None => (None, None),
         };
 
-        let mut key = stored_key.unwrap_or_else(|| self.default_model.clone());
+        let mut key = stored_key.unwrap_or_else(|| default_model.clone());
 
         // Stale model_key (e.g. model removed from config): fall back to default.
-        if !self.models.contains_key(&key) && key != self.default_model {
+        if !models.contains_key(&key) && key != default_model {
             tracing::warn!(
                 "Session {} references unknown model '{}' — falling back to \
                  default_model '{}'. Available: {:?}",
                 session_id.0,
                 key,
-                self.default_model,
-                self.models.keys().collect::<Vec<_>>()
+                default_model,
+                models.keys().collect::<Vec<_>>()
             );
-            key.clone_from(&self.default_model);
+            key.clone_from(&default_model);
         }
 
-        let mut model_config = self.models.get(&key).cloned().ok_or_else(|| {
+        let mut model_config = models.get(&key).cloned().ok_or_else(|| {
             tracing::error!(
                 "Model '{}' not found in registry for session {}. Available: {:?}",
                 key,
                 session_id.0,
-                self.models.keys().collect::<Vec<_>>()
+                models.keys().collect::<Vec<_>>()
             );
             AgentError::Other(format!(
                 "Model '{}' not found in registry. Available models: {}",
                 key,
-                self.models.keys().cloned().collect::<Vec<_>>().join(", ")
+                models.keys().cloned().collect::<Vec<_>>().join(", ")
             ))
         })?;
 

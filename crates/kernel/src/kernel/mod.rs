@@ -3,10 +3,11 @@
 pub(crate) mod btw;
 pub mod conductor;
 pub(crate) mod persist_pool;
+pub mod reload;
 mod tasks;
 pub use conductor::Conductor;
 
-use crate::agent::{AgentConfig, AgentInput, AgentShared, AgentState};
+use crate::agent::{AgentInput, AgentShared, AgentState};
 use crate::comms::InputBus;
 use crate::notification::{AgentActivity, Notification};
 use crate::permission::Level;
@@ -81,16 +82,6 @@ pub struct Kernel {
     conductor: Arc<Conductor>,
     /// Full storage set (for gc / cascade deletion)
     storage: StorageSet,
-    /// Default agent configuration for new sessions.
-    agent_config: AgentConfig,
-    /// Read-only model registry (`BTreeMap` for ordering), built from Config.models
-    models: Arc<std::collections::BTreeMap<String, crate::provider::ModelConfig>>,
-    /// Configuration for lightweight model-backed tasks.
-    tasks_config: crate::config::TasksConfig,
-    /// Garbage-collection policy for session resources (incl. auto-run settings).
-    gc_config: crate::config::GcConfig,
-    /// Whether model-backed session title generation is enabled.
-    update_session_title: bool,
     /// Project store for project operations
     project_store: Arc<dyn ProjectStore>,
     /// Pinned session store for sidebar pinning and emoji.
@@ -138,11 +129,6 @@ pub struct Kernel {
 
 const SESSION_JSONL_CHUNK_BYTES: u64 = 256 * 1024;
 
-/// reload 的 channel 收敛总上限（apply 与 rollback 各算各的）：
-/// 单 channel 最坏 10s 探活 + 5s 停等，串行 N 个也不能无限拖住
-/// reload 锁（set_config 与 /bind 都在等它）。
-const RELOAD_RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
-
 /// Wall-clock duration until the next local midnight (fallback: 24h).
 /// Recomputed before every auto-gc sleep, so clock changes and OS
 /// suspend/resume self-correct on the next iteration.
@@ -169,7 +155,7 @@ impl Kernel {
     /// Configured agent identity name (`[agent] name`; the welcome card
     /// greets with it).
     pub(crate) fn agent_name(&self) -> String {
-        self.agent_config.name.clone()
+        self.cfg().agent.name.clone()
     }
 
     /// List all channels and their status.
@@ -363,6 +349,15 @@ impl Kernel {
         }
     }
 
+    /// 当前生效的配置快照。
+    ///
+    /// 所有配置值都从这里现读（工作单元开始时取一次、生命周期内不变），
+    /// Kernel 不再持有 `agent_config` / `models` / `tasks` / `gc` 的启动副本。
+    #[must_use]
+    pub fn cfg(&self) -> Arc<crate::config::Snapshot> {
+        self.config_store.get()
+    }
+
     /// Get the runtime config store (hot-reload snapshot handle).
     pub fn config_store(&self) -> crate::config::ConfigStore {
         self.config_store.clone()
@@ -372,137 +367,6 @@ impl Kernel {
     /// reconcile 需要 `Weak<Kernel>` 启动新实例）。
     pub(crate) fn set_self_weak(&self, weak: std::sync::Weak<Kernel>) {
         let _ = self.self_weak.set(weak);
-    }
-
-    /// 配置热更的唯一生效入口（wire `Reload` / `yomi config reload`）：
-    /// 读盘 → 校验 → diff → 分发应用 → 全部成功才替换快照。
-    ///
-    /// - C 类（data_dir / log_dir / socket 监听与 auth / `[env]` /
-    ///   skill_folders）命中：不整体拒绝——这些字段保持生效值，其余
-    ///   照常应用；磁盘保留用户完整意图（重启后生效），响应如实列出
-    ///   `restart_required`；
-    /// - 配置文件缺失：直接报错、保持现状（「按默认收敛」会停掉全部
-    ///   channel，误删文件不能造成这种破坏）；
-    /// - channels 变化：`ChannelHub::reconcile` 实例级收敛（凭据重建、
-    ///   增删启停、gate 参数就地热更，飞书 ws 零断连），有总时长上限
-    ///   （[`RELOAD_RECONCILE_TIMEOUT`]）；应用失败回滚实例状态并把
-    ///   磁盘写回上一份生效配置（内存快照保持旧值）；
-    /// - 其余段：替换快照，P0 的消费方仍读启动副本，如实上报
-    ///   `pending_restart`。
-    ///
-    /// 全局互斥：同一时刻只允许一个 reload 进行中。
-    pub async fn reload_config(&self) -> Result<serde_json::Value> {
-        let store = &self.config_store;
-        let _guard = store.reload_lock().await;
-        let mut plan = store.prepare_reload()?;
-
-        let mut restart_required = plan.diff.restart_required.clone();
-        // 启动时无 channels 的 daemon 没有 channel store/hub：新增
-        // channel 无法就地拉起，归重启项（删除无从谈起——没有实例在跑）。
-        if plan.diff.channels_changed
-            && self.channel_manager.is_none()
-            && !plan.new_config.channels.is_empty()
-        {
-            restart_required.push("channels");
-            plan.new_config.channels.clone_from(&plan.old.channels);
-        }
-        // C 类字段回退为生效值：快照只承诺真实生效的部分，磁盘保留
-        // 用户意图（重启后生效）。未变的字段拷了等于没拷。
-        crate::config::revert_restart_fields(&mut plan.new_config, &plan.old);
-
-        // 回退后无任何实际变化：短路。restart_required 仍如实上报——
-        // 盘上的 C 类意图在重启前每次 reload 都会提醒。
-        let snapshot_changed =
-            serde_json::to_value(&plan.new_config).ok() != serde_json::to_value(&*plan.old).ok();
-        if !snapshot_changed {
-            let mut resp = serde_json::json!({ "changed": false });
-            if !restart_required.is_empty() {
-                resp["restart_required"] = serde_json::json!(restart_required);
-            }
-            return Ok(resp);
-        }
-
-        let mut applied: Vec<&str> = Vec::new();
-        if plan.new_config.channels != plan.old.channels {
-            let hub = self
-                .channel_manager
-                .clone()
-                .ok_or_else(|| KernelError::config("channel manager unavailable for reload"))?;
-            let weak = self.self_weak.get().cloned().ok_or_else(|| {
-                KernelError::config("config reload unavailable: kernel self-reference not set")
-            })?;
-            // 总时长上限（review S5）：单 channel 最坏 10s 探活 + 5s
-            // 停等，串行 N 个不能无限拖住 reload 锁（set_config 与
-            // /bind 都在等）。超时按应用失败走回滚；被 drop 的
-            // reconcile future 可能留下未登记的 receiver 任务，错误
-            // 消息如实说明。
-            let apply = hub.reconcile(&self.intake, &plan.new_config.channels, weak.clone());
-            let apply_result = match tokio::time::timeout(RELOAD_RECONCILE_TIMEOUT, apply).await {
-                Ok(r) => r,
-                Err(_) => Err(KernelError::config(format!(
-                    "channel reconcile exceeded the {}s cap; \
-                     some channel operations may still finish in the background",
-                    RELOAD_RECONCILE_TIMEOUT.as_secs()
-                ))),
-            };
-            if let Err(e) = apply_result {
-                // 应用失败：实例状态向旧配置回滚 + 磁盘写回上一份生效
-                // 内容；内存快照不 commit（保持旧值）。回滚本身也可能
-                // 失败——错误消息必须如实区分，不许谎称已回滚。
-                let mut rollback_failures = Vec::new();
-                let rollback = hub.reconcile(&self.intake, &plan.old.channels, weak);
-                match tokio::time::timeout(RELOAD_RECONCILE_TIMEOUT, rollback).await {
-                    Ok(Err(re)) => {
-                        tracing::warn!(error = %re, "reload rollback: channel reconcile failed");
-                        rollback_failures.push(format!("instance rollback failed: {re}"));
-                    }
-                    Err(_) => {
-                        tracing::warn!("reload rollback: channel reconcile timed out");
-                        rollback_failures.push(format!(
-                            "instance rollback exceeded the {}s cap",
-                            RELOAD_RECONCILE_TIMEOUT.as_secs()
-                        ));
-                    }
-                    Ok(Ok(())) => {}
-                }
-                // 被拒的盘上内容（用户草稿 / bind 新凭据）由 rollback_disk
-                // 备份成 .bak——路径写进错误消息，用户的编辑成果不丢。
-                let mut backup_note = String::new();
-                match store.rollback_disk() {
-                    Ok(Some(backup)) => {
-                        backup_note =
-                            format!("; rejected config backed up to {}", backup.display());
-                    }
-                    Ok(None) => {}
-                    Err(re) => {
-                        tracing::warn!(error = %re, "reload rollback: disk restore failed");
-                        rollback_failures.push(format!("disk rollback failed: {re}"));
-                    }
-                }
-                if rollback_failures.is_empty() {
-                    return Err(KernelError::config(format!(
-                        "reload apply failed, rolled back to previous config: {e}{backup_note}"
-                    )));
-                }
-                return Err(KernelError::config(format!(
-                    "reload apply failed: {e}; ROLLBACK INCOMPLETE ({}) — \
-                     running state may diverge from disk, restart recommended{backup_note}",
-                    rollback_failures.join("; ")
-                )));
-            }
-            applied.push("channels");
-        }
-
-        let mut response = serde_json::json!({
-            "changed": true,
-            "applied": applied,
-            "pending_restart": plan.diff.pending_restart,
-        });
-        if !restart_required.is_empty() {
-            response["restart_required"] = serde_json::json!(restart_required);
-        }
-        store.commit(plan);
-        Ok(response)
     }
 
     /// Get the disposable persistent KV cache (`None` when it failed to open).
@@ -597,67 +461,42 @@ impl Kernel {
 
     /// Create a new kernel.
     ///
+    /// `config_store` 是配置的唯一来源：模型表、默认模型、审批级别、agent
+    /// 参数都在运行期经它现读，构造时不再另收一份副本。
+    ///
     /// # Errors
-    /// Returns a config error when two `[[models]]` entries share the same `name`
-    /// (note: `name` defaults to `"default"` when omitted, so multiple unnamed
-    /// entries collide).
+    /// 配置校验（含重名 `[[models]]`）在 [`crate::config::derive`] 里已经做过；
+    /// 这里只可能因存储/池初始化失败而报错。
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         storage: &StorageSet,
-        agent_config: AgentConfig,
+        config_store: crate::config::ConfigStore,
         task_store: Option<Arc<crate::tools::task::TaskStore>>,
-        compactor: Option<crate::compactor::Compactor>,
         skill_folders: Vec<std::path::PathBuf>,
         skill_scan_depth: usize,
         enable_cron: bool,
         channel_store: Option<Arc<dyn crate::channels::ChannelStore>>,
-        models: Vec<crate::provider::ModelConfig>,
-        tasks_config: crate::config::TasksConfig,
-        gc_config: crate::config::GcConfig,
-        update_session_title: bool,
-        config_auto_approve: Level,
         daemon_guard: Option<crate::daemon_lock::DataDirGuard>,
-        config_store: crate::config::ConfigStore,
     ) -> Result<Arc<Self>> {
+        // 启动时的生效快照；运行期一律经 `self.cfg()` 现读，不再各自留副本。
+        let effective = config_store.get();
+        let agent_config = effective.agent.clone();
         let session_store = storage.session_store();
         let message_store = storage.message_store();
         let todo_storage = storage.todo_store();
-        // Todo reminder interceptor is only wired up when the todo tool is enabled.
-        let todo_interceptor = agent_config.enable_todo_tool.then(|| {
-            Arc::new(crate::agent::TodoReminderInterceptor::new(
-                todo_storage.clone(),
-            ))
-        });
+        // Todo 提醒拦截器常驻安装，是否生效现读快照（`features.todo_tool`
+        // 是值类字段，reload 后下一个工作单元即跟随）。
+        let todo_enabled = config_store.clone();
+        let todo_interceptor = Some(Arc::new(
+            crate::agent::TodoReminderInterceptor::new(todo_storage.clone())
+                .with_enabled(move || todo_enabled.get().agent.enable_todo_tool),
+        ) as Arc<dyn crate::agent::UserMsgInterceptor>);
         let checkpoint_store = storage.checkpoint_store();
         let data_dir = storage.data_dir().to_path_buf();
         let data_dir_for_conductor = data_dir.clone();
         let project_store = storage.project_store();
         let pinned_session_store = storage.pinned_session_store();
         let favorite_store = storage.favorite_store();
-
-        // Build model registry (BTreeMap for ordering); reject duplicate names
-        // instead of silently letting the last entry win.
-        let mut models_map = std::collections::BTreeMap::new();
-        for m in models {
-            if let Some(prev) = models_map.insert(m.name.clone(), m) {
-                return Err(KernelError::Config(format!(
-                    "Duplicate model name '{}' in [[models]] (model_id '{}' would be \
-                     shadowed). Give each model a unique `name` — note that `name` \
-                     defaults to \"default\" when omitted.",
-                    prev.name, prev.model_id
-                )));
-            }
-        }
-        let models_map: Arc<std::collections::BTreeMap<String, crate::provider::ModelConfig>> =
-            Arc::new(models_map);
-
-        if !models_map.contains_key(&agent_config.default_model) {
-            tracing::warn!(
-                "default_model '{}' not found in models; sessions without a valid \
-                 model_key will fail to resolve a model",
-                agent_config.default_model
-            );
-        }
 
         let cron_store = if enable_cron {
             Some(storage.cron_store())
@@ -680,11 +519,10 @@ impl Kernel {
         ));
 
         let agent_shared = AgentShared::with_data_dir(
-            Arc::clone(&models_map),
-            agent_config.default_model.clone(),
+            config_store.clone(),
             task_store,
             Some(todo_storage),
-            compactor,
+            Some(agent_config.compactor.clone()),
             Some(session_store),
             Some(message_store),
             Some(storage.usage_store()),
@@ -694,7 +532,6 @@ impl Kernel {
             data_dir,
         )
         .with_cron(cron_store.clone(), Arc::clone(&cron_scheduler))
-        .with_config_auto_approve(config_auto_approve)
         .with_skill_scan_depth(skill_scan_depth)
         .with_persist_pool(persist_pool);
 
@@ -719,18 +556,16 @@ impl Kernel {
         );
         let rx = input_bus.subscribe_all();
         let intake = tokio_util::sync::CancellationToken::new();
-        let base_prompt = agent_config.system_prompt.clone();
         let notification_bus = Arc::new(crate::notification::NotificationBus::new());
         agent_shared
             .background_tasks
             .set_notification_bus(notification_bus.clone());
         let conductor = Arc::new(Conductor::new(
             agent_shared.clone(),
-            agent_config.clone(),
+            config_store.clone(),
             rx,
             event_bus,
             input_bus.clone(),
-            base_prompt,
             data_dir_for_conductor,
             notification_bus.clone(),
             intake.clone(),
@@ -746,11 +581,6 @@ impl Kernel {
             input_bus,
             conductor,
             storage: storage.clone(),
-            agent_config,
-            models: models_map,
-            tasks_config,
-            gc_config,
-            update_session_title,
             project_store,
             pinned_session_store,
             favorite_store,
@@ -761,9 +591,7 @@ impl Kernel {
             kv_cache: storage.kv_cache(),
             channel_manager,
             ext_routes: dashmap::DashMap::new(),
-            bind_sessions: crate::channels::bind::BindSessions::with_config_store(
-                config_store.clone(),
-            ),
+            bind_sessions: crate::channels::bind::BindSessions::new(config_store.clone()),
             notification_bus,
             shutdown,
             intake,
@@ -786,11 +614,11 @@ impl Kernel {
     /// and then every day at local midnight; per-run failures are logged and
     /// never interrupt the loop.
     fn start_auto_gc(&self) {
-        if !self.gc_config.auto {
+        if !self.cfg().gc.auto {
             return;
         }
         let storage = self.storage.clone();
-        let base_opts = crate::storage::GcOptions::from_config(&self.gc_config, false);
+        let base_opts = crate::storage::GcOptions::from_config(&self.cfg().gc, false);
         let conductor = self.conductor.clone();
         let agent_shared = self.agent_shared.clone();
         let input_bus = self.input_bus.clone();
@@ -1119,6 +947,7 @@ impl Kernel {
     /// List all available models (sorted by name)
     pub async fn list_models(&self) -> Result<Vec<ModelInfo>> {
         Ok(self
+            .cfg()
             .models
             .values()
             .map(|m| ModelInfo {
@@ -1135,14 +964,14 @@ impl Kernel {
         match self.session_store().await.get(session_id).await {
             Ok(Some(info)) => info
                 .model_key
-                .unwrap_or_else(|| self.agent_config.default_model.clone()),
-            _ => self.agent_config.default_model.clone(),
+                .unwrap_or_else(|| self.cfg().agent.default_model.clone()),
+            _ => self.cfg().agent.default_model.clone(),
         }
     }
 
     /// The configured default model key.
     pub fn default_model_key(&self) -> String {
-        self.agent_config.default_model.clone()
+        self.cfg().agent.default_model.clone()
     }
 
     /// Set the model for a session (persisted to database), returning the
@@ -1155,10 +984,10 @@ impl Kernel {
         session_id: &SessionId,
         key: &str,
     ) -> Result<Option<String>> {
-        if !self.models.contains_key(key) {
+        if !self.cfg().models.contains_key(key) {
             return Err(SessionError::Other(format!("Model '{key}' not found in config")).into());
         }
-        let default = key == self.agent_config.default_model;
+        let default = key == self.cfg().agent.default_model;
         let store = self.session_store().await;
         let rows_affected = if default {
             store.clear_model_key(session_id).await?
@@ -1210,11 +1039,12 @@ impl Kernel {
         };
         let mut model_key = info
             .model_key
-            .unwrap_or_else(|| self.agent_config.default_model.clone());
-        if !self.models.contains_key(&model_key) {
-            model_key.clone_from(&self.agent_config.default_model);
+            .unwrap_or_else(|| self.cfg().agent.default_model.clone());
+        if !self.cfg().models.contains_key(&model_key) {
+            model_key.clone_from(&self.cfg().agent.default_model);
         }
         let model_default = self
+            .cfg()
             .models
             .get(&model_key)
             .map_or(crate::compactor::DEFAULT_CONTEXT_WINDOW, |m| {
@@ -1299,9 +1129,7 @@ impl Kernel {
         let id = SessionId::new();
 
         // 未指定审批级别时回落到配置 auto_approve
-        let auto_approve_level = input
-            .auto_approve_level
-            .unwrap_or(self.agent_shared.config_auto_approve);
+        let auto_approve_level = input.auto_approve_level.unwrap_or(self.cfg().auto_approve);
 
         self.session_store()
             .await
@@ -1313,7 +1141,7 @@ impl Kernel {
                 // （与 set_session_model 的清钉选语义一致）。
                 model_key: input
                     .model_key
-                    .filter(|k| k != &self.agent_config.default_model),
+                    .filter(|k| k != &self.cfg().agent.default_model),
                 settings: input.context_window.filter(|&cw| cw > 0).map(|cw| {
                     crate::storage::SessionOverrides {
                         context_window: Some(cw),
@@ -1869,7 +1697,8 @@ impl Kernel {
             .clone()
             .expect("session_store not configured");
         let notification_bus = Arc::clone(&self.notification_bus);
-        let should_generate = tasks::session_title::should_generate(self.update_session_title);
+        let should_generate =
+            tasks::session_title::should_generate(self.cfg().update_session_title);
 
         if should_generate {
             self.spawn_session_title_generation(session_id, query);
@@ -2347,8 +2176,7 @@ impl Kernel {
         // The RPC path has no caller session to follow, so a per-run
         // session template uses defaults.
         let outcome =
-            crate::cron::create_cron_job(store, None, input, self.agent_shared.config_auto_approve)
-                .await?;
+            crate::cron::create_cron_job(store, None, input, self.cfg().auto_approve).await?;
         // 撞名返回既有 job 时没有任何变化，无需唤醒 scheduler。
         if outcome.created {
             self.notify_cron_scheduler();
@@ -2413,7 +2241,7 @@ impl Kernel {
             use crate::cron::CronAction;
             let floor_level = || {
                 self.agent_shared
-                    .config_auto_approve
+                    .auto_approve_level()
                     .max(crate::permission::Level::Caution)
                     .as_str()
                     .to_string()
@@ -2434,10 +2262,7 @@ impl Kernel {
                     session_template,
                 } => {
                     let mut tpl = session_template.unwrap_or_else(|| {
-                        crate::cron::capture_session_template(
-                            None,
-                            self.agent_shared.config_auto_approve,
-                        )
+                        crate::cron::capture_session_template(None, self.cfg().auto_approve)
                     });
                     tpl.auto_approve_level = Some(floor_level());
                     CronAction::SendMessage {
@@ -2544,7 +2369,7 @@ impl Kernel {
             &data_dir,
             &root,
             cron_store,
-            self.agent_shared.config_auto_approve,
+            self.cfg().auto_approve,
             &manifest,
             &crate::extension::Provenance {
                 source: source.clone(),

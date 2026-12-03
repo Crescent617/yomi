@@ -166,7 +166,7 @@ pub struct ToolCallRequest {
 }
 
 /// Thinking configuration for supported models
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ThinkingConfig {
     /// Enable thinking/reasoning output
@@ -190,7 +190,7 @@ impl Default for ThinkingConfig {
 }
 
 /// Model configuration
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ModelConfig {
     /// 模型的唯一标识名（如 "`claude_sonnet"、"gpt4o`"）

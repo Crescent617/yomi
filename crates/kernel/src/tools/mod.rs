@@ -366,7 +366,7 @@ impl ToolRegistry {
                     Arc::clone(&config.shared.cron_scheduler),
                     config.shared.session_store.clone(),
                     config.input_bus.cloned(),
-                    config.shared.config_auto_approve,
+                    config.shared.auto_approve_level(),
                     config.shared.data_dir.clone(),
                 ));
             } else {
