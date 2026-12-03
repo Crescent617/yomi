@@ -28,6 +28,11 @@ const RESTART_INSTANCE_TIMEOUT: Duration = Duration::from_secs(90);
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(10);
 /// RPC request timeout.
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+/// `Reload` 专用超时：reload 的 channel reconcile 串行做探活
+/// （10s/channel）与停实例 await（5s/channel），多 channel + 平台故障
+/// 时可超通用 `RPC_TIMEOUT`——client 报超时但 daemon 持锁继续落定，
+/// 用户看到「失败」系统实际已生效。与 restart 轮询预算同档放宽。
+const RELOAD_TIMEOUT: Duration = Duration::from_secs(90);
 /// Heartbeat interval in seconds.
 const HEARTBEAT_INTERVAL_SECS: u64 = 2;
 /// Heartbeat timeout in seconds (3 missed heartbeats).
@@ -95,6 +100,9 @@ pub struct RemoteKernel {
     /// Poll budget for the replacement instance after a wire restart.
     /// Field (not const) so tests can shrink it.
     pub(crate) restart_instance_timeout: Duration,
+    /// `Reload` RPC 的超时预算（见 [`RELOAD_TIMEOUT`]）。
+    /// Field (not const) so tests can shrink it.
+    pub(crate) reload_timeout: Duration,
 }
 
 impl RemoteKernel {
@@ -109,6 +117,7 @@ impl RemoteKernel {
             event_routers: Arc::new(EventRouterMap::new()),
             notification_tx,
             restart_instance_timeout: RESTART_INSTANCE_TIMEOUT,
+            reload_timeout: RELOAD_TIMEOUT,
         }
     }
 
@@ -161,6 +170,7 @@ impl RemoteKernel {
             event_routers,
             notification_tx,
             restart_instance_timeout: RESTART_INSTANCE_TIMEOUT,
+            reload_timeout: RELOAD_TIMEOUT,
         };
         *this.connection.lock().await = Some(Connection {
             write_half,
@@ -508,6 +518,17 @@ impl RemoteKernel {
     }
 
     async fn call_raw(&self, method: ReqMethod) -> Result<serde_json::Value> {
+        self.call_raw_with_timeout(method, RPC_TIMEOUT).await
+    }
+
+    /// `call_raw` with an explicit response budget — for RPCs whose
+    /// server-side work can legitimately outlive [`RPC_TIMEOUT`]
+    /// (e.g. `Reload`'s channel reconcile).
+    async fn call_raw_with_timeout(
+        &self,
+        method: ReqMethod,
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
         let id = self.req_id.next();
 
         // Grab write_half and install pending oneshot, then drop the
@@ -540,7 +561,7 @@ impl RemoteKernel {
             }
         }
 
-        match tokio::time::timeout(RPC_TIMEOUT, rx).await {
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(Ok(val))) => Ok(val),
             Ok(Ok(Err(e))) => {
                 // If the server sent a structured session error, try to

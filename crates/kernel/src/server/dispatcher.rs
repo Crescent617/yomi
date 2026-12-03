@@ -82,23 +82,27 @@ impl KernelServer {
 
             // ── Config ───────────────────────────────────────────────────
             ReqMethod::GetConfig => {
-                let path = self
-                    .config_path
-                    .clone()
-                    .unwrap_or_else(crate::config::Config::write_path);
+                // 读路径与写路径同源：store.path() 是配置路径的唯一事实
+                // 源（YOMI_CONFIG 指向不存在文件时，旧的 discover/write
+                // 双链会 set 写 A、get 读 B）。
                 rpc_body(
                     "get_config_failed",
-                    crate::config::Config::get_kernel_config_from(&path),
+                    crate::config::Config::get_kernel_config_from(
+                        self.kernel.config_store().path(),
+                    ),
                 )
             }
             ReqMethod::SetConfig { content } => {
-                let path = self
-                    .config_path
-                    .clone()
-                    .unwrap_or_else(crate::config::Config::write_path);
+                // 写盘路径单点化：store.path() 是配置路径的唯一事实源
+                // （与 reload 读盘同一路径），且与 reload 的
+                // prepare→commit 共用一把锁串行（TOCTOU 修复）——
+                // 写盘不再被 reload 窗口静默架空。
                 rpc_body(
                     "set_config_failed",
-                    crate::config::Config::set_kernel_config_at(&path, &content)
+                    self.kernel
+                        .config_store()
+                        .set_config_guarded(&content)
+                        .await
                         .map(|()| serde_json::Value::Null),
                 )
             }
@@ -119,6 +123,7 @@ impl KernelServer {
                     ),
                 }
             }
+            ReqMethod::Reload => rpc_body("reload_failed", self.kernel.reload_config().await),
             ReqMethod::ChannelBindBegin { platform, domain } => rpc_body(
                 "channel_bind_begin_failed",
                 self.kernel

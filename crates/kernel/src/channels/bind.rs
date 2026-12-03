@@ -147,11 +147,23 @@ enum BindOutcome {
 #[derive(Default)]
 pub struct BindSessions {
     sessions: Mutex<HashMap<String, BindSession>>,
+    /// 凭据落盘与 reload 串行用的配置锁句柄（`None` = 测试/无内核
+    /// 场景，落盘不加锁）。
+    config_store: Option<crate::config::ConfigStore>,
 }
 
 impl BindSessions {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 生产构造：凭据落盘与 reload 的 prepare→commit 共用一把锁
+    /// （写盘不再被 reload 窗口静默架空/回滚抹掉）。
+    pub fn with_config_store(store: crate::config::ConfigStore) -> Self {
+        Self {
+            sessions: Mutex::new(HashMap::new()),
+            config_store: Some(store),
+        }
     }
 
     /// 申请绑定链接。`platform` 当前仅支持 "feishu"；`domain` 缺省 feishu。
@@ -398,7 +410,20 @@ impl BindSessions {
             }
         };
 
-        let path = crate::config::Config::write_path();
+        // 落盘路径与 reload 读盘同源（store.path() 是配置路径的单点
+        // 事实源；无 store 的测试/无内核场景退回 write_path）。
+        let path = match &self.config_store {
+            Some(store) => store.path().to_path_buf(),
+            None => crate::config::Config::write_path(),
+        };
+        // 与 reload 的 prepare→commit 串行（TOCTOU 修复）：落盘要么
+        // 先于 reload 的读盘（被本次 reload 读到），要么后于其 commit
+        // （留在盘上等待下次 reload）——不会被静默架空，也不会被
+        // rollback_disk 无备份抹掉。guard 持有整个 read+upsert+write。
+        let _guard = match &self.config_store {
+            Some(store) => Some(store.reload_lock().await),
+            None => None,
+        };
         // 凭据快照移入阻塞任务，完成后随结果归还，避免额外克隆。
         let joined = tokio::task::spawn_blocking(move || {
             let r = apply_credentials(
@@ -592,7 +617,7 @@ fn backup_path(config_path: &std::path::Path) -> std::path::PathBuf {
 /// umask 默认的 0644）；Windows 无 unix mode 语义，按用户目录默认 ACL
 /// 写入。
 #[cfg(unix)]
-fn write_private_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+pub(crate) fn write_private_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     let mut f = std::fs::OpenOptions::new()
@@ -605,7 +630,7 @@ fn write_private_file(path: &std::path::Path, content: &str) -> std::io::Result<
 }
 
 #[cfg(windows)]
-fn write_private_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+pub(crate) fn write_private_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     std::fs::write(path, content)
 }
 

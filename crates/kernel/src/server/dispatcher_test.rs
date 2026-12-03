@@ -6,6 +6,7 @@ use crate::client::{KernelApi, RemoteKernel};
 use crate::config::Config;
 use crate::storage::AddFavoriteInput;
 use crate::types::{MessageId, SessionId};
+use std::sync::Arc;
 use tempfile::TempDir;
 
 /// 绑一个 ws 监听器（端口 0 由内核分配），返回读回实际端口后的地址。
@@ -44,18 +45,22 @@ async fn bind_platform(
     }
 }
 
-async fn setup_with_config_path(
-    config_path: Option<std::path::PathBuf>,
+async fn setup_with_restart_tx(
     restart_tx: Option<tokio::sync::mpsc::Sender<()>>,
-) -> (RemoteKernel, TempDir, tokio_util::sync::CancellationToken) {
+) -> (
+    RemoteKernel,
+    Arc<crate::kernel::Kernel>,
+    TempDir,
+    tokio_util::sync::CancellationToken,
+) {
     let tmp = TempDir::new().unwrap();
     let mut config = Config {
         data_dir: tmp.path().to_path_buf(),
         ..Config::default()
     };
     config.finalize();
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
-    let server = crate::server::KernelServer::with_lifecycle(kernel, config_path, restart_tx);
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
+    let server = crate::server::KernelServer::with_lifecycle(Arc::clone(&kernel), restart_tx);
     server.start(&config).await;
     let (addr, listener) = bind_platform(tmp.path()).await;
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -64,11 +69,12 @@ async fn setup_with_config_path(
         let _ = server.serve(vec![listener], serve_shutdown).await;
     });
     let client = RemoteKernel::connect(&addr).await.unwrap();
-    (client, tmp, shutdown)
+    (client, kernel, tmp, shutdown)
 }
 
 async fn setup() -> (RemoteKernel, TempDir, tokio_util::sync::CancellationToken) {
-    setup_with_config_path(None, None).await
+    let (client, _kernel, tmp, shutdown) = setup_with_restart_tx(None).await;
+    (client, tmp, shutdown)
 }
 
 fn make_input() -> AddFavoriteInput {
@@ -132,8 +138,14 @@ async fn test_config_wire_round_trip() {
     let config_path = root.path().join("config.toml");
     let original = "max_checkpoints = 7\n";
     std::fs::write(&config_path, original).unwrap();
-    let (client, _socket_dir, shutdown) =
-        setup_with_config_path(Some(config_path.clone()), None).await;
+    // 读写盘都走 ConfigStore 的路径（单点事实源）：用 YOMI_CONFIG
+    // 把 store 路径指到临时文件。进程级 env 与其它测试组共用一把锁
+    // （build_kernel 期间持有即可——store 路径在构建时定格）。
+    let (client, _kernel, _socket_dir, shutdown) = {
+        let _guard = crate::config::env_test_lock();
+        let _env = crate::config::EnvGuard::set("YOMI_CONFIG", &config_path);
+        setup_with_restart_tx(None).await
+    };
 
     let config = client.get_config().await.unwrap();
     assert_eq!(config.content, original);
@@ -185,7 +197,7 @@ async fn test_get_rules_wire_round_trip() {
 #[tokio::test]
 async fn test_restart_wire_request() {
     let (restart_tx, mut restart_rx) = tokio::sync::mpsc::channel(1);
-    let (mut client, _tmp, shutdown) = setup_with_config_path(None, Some(restart_tx)).await;
+    let (mut client, _kernel, _tmp, shutdown) = setup_with_restart_tx(Some(restart_tx)).await;
     // 生产默认 90s（罩慢 wind-down）；测试 server 故意不替换实例，
     // 收紧让第一次轮询迭代后直接走 Err 臂。
     client.restart_instance_timeout = std::time::Duration::from_secs(1);
@@ -279,8 +291,8 @@ async fn setup_ws_auth(
         ..Config::default()
     };
     config.finalize();
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
-    let server = crate::server::KernelServer::with_lifecycle(kernel, None, None);
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
+    let server = crate::server::KernelServer::with_lifecycle(kernel, None);
     server.start(&config).await;
     let auth = Some(crate::transport::auth_verifier(
         &crate::transport::hash_password(password),
@@ -484,8 +496,8 @@ async fn test_serve_accepts_connections_on_all_listeners() {
         ..Config::default()
     };
     config.finalize();
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
-    let server = crate::server::KernelServer::with_lifecycle(kernel, None, None);
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
+    let server = crate::server::KernelServer::with_lifecycle(kernel, None);
     server.start(&config).await;
 
     // 门组合按平台选：unix 下一扇 unix 门加一扇 ws 门；其余平台两扇
@@ -591,9 +603,9 @@ async fn run_starting_methods_rejected_after_intake_close() {
         ..Config::default()
     };
     config.finalize();
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     let kernel_handle = std::sync::Arc::clone(&kernel);
-    let server = crate::server::KernelServer::with_lifecycle(kernel, None, None);
+    let server = crate::server::KernelServer::with_lifecycle(kernel, None);
     server.start(&config).await;
     let (addr, listener) = bind_platform(tmp.path()).await;
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -685,5 +697,92 @@ async fn test_btw_wire_round_trip() {
     };
     assert!(saw_start, "Start must precede Done even on the error path");
     assert!(matches!(reason, crate::event::BtwEndReason::Error(_)));
+    shutdown.cancel();
+}
+
+/// review S3：YOMI_CONFIG 指向不存在的文件时，get/set 必须走同一条
+/// 路径（store.path() 单点事实源）——旧的 GetConfig 走 server 侧
+/// config_path/write_path 链，会出现「set 写 A、get 读 B」。
+#[tokio::test]
+async fn test_config_get_set_share_store_path_when_file_missing() {
+    let root = TempDir::new().unwrap();
+    // 刻意不创建文件：YOMI_CONFIG 指向不存在的目标。
+    let config_path = root.path().join("config.toml");
+    let (client, _kernel, _socket_dir, shutdown) = {
+        let _guard = crate::config::env_test_lock();
+        let _env = crate::config::EnvGuard::set("YOMI_CONFIG", &config_path);
+        setup_with_restart_tx(None).await
+    };
+
+    // set 写入 store 路径（文件此前不存在）。
+    let content = "max_checkpoints = 3\n";
+    client.set_config(content.to_string()).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), content);
+
+    // get 读同一路径：路径字段与内容都指向 YOMI_CONFIG。
+    let config = client.get_config().await.unwrap();
+    assert_eq!(config.path, config_path.to_string_lossy());
+    assert_eq!(config.content, content);
+
+    shutdown.cancel();
+}
+
+/// review S1：reload 走独立长超时（默认 90s，同 restart 轮询预算
+/// 一档）——channel reconcile 的探活/stop 串行叠加可超通用 RPC
+/// 超时（30s），通用超时会报「失败」而 daemon 持锁继续落定。
+/// 用 reload_lock 人为压住服务端 reload，验证 reload 的响应预算
+/// 来自自有字段而非通用超时。
+#[tokio::test]
+async fn test_reload_uses_its_own_rpc_timeout() {
+    let root = TempDir::new().unwrap();
+    let config_path = root.path().join("config.toml");
+    // 整个测试持有 env 锁：reload 的 parse_effective_config 会读进程
+    // env（YOMI_DATA_DIR 等），且 store 路径必须指向受控文件——不能
+    // 让 reload 读到开发者真实的 ~/.yomi/config.toml。
+    let _guard = crate::config::env_test_lock();
+    let _env = crate::config::EnvGuard::set("YOMI_CONFIG", &config_path);
+    // 隔离宿主进程带进来的 YOMI_DATA_DIR override：data_dir 必须
+    // 来自文件，才能与启动快照一致（reload 无变化短路）。
+    let _data_dir_env = crate::config::EnvGuard::remove("YOMI_DATA_DIR");
+    let (mut client, kernel, tmp, shutdown) = setup_with_restart_tx(None).await;
+    // 盘上内容与启动快照一致（data_dir 同 build）→ reload 无变化短路。
+    std::fs::write(
+        &config_path,
+        format!("data_dir = \"{}\"\n", tmp.path().display()),
+    )
+    .unwrap();
+
+    assert!(
+        client.reload_timeout > std::time::Duration::from_secs(30),
+        "reload budget must exceed the generic RPC timeout (30s)"
+    );
+
+    // 压住 reload_lock：服务端 reload 阻塞到 guard 释放。
+    let store = kernel.config_store();
+    let guard = store.reload_lock().await;
+
+    // 自有预算收紧到 1s：必须等满预算才超时（证明 reload 用的是
+    // 这个字段，而不是共享的 30s 常量）。
+    client.reload_timeout = std::time::Duration::from_secs(1);
+    let started = std::time::Instant::now();
+    let err = client
+        .reload()
+        .await
+        .expect_err("reload blocked on the lock must time out");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(1),
+        "reload must wait out its own budget, got {:?}",
+        started.elapsed()
+    );
+    assert!(
+        err.to_string().contains("timed out"),
+        "expected an RPC timeout, got: {err}"
+    );
+    drop(guard);
+
+    // 超时只影响那一次调用：锁释放后 reload 正常完成。
+    let resp = client.reload().await.unwrap();
+    assert_eq!(resp["changed"], false);
+
     shutdown.cancel();
 }

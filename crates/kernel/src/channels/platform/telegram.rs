@@ -12,6 +12,10 @@ use crate::channels::{ChannelError, ChannelEvent, ChannelMessage, PlatformAdapte
 pub struct TelegramAdapter {
     bot: Bot,
     bot_username: tokio::sync::OnceCell<String>,
+    /// 蓝绿重建的接班 receiver 置 true：服务端确认位点即旧实例的
+    /// 处理位点，未确认的更新是重建窗口的在途消息——续传，不能像
+    /// 冷启动那样 skip_backlog 确认丢弃（review M1）。
+    resume_pending: bool,
 }
 
 /// Display name for a message header — Telegram carries it in the
@@ -39,7 +43,7 @@ where
 }
 
 impl TelegramAdapter {
-    pub fn new(token: String) -> Self {
+    pub fn new(token: String, resume_pending: bool) -> Self {
         let client = teloxide_core::net::default_reqwest_settings()
             .timeout(std::time::Duration::from_mins(1))
             .build()
@@ -49,6 +53,7 @@ impl TelegramAdapter {
         Self {
             bot,
             bot_username: tokio::sync::OnceCell::new(),
+            resume_pending,
         }
     }
 
@@ -445,14 +450,22 @@ impl PlatformAdapter for TelegramAdapter {
         // up to 24h and the polling offset lives only in memory, so a
         // restart would otherwise replay the last unconfirmed batch —
         // duplicate steers, replies, and reactions for messages already
-        // handled.
-        let mut offset: i64 = skip_backlog(&self.bot).await;
+        // handled. 蓝绿重建的接班 receiver 除外：此刻的未确认更新是
+        // 重建窗口的在途消息，从服务端确认位点续传（offset 0 = 不确认
+        // 任何东西、从最早未确认更新拉起）。
+        let mut offset: i64 = if self.resume_pending {
+            0
+        } else {
+            skip_backlog(&self.bot).await
+        };
 
         info!("starting Telegram long polling receiver");
 
         loop {
             let mut req = self.bot.get_updates();
-            req.offset = Some(offset as i32);
+            // offset 0（续传起点 / skip 失败兜底）= 不传：从最早未确认
+            // 更新拉起，且不确认任何更新。
+            req.offset = (offset > 0).then_some(offset as i32);
             req.limit = Some(100);
             req.timeout = Some(30);
 
@@ -548,6 +561,24 @@ impl PlatformAdapter for TelegramAdapter {
         }
 
         Ok(())
+    }
+
+    /// 真探活（review M1）：一次 getMe 即可分辨坏 token——getUpdates
+    /// 的 401 在 receiver 里只打 debug 每 2s 重试、永不上浮，蓝绿
+    /// 切换全靠这个信号兜底，缺了它凭据改错就是盲切。网络类失败
+    /// 同样报 false：探活窗口短，保守保留旧连接。
+    async fn await_ready(&self, timeout: std::time::Duration) -> bool {
+        match tokio::time::timeout(timeout, self.bot.get_me().send()).await {
+            Ok(Ok(_)) => true,
+            Ok(Err(e)) => {
+                debug!(error = %e, "Telegram readiness probe (getMe) failed");
+                false
+            }
+            Err(_) => {
+                debug!("Telegram readiness probe (getMe) timed out");
+                false
+            }
+        }
     }
 
     async fn send_message(

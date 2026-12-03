@@ -17,9 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 新增 `yomi config reload`：daemon 从磁盘热更配置、不整机重启。`[[channels]]` 段即时生效（`require_mention` 等 gate 参数就地热更；增删启停与凭据轮换走实例重建，先探活再切换，凭据改错保留旧连接）；`agent`/`tasks`/`models`/`gc`/`features`/`auto_approve`/`max_checkpoints` 只更新快照、下次重启完全生效（输出列入 `pending_restart`）；`data_dir`/`log_dir`/`socket_auth_hash`/`[env]`/`skill_folders`/`skill_scan_depth` 保持当前生效值并在输出里点名需重启，磁盘保留修改、重启后生效。配置文件缺失时报错并保持现状；应用失败时内存保持旧配置、磁盘回滚到上一份生效内容（被拒内容备份为 `.rejected-<时间>.bak`）。
 - 飞书回复里的 `<details>`/`<summary>` 折叠块渲染成真正可折叠的面板：摘要是面板标题，标题前带箭头，展开时箭头转向下方，默认收起；此前标签会当字面文本显示。正文里嵌套的折叠块同样嵌套呈现。
 - 浏览器可以直连 daemon 的 ws 监听：鉴权 token 可放在子协议 `yomi.auth.<token>` 里（浏览器无法给 WebSocket 设请求头），服务端回显 `yomi.v1`；带 `Authorization` 头的客户端行为不变。
 - Release 新增 Linux ARM64 命令行产物（`yomi-<版本>-aarch64-unknown-linux-gnu.tar.gz`）：树莓派、ARM 服务器等 aarch64 Linux 设备可直接下载使用。
+
 
 ## [0.11.37] - 2026-12-02
 

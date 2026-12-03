@@ -67,6 +67,17 @@ impl KernelApi for RemoteKernel {
         self.call_unit(ReqMethod::SetConfig { content }).await
     }
 
+    async fn reload(&self) -> Result<serde_json::Value> {
+        // reload 走独立长超时（RELOAD_TIMEOUT）：channel reconcile 的
+        // 探活/stop 串行叠加可超通用 RPC 超时，那时 client 报「失败」
+        // 而 daemon 持锁继续落定——结果与观感必须一致。
+        self.ensure_connected().await?;
+        let value = self
+            .call_raw_with_timeout(ReqMethod::Reload, self.reload_timeout)
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
     async fn restart(&self) -> Result<()> {
         let old_instance_id = self.server_instance_id().await?;
         self.call(ReqMethod::Restart).await?;

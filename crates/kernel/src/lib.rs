@@ -111,7 +111,7 @@ pub async fn init_kernel(
     config.finalize();
     config.validate()?;
 
-    let kernel = build_kernel(&config, enable_cron).await?;
+    let kernel = build_kernel(&config, enable_cron, config_file.as_deref()).await?;
     // 每个进程只 init 一次 kernel（daemon / GUI 自起 daemon 共用本函数）：
     // 在这里清 temp 里的历史 shell 日志，前端不必各自记得做一次。
     let swept = crate::utils::spawn::sweep_stale_logs(&std::env::temp_dir());
@@ -155,8 +155,17 @@ pub async fn build_agent_config(config: &Config) -> AgentConfig {
 /// `config.data_dir` is used to resolve relative skill folders and build the agent config.
 /// This function does not discover or load config — callers must do that first.
 ///
+/// `config_file` is the path the caller actually loaded `config` from
+/// (`None` = built from defaults); the config store anchors to it so
+/// reload reads back the same file (review M3). `None` falls back to
+/// [`Config::write_path`] as the future write target.
+///
 /// Returns the fully constructed `Kernel` wrapped in an `Arc`.
-pub async fn build_kernel(config: &Config, enable_cron: bool) -> Result<Arc<Kernel>> {
+pub async fn build_kernel(
+    config: &Config,
+    enable_cron: bool,
+    config_file: Option<&std::path::Path>,
+) -> Result<Arc<Kernel>> {
     tokio::fs::create_dir_all(&config.data_dir)
         .await
         .map_err(|e| KernelError::storage(format!("Failed to create data directory: {e}")))?;
@@ -225,6 +234,16 @@ pub async fn build_kernel(config: &Config, enable_cron: bool) -> Result<Arc<Kern
 
     let agent_config = build_agent_config(config).await;
 
+    // 运行期配置快照：store 路径必须与调用方实际加载的文件同源
+    // （init_kernel 解析出的 config_file 直接传入，review M3——
+    // 不在这里重新 discover：测试与 TUI 直接 build_kernel 时进程
+    // 环境里的 YOMI_CONFIG/~/.yomi 可能与 config 的实际来源无关）。
+    // 无来源文件（全新装机/纯默认）才落到 write_path 作为未来写入
+    // 目标。现有文件内容记为 last_good（reload 应用失败时的磁盘
+    // 回滚源）。
+    let store_path = config_file.map_or_else(Config::write_path, std::path::Path::to_path_buf);
+    let config_store = crate::config::ConfigStore::new(config.clone(), store_path);
+
     let kernel = Kernel::new(
         &storage,
         agent_config,
@@ -244,7 +263,9 @@ pub async fn build_kernel(config: &Config, enable_cron: bool) -> Result<Arc<Kern
         config.features.update_session_title_enabled(),
         config.auto_approve,
         daemon_guard,
+        config_store,
     )?;
+    kernel.set_self_weak(Arc::downgrade(&kernel));
 
     Ok(kernel)
 }
