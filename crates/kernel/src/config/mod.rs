@@ -912,6 +912,42 @@ pub(crate) fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
     ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 测试用 env RAII guard：drop 时恢复旧值（原本不存在则删除）——
+/// 断言 panic 也不会把脏 env 泄漏给后续测试。与 [`env_test_lock`]
+/// 搭配使用（guard 管清理，锁管互斥）。
+#[cfg(test)]
+pub(crate) struct EnvGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+#[cfg(test)]
+impl EnvGuard {
+    pub(crate) fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, prev }
+    }
+
+    /// 删除变量（drop 时恢复原值）——用于隔离宿主环境泄漏进测试
+    /// 进程的 env（如 daemon 导出的 `YOMI_DATA_DIR`）。
+    pub(crate) fn remove(key: &'static str) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::remove_var(key);
+        Self { key, prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(prev) => std::env::set_var(self.key, prev),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
+
 #[cfg(test)]
 #[path = "config_test.rs"]
 mod tests;

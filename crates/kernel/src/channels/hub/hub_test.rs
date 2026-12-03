@@ -12281,9 +12281,9 @@ async fn build_reload_test_kernel(dir: &std::path::Path, content: &str) -> Arc<K
     let mut config = crate::config::Config::from_file(&path).unwrap();
     config.apply_env_overrides();
     config.finalize();
-    std::env::set_var("YOMI_CONFIG", &path);
+    let config_env = crate::config::EnvGuard::set("YOMI_CONFIG", &path);
     let kernel = crate::build_kernel(&config, false).await.unwrap();
-    std::env::remove_var("YOMI_CONFIG");
+    drop(config_env);
     kernel
 }
 
@@ -12629,7 +12629,8 @@ async fn reload_config_warns_and_stops_channels_when_config_file_deleted() {
     let _guard = crate::config::env_test_lock();
     // data_dir 走 env override：配置文件保持「无 data_dir 行」的默认
     // 形态——否则删文件先撞 C 类（data_dir）拒绝，走不到收敛路径。
-    std::env::set_var("YOMI_DATA_DIR", tmp.path());
+    // EnvGuard 兜底清理：断言 panic 也不会把脏 env 泄漏给后续测试。
+    let _data_dir_env = crate::config::EnvGuard::set("YOMI_DATA_DIR", tmp.path());
     let path = tmp.path().join("config.toml");
     std::fs::write(
         &path,
@@ -12640,9 +12641,9 @@ async fn reload_config_warns_and_stops_channels_when_config_file_deleted() {
     let mut config = crate::config::Config::from_file(&path).unwrap();
     config.apply_env_overrides();
     config.finalize();
-    std::env::set_var("YOMI_CONFIG", &path);
+    let config_env = crate::config::EnvGuard::set("YOMI_CONFIG", &path);
     let kernel = crate::build_kernel(&config, false).await.unwrap();
-    std::env::remove_var("YOMI_CONFIG");
+    drop(config_env);
     let hub = kernel.channel_manager().expect("hub exists with channels");
     // build_kernel 不起 channel（start_all 在 server 启动路径）——以 mock
     // 工厂把实例拉起（真 feishu adapter 的 receiver 会打真实网络）。
@@ -12682,5 +12683,5 @@ async fn reload_config_warns_and_stops_channels_when_config_file_deleted() {
     );
 
     kernel.stop().await;
-    std::env::remove_var("YOMI_DATA_DIR");
 }
+

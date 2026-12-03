@@ -732,3 +732,40 @@ fn skill_scan_depth_zero_is_clamped_to_default_in_finalize() {
         crate::skill::DEFAULT_SKILL_SCAN_DEPTH
     );
 }
+
+/// EnvGuard（测试基建）：drop 必须恢复旧值 / 删除新建变量——断言
+/// panic 时靠它兜底清理，不污染后续测试。
+#[test]
+fn env_guard_restores_previous_state_on_drop() {
+    const KEY: &str = "YOMI_ENV_GUARD_SELF_TEST";
+    let _lock = env_test_lock();
+
+    // 原本不存在：drop 后删除。
+    std::env::remove_var(KEY);
+    {
+        let _guard = EnvGuard::set(KEY, "first");
+        assert_eq!(std::env::var(KEY).unwrap(), "first");
+        let _inner = EnvGuard::set(KEY, "second");
+        assert_eq!(std::env::var(KEY).unwrap(), "second");
+    }
+    assert!(
+        std::env::var(KEY).is_err(),
+        "guard must remove a previously-unset var"
+    );
+
+    // 原本存在：drop 后恢复旧值。
+    std::env::set_var(KEY, "outer");
+    {
+        let _guard = EnvGuard::set(KEY, "inner");
+        assert_eq!(std::env::var(KEY).unwrap(), "inner");
+    }
+    assert_eq!(std::env::var(KEY).unwrap(), "outer");
+
+    // remove：drop 后恢复被删的值。
+    {
+        let _guard = EnvGuard::remove(KEY);
+        assert!(std::env::var(KEY).is_err());
+    }
+    assert_eq!(std::env::var(KEY).unwrap(), "outer");
+    std::env::remove_var(KEY);
+}
