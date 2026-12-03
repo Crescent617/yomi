@@ -5,7 +5,7 @@ use tokio::task::JoinHandle;
 use tracing::Instrument;
 
 use crate::agent::AgentShared;
-use crate::agent::{Agent, AgentConfig, AgentInput, AgentSpawnArgs, AgentState};
+use crate::agent::{Agent, AgentInput, AgentSpawnArgs, AgentState};
 use crate::comms::{EventBus, InputBus, InputBusSubscriber, Mailbox};
 use crate::event::{
     AgentEvent, AgentStatus, BtwEndReason, BtwEvent, Event, InternalEvent, StopReason,
@@ -19,13 +19,12 @@ use crate::types::{Message, SessionId};
 /// `InputBus` 的唯一消费者，负责 Mailbox 管理、Agent lazy spawn、Cancel 分发。
 pub struct Conductor {
     agent_shared: Arc<AgentShared>,
-    agent_config: AgentConfig,
+    config: crate::config::ConfigStore,
     active: DashMap<SessionId, ActiveAgent>,
     mailboxes: DashMap<SessionId, Arc<Mailbox>>,
     rx: std::sync::Mutex<Option<InputBusSubscriber>>,
     event_bus: Arc<EventBus>,
     input_bus: Arc<InputBus>,
-    base_prompt: String,
     data_dir: std::path::PathBuf,
     /// Per-session spawn lock to prevent duplicate agent creation races.
     spawn_locks: DashMap<SessionId, Arc<tokio::sync::Mutex<()>>>,
@@ -44,6 +43,11 @@ pub struct Conductor {
 }
 
 impl Conductor {
+    /// 当前生效的 agent 配置（每处现读快照：reload 后下一条消息/下一轮迭代即生效）。
+    fn cfg(&self) -> Arc<crate::config::Snapshot> {
+        self.config.get()
+    }
+
     /// 标记会话已删除（幂等）。详见 `deleted_sessions` 字段注释。
     pub fn tombstone_session(&self, session_id: &SessionId) {
         self.deleted_sessions.insert(session_id.clone());
@@ -65,9 +69,10 @@ struct SessionContext {
     closed: Vec<Message>,
     session_info: Option<crate::storage::SessionInfo>,
     cwd: std::path::PathBuf,
+    /// 组装好的系统提示（spawn 与旁问共用同一份，避免两条路径漂移）。
+    base_prompt: String,
     base_clone: Arc<AgentShared>,
     skills: Vec<Arc<crate::skill::Skill>>,
-    base_prompt: String,
     tool_blocklist: Vec<String>,
     tool_flags: crate::tools::ToolFlags,
     ext_tools: Vec<Arc<dyn crate::tools::Tool>>,
@@ -86,25 +91,23 @@ impl Conductor {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         agent_shared: Arc<AgentShared>,
-        agent_config: AgentConfig,
+        config: crate::config::ConfigStore,
         rx: InputBusSubscriber,
         event_bus: Arc<EventBus>,
         input_bus: Arc<InputBus>,
-        base_prompt: String,
         data_dir: std::path::PathBuf,
         notification_bus: Arc<NotificationBus>,
         intake: tokio_util::sync::CancellationToken,
     ) -> Self {
         Self {
             agent_shared,
-            agent_config,
+            config,
             active: DashMap::new(),
             mailboxes: DashMap::new(),
             rx: std::sync::Mutex::new(Some(rx)),
             btw: Arc::new(BtwTracker::new(Arc::clone(&event_bus))),
             event_bus,
             input_bus,
-            base_prompt,
             data_dir,
             spawn_locks: DashMap::new(),
             notification_bus,
@@ -741,7 +744,7 @@ impl Conductor {
         // 知情决策而非痕迹被抹后的无意识重跑。
         let (history, closed) = crate::agent::MessageBuffer::close_dangling_tool_batches(
             &history,
-            self.agent_config.max_tool_output_length,
+            self.cfg().agent.max_tool_output_length,
         );
         if !closed.is_empty() {
             tracing::debug!(
@@ -820,7 +823,7 @@ impl Conductor {
             Some(hub) if !is_sub_agent => hub.session_channel_supports_cards(sid).await,
             _ => false,
         };
-        let mut tool_blocklist = self.agent_config.tool_blocklist.clone();
+        let mut tool_blocklist = self.cfg().agent.tool_blocklist.clone();
         if !tool_blocklist
             .iter()
             .any(|p| p == crate::tools::ask_user::ASK_USER_TOOL_NAME)
@@ -866,10 +869,10 @@ impl Conductor {
         // narrower predicate than the ask_user blocklist above, which
         // covers every sub-agent outright.
         let base_prompt = crate::prompt::compose_system_prompt(crate::prompt::SystemPromptParts {
-            base_prompt: self.base_prompt.clone(),
+            base_prompt: self.cfg().agent.system_prompt.clone(),
             template_body: template.as_ref().map(|t| t.body.clone()),
             is_sub_agent,
-            enable_attachments: self.agent_config.enable_attachments,
+            enable_attachments: self.cfg().agent.enable_attachments,
             channel_routed,
             watch: watch_routing.map(|routing| {
                 (
@@ -894,9 +897,9 @@ impl Conductor {
         // conductor, not the agent: sub-agent sessions must not spawn
         // further sub-agents, nor manage cron jobs.
         let tool_flags =
-            crate::tools::ToolFlags::new(self.agent_config.enable_subagent && !is_sub_agent)
-                .with_cron(self.agent_config.enable_cron_tool && !is_sub_agent)
-                .with_todo(self.agent_config.enable_todo_tool);
+            crate::tools::ToolFlags::new(self.cfg().agent.enable_subagent && !is_sub_agent)
+                .with_cron(self.cfg().agent.enable_cron_tool && !is_sub_agent)
+                .with_todo(self.cfg().agent.enable_todo_tool);
 
         // tools/ 目录外挂（现场扫描快照）：代理工具的收口与内建一致
         // （blocklist 与撞名让位在 `ToolRegistry::assemble` 收口）。
@@ -907,9 +910,9 @@ impl Conductor {
             closed,
             session_info,
             cwd,
+            base_prompt,
             base_clone: Arc::new(base_clone),
             skills,
-            base_prompt,
             tool_blocklist,
             tool_flags,
             ext_tools,
@@ -935,10 +938,10 @@ impl Conductor {
         );
         let skills = self.agent_shared.skill_loader.load(skill_folders).await;
         let composed = crate::prompt::compose_system_prompt(crate::prompt::SystemPromptParts {
-            base_prompt: self.base_prompt.clone(),
+            base_prompt: self.cfg().agent.system_prompt.clone(),
             template_body: None,
             is_sub_agent: false,
-            enable_attachments: self.agent_config.enable_attachments,
+            enable_attachments: self.cfg().agent.enable_attachments,
             channel_routed: false,
             watch: None,
             rules_chat: None,
@@ -1170,11 +1173,11 @@ impl Conductor {
         let args = AgentSpawnArgs::new(ctx.base_prompt, sid.0.clone(), mailbox, ctx.cwd.clone())
             .with_skills(ctx.skills)
             .with_arc_history(ctx.history)
-            .with_max_iterations(self.agent_config.max_iterations)
-            .with_tool_loop_guard(self.agent_config.tool_loop_guard())
+            .with_max_iterations(self.cfg().agent.max_iterations)
+            .with_tool_loop_guard(self.cfg().agent.tool_loop_guard())
             .with_tool_flags(ctx.tool_flags)
             .with_tool_blocklist(ctx.tool_blocklist)
-            .with_max_tool_output_length(self.agent_config.max_tool_output_length)
+            .with_max_tool_output_length(self.cfg().agent.max_tool_output_length)
             .with_cancel_token(cancel_token.clone())
             .with_input_bus(self.input_bus.clone())
             .with_ext_tools(ctx.ext_tools);

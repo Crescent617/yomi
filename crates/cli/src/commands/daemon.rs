@@ -4,9 +4,12 @@ use clap::Subcommand;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// `yomi config reload`：让 daemon 从磁盘热更配置（不整机重启）。命中必须
-/// 重启的字段（C 类）时其余改动照常生效，这些字段保持原值并在输出里点名，
-/// 想让它生效请 `yomi daemon restart`。
+/// `yomi config reload`：让 daemon 从磁盘热更配置（不整机重启）。
+///
+/// 值类字段（`agent` / `models` / `tasks` / `gc` / `channels` / `features` /
+/// `auto_approve` / `max_checkpoints` …）reload 即生效；资源类字段
+/// （`data_dir` / `log_dir` / `socket_auth_hash` / `[env]` / `skill_folders` /
+/// `skill_scan_depth`）只能重启，命中就被拒并列名——没有「部分生效」这种状态。
 pub async fn reload(_global: &GlobalArgs) -> Result<()> {
     let kernel = crate::daemon::connect_strict().await?;
     let result = kernel::client::KernelApi::reload(&kernel).await?;
@@ -24,26 +27,41 @@ pub async fn reload(_global: &GlobalArgs) -> Result<()> {
     };
     if result.get("changed") == Some(&serde_json::Value::Bool(false)) {
         println!("Config unchanged; nothing to reload");
-    } else {
-        println!("Config reloaded");
-        let applied = names("applied");
-        if !applied.is_empty() {
-            println!("hot-applied: {}", applied.join(", "));
+        return Ok(());
+    }
+    println!("Config reloaded");
+    let applied = names("applied");
+    if !applied.is_empty() {
+        println!("applied: {}", applied.join(", "));
+    }
+    Ok(())
+}
+
+/// `yomi config status`：盘上与运行中的差异——哪些能热更、哪些要重启、
+/// 盘上那份是否根本解析不了、上次 reload 为什么失败。daemon 没在跑也能
+/// 回答前两项之外的「上次失败原因」以外的部分（此时它只报盘上的内容）。
+pub async fn config_status(_global: &GlobalArgs) -> Result<()> {
+    let kernel = crate::daemon::connect_strict().await?;
+    let status = kernel::client::KernelApi::config_status(&kernel).await?;
+    println!("config file: {}", status.path);
+    if status.drift {
+        if !status.hot.is_empty() {
+            println!("applies on `yomi config reload`: {}", status.hot.join(", "));
         }
-        let pending = names("pending_restart");
-        if !pending.is_empty() {
+        if !status.restart_only.is_empty() {
             println!(
-                "note: {} changed but fully applies on the next daemon restart",
-                pending.join(", ")
+                "requires `yomi daemon restart`: {}",
+                status.restart_only.join(", ")
             );
         }
+        if let Some(invalid) = &status.invalid {
+            println!("unparsable: {invalid}");
+        }
+    } else {
+        println!("in sync with the running config");
     }
-    let restart = names("restart_required");
-    if !restart.is_empty() {
-        println!(
-            "requires daemon restart to apply (kept at current values): {}",
-            restart.join(", ")
-        );
+    if let Some(error) = &status.last_error {
+        println!("last reload failed: {error}");
     }
     Ok(())
 }

@@ -1060,12 +1060,10 @@ pub trait PlatformAdapter: Send + Sync {
     /// 结果。凭据类错误常在 receiver 里无限重试、永不上浮——reconcile
     /// 的 Rebuild 以此为准决定切换还是保留旧连接。
     ///
-    /// 默认立即就绪 = 盲切：生产适配器必须显式实现（feishu 看 ws
-    /// 握手结果，telegram 用一次 getMe 分辨坏 token），否则凭据改错
-    /// 时重建会杀掉好连接换一个永远连不上的（review M1）。
-    async fn await_ready(&self, _timeout: std::time::Duration) -> bool {
-        true
-    }
+    /// 刻意没有默认实现：默认「立即就绪」等于盲切，凭据改错会杀掉好
+    /// 连接换一个永远连不上的。每个适配器必须自己回答「怎么算连上了」
+    /// （feishu 看 ws 握手结果，telegram 用一次 `getMe` 分辨坏 token）。
+    async fn await_ready(&self, timeout: std::time::Duration) -> bool;
 
     /// Send a message (text, image, etc.) back to the platform.
     ///

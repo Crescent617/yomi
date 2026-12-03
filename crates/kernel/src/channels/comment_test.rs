@@ -34,6 +34,10 @@ impl CommentMockAdapter {
 
 #[async_trait::async_trait]
 impl PlatformAdapter for CommentMockAdapter {
+    async fn await_ready(&self, _timeout: std::time::Duration) -> bool {
+        true // mock：不依赖真实网络，构造即就绪
+    }
+
     async fn run_receiver(
         &self,
         _incoming: mpsc::Sender<ChannelEvent>,

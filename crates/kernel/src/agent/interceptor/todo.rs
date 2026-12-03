@@ -11,6 +11,9 @@ pub struct TodoReminderInterceptor {
     todo_storage: Arc<dyn TodoStore>,
     /// Trigger every `interval` user messages since the last todo tool call
     interval: usize,
+    /// 这个拦截器此刻是否该工作（`features.todo_tool` 关掉时静默）：
+    /// 每消息现读，改配置 reload 后立即跟随，不必重建内核。
+    enabled: Box<dyn Fn() -> bool + Send + Sync>,
 }
 
 impl TodoReminderInterceptor {
@@ -18,6 +21,7 @@ impl TodoReminderInterceptor {
         Self {
             todo_storage,
             interval: 3,
+            enabled: Box::new(|| true),
         }
     }
 
@@ -25,6 +29,13 @@ impl TodoReminderInterceptor {
     #[must_use]
     pub const fn with_interval(mut self, interval: usize) -> Self {
         self.interval = interval;
+        self
+    }
+
+    /// 是否启用的现读判据（默认恒真——测试与无配置场景）。
+    #[must_use]
+    pub fn with_enabled(mut self, enabled: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.enabled = Box::new(enabled);
         self
     }
 
@@ -93,7 +104,7 @@ impl TodoReminderInterceptor {
 #[async_trait]
 impl UserMsgInterceptor for TodoReminderInterceptor {
     async fn intercept(&self, content: &mut Vec<ContentBlock>, ctx: &InterceptCtx<'_>) {
-        if self.interval == 0 {
+        if self.interval == 0 || !(self.enabled)() {
             return;
         }
 

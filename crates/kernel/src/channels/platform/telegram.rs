@@ -14,7 +14,7 @@ pub struct TelegramAdapter {
     bot_username: tokio::sync::OnceCell<String>,
     /// 蓝绿重建的接班 receiver 置 true：服务端确认位点即旧实例的
     /// 处理位点，未确认的更新是重建窗口的在途消息——续传，不能像
-    /// 冷启动那样 skip_backlog 确认丢弃（review M1）。
+    /// 冷启动那样 `skip_backlog` 确认丢弃。
     resume_pending: bool,
 }
 

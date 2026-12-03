@@ -42,8 +42,8 @@ impl Kernel {
         session_id: SessionId,
         query: String,
     ) {
-        let fast_model = self.tasks_config.fast_model.clone();
-        let models = Arc::clone(&self.models);
+        let fast_model = self.cfg().tasks.fast_model.clone();
+        let models = Arc::clone(&self.cfg().models);
         let agent_shared = Arc::clone(&self.agent_shared);
         let session_store = self
             .agent_shared

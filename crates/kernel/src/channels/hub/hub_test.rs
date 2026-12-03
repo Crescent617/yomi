@@ -88,6 +88,10 @@ async fn last_outgoing_text(mock: &MockAdapter) -> String {
 
 #[async_trait::async_trait]
 impl PlatformAdapter for MockAdapter {
+    async fn await_ready(&self, _timeout: std::time::Duration) -> bool {
+        true // mock：不依赖真实网络，构造即就绪
+    }
+
     async fn run_receiver(
         &self,
         _incoming: mpsc::Sender<ChannelEvent>,
@@ -1379,6 +1383,10 @@ impl CardMockAdapter {
 
 #[async_trait::async_trait]
 impl PlatformAdapter for CardMockAdapter {
+    async fn await_ready(&self, _timeout: std::time::Duration) -> bool {
+        true // mock：不依赖真实网络，构造即就绪
+    }
+
     async fn run_receiver(
         &self,
         _incoming: mpsc::Sender<ChannelEvent>,
@@ -5344,6 +5352,10 @@ struct HistoryMockAdapter {
 
 #[async_trait::async_trait]
 impl PlatformAdapter for HistoryMockAdapter {
+    async fn await_ready(&self, _timeout: std::time::Duration) -> bool {
+        true // mock：不依赖真实网络，构造即就绪
+    }
+
     async fn run_receiver(
         &self,
         _incoming: mpsc::Sender<ChannelEvent>,
@@ -10287,6 +10299,10 @@ struct NotifyMockAdapter {
 
 #[async_trait::async_trait]
 impl PlatformAdapter for NotifyMockAdapter {
+    async fn await_ready(&self, _timeout: std::time::Duration) -> bool {
+        true // mock：不依赖真实网络，构造即就绪
+    }
+
     async fn run_receiver(
         &self,
         _incoming: mpsc::Sender<ChannelEvent>,
@@ -12305,8 +12321,8 @@ async fn live_channel_config_reads_instance_config_and_falls_back() {
 
 // ── Kernel::reload_config 端到端（唯一生效入口的接线守护） ───────────
 
-/// YOMI_CONFIG 是进程级 env（build_kernel 用它定位 config.toml 并记为
-/// last_good）：本组测试串行化 env 窗口。锁与 config_test.rs 等其它
+/// YOMI_CONFIG 是进程级 env（build_kernel 用它锚定 store 的配置路径）：
+/// 本组测试串行化 env 窗口。锁与 config_test.rs 等其它
 /// 测试组共享（`crate::config::env_test_lock`，毒化容忍）——各持一把
 /// 私有锁在并行 cargo test 下互不相斥，等于没锁（真实出现过的 flake）。
 
@@ -12326,13 +12342,12 @@ async fn build_reload_test_kernel(dir: &std::path::Path, content: &str) -> Arc<K
     kernel
 }
 
-/// 守护故障：reload 唯一生效入口的三处接线撒谎——(a) 应用成功却不
-/// commit（快照留旧值，「已生效」是谎报）；(b) pending_restart 不如实
-/// 上报（用户以为 models/agent 改动已生效）；(c) C 类改动被静默生效
-/// （data_dir/log_dir 热换而句柄仍指旧路径）或被整体拒绝拖死热更
-/// （review S2：应只冻结 C 类字段、其余照常应用、如实点名）。
+/// 守护故障：reload 的生效语义被接线撒谎——应用成功却不换快照、
+/// 值类改动不生效、资源类改动被静默热更（句柄仍指旧路径）或被静默忽略。
+/// 契约只有两条：值类全部生效（快照 = 盘）；资源类一律拒绝并点名，
+/// 内存与磁盘都不动。
 #[tokio::test]
-async fn reload_config_hot_apply_and_c_class_deferral() {
+async fn reload_config_applies_values_and_refuses_restart_only_fields() {
     let _guard = crate::config::env_test_lock();
     // data_dir/log_dir 断言依赖文件值：隔离宿主进程带进来的 env
     // override（YOMI_DATA_DIR/YOMI_LOG_DIR 会盖掉文件里的 data_dir）。
@@ -12350,64 +12365,62 @@ async fn reload_config_hot_apply_and_c_class_deferral() {
     let resp = kernel.reload_config().await.unwrap();
     assert_eq!(resp["changed"], false);
 
-    // 热更段：快照替换 + 诚实上报 pending_restart + 磁盘保留新内容。
+    // 值类：立刻生效（快照换成盘上的值），如实报出段名。
     let hot = base.replace("max_checkpoints = 5", "max_checkpoints = 7");
     std::fs::write(&path, &hot).unwrap();
     let resp = kernel.reload_config().await.unwrap();
     assert_eq!(resp["changed"], true);
-    assert_eq!(resp["applied"], serde_json::json!([]));
-    assert_eq!(
-        resp["pending_restart"],
-        serde_json::json!(["max_checkpoints"]),
-        "unwired sections must be reported honestly as pending_restart"
-    );
-    assert_eq!(kernel.config_store().get().max_checkpoints, 7);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), hot);
+    assert_eq!(resp["applied"], serde_json::json!(["max_checkpoints"]));
+    assert_eq!(kernel.config_store().get().file.max_checkpoints, 7);
+    assert!(!kernel.config_status().drift, "applied config == disk");
 
-    // C 类：不再整体拒绝（review S2）——需重启字段保持生效值、如实
-    // 列入 restart_required；磁盘保留用户完整意图（重启后生效）。
-    let c_class = format!("{hot}log_dir = \"/tmp/yomi-reload-c-class-logs\"\n");
-    std::fs::write(&path, &c_class).unwrap();
-    let resp = kernel.reload_config().await.unwrap();
+    // 资源类：拒绝并点名，内存与磁盘都不动（盘是用户的意图，daemon 不写它）。
+    let restart_only = format!("{hot}log_dir = \"/tmp/yomi-reload-restart-only\"\n");
+    std::fs::write(&path, &restart_only).unwrap();
+    let err = kernel.reload_config().await.unwrap_err().to_string();
+    assert!(err.contains("log_dir"), "{err}");
+    assert!(err.contains("restart"), "{err}");
     assert_eq!(
-        resp["changed"], false,
-        "only a C-class field changed → nothing effectively applied"
-    );
-    assert_eq!(resp["restart_required"], serde_json::json!(["log_dir"]));
-    assert_eq!(
-        kernel.config_store().get().log_dir,
+        kernel.config_store().get().file.log_dir,
         Some(tmp.path().join("logs")),
-        "restart-required field must keep the running value in the snapshot"
+        "a refused reload must not touch the running config"
     );
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        c_class,
-        "disk keeps the user's full intent (applies on restart)"
+        restart_only,
+        "daemon never rewrites the user's file"
+    );
+    let status = kernel.config_status();
+    assert!(status.drift);
+    assert_eq!(status.restart_only, vec!["log_dir".to_string()]);
+    assert!(status.last_error.unwrap().contains("log_dir"));
+
+    // 混合改动：值类一起被拒——「全部成功才生效」，没有半生效状态。
+    let mixed = restart_only.replace("max_checkpoints = 7", "max_checkpoints = 8");
+    std::fs::write(&path, &mixed).unwrap();
+    assert!(kernel.reload_config().await.is_err());
+    assert_eq!(
+        kernel.config_store().get().file.max_checkpoints,
+        7,
+        "a partially applicable reload applies nothing"
     );
 
-    // C 类与热更段同时改：热更段照常生效，C 类字段保持生效值并点名。
-    let mixed = c_class.replace("max_checkpoints = 7", "max_checkpoints = 8");
-    std::fs::write(&path, &mixed).unwrap();
+    // 撤掉资源类改动后回到可生效状态。
+    std::fs::write(
+        &path,
+        &mixed.replace("log_dir = \"/tmp/yomi-reload-restart-only\"\n", ""),
+    )
+    .unwrap();
     let resp = kernel.reload_config().await.unwrap();
-    assert_eq!(resp["changed"], true);
-    assert_eq!(
-        resp["pending_restart"],
-        serde_json::json!(["max_checkpoints"])
-    );
-    assert_eq!(resp["restart_required"], serde_json::json!(["log_dir"]));
-    assert_eq!(kernel.config_store().get().max_checkpoints, 8);
-    assert_eq!(
-        kernel.config_store().get().log_dir,
-        Some(tmp.path().join("logs")),
-        "mixed change must not smuggle the C-class field into the snapshot"
-    );
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), mixed);
+    assert_eq!(resp["applied"], serde_json::json!(["max_checkpoints"]));
+    assert_eq!(kernel.config_store().get().file.max_checkpoints, 8);
+    assert!(!kernel.config_status().drift);
 
     kernel.stop().await;
 }
 
 /// 守护故障：channels 经 kernel reload 的 reconcile 接线断裂
-/// （self_weak / hub 句柄 / applied 上报任一环节），以及「启动时无
+/// （self_weak / hub 句柄 / reconciled 上报任一环节），以及「启动时无
 /// channels 的 daemon」被允许热加 channel（没有 hub，只能谎报成功）。
 #[tokio::test]
 async fn reload_config_reconciles_channels_and_guards_channelless_daemon() {
@@ -12432,7 +12445,7 @@ async fn reload_config_reconciles_channels_and_guards_channelless_daemon() {
         Ok(Arc::new(MockAdapter::new("mock")) as Arc<dyn PlatformAdapter>)
     }));
 
-    // gate 参数变化：reconcile 应用成功并如实上报 applied。
+    // gate 参数变化：reconcile 应用成功并如实上报 reconciled。
     std::fs::write(&path, format!("{base}{}", channel_toml(false))).unwrap();
     let resp = kernel.reload_config().await.unwrap();
     assert_eq!(resp["changed"], true);
@@ -12454,25 +12467,23 @@ async fn reload_config_reconciles_channels_and_guards_channelless_daemon() {
     );
     kernel.stop().await;
 
-    // 启动时无 channels 的 daemon：热加 channel 无法就地拉起——不整体
-    // 拒绝（review S2），channels 保持生效值（空）、如实列入
-    // restart_required，磁盘保留用户意图。
+    // 启动时无 channels 的 daemon：热加 channel 没有 hub 可拉起
+    // ——拒绝并点名 channels，内存与磁盘都不动。
     let tmp2 = tempfile::TempDir::new().unwrap();
     let base2 = format!("data_dir = \"{}\"\n", tmp2.path().display());
     let kernel2 = build_reload_test_kernel(tmp2.path(), &base2).await;
     let added = format!("{base2}{}", channel_toml(true));
     std::fs::write(tmp2.path().join("config.toml"), &added).unwrap();
-    let resp = kernel2.reload_config().await.unwrap();
-    assert_eq!(resp["changed"], false);
-    assert_eq!(resp["restart_required"], serde_json::json!(["channels"]));
+    let err = kernel2.reload_config().await.unwrap_err().to_string();
+    assert!(err.contains("channels"), "{err}");
     assert!(
-        kernel2.config_store().get().channels.is_empty(),
+        kernel2.config_store().get().file.channels.is_empty(),
         "unappliable channels must not enter the snapshot"
     );
     assert_eq!(
         std::fs::read_to_string(tmp2.path().join("config.toml")).unwrap(),
         added,
-        "disk keeps the user's intent (applies on restart)"
+        "daemon never rewrites the user's file"
     );
     kernel2.stop().await;
 }
@@ -12516,6 +12527,10 @@ struct ProducingAdapter {
 
 #[async_trait::async_trait]
 impl PlatformAdapter for ProducingAdapter {
+    async fn await_ready(&self, _timeout: std::time::Duration) -> bool {
+        true // mock：不依赖真实网络，构造即就绪
+    }
+
     async fn run_receiver(
         &self,
         _incoming: mpsc::Sender<ChannelEvent>,
@@ -12604,11 +12619,10 @@ async fn rebuild_waits_for_old_receiver_to_exit_before_switching() {
     intake.cancel();
 }
 
-/// 守护故障（S4）：reload_config 回滚路径零 e2e 覆盖——「reconcile
-/// 失败 → 旧配置再 reconcile → rollback_disk → 区分已回滚/回滚不
-/// 完整」任一环节断裂都会让坏配置半生效。坏凭据触发探活失败，
-/// 必须：报错如实（已回滚 + 旧连接保留 + 备份路径）、磁盘回滚、
-/// 被拒版本留 .bak、内存快照不 commit、旧实例原样保留。
+/// 守护故障（S4）：reload 的失败路径零 e2e 覆盖——「reconcile 失败 →
+/// 以旧配置再 reconcile 还原实例 → 报错」任一环节断裂都会让坏配置
+/// 半生效。坏凭据触发探活失败，必须：报错如实、磁盘不动、内存快照
+/// 不换、旧实例原样保留。
 #[tokio::test]
 async fn reload_config_rolls_back_when_channel_apply_fails() {
     let _guard = crate::config::env_test_lock();
@@ -12636,7 +12650,7 @@ async fn reload_config_rolls_back_when_channel_apply_fails() {
     hub.start_all(
         kernel.intake_token(),
         CancellationToken::new(),
-        kernel.config_store().get().channels.clone(),
+        kernel.config_store().get().file.channels.clone(),
         Arc::downgrade(&kernel),
     )
     .await
@@ -12654,27 +12668,17 @@ async fn reload_config_rolls_back_when_channel_apply_fails() {
 
     let err = kernel.reload_config().await.unwrap_err();
     let msg = err.to_string();
-    assert!(msg.contains("rolled back"), "{msg}");
-    assert!(msg.contains("old connection kept"), "{msg}");
-    assert!(msg.contains("backed up to"), "{msg}");
+    assert!(msg.contains("running state kept"), "{msg}");
 
-    // 磁盘回滚到上一份生效内容；被拒版本留有 .bak（内容逐字节一致）。
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), base);
-    let backup = std::fs::read_dir(tmp.path())
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .find(|n| n.starts_with("config.toml.rejected-") && n.ends_with(".bak"))
-        .expect("rejected config backup must exist");
-    assert_eq!(
-        std::fs::read_to_string(tmp.path().join(backup)).unwrap(),
-        rejected
-    );
+    // 磁盘不动：盘是用户的意图，daemon 的失败路径不写它。
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), rejected);
+    // 失败原因落在 status 里，用户不必回看终端输出。
+    assert!(kernel.config_status().last_error.unwrap().contains("bot"));
 
     // 内存快照未 commit；旧实例原样保留（蓝绿：未被取消/替换）。
     let snapshot = kernel.config_store().get();
     assert!(
-        matches!(&snapshot.channels[0].platform, PlatformConfig::Feishu { app_id, .. } if app_id == "good-id"),
+        matches!(&snapshot.file.channels[0].platform, PlatformConfig::Feishu { app_id, .. } if app_id == "good-id"),
         "snapshot must keep the old credentials"
     );
     let instance = hub.instances.get("bot").expect("old instance must survive");
@@ -12740,7 +12744,7 @@ async fn reload_config_errors_and_keeps_channels_when_config_file_deleted() {
         hub.instances.get("bot").is_some(),
         "missing file must not stop running channels"
     );
-    assert_eq!(kernel.config_store().get().channels.len(), 1);
+    assert_eq!(kernel.config_store().get().file.channels.len(), 1);
 
     kernel.stop().await;
 }

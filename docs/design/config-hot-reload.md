@@ -1,75 +1,76 @@
 # 配置热更新（config hot-reload）
 
-`yomi config reload` 让运行中的 daemon 从磁盘热更配置，不整机重启。P0 范围：
-channel 配置真正热生效 + 配置快照基础设施；其余段只更新快照，如实上报
-`pending_restart`。
+`yomi config reload` 让运行中的 daemon 从磁盘重读配置，不整机重启。字段分两类
+的规则、用户视角的生效方式见 [`docs/CONFIG.md`](../CONFIG.md)「修改后如何生效」——
+本文只写实现侧为什么这样切、以及不变量是什么。
 
-## 1. 入口与范围
+## 三条契约
 
-- 入口：wire `Reload` → `Kernel::reload_config`（`yomi config reload` 与 GUI
-  「重新加载配置」共用）。
-- 真正即时生效的只有 `[[channels]]` 段；`agent` / `tasks` / `models` / `gc` /
-  `features` / `auto_approve` / `max_checkpoints` 在 P0 只换快照——消费方仍读
-  启动副本，响应里列入 `pending_restart`，下次重启完全生效。
+1. **盘是意图**。配置文件是用户的文档。daemon 的任何失败路径都不写它：不校验
+   回写、不回滚、不备份、不落 `.bak`。失败只记进 `ConfigStore` 的 `last_error`，
+   由 `yomi config status` 展示。
+2. **内存是已生效**。`ConfigStore` 持有最近一次成功应用后派生出的 `Snapshot`。
+   工作单元（一次 agent run、一条频道消息、一轮 GC、一次模型解析）在开始时取一次
+   快照，生命周期内不变——所以热更的语义是「下一个工作单元生效」，不是「正在跑的
+   东西中途换参数」。
+3. **只有两类字段，且分类不靠登记表**。值类=能重新派生的全部字段，换快照即生效；
+   资源类=进程内已构建、换不掉的东西（数据库句柄、日志订阅、监听端口与 auth、
+   进程环境、技能扫描器）。`diff()` 对 `Config` 做穷尽解构，新增字段会编译失败、
+   强制当场归类；默认进值类，只有真的是资源才落 `restart_only`。
 
-## 2. 架构：ConfigStore 与 prepare→commit
+## 一次 reload 的生命周期
 
-`ConfigStore` 持有：生效配置快照、配置路径（单点事实源，`store.path()`）、
-reload 互斥锁、上一份生效的原始文件内容（`last_good`，磁盘回滚源）。
+1. 取 reload 锁（`/bind` 落凭据、wire `SetConfig` 写盘共用这把锁，写盘与
+   「读盘算 diff + 换快照」不会交错）。
+2. 读盘 → `parse_effective_config`（env overrides + finalize + validate）。
+   文件缺失直接报错保持现状：按默认配置收敛会停掉全部 channel。
+3. `diff(当前快照.file, 盘上配置)`。无差异 → `{changed:false}` 短路，
+   不动磁盘也不动内存。
+4. 命中资源类 → 报错点名，内存与磁盘都不动（**没有半生效状态**）。
+5. `derive()` 派生新快照（system_prompt 渲染、feature 拍平、模型表建表）。
+6. `[[channels]]` 有差异 → `ChannelHub::reconcile` 实例级收敛（见下），
+   失败则以旧配置再收敛一次还原实例，仍报错、仍不 commit。
+7. `commit()` 一次换快照。响应 `{changed, hot, reconciled}`。
 
-一次 reload 的生命周期：
+## 为什么消费方必须现读快照
 
-1. **prepare**：读盘 → `parse_effective_config`（含 env overrides + finalize +
-   validate）→ `diff_configs`。只产出计划，不生效。配置文件缺失直接报错、
-   保持现状（按默认收敛会停掉全部 channel，误删文件不能造成这种破坏）。
-2. **分发应用**：channels 变化走 `ChannelHub::reconcile` 实例级收敛（见 §5），
-   有总时长上限（180s）；C 类字段先回退为生效值（见 §3）。
-3. **commit**：全部成功才替换快照、记 `last_good`；任一步失败不 commit。
+启动时把配置摊成多份副本（`Kernel.agent_config` / `AgentShared.models` /
+`Conductor.base_prompt` …）曾是热更的根：快照换了，副本还是旧的，于是只能
+如实上报「这些段等重启」——那就不是热更，是一个读不到的即时状态。现在配置只有
+一个主人 `ConfigStore`，`Kernel` / `Conductor` / `AgentShared` 都经它现读：
 
-`set_config_guarded`（wire `SetConfig`、`/bind` 的写盘）与 reload 共用同一把
-锁：写盘要么先于 prepare 被本次读到，要么后于 commit 留给下次，不会被静默
-架空。边界：CLI `yomi config set` 直接写文件、不经此锁。
+| 读者 | 读什么 |
+| --- | --- |
+| `Kernel` | `config_store()`：状态报告、`file` 意图侧、默认模型名 |
+| `Conductor` | 每次组装 agent（system prompt、工具开关、blocklist、max_iterations） |
+| `AgentShared` | 模型表、默认模型、审批级别（`models_map` / `default_model_name` / `auto_approve_level`） |
 
-## 3. 分类规则
+## 蓝绿重建与探活
 
-`diff_configs` 对两个生效配置做穷尽解构（新增 `Config` 字段会编译失败，
-强制当场归类），分四类：
-
-| 类 | 字段 | reload 行为 |
-| --- | --- | --- |
-| A | `[[channels]]` 内的 gate 参数（`require_mention`、`allowed_*`/`blocked_*`、`chat_users` 等） | 就地替换实例配置，连接不断 |
-| B | `[[channels]]` 的增删、启停、凭据（platform 段） | 实例级 reconcile：蓝绿重建，先探活再切换（§5） |
-| C | `data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、`skill_folders`、`skill_scan_depth` | **不拒绝**：这些字段回退为当前生效值，其余改动照常应用；磁盘保留用户完整意图（重启后生效），响应 `restart_required` 点名 |
-| 其余 | `agent`、`tasks`、`models`、`gc`、`features`、`auto_approve`、`max_checkpoints` | 快照替换，响应列 `pending_restart`，下次重启完全生效 |
-
-`[env]` 归 C 是硬约束而非保守：`inject_env` 走 `std::env::set_var`，删掉的项
-在进程内无法回滚。
-
-## 4. 失败与回滚语义
-
-- **应用失败**（reconcile 报错或超时）：内存快照保持旧值（不 commit）；
-  channel 实例状态向旧配置回滚；磁盘写回 `last_good`——覆盖前把盘上当前
-  内容（被拒版本，可能含用户草稿或 bind 刚落的凭据）备份为
-  `config.toml.rejected-<时间>.bak`，备份路径写进错误消息。
-- **盘上内容读不出**（如被存成非 UTF-8）：拒绝覆盖磁盘——无法备份就抹掉
-  用户编辑与「覆盖前备份」的承诺相反，错误消息如实说明。
-- **回滚本身失败**：错误消息区分「应用失败」与「实例/磁盘回滚失败」，
-  不谎称已回滚。
-- **回退后无实际变化**：短路返回 `changed: false`，`restart_required` 仍
-  如实上报（盘上的 C 类意图在重启前每次 reload 都会提醒）。
-
-## 5. 蓝绿重建与探活
-
-channel 凭据/平台变化走蓝绿：起新实例 receiver → `await_ready` 探活 →
-成功才停旧实例接入新实例；探活失败丢弃新实例、保留旧连接，整次 reload
-按应用失败走 §4 回滚。
+channel 凭据/平台变化才重建（唯一断 ws 的分支）：起新实例 receiver →
+`await_ready` 探活 → 成功才停旧实例（cancel 后等三环退出，5s 兜底）→ 切换。
 
 - 探活必须是真的：飞书看 ws 握手结果（限流/网络类瞬时失败不当凭据错），
-  telegram 用一次 `getMe` 分辨坏 token（`getUpdates` 的 401 在接收循环里
-  只打 debug 重试、永不上浮）。默认实现「立即就绪」= 盲切，生产适配器
-  必须显式覆盖。
-- 接班 receiver 置 `resume_pending`：从服务端确认位点续传——旧实例刚停，
-  未确认的更新是重建窗口的在途消息；冷启动才 `skip_backlog` 丢弃历史包袱。
-- 停旧实例先 cancel 后摘除：等退出的窗口内 in-flight 回复照常路由；
-  摘除后紧随的同名启动不会拉出双实例并发（telegram 同 token 双 poller
-  409、飞书重推重复消息）。
+  telegram 用一次 `getMe` 分辨坏 token（`getUpdates` 的 401 在接收循环里只打
+  debug 重试、永不上浮）。`PlatformAdapter::await_ready` 刻意没有默认实现——
+  默认「立即就绪」等于盲切，凭据改错会杀掉好连接换一个永远连不上的。
+- 接班 receiver 置 `resume_pending`：从服务端确认位点续传——旧实例刚停，未确认的
+  更新是重建窗口的在途消息；冷启动才丢弃历史包袱。
+- 停旧实例先 cancel 后摘除：等退出的窗口内 in-flight 回复照常路由；摘除后紧随的
+  同名启动不会拉出双实例并发（telegram 同 token 双 poller 409、飞书重推重复消息）。
+
+## 超时预算
+
+单次收敛 60s 上限（单 channel 最坏 10s 探活 + 5s 停等），apply 与失败回滚各算一次；
+客户端 RPC 预算 3min 由同一处常量推出，并用编译期断言钉住「客户端 > 最坏两轮收敛」
+——两者写散会让 client 先报失败、daemon 还在锁里落定。
+
+## 代码位置
+
+| 主题 | 位置 |
+| --- | --- |
+| 快照、diff、分类、status | `crates/kernel/src/config/effective.rs` |
+| reload 编排 | `crates/kernel/src/kernel/reload.rs` |
+| 实例收敛与蓝绿 | `crates/kernel/src/channels/hub/mod.rs`（`reconcile` / `rebuild_instance`） |
+| wire 入口 | `ReqMethod::Reload`、`ReqMethod::ConfigStatus` |
+| CLI | `yomi config reload`、`yomi config status` |

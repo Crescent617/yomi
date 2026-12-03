@@ -15,7 +15,7 @@ use commands::tui;
 #[command(name = "yomi")]
 #[command(
     about = "Yomi agent kernel CLI — manage sessions, cron, skills, config, channels and the daemon",
-    long_about = "Yomi is an agent kernel: a daemon hosts sessions (TUI, headless runs, channel sessions, cron-triggered runs). This CLI is its control surface, used by humans and by the agent itself for self-management.\n\nTask map:\n  do work now       run (headless) | tui | session send (running session)\n  inspect sessions  session list | cat | search | mailbox | wait\n  schedule work     cron create | list | trigger\n  configure         config show | get | set | schema | reload\n  extend            extension install | list | remove\n  built-in manual   doc (e.g. `yomi doc skills`)",
+    long_about = "Yomi is an agent kernel: a daemon hosts sessions (TUI, headless runs, channel sessions, cron-triggered runs). This CLI is its control surface, used by humans and by the agent itself for self-management.\n\nTask map:\n  do work now       run (headless) | tui | session send (running session)\n  inspect sessions  session list | cat | search | mailbox | wait\n  schedule work     cron create | list | trigger\n  configure         config show | get | set | schema | reload | status\n  extend            extension install | list | remove\n  built-in manual   doc (e.g. `yomi doc skills`)",
     version
 )]
 struct Args {
@@ -238,8 +238,10 @@ enum ConfigCommands {
     },
     /// Print the JSON Schema of the config file (generated from code)
     Schema,
-    /// Hot-reload daemon config from disk (no restart; restart-required fields keep current values and are reported)
+    /// Hot-reload daemon config from disk (no restart)
     Reload,
+    /// Show how the file on disk differs from the running config
+    Status,
 }
 
 #[derive(Parser)]
@@ -533,6 +535,7 @@ async fn run_config(args: ConfigArgs) -> Result<()> {
             Ok(())
         }
         ConfigCommands::Reload => commands::daemon::reload(&args.global).await,
+        ConfigCommands::Status => commands::daemon::config_status(&args.global).await,
     }
 }
 

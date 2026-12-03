@@ -110,7 +110,7 @@ pub struct FeishuAdapter {
     /// self-heals. Memory only: a cold cache after restart costs one
     /// contact call per user.
     user_names: tokio::sync::Mutex<LruCache<String, (std::time::Instant, Option<String>)>>,
-    /// 蓝绿探活信号：receiver 首次「ws_endpoint + connect_wss」的结果
+    /// 蓝绿探活信号：receiver 首次「`ws_endpoint` + `connect_wss`」的结果
     /// （true=连上，false=明确失败——仅鉴权/凭据类；瞬时错误不锁存，
     /// 由探活超时兜底）。只记第一次——后续重连成败不改判。
     /// 凭据错误在 receiver 的重试循环里永不上浮，这是 reconcile 重建
@@ -154,8 +154,8 @@ pub(crate) fn check_api_resp(resp: serde_json::Value) -> Result<serde_json::Valu
 }
 
 /// ws endpoint 已知的瞬时业务码（HTTP 200 + 业务码形态）：
-/// 99991400 = request trigger frequency limit（平台限流）。
-const TRANSIENT_WS_CODES: &[i64] = &[99991400];
+/// `99_991_400` = request trigger frequency limit（平台限流）。
+const TRANSIENT_WS_CODES: &[i64] = &[99_991_400];
 
 /// `ws_endpoint` 失败的可重试性：决定 receiver 是否把这次失败锁存为
 /// 探活「明确失败」（`note_ready(false)`）。瞬时错误（网络抖动、5xx）
@@ -958,7 +958,7 @@ impl PlatformAdapter for FeishuAdapter {
         Ok(())
     }
 
-    /// 蓝绿重建探活：等待首次「ws_endpoint + connect_wss」的结果。
+    /// 蓝绿重建探活：等待首次「`ws_endpoint` + `connect_wss`」的结果。
     /// 连上 `true`；明确失败（鉴权/凭据类）或超时 `false`——凭据错误
     /// 时 receiver 会无限重试，探活方不能把「还在重试」当成「已就绪」；
     /// 瞬时错误不锁存，靠超时兜底。

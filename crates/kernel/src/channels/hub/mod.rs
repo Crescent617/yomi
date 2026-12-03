@@ -169,9 +169,21 @@ impl LiveChannelConfig {
     fn get(&self) -> ChannelConfig {
         self.instances
             .get(&self.name)
-            .map(|instance| instance.config.clone())
-            .unwrap_or_else(|| self.startup.clone())
+            .map_or_else(|| self.startup.clone(), |instance| instance.config.clone())
     }
+}
+
+/// reload 对单个 channel 的动作。
+#[derive(Debug, PartialEq, Eq)]
+enum ReconcileAction {
+    /// 运行中缺这个实例：探活式热启动
+    Start,
+    /// 凭据/平台变了：蓝绿重建
+    Rebuild,
+    /// 其余差异：就地换配置，连接不动
+    Update,
+    /// 无差异
+    None,
 }
 
 /// Manages the lifecycle of all platform channels and routes incoming
@@ -308,6 +320,7 @@ impl ChannelHub {
     /// adapter 构造收口：测试可注入工厂（重建探活需要就绪信号可控的
     /// mock——真 adapter 的 `await_ready` 依赖真实网络），生产恒走
     /// [`build_adapter`]。
+    #[allow(clippy::unused_self)] // 测试分支要读浅拷贝的 `adapter_factory`
     fn make_adapter(
         &self,
         platform: &crate::channels::PlatformConfig,
@@ -946,6 +959,19 @@ impl ChannelHub {
         }
     }
 
+    /// reload 对单个 channel 的动作：缺实例就起、凭据变了才重建（唯一断
+    /// ws 的分支）、其余差异就地换配置、没差异不动。
+    fn reconcile_action(&self, config: &ChannelConfig) -> ReconcileAction {
+        match self.instances.get(&config.name) {
+            None => ReconcileAction::Start,
+            Some(instance) if instance.config.platform != config.platform => {
+                ReconcileAction::Rebuild
+            }
+            Some(instance) if instance.config != *config => ReconcileAction::Update,
+            Some(_) => ReconcileAction::None,
+        }
+    }
+
     /// 配置热更的 channel 对账（`docs/design/config-hot-reload.md`
     /// §3 B 类）：以运行实例为准向
     /// `target` 收敛——
@@ -978,23 +1004,10 @@ impl ChannelHub {
             }
         }
 
-        #[derive(PartialEq)]
-        enum Action {
-            Start,
-            Rebuild,
-            Update,
-            None,
-        }
         let mut errors = Vec::new();
         for config in target.iter().filter(|c| c.enabled) {
-            let action = match self.instances.get(&config.name) {
-                None => Action::Start,
-                Some(instance) if instance.config.platform != config.platform => Action::Rebuild,
-                Some(instance) if instance.config != *config => Action::Update,
-                Some(_) => Action::None,
-            };
-            match action {
-                Action::Start => {
+            match self.reconcile_action(config) {
+                ReconcileAction::Start => {
                     if let Err(e) = self
                         .start_instance_probed(config.clone(), intake.child_token(), kernel.clone())
                         .await
@@ -1003,7 +1016,7 @@ impl ChannelHub {
                         errors.push(e);
                     }
                 }
-                Action::Rebuild => {
+                ReconcileAction::Rebuild => {
                     info!(channel = %config.name, "channel credentials changed; rebuilding instance (blue-green)");
                     if let Err(e) = self
                         .rebuild_instance(config.clone(), intake.child_token(), kernel.clone())
@@ -1013,13 +1026,13 @@ impl ChannelHub {
                         errors.push(e);
                     }
                 }
-                Action::Update => {
+                ReconcileAction::Update => {
                     info!(channel = %config.name, "channel config hot-applied");
                     if let Some(mut instance) = self.instances.get_mut(&config.name) {
                         instance.config = config.clone();
                     }
                 }
-                Action::None => {}
+                ReconcileAction::None => {}
             }
         }
 

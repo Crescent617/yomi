@@ -144,25 +144,18 @@ enum BindOutcome {
 
 /// 绑定会话表。daemon 级单例（Kernel 持有），进程内存即可——绑定是
 /// 分钟级一次性流程，daemon 重启丢弃可接受（前端重新 /bind 即可）。
-#[derive(Default)]
 pub struct BindSessions {
     sessions: Mutex<HashMap<String, BindSession>>,
-    /// 凭据落盘与 reload 串行用的配置锁句柄（`None` = 测试/无内核
-    /// 场景，落盘不加锁）。
-    config_store: Option<crate::config::ConfigStore>,
+    /// 配置路径与 reload 锁的唯一来源：凭据落盘写的就是 `path()`，
+    /// 且与 reload 的读盘→换快照串行。
+    config_store: crate::config::ConfigStore,
 }
 
 impl BindSessions {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 生产构造：凭据落盘与 reload 的 prepare→commit 共用一把锁
-    /// （写盘不再被 reload 窗口静默架空/回滚抹掉）。
-    pub fn with_config_store(store: crate::config::ConfigStore) -> Self {
+    pub fn new(config_store: crate::config::ConfigStore) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
-            config_store: Some(store),
+            config_store,
         }
     }
 
@@ -410,20 +403,12 @@ impl BindSessions {
             }
         };
 
-        // 落盘路径与 reload 读盘同源（store.path() 是配置路径的单点
-        // 事实源；无 store 的测试/无内核场景退回 write_path）。
-        let path = match &self.config_store {
-            Some(store) => store.path().to_path_buf(),
-            None => crate::config::Config::write_path(),
-        };
-        // 与 reload 的 prepare→commit 串行（TOCTOU 修复）：落盘要么
-        // 先于 reload 的读盘（被本次 reload 读到），要么后于其 commit
-        // （留在盘上等待下次 reload）——不会被静默架空，也不会被
-        // rollback_disk 无备份抹掉。guard 持有整个 read+upsert+write。
-        let _guard = match &self.config_store {
-            Some(store) => Some(store.reload_lock().await),
-            None => None,
-        };
+        // 落盘路径与 reload 读盘同源（`store.path()` 是配置路径的单点
+        // 事实源），并与 reload 的「读盘 → 换快照」串行：落盘要么先于
+        // 本次读盘（被读到），要么后于换快照（留给下次）——不会被静默
+        // 架空。guard 持有整个 read+upsert+write。
+        let path = self.config_store.path().to_path_buf();
+        let _guard = self.config_store.reload_lock().await;
         // 凭据快照移入阻塞任务，完成后随结果归还，避免额外克隆。
         let joined = tokio::task::spawn_blocking(move || {
             let r = apply_credentials(

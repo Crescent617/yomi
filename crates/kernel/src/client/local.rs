@@ -30,11 +30,12 @@ impl KernelApi for Kernel {
     }
 
     async fn get_config(&self) -> Result<crate::config::KernelConfig> {
-        crate::config::Config::get_kernel_config()
+        // 与 daemon 路径同源：store.path() 才是这个内核的配置文件。
+        crate::config::Config::get_kernel_config_from(self.config_store().path())
     }
 
     async fn set_config(&self, content: String) -> Result<()> {
-        crate::config::Config::set_kernel_config(&content)
+        self.config_store().set_config_guarded(&content).await
     }
 
     async fn restart(&self) -> Result<()> {
@@ -45,6 +46,10 @@ impl KernelApi for Kernel {
 
     async fn reload(&self) -> Result<serde_json::Value> {
         Self::reload_config(self).await
+    }
+
+    async fn config_status(&self) -> Result<crate::config::StatusReport> {
+        Ok(Self::config_status(self))
     }
 
     async fn read_file(
