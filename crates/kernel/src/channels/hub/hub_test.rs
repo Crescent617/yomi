@@ -12685,3 +12685,31 @@ async fn reload_config_warns_and_stops_channels_when_config_file_deleted() {
     kernel.stop().await;
 }
 
+/// 守护故障（review S2）：误删配置文件后 reload 撞 restart-required
+/// 拒绝（`data_dir` 等 C 类字段回落默认）时，错误消息不提「文件不存在」
+/// ——用户被误导去查自己根本没改过的字段。拒绝消息必须带上缺文件
+/// 警示这个根因。
+#[tokio::test]
+async fn reload_config_restart_required_mentions_missing_file() {
+    let _guard = crate::config::env_test_lock();
+    let tmp = tempfile::TempDir::new().unwrap();
+    // data_dir 必须来自文件（删文件才会 C 类回落默认）：隔离宿主
+    // 进程可能带进来的 YOMI_DATA_DIR override。
+    let _data_dir_env = crate::config::EnvGuard::remove("YOMI_DATA_DIR");
+    // data_dir 写在文件里（不走 env override）：删文件即 C 类回落默认。
+    let base = format!("data_dir = \"{}\"\n", tmp.path().display());
+    let kernel = build_reload_test_kernel(tmp.path(), &base).await;
+    let path = tmp.path().join("config.toml");
+
+    std::fs::remove_file(&path).unwrap();
+    let err = kernel.reload_config().await.unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("not found"),
+        "rejection must name the missing file as the root cause: {msg}"
+    );
+    assert!(msg.contains("require a daemon restart"), "{msg}");
+    assert!(msg.contains("data_dir"), "{msg}");
+
+    kernel.stop().await;
+}
