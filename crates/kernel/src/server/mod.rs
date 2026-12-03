@@ -86,7 +86,6 @@ fn wire_msg_summary(msg: &WireMsg) -> String {
 #[derive(Clone)]
 pub struct KernelServer {
     pub(crate) kernel: Arc<Kernel>,
-    pub(crate) config_path: Option<std::path::PathBuf>,
     pub(crate) restart_tx: Option<mpsc::Sender<()>>,
     pub(crate) instance_id: Arc<str>,
     pub(crate) connections: Arc<dashmap::DashMap<u64, tokio_util::sync::CancellationToken>>,
@@ -111,15 +110,11 @@ pub struct KernelServer {
 impl KernelServer {
     /// Create a server without lifecycle restart support.
     pub fn new(kernel: Arc<Kernel>) -> Self {
-        Self::with_lifecycle(kernel, crate::config::Config::discover_file(), None)
+        Self::with_lifecycle(kernel, None)
     }
 
-    /// Create a server with an explicit config path and restart request sink.
-    pub fn with_lifecycle(
-        kernel: Arc<Kernel>,
-        config_path: Option<std::path::PathBuf>,
-        restart_tx: Option<mpsc::Sender<()>>,
-    ) -> Self {
+    /// Create a server with an optional restart request sink.
+    pub fn with_lifecycle(kernel: Arc<Kernel>, restart_tx: Option<mpsc::Sender<()>>) -> Self {
         // Adopt the kernel's slot so the RPC dispatcher and agents (cron
         // tool) notify the same scheduler instance.
         let cron_scheduler = kernel.cron_scheduler_slot();
@@ -130,7 +125,6 @@ impl KernelServer {
             .clone_from(&restart_tx);
         Self {
             kernel,
-            config_path,
             restart_tx,
             instance_id: Arc::from(ulid::Ulid::new().to_string()),
             connections: Arc::new(dashmap::DashMap::new()),

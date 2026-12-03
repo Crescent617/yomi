@@ -82,13 +82,14 @@ impl KernelServer {
 
             // ── Config ───────────────────────────────────────────────────
             ReqMethod::GetConfig => {
-                let path = self
-                    .config_path
-                    .clone()
-                    .unwrap_or_else(crate::config::Config::write_path);
+                // 读路径与写路径同源：store.path() 是配置路径的唯一事实
+                // 源（YOMI_CONFIG 指向不存在文件时，旧的 discover/write
+                // 双链会 set 写 A、get 读 B）。
                 rpc_body(
                     "get_config_failed",
-                    crate::config::Config::get_kernel_config_from(&path),
+                    crate::config::Config::get_kernel_config_from(
+                        self.kernel.config_store().path(),
+                    ),
                 )
             }
             ReqMethod::SetConfig { content } => {

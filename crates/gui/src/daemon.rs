@@ -200,8 +200,7 @@ async fn spawn_daemon_inner() -> Result<kernel::config::Config> {
         return Ok(kernel::config::Config::default());
     }
 
-    let (kernel, config, config_file) = kernel::init_kernel(None, true).await?;
-    let config_file = config_file.or_else(|| Some(kernel::config::Config::write_path()));
+    let (kernel, config, _config_file) = kernel::init_kernel(None, true).await?;
 
     let addr = socket_addr();
     // Socket auth only applies to ws/wss listeners; unix sockets rely on
@@ -240,11 +239,8 @@ async fn spawn_daemon_inner() -> Result<kernel::config::Config> {
         .with_context(|| format!("Failed to bind daemon listener on {addr}"))?;
     tracing::info!("Daemon listening on {addr}");
 
-    let server = kernel::server::KernelServer::with_lifecycle(
-        Arc::clone(&kernel),
-        config_file,
-        Some(restart_sender()),
-    );
+    let server =
+        kernel::server::KernelServer::with_lifecycle(Arc::clone(&kernel), Some(restart_sender()));
     server.start(&config).await;
     let shutdown = CancellationToken::new();
 
