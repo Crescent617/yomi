@@ -3158,6 +3158,29 @@ async fn ws_endpoint_classifies_4xx_and_api_code_as_fatal() {
     );
 }
 
+/// 429 限流 / 408 超时是瞬时拥塞而非凭据拒绝——锁存会让探活把一次
+/// 限流误判成凭据死刑（test-dev 对抗评审攻破点）。
+#[tokio::test]
+async fn ws_endpoint_classifies_429_as_transient() {
+    let (base, _hits) = fixed_response_stub("429 Too Many Requests", "{}").await;
+    let adapter = super::FeishuAdapter::new("id".into(), "secret".into()).with_base_url(base);
+    let err = adapter.ws_endpoint().await.unwrap_err();
+    assert!(err.transient, "429 must be retryable: {}", err.error);
+}
+
+/// 2xx 但响应缺 code 字段 = 协议被中间层改写，非凭据问题，不得锁存。
+#[tokio::test]
+async fn ws_endpoint_classifies_missing_code_as_transient() {
+    let (base, _hits) = fixed_response_stub("200 OK", r#"{"status":"ok"}"#).await;
+    let adapter = super::FeishuAdapter::new("id".into(), "secret".into()).with_base_url(base);
+    let err = adapter.ws_endpoint().await.unwrap_err();
+    assert!(
+        err.transient,
+        "missing code must be retryable: {}",
+        err.error
+    );
+}
+
 /// 瞬时 endpoint 失败（5xx）不得锁存探活 false：receiver 的退避重试
 /// 本可成功，锁存会让 `await_ready` 立刻误判死刑。
 #[tokio::test]

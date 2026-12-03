@@ -165,6 +165,12 @@ struct WsEndpointError {
     transient: bool,
 }
 
+impl std::fmt::Display for WsEndpointError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
 impl WsEndpointError {
     fn transient(error: ChannelError) -> Self {
         Self {
@@ -603,10 +609,14 @@ impl FeishuAdapter {
             // 网络层失败（连不上/超时）：瞬时，重试可愈。
             .map_err(|e| WsEndpointError::transient(api_err("ws endpoint request", e)))?;
 
-        // HTTP 状态先行分流：5xx 是平台侧故障（可重试）；4xx 是请求/
-        // 凭据被明确拒绝（重试无意义）。
+        // HTTP 状态先行分流：5xx 是平台侧故障（可重试）；429 限流 /
+        // 408 超时是瞬时拥塞（重试可愈）；其余 4xx 是请求/凭据被
+        // 明确拒绝（重试无意义）。
         let status = resp.status();
-        if status.is_server_error() {
+        if status.is_server_error()
+            || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+            || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        {
             return Err(WsEndpointError::transient(api_err(
                 "ws endpoint",
                 format!("HTTP {status}"),
@@ -626,12 +636,23 @@ impl FeishuAdapter {
             // 锁存会把一次抖动误判成凭据死刑。
             .map_err(|e| WsEndpointError::transient(api_err("ws endpoint parse", e)))?;
 
-        if body["code"].as_i64().unwrap_or(-1) != 0 {
+        let Some(code) = body["code"].as_i64() else {
+            // 2xx 却没有 code 字段：响应被中间层（代理/WAF）改写，
+            // 协议异常而非凭据问题，按瞬时分流。
+            return Err(WsEndpointError::transient(api_err(
+                "ws endpoint",
+                "missing code in response body",
+            )));
+        };
+        if code != 0 {
             // 业务码非 0：该 endpoint 的业务拒绝几乎只有凭据一类
             // （app_id/app_secret 无效），按明确失败锁存。
+            let msg = body["msg"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown");
             return Err(WsEndpointError::fatal(ChannelError::Platform(format!(
-                "ws endpoint error: {}",
-                body["msg"].as_str().unwrap_or("unknown")
+                "ws endpoint error (code {code}): {msg}"
             ))));
         }
 
