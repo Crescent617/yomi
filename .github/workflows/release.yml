@@ -55,24 +55,51 @@ jobs:
   # ==================== Linux 构建 ====================
   # linux 的 CLI 资产与 docker 镜像同源于这一个 job：编一次二进制，
   # 先发 tar.gz 上架（asset 优先于镜像，镜像 push 失败不影响 CLI
-  # 发布），再打包推 GHCR。三个 OS 的 job 各自编译、各自上架自己
-  # 的全部产物，互不干扰；audit 收尾清点。
+  # 发布），x86_64 再打包推 GHCR。三个 OS 的 job 各自编译、各自上架
+  # 自己的全部产物，互不干扰；audit 收尾清点。
+  #
+  # aarch64 走原生 arm64 runner（`ubuntu-22.04-arm`，公有仓库免费），
+  # 不交叉编译、也不用 docker / QEMU：交叉腿要为目标平台准备 OpenSSL
+  # （kernel 的 teloxide-core 走默认 native-tls，linux 目标会拉
+  # openssl-sys），原生腿没有这层。
+  # 两条腿都钉 22.04（glibc 2.35）：产物能跑在树莓派 OS bookworm
+  # （2.36）、Debian 12 上。ubuntu-latest 是移动目标，已经滚到 26.04，
+  # 24.04 起（glibc 2.39）就装不进 Debian 12，不钉死会随漂移继续抬高
+  # glibc 门槛（docker 基底 trixie 2.41 不受影响）。
+  # docker 镜像仍只出 x86_64（多架构镜像需要 buildx+QEMU，等有真实
+  # arm64 镜像需求再说）。
   build-linux:
     name: Build CLI & Docker (linux)
     needs: [check-precondition, create-release]
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: write
       packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            # x86_64 用 clang 避坑 aws-lc（见 Install clang 步）
+            cc: clang
+            cxx: clang++
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            cc: gcc
+            cxx: g++
 
     steps:
       - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-gnu
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          # 两条腿同一个 job id，不分开的话缓存 key 会撞在一起
+          key: ${{ matrix.target }}
 
       - name: Install protoc
         uses: arduino/setup-protoc@v3
@@ -80,33 +107,37 @@ jobs:
           version: "25.x"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
-      # Linux 用 clang 避坑 aws-lc
+      # Linux 用 clang 避坑 aws-lc（arm64 腿用系统 gcc）
       - name: Install clang
+        if: matrix.cc == 'clang'
         run: sudo apt-get update && sudo apt-get install -y clang
 
       - name: Build
         shell: bash
-        run: CC=clang CXX=clang++ cargo build --release --target x86_64-unknown-linux-gnu --bin yomi
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: cargo build --release --target ${{ matrix.target }} --bin yomi
 
       - name: Package & upload CLI asset
         shell: bash
         run: |
           set -euo pipefail
           VERSION=${GITHUB_REF_NAME#v}
-          OUT="yomi-${VERSION}-x86_64-unknown-linux-gnu"
+          OUT="yomi-${VERSION}-${{ matrix.target }}"
           mkdir -p "$OUT"
-          cp "target/x86_64-unknown-linux-gnu/release/yomi" "$OUT/"
+          cp "target/${{ matrix.target }}/release/yomi" "$OUT/"
           tar czf "$OUT.tar.gz" "$OUT"
 
       # 即建即发（softprops 按 tag 找 create-release 已建的 release
       # 追加 asset，重传覆盖默认开启）。
       - uses: softprops/action-gh-release@v2
         with:
-          files: yomi-*-x86_64-unknown-linux-gnu.tar.gz
+          files: yomi-*-${{ matrix.target }}.tar.gz
 
-      # ---- docker 镜像（复用上面编出的二进制，不再用 nix 从头编译）----
-
+      # ---- docker 镜像（仅 x86_64；复用上面编出的二进制，不再用 nix 从头编译）----
       - name: Prepare build context
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
           set -euo pipefail
           cp target/x86_64-unknown-linux-gnu/release/yomi docker/yomi
@@ -116,8 +147,10 @@ jobs:
           echo "IMAGE=ghcr.io/${OWNER}/yomi" >> "$GITHUB_ENV"
 
       - uses: docker/setup-buildx-action@v3
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
 
       - name: Login to GHCR
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -125,6 +158,7 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Build & push
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         uses: docker/build-push-action@v6
         env:
           # 不上传 buildx 构建记录 artifact（0 字节、无法解 zip，
@@ -290,6 +324,7 @@ jobs:
           EXPECTED=(
             "yomi-${VERSION}-aarch64-apple-darwin.tar.gz"
             "yomi-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+            "yomi-${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
             "yomi-${VERSION}-x86_64-pc-windows-msvc.zip"
             "Yomi_${VERSION}_aarch64.dmg"
             "Yomi_${VERSION}_x64_en-US.msi"
