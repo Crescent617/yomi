@@ -179,11 +179,8 @@ pub async fn run(cmd: DaemonCommands, global: &GlobalArgs) -> Result<()> {
 
             let (restart_tx, mut restart_rx) = tokio::sync::mpsc::channel(1);
             let restart_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let server = kernel::server::KernelServer::with_lifecycle(
-                Arc::clone(&kernel),
-                config_file,
-                Some(restart_tx),
-            );
+            let server =
+                kernel::server::KernelServer::with_lifecycle(Arc::clone(&kernel), Some(restart_tx));
             server.start(&config).await;
             let shutdown = tokio_util::sync::CancellationToken::new();
             let restart_shutdown = shutdown.clone();
