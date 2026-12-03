@@ -13,7 +13,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Mutex, OnceLock};
-pub use store::ConfigStore;
+pub use store::{ConfigStore, revert_restart_fields};
 
 static INJECTED_ENV: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
 

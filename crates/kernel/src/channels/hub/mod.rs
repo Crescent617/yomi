@@ -69,10 +69,13 @@ struct PreparedInstance {
 
 /// 测试接缝：替代 `build_adapter` 的工厂——reconcile 的重建探活
 /// 需要就绪信号可控的 mock（真 adapter 的 `await_ready` 依赖真实网络）。
+/// 第二个参数是 `resume_pending`（蓝绿重建的接班 receiver 续传在途
+/// 消息，见 [`build_adapter`]）——测试可断言 rebuild/start 的传值。
 #[cfg(test)]
 type AdapterFactory = Arc<
     dyn Fn(
             &crate::channels::PlatformConfig,
+            bool,
         ) -> std::result::Result<Arc<dyn PlatformAdapter>, crate::channels::ChannelError>
         + Send
         + Sync,
@@ -308,12 +311,13 @@ impl ChannelHub {
     fn make_adapter(
         &self,
         platform: &crate::channels::PlatformConfig,
+        resume_pending: bool,
     ) -> std::result::Result<Arc<dyn PlatformAdapter>, crate::channels::ChannelError> {
         #[cfg(test)]
         if let Some(factory) = self.adapter_factory.lock().unwrap().clone() {
-            return factory(platform);
+            return factory(platform, resume_pending);
         }
-        build_adapter(platform)
+        build_adapter(platform, resume_pending)
     }
 
     async fn start_instance(
@@ -322,7 +326,7 @@ impl ChannelHub {
         token: CancellationToken,
         kernel: std::sync::Weak<Kernel>,
     ) -> Result<()> {
-        let prepared = self.prepare_instance(config, token, kernel).await?;
+        let prepared = self.prepare_instance(config, token, kernel, false).await?;
         self.activate_instance(prepared);
         Ok(())
     }
@@ -330,11 +334,15 @@ impl ChannelHub {
     /// 拉起实例的 receiver（平台 ws 连接）但不接入消息处理——常规
     /// 启动与蓝绿重建探活（[`Self::rebuild_instance`]）共用的前半段。
     /// 探活窗口内到达的事件缓冲在 incoming 队列（cap 256）。
+    ///
+    /// `resume_pending`：蓝绿重建置 true——接班 receiver 从服务端确认
+    /// 位点续传在途消息；冷启动置 false（skip 历史包袱）。
     async fn prepare_instance(
         &self,
         config: ChannelConfig,
         token: CancellationToken,
         kernel: std::sync::Weak<Kernel>,
+        resume_pending: bool,
     ) -> Result<PreparedInstance> {
         let name = config.name.clone();
         info!(channel = %name, "starting channel");
@@ -352,7 +360,7 @@ impl ChannelHub {
             }
         }
 
-        let adapter = self.make_adapter(&config.platform)?;
+        let adapter = self.make_adapter(&config.platform, resume_pending)?;
         let status = Arc::new(AtomicU8::new(STATUS_CONNECTING));
 
         let (incoming_tx, incoming_rx) = mpsc::channel::<ChannelEvent>(256);
@@ -824,35 +832,44 @@ impl ChannelHub {
     /// （超时记 warn 继续——不让赖着不退的实例堵死 reload）。
     /// 实例缺席是 no-op。
     async fn stop_instance(&self, name: &str) {
-        if let Some((_, instance)) = self.instances.remove(name) {
+        // 先 cancel 后摘除（review S6）：等退出的窗口内实例仍在表里——
+        // in-flight 回复照常路由（不按 instance gone 丢弃），gate 读到
+        // 的仍是热更后的活配置而非 startup 旧快照。摘除后紧随的同名
+        // Start/Rebuild 不会拉出双实例并发窗口（telegram 同 token 双
+        // poller 409、飞书重推重复消息）。
+        let Some((cancel, done)) = self.instances.get_mut(name).map(|mut entry| {
             info!(channel = %name, "stopping channel instance");
-            instance.cancel.cancel();
-            // 等三环真正退出再放行：否则紧随其后的同名 Start/Rebuild
-            // 会拉出双实例并发窗口（telegram 同 token 双 poller 409、
-            // 飞书重推重复消息）。
-            if let Some(done) = instance.done {
-                if tokio::time::timeout(STOP_AWAIT_TIMEOUT, done)
-                    .await
-                    .is_err()
-                {
-                    warn!(
-                        channel = %name,
-                        "channel instance did not shut down within {STOP_AWAIT_TIMEOUT:?}; continuing"
-                    );
-                }
+            (entry.cancel.clone(), entry.done.take())
+        }) else {
+            return;
+        };
+        cancel.cancel();
+        if let Some(mut done) = done {
+            if tokio::time::timeout(STOP_AWAIT_TIMEOUT, &mut done)
+                .await
+                .is_err()
+            {
+                warn!(
+                    channel = %name,
+                    "channel instance did not shut down within {STOP_AWAIT_TIMEOUT:?}; aborting"
+                );
+                done.abort();
             }
         }
+        self.instances.remove(name);
     }
 
-    /// 探活失败的清场：取消并等 receiver 退出（带超时兜底），不留
+    /// 探活失败的清场：取消并等 receiver 退出（超时兜底 abort），不留
     /// 孤儿任务。gate/dispatch 尚未 spawn，无其它残留。
     async fn discard_prepared(prepared: PreparedInstance) {
         prepared.instance.cancel.cancel();
-        if tokio::time::timeout(STOP_AWAIT_TIMEOUT, prepared.recv_handle)
+        let mut recv_handle = prepared.recv_handle;
+        if tokio::time::timeout(STOP_AWAIT_TIMEOUT, &mut recv_handle)
             .await
             .is_err()
         {
-            warn!("probed-out instance receiver did not exit in time; continuing");
+            warn!("probed-out instance receiver did not exit in time; aborting");
+            recv_handle.abort();
         }
     }
 
@@ -868,7 +885,10 @@ impl ChannelHub {
         kernel: std::sync::Weak<Kernel>,
     ) -> Result<()> {
         let name = config.name.clone();
-        let prepared = self.prepare_instance(config, token, kernel).await?;
+        // resume_pending=true：接班 receiver 续传在途消息——旧实例刚
+        // 停，服务端未确认的更新是重建窗口的在途消息，skip_backlog
+        // 会把它们确认丢弃（review M1）。
+        let prepared = self.prepare_instance(config, token, kernel, true).await?;
         if prepared
             .instance
             .adapter
@@ -907,7 +927,7 @@ impl ChannelHub {
         kernel: std::sync::Weak<Kernel>,
     ) -> Result<()> {
         let name = config.name.clone();
-        let prepared = self.prepare_instance(config, token, kernel).await?;
+        let prepared = self.prepare_instance(config, token, kernel, false).await?;
         if prepared
             .instance
             .adapter
@@ -926,7 +946,8 @@ impl ChannelHub {
         }
     }
 
-    /// 配置热更的 channel 对账（设计文档 B 类）：以运行实例为准向
+    /// 配置热更的 channel 对账（`docs/design/config-hot-reload.md`
+    /// §3 B 类）：以运行实例为准向
     /// `target` 收敛——
     /// - 删除 / enabled 翻 off：stop 该实例（await 三环终止，超时兜底）；
     /// - 新增 / enabled 翻 on：探活式热启动（[`Self::start_instance_probed`]，
@@ -1408,11 +1429,14 @@ async fn routing_for(
 
 fn build_adapter(
     platform: &crate::channels::PlatformConfig,
+    resume_pending: bool,
 ) -> std::result::Result<Arc<dyn PlatformAdapter>, crate::channels::ChannelError> {
     match platform {
         #[cfg(feature = "telegram")]
         crate::channels::PlatformConfig::Telegram { token } => Ok(Arc::new(
-            crate::channels::telegram::TelegramAdapter::new(token.clone()),
+            // 蓝绿重建的接班 receiver 续传在途消息（服务端确认位点即
+            // 旧实例处理位点），不能像冷启动那样 skip_backlog 确认丢弃。
+            crate::channels::telegram::TelegramAdapter::new(token.clone(), resume_pending),
         )),
         #[cfg(feature = "feishu")]
         crate::channels::PlatformConfig::Feishu { app_id, app_secret } => Ok(Arc::new(

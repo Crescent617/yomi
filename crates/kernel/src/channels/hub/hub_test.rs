@@ -309,7 +309,7 @@ async fn settings_card_cfg_ctx_callback_and_reset_all() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -448,7 +448,7 @@ async fn settings_card_thread_scope() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
     let config = ChannelConfig {
@@ -708,7 +708,7 @@ async fn settings_card_cfg_watch_callback() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -931,7 +931,7 @@ async fn chat_scope_switches_skip_stale_thread_sessions() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let new_session = || crate::kernel::CreateSessionInput {
         origin: crate::storage::SessionOrigin::User,
@@ -1808,7 +1808,7 @@ async fn unknown_command_replies_with_error() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -1952,7 +1952,7 @@ async fn bind_command_show_adopt_and_guards() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -2077,7 +2077,7 @@ async fn bind_command_move_and_bind_back() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -2216,7 +2216,7 @@ impl ChatLevelRig {
             ..crate::config::Config::default()
         };
         kconfig.finalize();
-        let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+        let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
         let mock = Arc::new(MockAdapter::new("mock"));
         let obs = Arc::new(ObsTracker::new());
         let config = ChannelConfig {
@@ -2548,7 +2548,7 @@ async fn test_restart_command_gate_and_trigger() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -2657,7 +2657,7 @@ async fn test_thread_command_one_shot_and_adoption() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -2753,7 +2753,7 @@ async fn test_thread_followup_without_root_id_resolves_root() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -2865,7 +2865,7 @@ async fn test_thread_followup_without_root_mapping_starts_fresh() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -2942,7 +2942,7 @@ async fn test_thread_command_inside_existing_thread_errors() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -3051,7 +3051,7 @@ async fn channel_trigger_titles_session_from_user_text_not_history() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     // History noise ("earlier"/"latest") must not leak into the title.
     let mock = Arc::new(HistoryMockAdapter::default());
@@ -3118,7 +3118,7 @@ async fn image_only_trigger_leaves_session_untitled() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -3187,7 +3187,7 @@ async fn thread_command_titles_session_from_payload_text() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -3456,7 +3456,7 @@ async fn channel_new_thread_runs_task_in_session_keyed_by_anchor() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     kernel.start();
 
     let mock = Arc::new(MockAdapter::new("mock"));
@@ -3574,7 +3574,7 @@ async fn test_thread_command_private_chat_and_platform_gate() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -4121,7 +4121,7 @@ async fn doc_comment_threads_of_one_document_share_a_session() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     // Comment thread c_1 triggers: creates the document's session, target c_1.
     let (sid1, reused1) = get_or_create_session(
@@ -4190,7 +4190,7 @@ async fn doc_comment_chat_scoped_commands_are_refused() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -4269,7 +4269,7 @@ async fn doc_comment_model_switch_is_session_scoped() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -4744,7 +4744,7 @@ async fn session_context_tokens_picks_latest_usage() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     let sid = SessionId::new();
 
     // Nothing recorded → unknown (`—` on the card).
@@ -4783,7 +4783,7 @@ async fn permits_denies_non_admin_without_card() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
     let obs = Arc::new(ObsTracker::new());
@@ -5857,7 +5857,7 @@ async fn clear_does_not_rewind_history_cursor() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
     let obs = Arc::new(ObsTracker::new());
@@ -6022,7 +6022,7 @@ async fn model_switch_in_fresh_thread_is_thread_scoped() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
     let obs = Arc::new(ObsTracker::new());
@@ -6174,7 +6174,7 @@ async fn model_switch_via_quote_reply_is_chat_level() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
     let obs = Arc::new(ObsTracker::new());
@@ -6260,7 +6260,7 @@ async fn settings_card_thread_clear_semantics() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
     let config = ChannelConfig {
@@ -8164,7 +8164,7 @@ async fn watch_command_query_set_off() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     kernel.start();
 
     let mock = Arc::new(MockAdapter::new("mock"));
@@ -8424,7 +8424,7 @@ async fn watch_off_without_watch_is_noop() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     kernel.start();
 
     // 普通会话 + 占用 run + mailbox 里一条待办 steer。
@@ -8524,7 +8524,7 @@ async fn watch_mirror_integration() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     kernel.start();
 
     let msg = |text: &str, mid: &str| ChannelMessage {
@@ -8708,7 +8708,7 @@ async fn watch_batch_harness() -> (Arc<dyn ChannelStore>, Arc<Kernel>, tempfile:
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     kernel.start();
     (store, kernel, tmp)
 }
@@ -9156,7 +9156,7 @@ async fn delete_session_cascades_channel_mappings() {
         ..ChannelConfig::default()
     });
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     let hub = kernel.channel_manager().expect("channels configured → hub");
     let store = hub.store();
 
@@ -9196,7 +9196,7 @@ async fn bind_refuses_watch_session() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -9344,7 +9344,7 @@ async fn threads_command_query_set_reset() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -9482,7 +9482,7 @@ async fn mention_command_query_set_reset() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -9998,7 +9998,7 @@ async fn test_subscribe_command_scopes() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -10159,7 +10159,7 @@ async fn test_subscribe_refused_on_telegram() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -10207,7 +10207,7 @@ async fn test_subscribe_ack_warns_in_rit_groups() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -10700,7 +10700,7 @@ async fn sessions_command_lists_recent_with_links_and_pages() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
@@ -10803,7 +10803,7 @@ async fn sessions_command_card_rendering() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let mock = Arc::new(MockAdapter::new("mock"));
     mock.status_card_ok
@@ -10965,7 +10965,7 @@ async fn trigger_touches_session_recency() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     // The conductor loop consumes the input bus (and touches the session
     // per dispatched input) — it only runs after `start`.
     kernel.start();
@@ -11200,7 +11200,7 @@ async fn mailbox_command_show_retract_clear_and_card_actions() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     kernel.start();
 
     let mock = Arc::new(CardMockAdapter::new());
@@ -11435,7 +11435,7 @@ async fn queue_command_carries_images() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     kernel.start();
 
     let mock = Arc::new(MockAdapter::new("mock"));
@@ -11576,7 +11576,7 @@ async fn get_or_create_session_concurrent_same_key_single_creator() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let call = || {
         let store = Arc::clone(&store);
@@ -11617,7 +11617,7 @@ async fn set_channel_watch_query_and_switch_round_trip() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let cancel = CancellationToken::new();
     let hub = ChannelHub::new(store);
@@ -11745,7 +11745,7 @@ async fn info_command_shows_watch_line_at_chat_level() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     kernel.start();
 
     let mock = Arc::new(CardMockAdapter::new());
@@ -11868,7 +11868,7 @@ async fn info_command_shows_channel_line() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     kernel.start();
 
     let mock = Arc::new(CardMockAdapter::new());
@@ -12035,7 +12035,7 @@ async fn reconcile_rebuilds_instance_on_credential_change() {
     let (_pool, store) = create_test_pool().await;
     let hub = ChannelHub::new(store);
     // 重建探活走 mock（真 feishu adapter 的 await_ready 依赖真实网络）。
-    hub.set_adapter_factory(Arc::new(|_| {
+    hub.set_adapter_factory(Arc::new(|_, _| {
         Ok(Arc::new(MockAdapter::new("rebuilt")) as Arc<dyn PlatformAdapter>)
     }));
     let config = reconcile_test_channel("mock", true);
@@ -12062,6 +12062,45 @@ async fn reconcile_rebuilds_instance_on_credential_change() {
         "credential change must rebuild the adapter (new ws credentials)"
     );
     assert_eq!(instance.config, rotated);
+    intake.cancel();
+}
+
+/// 守护故障（review M1）：蓝绿重建的接班 receiver 若按冷启动处理
+/// （skip_backlog 确认丢弃全部未确认更新），重建窗口的在途消息全灭
+/// ——rebuild 必须以 resume_pending=true 构造 adapter（从服务端确认
+/// 位点续传），冷启动/热启动则为 false（skip 历史包袱）。
+#[tokio::test]
+async fn rebuild_constructs_adapter_with_resume_pending() {
+    let (_pool, store) = create_test_pool().await;
+    let hub = ChannelHub::new(store);
+    let flags = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+    let flags_seen = Arc::clone(&flags);
+    hub.set_adapter_factory(Arc::new(move |_, resume_pending| {
+        flags_seen.lock().unwrap().push(resume_pending);
+        Ok(Arc::new(MockAdapter::new("mock")) as Arc<dyn PlatformAdapter>)
+    }));
+    let config = reconcile_test_channel("mock", true);
+    let intake = CancellationToken::new();
+
+    // 冷启动（reconcile 的 Start 分支）：不续传。
+    hub.reconcile(&intake, &[config.clone()], std::sync::Weak::new())
+        .await
+        .unwrap();
+    // 凭据轮换 → 蓝绿重建：接班 receiver 续传在途消息。
+    let mut rotated = config.clone();
+    rotated.platform = PlatformConfig::Feishu {
+        app_id: "rotated-id".into(),
+        app_secret: "rotated-secret".into(),
+    };
+    hub.reconcile(&intake, &[rotated], std::sync::Weak::new())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *flags.lock().unwrap(),
+        vec![false, true],
+        "start must not resume; rebuild must resume pending updates"
+    );
     intake.cancel();
 }
 
@@ -12106,7 +12145,7 @@ async fn reload_with_bad_credentials_keeps_old_connection() {
     let adapter_before = hub.instances.get("mock").unwrap().adapter.clone();
 
     // 新实例探活失败（坏凭据：ws 连不上）。
-    hub.set_adapter_factory(Arc::new(|_| Ok(Arc::new(NotReadyAdapter))));
+    hub.set_adapter_factory(Arc::new(|_, _| Ok(Arc::new(NotReadyAdapter))));
     let mut rotated = config.clone();
     rotated.platform = PlatformConfig::Feishu {
         app_id: "bad-id".into(),
@@ -12146,7 +12185,7 @@ async fn reload_with_good_credentials_replaces_instance() {
     let (_mock, cancel) = insert_test_instance(&hub, &config);
     let adapter_before = hub.instances.get("mock").unwrap().adapter.clone();
 
-    hub.set_adapter_factory(Arc::new(|_| {
+    hub.set_adapter_factory(Arc::new(|_, _| {
         Ok(Arc::new(MockAdapter::new("rebuilt")) as Arc<dyn PlatformAdapter>)
     }));
     let mut rotated = config.clone();
@@ -12183,7 +12222,7 @@ async fn reconcile_starts_added_channel_and_skips_disabled() {
     let (_pool, store) = create_test_pool().await;
     let hub = ChannelHub::new(store);
     // 热启动探活走 mock（真 feishu adapter 的 await_ready 依赖真实网络）。
-    hub.set_adapter_factory(Arc::new(|_| {
+    hub.set_adapter_factory(Arc::new(|_, _| {
         Ok(Arc::new(MockAdapter::new("started")) as Arc<dyn PlatformAdapter>)
     }));
     let intake = CancellationToken::new();
@@ -12282,18 +12321,23 @@ async fn build_reload_test_kernel(dir: &std::path::Path, content: &str) -> Arc<K
     config.apply_env_overrides();
     config.finalize();
     let config_env = crate::config::EnvGuard::set("YOMI_CONFIG", &path);
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     drop(config_env);
     kernel
 }
 
 /// 守护故障：reload 唯一生效入口的三处接线撒谎——(a) 应用成功却不
 /// commit（快照留旧值，「已生效」是谎报）；(b) pending_restart 不如实
-/// 上报（用户以为 models/agent 改动已生效）；(c) C 类改动未被拒绝
-/// （data_dir/log_dir 热换而句柄仍指旧路径）。
+/// 上报（用户以为 models/agent 改动已生效）；(c) C 类改动被静默生效
+/// （data_dir/log_dir 热换而句柄仍指旧路径）或被整体拒绝拖死热更
+/// （review S2：应只冻结 C 类字段、其余照常应用、如实点名）。
 #[tokio::test]
-async fn reload_config_hot_apply_and_c_class_rejection() {
+async fn reload_config_hot_apply_and_c_class_deferral() {
     let _guard = crate::config::env_test_lock();
+    // data_dir/log_dir 断言依赖文件值：隔离宿主进程带进来的 env
+    // override（YOMI_DATA_DIR/YOMI_LOG_DIR 会盖掉文件里的 data_dir）。
+    let _data_dir_env = crate::config::EnvGuard::remove("YOMI_DATA_DIR");
+    let _log_dir_env = crate::config::EnvGuard::remove("YOMI_LOG_DIR");
     let tmp = tempfile::TempDir::new().unwrap();
     let base = format!(
         "data_dir = \"{}\"\nmax_checkpoints = 5\n",
@@ -12320,24 +12364,44 @@ async fn reload_config_hot_apply_and_c_class_rejection() {
     assert_eq!(kernel.config_store().get().max_checkpoints, 7);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), hot);
 
-    // C 类：整体拒绝——错误指明需重启字段，快照保持旧值，磁盘不动
-    // （重启后生效，设计 §3 策略 1）。
+    // C 类：不再整体拒绝（review S2）——需重启字段保持生效值、如实
+    // 列入 restart_required；磁盘保留用户完整意图（重启后生效）。
     let c_class = format!("{hot}log_dir = \"/tmp/yomi-reload-c-class-logs\"\n");
     std::fs::write(&path, &c_class).unwrap();
-    let err = kernel.reload_config().await.unwrap_err();
-    let msg = err.to_string();
-    assert!(msg.contains("restart"), "{msg}");
-    assert!(msg.contains("log_dir"), "{msg}");
+    let resp = kernel.reload_config().await.unwrap();
     assert_eq!(
-        kernel.config_store().get().max_checkpoints,
-        7,
-        "rejected reload must not swap the snapshot"
+        resp["changed"], false,
+        "only a C-class field changed → nothing effectively applied"
+    );
+    assert_eq!(resp["restart_required"], serde_json::json!(["log_dir"]));
+    assert_eq!(
+        kernel.config_store().get().log_dir,
+        Some(tmp.path().join("logs")),
+        "restart-required field must keep the running value in the snapshot"
     );
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         c_class,
-        "C-class rejection must not touch the disk (applies on restart)"
+        "disk keeps the user's full intent (applies on restart)"
     );
+
+    // C 类与热更段同时改：热更段照常生效，C 类字段保持生效值并点名。
+    let mixed = c_class.replace("max_checkpoints = 7", "max_checkpoints = 8");
+    std::fs::write(&path, &mixed).unwrap();
+    let resp = kernel.reload_config().await.unwrap();
+    assert_eq!(resp["changed"], true);
+    assert_eq!(
+        resp["pending_restart"],
+        serde_json::json!(["max_checkpoints"])
+    );
+    assert_eq!(resp["restart_required"], serde_json::json!(["log_dir"]));
+    assert_eq!(kernel.config_store().get().max_checkpoints, 8);
+    assert_eq!(
+        kernel.config_store().get().log_dir,
+        Some(tmp.path().join("logs")),
+        "mixed change must not smuggle the C-class field into the snapshot"
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), mixed);
 
     kernel.stop().await;
 }
@@ -12364,7 +12428,7 @@ async fn reload_config_reconciles_channels_and_guards_channelless_daemon() {
     let hub = kernel.channel_manager().expect("hub exists with channels");
     // reload 的 Start 分支会探活（await_ready）——真 feishu adapter 依赖
     // 真实网络，注入 mock 工厂让探活可控。
-    hub.set_adapter_factory(Arc::new(|_| {
+    hub.set_adapter_factory(Arc::new(|_, _| {
         Ok(Arc::new(MockAdapter::new("mock")) as Arc<dyn PlatformAdapter>)
     }));
 
@@ -12390,23 +12454,25 @@ async fn reload_config_reconciles_channels_and_guards_channelless_daemon() {
     );
     kernel.stop().await;
 
-    // 启动时无 channels 的 daemon：热加 channel 必须被拒绝并指明
-    // 需重启，快照保持空 channels。
+    // 启动时无 channels 的 daemon：热加 channel 无法就地拉起——不整体
+    // 拒绝（review S2），channels 保持生效值（空）、如实列入
+    // restart_required，磁盘保留用户意图。
     let tmp2 = tempfile::TempDir::new().unwrap();
     let base2 = format!("data_dir = \"{}\"\n", tmp2.path().display());
     let kernel2 = build_reload_test_kernel(tmp2.path(), &base2).await;
-    std::fs::write(
-        tmp2.path().join("config.toml"),
-        format!("{base2}{}", channel_toml(true)),
-    )
-    .unwrap();
-    let err = kernel2.reload_config().await.unwrap_err();
-    let msg = err.to_string();
-    assert!(msg.contains("restart"), "{msg}");
-    assert!(msg.contains("channels"), "{msg}");
+    let added = format!("{base2}{}", channel_toml(true));
+    std::fs::write(tmp2.path().join("config.toml"), &added).unwrap();
+    let resp = kernel2.reload_config().await.unwrap();
+    assert_eq!(resp["changed"], false);
+    assert_eq!(resp["restart_required"], serde_json::json!(["channels"]));
     assert!(
         kernel2.config_store().get().channels.is_empty(),
-        "rejected reload must not swap the snapshot"
+        "unappliable channels must not enter the snapshot"
+    );
+    assert_eq!(
+        std::fs::read_to_string(tmp2.path().join("config.toml")).unwrap(),
+        added,
+        "disk keeps the user's intent (applies on restart)"
     );
     kernel2.stop().await;
 }
@@ -12420,7 +12486,7 @@ async fn reload_config_reconciles_channels_and_guards_channelless_daemon() {
 async fn reload_with_bad_credentials_new_channel_fails_start() {
     let (_pool, store) = create_test_pool().await;
     let hub = ChannelHub::new(store);
-    hub.set_adapter_factory(Arc::new(|_| Ok(Arc::new(NotReadyAdapter))));
+    hub.set_adapter_factory(Arc::new(|_, _| Ok(Arc::new(NotReadyAdapter))));
     let intake = CancellationToken::new();
 
     let err = hub
@@ -12491,7 +12557,7 @@ async fn rebuild_waits_for_old_receiver_to_exit_before_switching() {
     let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let state = (Arc::clone(&produced), Arc::clone(&exited));
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    hub.set_adapter_factory(Arc::new(move |_| {
+    hub.set_adapter_factory(Arc::new(move |_, _| {
         if calls.fetch_add(1, Ordering::Relaxed) == 0 {
             Ok(Arc::new(ProducingAdapter {
                 produced: Arc::clone(&state.0),
@@ -12564,7 +12630,7 @@ async fn reload_config_rolls_back_when_channel_apply_fails() {
 
     // build_kernel 不起 channel（start_all 在 server 启动路径）——先以
     // 好凭据 mock 把旧实例拉起：蓝绿重建的「旧连接保留」要有旧连接可保。
-    hub.set_adapter_factory(Arc::new(|_| {
+    hub.set_adapter_factory(Arc::new(|_, _| {
         Ok(Arc::new(MockAdapter::new("mock")) as Arc<dyn PlatformAdapter>)
     }));
     hub.start_all(
@@ -12578,7 +12644,7 @@ async fn reload_config_rolls_back_when_channel_apply_fails() {
     assert!(hub.instances.get("bot").is_some());
 
     // 坏凭据：重建探活恒失败（ws 连不上）。
-    hub.set_adapter_factory(Arc::new(|_| Ok(Arc::new(NotReadyAdapter))));
+    hub.set_adapter_factory(Arc::new(|_, _| Ok(Arc::new(NotReadyAdapter))));
     let rejected = format!(
         "data_dir = \"{}\"\n{}",
         tmp.path().display(),
@@ -12620,15 +12686,15 @@ async fn reload_config_rolls_back_when_channel_apply_fails() {
     kernel.stop().await;
 }
 
-/// 守护故障（Q1）：删掉 config.toml 后 reload 静默收敛到默认——
-/// 全部 channel 被停掉而输出无一字警示。语义保留（收敛默认），
-/// 但响应必须带 warning，且实例/快照如实收敛。
+/// 守护故障（Q1 修订，review S1）：删掉 config.toml 后 reload 若按默认
+/// 收敛会停掉全部 channel——误删文件不能造成这种破坏。现在必须直接
+/// 报错、保持现状：实例照跑、快照不动，错误点名缺失的文件。
 #[tokio::test]
-async fn reload_config_warns_and_stops_channels_when_config_file_deleted() {
+async fn reload_config_errors_and_keeps_channels_when_config_file_deleted() {
     let tmp = tempfile::TempDir::new().unwrap();
     let _guard = crate::config::env_test_lock();
-    // data_dir 走 env override：配置文件保持「无 data_dir 行」的默认
-    // 形态——否则删文件先撞 C 类（data_dir）拒绝，走不到收敛路径。
+    // data_dir 走 env override：配置文件保持「无 data_dir 行」的形态，
+    // 与缺文件报错路径无关的变量越少越好。
     // EnvGuard 兜底清理：断言 panic 也不会把脏 env 泄漏给后续测试。
     let _data_dir_env = crate::config::EnvGuard::set("YOMI_DATA_DIR", tmp.path());
     let path = tmp.path().join("config.toml");
@@ -12642,12 +12708,12 @@ async fn reload_config_warns_and_stops_channels_when_config_file_deleted() {
     config.apply_env_overrides();
     config.finalize();
     let config_env = crate::config::EnvGuard::set("YOMI_CONFIG", &path);
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     drop(config_env);
     let hub = kernel.channel_manager().expect("hub exists with channels");
     // build_kernel 不起 channel（start_all 在 server 启动路径）——以 mock
     // 工厂把实例拉起（真 feishu adapter 的 receiver 会打真实网络）。
-    hub.set_adapter_factory(Arc::new(|_| {
+    hub.set_adapter_factory(Arc::new(|_, _| {
         Ok(Arc::new(MockAdapter::new("mock")) as Arc<dyn PlatformAdapter>)
     }));
     hub.start_all(
@@ -12660,56 +12726,21 @@ async fn reload_config_warns_and_stops_channels_when_config_file_deleted() {
     .unwrap();
     assert!(hub.instances.get("bot").is_some());
 
-    // 删文件 → reload：收敛到默认（channel 全停），响应必须警示。
-    std::fs::remove_file(&path).unwrap();
-    let resp = kernel.reload_config().await.unwrap();
-    assert_eq!(resp["changed"], true);
-    let warning = resp["warning"]
-        .as_str()
-        .expect("missing-file reload must carry a warning");
-    assert!(warning.contains("not found"), "{warning}");
-    assert!(
-        hub.instances.get("bot").is_none(),
-        "channels converge to defaults (none)"
-    );
-    assert!(kernel.config_store().get().channels.is_empty());
-
-    // 文件仍缺失的再次 reload：无变化短路，警示依然在。
-    let resp = kernel.reload_config().await.unwrap();
-    assert_eq!(resp["changed"], false);
-    assert!(
-        resp["warning"].as_str().unwrap().contains("not found"),
-        "unchanged short-circuit must keep the missing-file warning"
-    );
-
-    kernel.stop().await;
-}
-
-/// 守护故障（review S2）：误删配置文件后 reload 撞 restart-required
-/// 拒绝（`data_dir` 等 C 类字段回落默认）时，错误消息不提「文件不存在」
-/// ——用户被误导去查自己根本没改过的字段。拒绝消息必须带上缺文件
-/// 警示这个根因。
-#[tokio::test]
-async fn reload_config_restart_required_mentions_missing_file() {
-    let _guard = crate::config::env_test_lock();
-    let tmp = tempfile::TempDir::new().unwrap();
-    // data_dir 必须来自文件（删文件才会 C 类回落默认）：隔离宿主
-    // 进程可能带进来的 YOMI_DATA_DIR override。
-    let _data_dir_env = crate::config::EnvGuard::remove("YOMI_DATA_DIR");
-    // data_dir 写在文件里（不走 env override）：删文件即 C 类回落默认。
-    let base = format!("data_dir = \"{}\"\n", tmp.path().display());
-    let kernel = build_reload_test_kernel(tmp.path(), &base).await;
-    let path = tmp.path().join("config.toml");
-
+    // 删文件 → reload：直接报错、保持现状——channel 照跑、快照不动，
+    // 错误点名缺失的文件与「保持运行中配置」的处置。
     std::fs::remove_file(&path).unwrap();
     let err = kernel.reload_config().await.unwrap_err();
     let msg = err.to_string();
+    assert!(msg.contains("not found"), "{msg}");
     assert!(
-        msg.contains("not found"),
-        "rejection must name the missing file as the root cause: {msg}"
+        msg.contains("keeping the running config"),
+        "error must state the keep-current disposition: {msg}"
     );
-    assert!(msg.contains("require a daemon restart"), "{msg}");
-    assert!(msg.contains("data_dir"), "{msg}");
+    assert!(
+        hub.instances.get("bot").is_some(),
+        "missing file must not stop running channels"
+    );
+    assert_eq!(kernel.config_store().get().channels.len(), 1);
 
     kernel.stop().await;
 }

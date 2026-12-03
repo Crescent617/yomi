@@ -98,14 +98,18 @@ fn prepare_reload_rejects_invalid_toml() {
 }
 
 #[test]
-fn prepare_reload_missing_file_is_default_config() {
+fn prepare_reload_missing_file_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = temp_config_path(&dir); // 不存在
-                                       // 与生产一致：初始快照是 effective 配置（init_kernel 已 finalize）
+    // 与生产一致：初始快照是 effective 配置（init_kernel 已 finalize）
     let initial = crate::config::parse_effective_config("").unwrap();
     let store = ConfigStore::new(initial, path);
-    let plan = store.prepare_reload().unwrap();
-    assert!(plan.diff.is_empty());
+    // review S1：缺文件直接报错、保持现状——「按默认收敛」会停掉全部 channel。
+    let err = store
+        .prepare_reload()
+        .err()
+        .expect("missing config file must fail prepare_reload");
+    assert!(err.to_string().contains("not found"), "{err}");
 }
 
 #[test]
@@ -178,45 +182,41 @@ fn diff_restart_required_covers_log_dir_and_skill_folders() {
     assert!(!diff_configs(&old, &new).is_empty());
 }
 
-/// 守护故障：配置文件被删（NotFound → 默认配置）这条边界链路上的两处
-/// 撒谎——(a) commit 把「空内容」当作不值得记录而跳过 last_good 更新，
-/// 之后回滚会复活陈旧配置，违反「磁盘 = 最近一次成功应用的配置」；
-/// (b) last_good 为空时 rollback_disk 直接失败，盘上的坏配置留成地雷。
+/// 守护故障：配置文件被删后 reload 的两处破坏力——(a) 按默认配置收敛
+/// 会停掉全部 channel（误删文件不能造成这种破坏，review S1：直接报错、
+/// 保持现状）；(b) 回滚路径在文件缺失时不该报错或复活陈旧配置——
+/// 写回 last_good 即可。
 #[test]
-fn deleted_config_file_commits_default_and_rolls_back_to_default() {
+fn deleted_config_file_errors_and_rollback_restores_last_good() {
     let dir = tempfile::tempdir().unwrap();
     let path = temp_config_path(&dir);
-    // 注意用非默认值：删除文件应产生与默认配置的真实 diff。
     std::fs::write(&path, "max_checkpoints = 9\n").unwrap();
     let initial = crate::config::parse_effective_config("max_checkpoints = 9\n").unwrap();
     let store = ConfigStore::new(initial, path.clone());
 
-    // 文件被删：reload 按默认配置生效并 commit（content = 空）。
+    // 文件被删：prepare_reload 直接报错、不产出计划（快照与磁盘都不动）。
     std::fs::remove_file(&path).unwrap();
-    let plan = store.prepare_reload().unwrap();
-    assert!(plan.content.is_empty());
+    let err = store
+        .prepare_reload()
+        .err()
+        .expect("missing config file must fail prepare_reload");
     assert!(
-        plan.file_missing,
-        "missing config file must be flagged for the reload warning"
+        err.to_string().contains("not found"),
+        "missing config file must be an explicit error: {err}"
     );
-    assert_eq!(
-        plan.diff.pending_restart,
-        ["max_checkpoints"],
-        "deleting the file must surface as a real diff, not a no-op"
-    );
-    store.commit(plan);
     assert_eq!(
         store.get().max_checkpoints,
-        Config::default().max_checkpoints
+        9,
+        "missing file must not touch the running snapshot"
     );
 
-    // 之后一次失败应用的磁盘回滚：写回空内容（=默认配置），
-    // 既不报错也不复活已删除的旧配置。文件已不在，无被拒版本可备份。
+    // 失败应用的磁盘回滚：文件已不在，无被拒版本可备份（None），
+    // 写回 last_good 重建文件。
     assert!(store.rollback_disk().unwrap().is_none());
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        "",
-        "rollback after a committed deletion must restore the default (empty) config"
+        "max_checkpoints = 9\n",
+        "rollback must restore last_good even when the file was deleted"
     );
     assert!(
         store.prepare_reload().unwrap().diff.is_empty(),
@@ -225,6 +225,31 @@ fn deleted_config_file_commits_default_and_rolls_back_to_default() {
 }
 
 // ── Adversarial: 写盘串行化与回滚备份（SDET P1-2 追加） ─────────────
+
+/// 守护故障（review M2）：盘上内容读不出（如编辑器存成非 UTF-8）时，
+/// 无备份直接覆盖与「覆盖前备份」的承诺相反——用户那次编辑没有任何
+/// 副本。必须拒绝覆盖、原样保留盘上字节。
+#[test]
+fn rollback_disk_refuses_to_overwrite_unreadable_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_config_path(&dir);
+    std::fs::write(&path, "max_checkpoints = 5\n").unwrap();
+    let initial = crate::config::parse_effective_config("max_checkpoints = 5\n").unwrap();
+    let store = ConfigStore::new(initial, path.clone());
+
+    let bad: &[u8] = &[0xff, 0xfe, 0x66, 0x6f]; // 非 UTF-8
+    std::fs::write(&path, bad).unwrap();
+    let err = store.rollback_disk().unwrap_err();
+    assert!(
+        err.to_string().contains("rollback refused"),
+        "unreadable disk content must refuse the overwrite: {err}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        bad,
+        "refused rollback must leave the user's bytes untouched"
+    );
+}
 
 /// 守护故障：写盘与 reload 的 TOCTOU——reload prepare→commit 窗口内
 /// 落盘的修改被静默架空（快照按旧盘内容 commit，写入要等下次 reload

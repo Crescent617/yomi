@@ -75,7 +75,7 @@ async fn auto_gc_collects_expired_sessions_on_start() {
         .await
         .unwrap();
 
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     kernel.start();
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -121,7 +121,7 @@ async fn auto_gc_disabled_by_default() {
         .await
         .unwrap();
 
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     kernel.start();
 
     // Give any (unexpected) gc pass a chance to run; the session must survive.
@@ -142,7 +142,7 @@ async fn create_session_inherits_project_dir_when_working_dir_absent() {
         ..Default::default()
     };
     config.finalize();
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
 
     let proj_dir = tmp.path().join("proj");
     std::fs::create_dir_all(&proj_dir).unwrap();
@@ -227,7 +227,7 @@ async fn mailbox_management_snapshot_remove_clear() {
         ..Default::default()
     };
     config.finalize();
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     kernel.start();
     let sid = crate::types::SessionId::new();
     kernel
@@ -314,7 +314,7 @@ async fn cron_fire_per_run_spawns_fresh_session_and_clamps_level() {
         ..Default::default()
     };
     config.finalize();
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
 
     let make_job = |action| CronJob {
         id: crate::types::CronJobId::new(),
@@ -385,7 +385,7 @@ async fn fork_session_copies_rules_file() {
         ..Default::default()
     };
     config.finalize();
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
 
     let rules_dir = tmp.path().join("sessions").join("rules");
     std::fs::create_dir_all(&rules_dir).unwrap();
@@ -445,7 +445,7 @@ async fn get_session_rules_layers_and_sub_agent_exclusion() {
         ..Default::default()
     };
     config.finalize();
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
 
     // Thread-scoped routing row: mapping key is the thread, actual chat
     // id the parent chat — rules resolve against the chat.
@@ -528,7 +528,7 @@ async fn session_context_window_override_roundtrip() {
     ];
     config.agent.default_model = "m1".to_string();
     config.finalize();
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
 
     let new_session = |context_window| crate::kernel::CreateSessionInput {
         origin: crate::storage::SessionOrigin::User,
@@ -615,7 +615,7 @@ async fn set_session_model_default_clears_pin() {
     ];
     config.agent.default_model = "m1".to_string();
     config.finalize();
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
 
     let sid = kernel
         .create_session(crate::kernel::CreateSessionInput {
@@ -765,7 +765,7 @@ async fn preview_system_prompt_matches_spawn() {
     config.agent.default_model = "stub".to_string();
     config.finalize();
 
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     kernel.start();
     let sid = kernel
         .create_session(super::CreateSessionInput {
@@ -930,7 +930,7 @@ async fn stop_winds_down_active_run_before_shutdown() {
     config.agent.default_model = "stub".to_string();
     config.finalize();
 
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     kernel.start();
 
     let sid = kernel
@@ -1026,7 +1026,7 @@ async fn stop_without_active_run_returns_immediately() {
     config.gc.auto = false;
     config.finalize();
 
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     kernel.start();
 
     let started = std::time::Instant::now();
@@ -1051,7 +1051,7 @@ async fn intake_closed_blocks_new_spawns() {
     config.gc.auto = false;
     config.finalize();
 
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     kernel.start();
 
     let sid = kernel
@@ -1131,7 +1131,7 @@ async fn stop_does_not_respawn_queued_run() {
     config.agent.default_model = "stub".to_string();
     config.finalize();
 
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     kernel.start();
 
     let sid = kernel
@@ -1224,7 +1224,7 @@ async fn ext_route_concurrent_same_key_single_winner() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
 
     let (r1, r2, r3) = tokio::join!(
         kernel.ext_route("gitlab-ci", "proj1"),
@@ -1328,7 +1328,7 @@ async fn session_title_is_generated_only_while_missing() {
     config.features.update_session_title = Some(true);
     config.finalize();
 
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     kernel.start();
     let sid = kernel
         .create_session(super::CreateSessionInput {
