@@ -3478,7 +3478,8 @@ async fn channel_new_thread_runs_task_in_session_keyed_by_anchor() {
         "mock".to_string(),
         ChannelInstance {
             config: config.clone(),
-            status: Arc::new(AtomicU8::new(STATUS_IDLE)),
+            state: tokio::sync::watch::channel(ChannelRuntimeState::default()).1,
+            cancel: tokio_util::sync::CancellationToken::new(),
             adapter: Arc::clone(&adapter),
         },
     );
@@ -3554,7 +3555,8 @@ async fn channel_new_thread_runs_task_in_session_keyed_by_anchor() {
                 },
                 ..config.clone()
             },
-            status: Arc::new(AtomicU8::new(STATUS_IDLE)),
+            state: tokio::sync::watch::channel(ChannelRuntimeState::default()).1,
+            cancel: tokio_util::sync::CancellationToken::new(),
             adapter: Arc::clone(&adapter),
         },
     );
@@ -11949,4 +11951,89 @@ async fn info_command_shows_channel_line() {
         card.contains("- **Channel**: feishu · `mock` · chat `oc_1`"),
         "{card}"
     );
+}
+
+// ── Config hot-reload: ChannelHub::reconcile ─────────────────────────
+
+fn reconcile_test_channel(name: &str, require_mention: bool) -> ChannelConfig {
+    ChannelConfig {
+        name: name.to_string(),
+        enabled: true,
+        platform: PlatformConfig::Feishu {
+            app_id: "fake".into(),
+            app_secret: "fake".into(),
+        },
+        require_mention,
+        ..Default::default()
+    }
+}
+
+fn insert_test_instance(
+    hub: &ChannelHub,
+    config: &ChannelConfig,
+) -> (Arc<MockAdapter>, CancellationToken) {
+    let mock = Arc::new(MockAdapter::new("mock"));
+    let adapter: Arc<dyn PlatformAdapter> = mock.clone();
+    let cancel = CancellationToken::new();
+    hub.instances.insert(
+        config.name.clone(),
+        ChannelInstance {
+            config: config.clone(),
+            state: tokio::sync::watch::channel(ChannelRuntimeState::default()).1,
+            cancel: cancel.clone(),
+            adapter,
+        },
+    );
+    (mock, cancel)
+}
+
+#[tokio::test]
+async fn reconcile_updates_gate_params_in_place_without_reconnect() {
+    let (_pool, store) = create_test_pool().await;
+    let hub = ChannelHub::new(store);
+    let config = reconcile_test_channel("mock", true);
+    let (_mock, cancel) = insert_test_instance(&hub, &config);
+    let adapter_before = hub.instances.get("mock").unwrap().adapter.clone();
+
+    // gate 参数变化：就地热更 instance.config，不重建实例（ws 零断连）
+    let mut updated = config.clone();
+    updated.require_mention = false;
+    let intake = CancellationToken::new();
+    hub.reconcile(&intake, &[updated], std::sync::Weak::new())
+        .await
+        .unwrap();
+
+    let instance = hub.instances.get("mock").unwrap();
+    assert!(!instance.config.require_mention);
+    assert!(
+        Arc::ptr_eq(&instance.adapter, &adapter_before),
+        "gate-param hot-apply must not rebuild the adapter"
+    );
+    assert!(!cancel.is_cancelled());
+}
+
+#[tokio::test]
+async fn reconcile_stops_removed_or_disabled_channel() {
+    let (_pool, store) = create_test_pool().await;
+    let hub = ChannelHub::new(store);
+    let config = reconcile_test_channel("mock", true);
+    let intake = CancellationToken::new();
+
+    // 从目标配置中删除：停实例并取消其三环
+    let (_mock, cancel) = insert_test_instance(&hub, &config);
+    hub.reconcile(&intake, &[], std::sync::Weak::new())
+        .await
+        .unwrap();
+    assert!(hub.instances.get("mock").is_none());
+    assert!(cancel.is_cancelled());
+
+    // enabled 翻 off 同样停实例
+    let (_mock2, cancel2) = insert_test_instance(&hub, &config);
+    let mut disabled = config.clone();
+    disabled.enabled = false;
+    hub.reconcile(&intake, &[disabled], std::sync::Weak::new())
+        .await
+        .unwrap();
+    assert!(hub.instances.get("mock").is_none());
+    assert!(cancel2.is_cancelled());
 }

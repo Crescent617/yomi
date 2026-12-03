@@ -225,6 +225,11 @@ pub async fn build_kernel(config: &Config, enable_cron: bool) -> Result<Arc<Kern
 
     let agent_config = build_agent_config(config).await;
 
+    // 运行期配置快照：路径与 CLI 写入口一致（-c/--config 已在入口
+    // 导出为 YOMI_CONFIG，write_path 同源），现有文件内容记为
+    // last_good（reload 应用失败时的磁盘回滚源）。
+    let config_store = crate::config::ConfigStore::new(config.clone(), Config::write_path());
+
     let kernel = Kernel::new(
         &storage,
         agent_config,
@@ -244,7 +249,9 @@ pub async fn build_kernel(config: &Config, enable_cron: bool) -> Result<Arc<Kern
         config.features.update_session_title_enabled(),
         config.auto_approve,
         daemon_guard,
+        config_store,
     )?;
+    kernel.set_self_weak(Arc::downgrade(&kernel));
 
     Ok(kernel)
 }

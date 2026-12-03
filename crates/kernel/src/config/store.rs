@@ -1,0 +1,187 @@
+//! ConfigStore：运行期配置快照与唯一生效入口（配置热更新 P0）。
+//!
+//! 写入与生效解耦：任何写入口只「校验 + 落盘」（`Config::set_kernel_config`），
+//! 生效只走 `Kernel::reload_config` → 这里的 `prepare_reload` → 分发应用 →
+//! `commit`。失败语义：内存保持旧快照，磁盘回滚写回上一份生效内容
+//! （[`ConfigStore::rollback_disk`]）——磁盘永远等于最近一次成功应用的配置。
+
+use super::{parse_effective_config, Config};
+use crate::types::{KernelError, Result};
+
+use arc_swap::ArcSwap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// 配置 diff 的分类结果（分类规则见设计文档 §3）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigDiff {
+    /// C 类：命中必须整机重启的字段（非空则 reload 拒绝）
+    pub restart_required: Vec<&'static str>,
+    /// channels 段是否变化（触发 B 类 reconcile）
+    pub channels_changed: bool,
+    /// 其余变化段：快照已替换，但 P0 的消费方仍读启动副本，
+    /// 完全生效要等下次重启（诚实上报，不冒充已热更）
+    pub pending_restart: Vec<&'static str>,
+}
+
+impl ConfigDiff {
+    pub fn is_empty(&self) -> bool {
+        self.restart_required.is_empty() && !self.channels_changed && self.pending_restart.is_empty()
+    }
+}
+
+/// `prepare_reload` 的产物：应用成功后交给 `commit`。
+pub struct ReloadPlan {
+    /// 当前生效快照（应用失败时 reconcile 回滚的目标）
+    pub old: Arc<Config>,
+    pub new_config: Config,
+    /// 新配置的原始文件内容（`commit` 时记为 `last_good`）
+    pub content: String,
+    pub diff: ConfigDiff,
+}
+
+struct StoreInner {
+    snapshot: ArcSwap<Config>,
+    path: PathBuf,
+    /// 最近一次成功应用的文件内容（磁盘回滚的源）
+    last_good: Mutex<String>,
+    /// reload 全局互斥：同一时刻只允许一个 reload 进行中
+    reload_lock: tokio::sync::Mutex<()>,
+}
+
+/// 运行期配置快照句柄（廉价 clone，共享同一份内部状态）。
+#[derive(Clone)]
+pub struct ConfigStore {
+    inner: Arc<StoreInner>,
+}
+
+impl ConfigStore {
+    /// 以 `initial` 为初始快照；`path` 是 config.toml 的读写路径，
+    /// 其当前内容记为 `last_good`（读不到视为空 = 默认配置）。
+    ///
+    /// 契约：`initial` 必须是 effective（已 finalize）配置，与 reload
+    /// 路径 `parse_effective_config` 的产物同语义——否则首次 diff 会
+    /// 出现 finalize 默认值造成的伪差异。生产路径 `init_kernel` 已保证。
+    pub fn new(initial: Config, path: PathBuf) -> Self {
+        let last_good = std::fs::read_to_string(&path).unwrap_or_default();
+        Self {
+            inner: Arc::new(StoreInner {
+                snapshot: ArcSwap::from_pointee(initial),
+                path,
+                last_good: Mutex::new(last_good),
+                reload_lock: tokio::sync::Mutex::new(()),
+            }),
+        }
+    }
+
+    /// 当前生效配置快照。
+    pub fn get(&self) -> Arc<Config> {
+        self.inner.snapshot.load_full()
+    }
+
+    /// config.toml 的读写路径。
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    /// reload 全局互斥锁（由 `Kernel::reload_config` 持有整个生效过程）。
+    pub async fn reload_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.inner.reload_lock.lock().await
+    }
+
+    /// 读盘 → `parse_effective_config`（含 env overrides + finalize +
+    /// validate）→ diff。只产出计划，不生效；parse/validate 失败直接报错。
+    pub fn prepare_reload(&self) -> Result<ReloadPlan> {
+        let content = match std::fs::read_to_string(&self.inner.path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e.into()),
+        };
+        let new_config = parse_effective_config(&content)?;
+        let old = self.get();
+        let diff = diff_configs(&old, &new_config);
+        Ok(ReloadPlan {
+            old,
+            new_config,
+            content,
+            diff,
+        })
+    }
+
+    /// 应用全部成功后替换快照，并把新内容记为 `last_good`。
+    pub fn commit(&self, plan: ReloadPlan) {
+        *self.inner.last_good.lock().unwrap() = plan.content;
+        self.inner.snapshot.store(Arc::new(plan.new_config));
+    }
+
+    /// 应用失败后把磁盘回滚写回上一份生效内容（复用原子写路径）。
+    pub fn rollback_disk(&self) -> Result<()> {
+        let content = self.inner.last_good.lock().unwrap().clone();
+        Config::set_kernel_config_at(&self.inner.path, &content)
+            .map_err(|e| KernelError::config(format!("config disk rollback failed: {e}")))
+    }
+}
+
+/// 两个生效配置的分类 diff。
+pub fn diff_configs(old: &Config, new: &Config) -> ConfigDiff {
+    // 序列化比较：Config 各段未 derive PartialEq，serde_json 值比较
+    // 等价且免去级联 derive；两侧都序列化失败按未变处理（不可达）。
+    fn changed<T: serde::Serialize>(a: &T, b: &T) -> bool {
+        serde_json::to_value(a).ok() != serde_json::to_value(b).ok()
+    }
+
+    let mut diff = ConfigDiff::default();
+
+    // C 类：必须整机重启
+    if old.data_dir != new.data_dir {
+        diff.restart_required.push("data_dir");
+    }
+    if old.log_dir != new.log_dir {
+        diff.restart_required.push("log_dir");
+    }
+    if old.socket_auth_hash != new.socket_auth_hash {
+        diff.restart_required.push("socket_auth_hash");
+    }
+    if old.env != new.env {
+        diff.restart_required.push("env");
+    }
+    if old.skill_folders != new.skill_folders {
+        diff.restart_required.push("skill_folders");
+    }
+    if old.skill_scan_depth != new.skill_scan_depth {
+        diff.restart_required.push("skill_scan_depth");
+    }
+
+    // B 类：channel 实例级 reconcile
+    diff.channels_changed = old.channels != new.channels;
+
+    // 其余段：快照替换即生效于「现读快照」的消费方；P0 尚未接线的
+    // 段如实归入 pending_restart。
+    if changed(&old.agent, &new.agent) {
+        diff.pending_restart.push("agent");
+    }
+    if changed(&old.tasks, &new.tasks) {
+        diff.pending_restart.push("tasks");
+    }
+    if old.auto_approve != new.auto_approve {
+        diff.pending_restart.push("auto_approve");
+    }
+    if changed(&old.features, &new.features) {
+        diff.pending_restart.push("features");
+    }
+    if old.max_checkpoints != new.max_checkpoints {
+        diff.pending_restart.push("max_checkpoints");
+    }
+    if changed(&old.gc, &new.gc) {
+        diff.pending_restart.push("gc");
+    }
+    if changed(&old.models, &new.models) {
+        diff.pending_restart.push("models");
+    }
+
+    diff
+}
+
+#[cfg(test)]
+#[path = "store_test.rs"]
+mod tests;

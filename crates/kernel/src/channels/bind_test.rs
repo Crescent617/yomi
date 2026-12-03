@@ -239,6 +239,14 @@ fn apply_credentials_read_failure_does_not_clobber() {
     std::fs::write(&path, "[agent]\ndefault_model = \"m\"\n").unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
 
+    // root 绕过权限位检查，chmod 000 拦不住读取——前提不成立时跳过
+    // （非 root 的 CI 行为不变）。
+    if std::fs::read_to_string(&path).is_ok() {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        return;
+    }
+
     let err = apply_credentials(&path, "feishu-bot", "feishu", "cli_x", "sec_x", None).unwrap_err();
     assert!(err.to_string().contains("read config"), "unexpected: {err}");
 
