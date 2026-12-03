@@ -86,17 +86,29 @@ impl ConfigStore {
         &self.inner.path
     }
 
-    /// reload 全局互斥锁（由 `Kernel::reload_config` 持有整个生效过程）。
+    /// reload 全局互斥锁（由 `Kernel::reload_config` 持有整个生效过程；
+    /// 配置写盘路径经 [`Self::set_config_guarded`] 与之串行）。
     pub async fn reload_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.inner.reload_lock.lock().await
+    }
+
+    /// 校验 + 落盘（写到 [`Self::path`]——配置路径的单点事实源，
+    /// 调用方不再各自拼路径，杜绝「写 A 读 B」），与 reload 的
+    /// prepare→commit 共用一把锁串行——reload 窗口内的写入要么先于
+    /// prepare（被本次 reload 读到），要么后于 commit（留在盘上等待
+    /// 下次 reload），不会被静默架空、也不会被 `rollback_disk`
+    /// 无备份抹掉。
+    pub async fn set_config_guarded(&self, content: &str) -> Result<()> {
+        let _guard = self.reload_lock().await;
+        Config::set_kernel_config_at(&self.inner.path, content)
     }
 
     /// 读盘 → `parse_effective_config`（含 env overrides + finalize +
     /// validate）→ diff。只产出计划，不生效；parse/validate 失败直接报错。
     pub fn prepare_reload(&self) -> Result<ReloadPlan> {
-        let content = match std::fs::read_to_string(&self.inner.path) {
-            Ok(content) => content,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        let (content, file_missing) = match std::fs::read_to_string(&self.inner.path) {
+            Ok(content) => (content, false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), true),
             Err(e) => return Err(e.into()),
         };
         let new_config = parse_effective_config(&content)?;
