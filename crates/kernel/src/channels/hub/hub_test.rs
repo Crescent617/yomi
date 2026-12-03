@@ -12037,3 +12037,251 @@ async fn reconcile_stops_removed_or_disabled_channel() {
     assert!(hub.instances.get("mock").is_none());
     assert!(cancel2.is_cancelled());
 }
+
+// ── Adversarial: config hot-reload（SDET 追加） ──────────────────────
+
+/// 守护故障：凭据轮换走成就地热更（Update）而非重建——旧 ws 连接仍用
+/// 旧凭据，「换了 app_secret」成为谎言，直到下次断线才暴雷。
+#[tokio::test]
+async fn reconcile_rebuilds_instance_on_credential_change() {
+    let (_pool, store) = create_test_pool().await;
+    let hub = ChannelHub::new(store);
+    let config = reconcile_test_channel("mock", true);
+    let (_mock, cancel) = insert_test_instance(&hub, &config);
+    let adapter_before = hub.instances.get("mock").unwrap().adapter.clone();
+
+    let mut rotated = config.clone();
+    rotated.platform = PlatformConfig::Feishu {
+        app_id: "rotated-id".into(),
+        app_secret: "rotated-secret".into(),
+    };
+    let intake = CancellationToken::new();
+    hub.reconcile(&intake, &[rotated.clone()], std::sync::Weak::new())
+        .await
+        .unwrap();
+
+    assert!(cancel.is_cancelled(), "old-credential instance must be torn down");
+    let instance = hub.instances.get("mock").unwrap();
+    assert!(
+        !Arc::ptr_eq(&instance.adapter, &adapter_before),
+        "credential change must rebuild the adapter (new ws credentials)"
+    );
+    assert_eq!(instance.config, rotated);
+    intake.cancel();
+}
+
+/// 守护故障：reconcile 的 Start 分支失效（新增 channel 热启动不了），
+/// 或 disabled 的新 channel 被误拉起（用户明确关掉的东西自己活了）。
+#[tokio::test]
+async fn reconcile_starts_added_channel_and_skips_disabled() {
+    let (_pool, store) = create_test_pool().await;
+    let hub = ChannelHub::new(store);
+    let intake = CancellationToken::new();
+
+    let mut disabled = reconcile_test_channel("off", true);
+    disabled.enabled = false;
+    hub.reconcile(
+        &intake,
+        &[reconcile_test_channel("new", true), disabled],
+        std::sync::Weak::new(),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        hub.instances.get("new").is_some(),
+        "added channel must be started by reconcile"
+    );
+    assert!(
+        hub.instances.get("off").is_none(),
+        "disabled channel must not be started"
+    );
+    intake.cancel();
+}
+
+/// 守护故障：无变化的 reconcile 误重建实例——这是回滚路径
+/// （reconcile 回旧配置）的必经形态，误伤 = 无关 channel 被无谓断连，
+/// 直接违背「热更不断连」的核心承诺。
+#[tokio::test]
+async fn reconcile_unchanged_config_keeps_instance_untouched() {
+    let (_pool, store) = create_test_pool().await;
+    let hub = ChannelHub::new(store);
+    let config = reconcile_test_channel("mock", true);
+    let (_mock, cancel) = insert_test_instance(&hub, &config);
+    let adapter_before = hub.instances.get("mock").unwrap().adapter.clone();
+
+    let intake = CancellationToken::new();
+    hub.reconcile(&intake, &[config.clone()], std::sync::Weak::new())
+        .await
+        .unwrap();
+
+    let instance = hub.instances.get("mock").unwrap();
+    assert!(
+        Arc::ptr_eq(&instance.adapter, &adapter_before),
+        "unchanged config must not rebuild the adapter (no ws flap)"
+    );
+    assert!(!cancel.is_cancelled());
+    intake.cancel();
+}
+
+/// 守护故障：gate 每消息现读的语义退化——(a) 实例在时读启动快照
+/// （reconcile 热更的 gate 参数永远不可见，P0 主痛点失效）；
+/// (b) 实例缺席时 panic 或返回默认值（停止窗口内的在途消息被错误 gate）。
+#[tokio::test]
+async fn live_channel_config_reads_instance_config_and_falls_back() {
+    let (_pool, store) = create_test_pool().await;
+    let hub = ChannelHub::new(store);
+    let startup = reconcile_test_channel("mock", true);
+    let live = LiveChannelConfig {
+        instances: Arc::clone(&hub.instances),
+        name: "mock".to_string(),
+        startup: startup.clone(),
+    };
+
+    // 实例缺席：退回启动快照。
+    assert!(live.get().require_mention, "absent instance falls back to startup snapshot");
+
+    // 实例在且被 reconcile 就地更新：现读 instance.config。
+    let mut updated = startup.clone();
+    updated.require_mention = false;
+    insert_test_instance(&hub, &updated);
+    assert!(
+        !live.get().require_mention,
+        "live read must see the hot-applied instance config"
+    );
+}
+
+// ── Kernel::reload_config 端到端（唯一生效入口的接线守护） ───────────
+
+/// YOMI_CONFIG 是进程级 env（build_kernel 用它定位 config.toml 并记为
+/// last_good）：本组测试串行化 env 窗口，与 config_test.rs 的
+/// ENV_TEST_LOCK 同理。
+static RELOAD_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+async fn build_reload_test_kernel(dir: &std::path::Path, content: &str) -> Arc<Kernel> {
+    let path = dir.join("config.toml");
+    std::fs::write(&path, content).unwrap();
+    // 与生产 parse_effective_config 同语义：文件 → env overrides → finalize。
+    let mut config = crate::config::Config::from_file(&path).unwrap();
+    config.apply_env_overrides();
+    config.finalize();
+    let _guard = RELOAD_ENV_LOCK.lock().unwrap();
+    std::env::set_var("YOMI_CONFIG", &path);
+    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    std::env::remove_var("YOMI_CONFIG");
+    kernel
+}
+
+/// 守护故障：reload 唯一生效入口的三处接线撒谎——(a) 应用成功却不
+/// commit（快照留旧值，「已生效」是谎报）；(b) pending_restart 不如实
+/// 上报（用户以为 models/agent 改动已生效）；(c) C 类改动未被拒绝
+/// （data_dir/log_dir 热换而句柄仍指旧路径）。
+#[tokio::test]
+async fn reload_config_hot_apply_and_c_class_rejection() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let base = format!(
+        "data_dir = \"{}\"\nmax_checkpoints = 5\n",
+        tmp.path().display()
+    );
+    let kernel = build_reload_test_kernel(tmp.path(), &base).await;
+    let path = tmp.path().join("config.toml");
+
+    // 无变化：短路。
+    let resp = kernel.reload_config().await.unwrap();
+    assert_eq!(resp["changed"], false);
+
+    // 热更段：快照替换 + 诚实上报 pending_restart + 磁盘保留新内容。
+    let hot = base.replace("max_checkpoints = 5", "max_checkpoints = 7");
+    std::fs::write(&path, &hot).unwrap();
+    let resp = kernel.reload_config().await.unwrap();
+    assert_eq!(resp["changed"], true);
+    assert_eq!(resp["applied"], serde_json::json!([]));
+    assert_eq!(
+        resp["pending_restart"],
+        serde_json::json!(["max_checkpoints"]),
+        "unwired sections must be reported honestly as pending_restart"
+    );
+    assert_eq!(kernel.config_store().get().max_checkpoints, 7);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), hot);
+
+    // C 类：整体拒绝——错误指明需重启字段，快照保持旧值，磁盘不动
+    // （重启后生效，设计 §3 策略 1）。
+    let c_class = format!("{hot}log_dir = \"/tmp/yomi-reload-c-class-logs\"\n");
+    std::fs::write(&path, &c_class).unwrap();
+    let err = kernel.reload_config().await.unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("restart"), "{msg}");
+    assert!(msg.contains("log_dir"), "{msg}");
+    assert_eq!(
+        kernel.config_store().get().max_checkpoints,
+        7,
+        "rejected reload must not swap the snapshot"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        c_class,
+        "C-class rejection must not touch the disk (applies on restart)"
+    );
+
+    kernel.stop().await;
+}
+
+/// 守护故障：channels 经 kernel reload 的 reconcile 接线断裂
+/// （self_weak / hub 句柄 / applied 上报任一环节），以及「启动时无
+/// channels 的 daemon」被允许热加 channel（没有 hub，只能谎报成功）。
+#[tokio::test]
+async fn reload_config_reconciles_channels_and_guards_channelless_daemon() {
+    let channel_toml = |require_mention: bool| {
+        format!(
+            "[[channels]]\nname = \"bot\"\nenabled = true\nrequire_mention = {require_mention}\n\
+             [channels.platform]\ntype = \"feishu\"\napp_id = \"a\"\napp_secret = \"s\"\n"
+        )
+    };
+
+    // daemon 带 channels 启动：reload 走 reconcile。
+    let tmp = tempfile::TempDir::new().unwrap();
+    let base = format!("data_dir = \"{}\"\n", tmp.path().display());
+    let kernel =
+        build_reload_test_kernel(tmp.path(), &format!("{base}{}", channel_toml(true))).await;
+    let path = tmp.path().join("config.toml");
+    let hub = kernel.channel_manager().expect("hub exists with channels");
+
+    // gate 参数变化：reconcile 应用成功并如实上报 applied。
+    std::fs::write(&path, format!("{base}{}", channel_toml(false))).unwrap();
+    let resp = kernel.reload_config().await.unwrap();
+    assert_eq!(resp["changed"], true);
+    assert_eq!(resp["applied"], serde_json::json!(["channels"]));
+    assert!(
+        !hub.instances.get("bot").unwrap().config.require_mention,
+        "gate param change must be visible on the live instance"
+    );
+
+    // 再次翻转（Update 分支）：实例就地更新，不重建。
+    let adapter_before = hub.instances.get("bot").unwrap().adapter.clone();
+    std::fs::write(&path, format!("{base}{}", channel_toml(true))).unwrap();
+    kernel.reload_config().await.unwrap();
+    let instance = hub.instances.get("bot").unwrap();
+    assert!(instance.config.require_mention);
+    assert!(
+        Arc::ptr_eq(&instance.adapter, &adapter_before),
+        "gate-param hot-apply must not reconnect the platform ws"
+    );
+    kernel.stop().await;
+
+    // 启动时无 channels 的 daemon：热加 channel 必须被拒绝并指明
+    // 需重启，快照保持空 channels。
+    let tmp2 = tempfile::TempDir::new().unwrap();
+    let base2 = format!("data_dir = \"{}\"\n", tmp2.path().display());
+    let kernel2 = build_reload_test_kernel(tmp2.path(), &base2).await;
+    std::fs::write(tmp2.path().join("config.toml"), format!("{base2}{}", channel_toml(true)))
+        .unwrap();
+    let err = kernel2.reload_config().await.unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("restart"), "{msg}");
+    assert!(msg.contains("channels"), "{msg}");
+    assert!(
+        kernel2.config_store().get().channels.is_empty(),
+        "rejected reload must not swap the snapshot"
+    );
+    kernel2.stop().await;
+}
