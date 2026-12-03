@@ -111,7 +111,8 @@ pub struct FeishuAdapter {
     /// contact call per user.
     user_names: tokio::sync::Mutex<LruCache<String, (std::time::Instant, Option<String>)>>,
     /// 蓝绿探活信号：receiver 首次「ws_endpoint + connect_wss」的结果
-    /// （true=连上，false=明确失败）。只记第一次——后续重连成败不改判。
+    /// （true=连上，false=明确失败——仅鉴权/凭据类；瞬时错误不锁存，
+    /// 由探活超时兜底）。只记第一次——后续重连成败不改判。
     /// 凭据错误在 receiver 的重试循环里永不上浮，这是 reconcile 重建
     /// 探活（`await_ready`）唯一的诚实判据。
     ready: tokio::sync::watch::Sender<Option<bool>>,
@@ -152,6 +153,34 @@ pub(crate) fn check_api_resp(resp: serde_json::Value) -> Result<serde_json::Valu
     Ok(resp)
 }
 
+/// `ws_endpoint` 失败的可重试性：决定 receiver 是否把这次失败锁存为
+/// 探活「明确失败」（`note_ready(false)`）。瞬时错误（网络抖动、5xx）
+/// 锁存会让 `await_ready` 立刻判死，而 receiver 的退避重试本可成功——
+/// 只有明确的鉴权/业务拒绝才锁存，其余交给探活超时兜底。
+#[derive(Debug)]
+struct WsEndpointError {
+    error: ChannelError,
+    /// true = 可重试（网络错误 / HTTP 5xx / 响应体解析失败）；
+    /// false = 明确失败（HTTP 4xx / 业务码非 0，多为凭据问题）。
+    transient: bool,
+}
+
+impl WsEndpointError {
+    fn transient(error: ChannelError) -> Self {
+        Self {
+            error,
+            transient: true,
+        }
+    }
+
+    fn fatal(error: ChannelError) -> Self {
+        Self {
+            error,
+            transient: false,
+        }
+    }
+}
+
 impl FeishuAdapter {
     pub fn new(app_id: String, app_secret: String) -> Self {
         Self {
@@ -172,6 +201,8 @@ impl FeishuAdapter {
     }
 
     /// 落首次探活结果（set-once：只记第一次，后续重连不改判）。
+    /// 只被「连上」与「明确失败（鉴权/凭据类）」调用——瞬时错误
+    /// 不落槽，否则一次 5xx/网络抖动就让 `await_ready` 误判死刑。
     fn note_ready(&self, ok: bool) {
         self.ready.send_if_modified(|slot| {
             if slot.is_none() {
@@ -562,28 +593,52 @@ impl FeishuAdapter {
 
     // ── WebSocket helpers ───────────────────────────────────────────
 
-    async fn ws_endpoint(&self) -> Result<(String, i32), ChannelError> {
+    async fn ws_endpoint(&self) -> Result<(String, i32), WsEndpointError> {
         let resp = self
             .client
             .post(format!("{}/callback/ws/endpoint", self.base_url))
             .json(&json!({ "AppID": self.app_id, "AppSecret": self.app_secret }))
             .send()
             .await
-            .map_err(|e| api_err("ws endpoint request", e))?
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|e| api_err("ws endpoint parse", e))?;
+            // 网络层失败（连不上/超时）：瞬时，重试可愈。
+            .map_err(|e| WsEndpointError::transient(api_err("ws endpoint request", e)))?;
 
-        if resp["code"].as_i64().unwrap_or(-1) != 0 {
-            return Err(ChannelError::Platform(format!(
-                "ws endpoint error: {}",
-                resp["msg"].as_str().unwrap_or("unknown")
+        // HTTP 状态先行分流：5xx 是平台侧故障（可重试）；4xx 是请求/
+        // 凭据被明确拒绝（重试无意义）。
+        let status = resp.status();
+        if status.is_server_error() {
+            return Err(WsEndpointError::transient(api_err(
+                "ws endpoint",
+                format!("HTTP {status}"),
+            )));
+        }
+        if status.is_client_error() {
+            return Err(WsEndpointError::fatal(api_err(
+                "ws endpoint",
+                format!("HTTP {status}"),
             )));
         }
 
-        let url = resp["data"]["URL"]
+        let body = resp
+            .json::<serde_json::Value>()
+            .await
+            // 2xx 但 body 解析失败：平台返回异常内容，按瞬时分流——
+            // 锁存会把一次抖动误判成凭据死刑。
+            .map_err(|e| WsEndpointError::transient(api_err("ws endpoint parse", e)))?;
+
+        if body["code"].as_i64().unwrap_or(-1) != 0 {
+            // 业务码非 0：该 endpoint 的业务拒绝几乎只有凭据一类
+            // （app_id/app_secret 无效），按明确失败锁存。
+            return Err(WsEndpointError::fatal(ChannelError::Platform(format!(
+                "ws endpoint error: {}",
+                body["msg"].as_str().unwrap_or("unknown")
+            ))));
+        }
+
+        let url = body["data"]["URL"]
             .as_str()
-            .ok_or_else(|| api_err("no ws URL", ""))?
+            // code 0 却没有 URL：协议异常而非凭据问题，按瞬时分流。
+            .ok_or_else(|| WsEndpointError::transient(api_err("no ws URL", "")))?
             .to_string();
 
         let service_id = url
@@ -754,10 +809,13 @@ impl PlatformAdapter for FeishuAdapter {
 
             let (url, service_id) = match self.ws_endpoint().await {
                 Ok(ep) => ep,
-                Err(e) => {
-                    // 首次失败落探活信号（set-once：只记第一次）。
-                    self.note_ready(false);
-                    error!(error = %e, "ws endpoint failed, retrying");
+                Err(failure) => {
+                    // 只有明确失败（鉴权/凭据类）才锁存探活判死；瞬时
+                    // 错误（5xx/网络抖动）交给退避重试与探活超时兜底。
+                    if !failure.transient {
+                        self.note_ready(false);
+                    }
+                    error!(error = %failure.error, "ws endpoint failed, retrying");
                     tokio::select! {
                         () = cancel.cancelled() => break,
                         () = tokio::time::sleep(retry) => {},
@@ -775,7 +833,8 @@ impl PlatformAdapter for FeishuAdapter {
                     stream
                 }
                 Err(e) => {
-                    self.note_ready(false);
+                    // endpoint 已成功证明凭据有效——ws 连接失败是网络类
+                    // 瞬时错误，不锁存探活，交给重试与超时兜底。
                     error!(error = %e, "ws connect failed, retrying");
                     tokio::select! {
                         () = cancel.cancelled() => break,
@@ -867,8 +926,9 @@ impl PlatformAdapter for FeishuAdapter {
     }
 
     /// 蓝绿重建探活：等待首次「ws_endpoint + connect_wss」的结果。
-    /// 连上 `true`；首次明确失败或超时 `false`——凭据错误时 receiver
-    /// 会无限重试，探活方不能把「还在重试」当成「已就绪」。
+    /// 连上 `true`；明确失败（鉴权/凭据类）或超时 `false`——凭据错误
+    /// 时 receiver 会无限重试，探活方不能把「还在重试」当成「已就绪」；
+    /// 瞬时错误不锁存，靠超时兜底。
     async fn await_ready(&self, timeout: std::time::Duration) -> bool {
         let mut rx = self.ready.subscribe();
         tokio::time::timeout(timeout, async move {
