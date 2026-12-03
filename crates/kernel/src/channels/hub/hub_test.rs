@@ -12034,6 +12034,10 @@ async fn reconcile_stops_removed_or_disabled_channel() {
 async fn reconcile_rebuilds_instance_on_credential_change() {
     let (_pool, store) = create_test_pool().await;
     let hub = ChannelHub::new(store);
+    // 重建探活走 mock（真 feishu adapter 的 await_ready 依赖真实网络）。
+    hub.set_adapter_factory(Arc::new(|_| {
+        Ok(Arc::new(MockAdapter::new("rebuilt")) as Arc<dyn PlatformAdapter>)
+    }));
     let config = reconcile_test_channel("mock", true);
     let (_mock, cancel) = insert_test_instance(&hub, &config);
     let adapter_before = hub.instances.get("mock").unwrap().adapter.clone();
@@ -12061,12 +12065,127 @@ async fn reconcile_rebuilds_instance_on_credential_change() {
     intake.cancel();
 }
 
+/// 探活恒失败的 mock：坏凭据场景（ws 连不上，`await_ready` 报失败）。
+struct NotReadyAdapter;
+
+#[async_trait::async_trait]
+impl PlatformAdapter for NotReadyAdapter {
+    async fn run_receiver(
+        &self,
+        _incoming: mpsc::Sender<ChannelEvent>,
+        cancel: CancellationToken,
+    ) -> std::result::Result<(), crate::channels::ChannelError> {
+        cancel.cancelled().await;
+        Ok(())
+    }
+
+    async fn await_ready(&self, _timeout: std::time::Duration) -> bool {
+        false
+    }
+
+    async fn send_message(
+        &self,
+        _external_chat_id: &str,
+        _blocks: Vec<ContentBlock>,
+        _reply_msg_id: Option<&str>,
+    ) -> std::result::Result<Option<String>, crate::channels::ChannelError> {
+        Ok(None)
+    }
+}
+
+/// 守护故障（SDET P1-1）：坏凭据热更谎报成功——旧流程 Rebuild 先
+/// stop 好连接，新连接的 ws 凭据错误在 receiver 里无限重试永不上浮，
+/// reload 返回成功、旧连接已毁、无回滚。蓝绿探活必须：探活失败 →
+/// reconcile 报错，且旧实例原样保留（未被取消、adapter/config 未动）。
+#[tokio::test]
+async fn reload_with_bad_credentials_keeps_old_connection() {
+    let (_pool, store) = create_test_pool().await;
+    let hub = ChannelHub::new(store);
+    let config = reconcile_test_channel("mock", true);
+    let (_mock, cancel) = insert_test_instance(&hub, &config);
+    let adapter_before = hub.instances.get("mock").unwrap().adapter.clone();
+
+    // 新实例探活失败（坏凭据：ws 连不上）。
+    hub.set_adapter_factory(Arc::new(|_| Ok(Arc::new(NotReadyAdapter))));
+    let mut rotated = config.clone();
+    rotated.platform = PlatformConfig::Feishu {
+        app_id: "bad-id".into(),
+        app_secret: "bad-secret".into(),
+    };
+    let intake = CancellationToken::new();
+    let err = hub
+        .reconcile(&intake, &[rotated], std::sync::Weak::new())
+        .await
+        .expect_err("bad-credential rebuild must fail the reload");
+    assert!(err.to_string().contains("old connection kept"), "{err}");
+
+    let instance = hub
+        .instances
+        .get("mock")
+        .expect("old instance must survive a failed rebuild");
+    assert!(
+        !cancel.is_cancelled(),
+        "old connection must not be torn down by a failed rebuild"
+    );
+    assert!(
+        Arc::ptr_eq(&instance.adapter, &adapter_before),
+        "old adapter must stay in place"
+    );
+    assert_eq!(instance.config, config, "old config untouched");
+    assert_eq!(hub.instances.len(), 1, "no staging residue in the map");
+    intake.cancel();
+}
+
+/// 守护故障（P1-1 对照组）：探活成功必须真正切换——旧实例被取消、
+/// 新实例以正式名就位（无临时名残留），且切换只动目标实例。
+#[tokio::test]
+async fn reload_with_good_credentials_replaces_instance() {
+    let (_pool, store) = create_test_pool().await;
+    let hub = ChannelHub::new(store);
+    let config = reconcile_test_channel("mock", true);
+    let (_mock, cancel) = insert_test_instance(&hub, &config);
+    let adapter_before = hub.instances.get("mock").unwrap().adapter.clone();
+
+    hub.set_adapter_factory(Arc::new(|_| {
+        Ok(Arc::new(MockAdapter::new("rebuilt")) as Arc<dyn PlatformAdapter>)
+    }));
+    let mut rotated = config.clone();
+    rotated.platform = PlatformConfig::Feishu {
+        app_id: "rotated-id".into(),
+        app_secret: "rotated-secret".into(),
+    };
+    let intake = CancellationToken::new();
+    hub.reconcile(&intake, &[rotated.clone()], std::sync::Weak::new())
+        .await
+        .unwrap();
+
+    assert!(
+        cancel.is_cancelled(),
+        "old instance must be stopped once the new one is ready"
+    );
+    let instance = hub
+        .instances
+        .get("mock")
+        .expect("new instance must take over under the real name");
+    assert!(
+        !Arc::ptr_eq(&instance.adapter, &adapter_before),
+        "credential change must swap in the rebuilt adapter"
+    );
+    assert_eq!(instance.config, rotated);
+    assert_eq!(hub.instances.len(), 1, "no staging residue in the map");
+    intake.cancel();
+}
+
 /// 守护故障：reconcile 的 Start 分支失效（新增 channel 热启动不了），
 /// 或 disabled 的新 channel 被误拉起（用户明确关掉的东西自己活了）。
 #[tokio::test]
 async fn reconcile_starts_added_channel_and_skips_disabled() {
     let (_pool, store) = create_test_pool().await;
     let hub = ChannelHub::new(store);
+    // 热启动探活走 mock（真 feishu adapter 的 await_ready 依赖真实网络）。
+    hub.set_adapter_factory(Arc::new(|_| {
+        Ok(Arc::new(MockAdapter::new("started")) as Arc<dyn PlatformAdapter>)
+    }));
     let intake = CancellationToken::new();
 
     let mut disabled = reconcile_test_channel("off", true);
@@ -12148,10 +12267,13 @@ async fn live_channel_config_reads_instance_config_and_falls_back() {
 // ── Kernel::reload_config 端到端（唯一生效入口的接线守护） ───────────
 
 /// YOMI_CONFIG 是进程级 env（build_kernel 用它定位 config.toml 并记为
-/// last_good）：本组测试串行化 env 窗口，与 config_test.rs 的
-/// ENV_TEST_LOCK 同理。
-static RELOAD_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// last_good）：本组测试串行化 env 窗口。锁与 config_test.rs 等其它
+/// 测试组共享（`crate::config::env_test_lock`，毒化容忍）——各持一把
+/// 私有锁在并行 cargo test 下互不相斥，等于没锁（真实出现过的 flake）。
 
+/// 调用方必须持有 `env_test_lock()` 直到 kernel.stop() 之后——不只
+/// build 期间：reload_config 也会经 parse_effective_config 读进程 env
+/// （YOMI_DATA_DIR 等），锁提前释放会与别的 env 测试互踩。
 async fn build_reload_test_kernel(dir: &std::path::Path, content: &str) -> Arc<Kernel> {
     let path = dir.join("config.toml");
     std::fs::write(&path, content).unwrap();
@@ -12159,7 +12281,6 @@ async fn build_reload_test_kernel(dir: &std::path::Path, content: &str) -> Arc<K
     let mut config = crate::config::Config::from_file(&path).unwrap();
     config.apply_env_overrides();
     config.finalize();
-    let _guard = RELOAD_ENV_LOCK.lock().unwrap();
     std::env::set_var("YOMI_CONFIG", &path);
     let kernel = crate::build_kernel(&config, false).await.unwrap();
     std::env::remove_var("YOMI_CONFIG");
@@ -12172,6 +12293,7 @@ async fn build_reload_test_kernel(dir: &std::path::Path, content: &str) -> Arc<K
 /// （data_dir/log_dir 热换而句柄仍指旧路径）。
 #[tokio::test]
 async fn reload_config_hot_apply_and_c_class_rejection() {
+    let _guard = crate::config::env_test_lock();
     let tmp = tempfile::TempDir::new().unwrap();
     let base = format!(
         "data_dir = \"{}\"\nmax_checkpoints = 5\n",
@@ -12225,6 +12347,7 @@ async fn reload_config_hot_apply_and_c_class_rejection() {
 /// channels 的 daemon」被允许热加 channel（没有 hub，只能谎报成功）。
 #[tokio::test]
 async fn reload_config_reconciles_channels_and_guards_channelless_daemon() {
+    let _guard = crate::config::env_test_lock();
     let channel_toml = |require_mention: bool| {
         format!(
             "[[channels]]\nname = \"bot\"\nenabled = true\nrequire_mention = {require_mention}\n\
@@ -12239,6 +12362,11 @@ async fn reload_config_reconciles_channels_and_guards_channelless_daemon() {
         build_reload_test_kernel(tmp.path(), &format!("{base}{}", channel_toml(true))).await;
     let path = tmp.path().join("config.toml");
     let hub = kernel.channel_manager().expect("hub exists with channels");
+    // reload 的 Start 分支会探活（await_ready）——真 feishu adapter 依赖
+    // 真实网络，注入 mock 工厂让探活可控。
+    hub.set_adapter_factory(Arc::new(|_| {
+        Ok(Arc::new(MockAdapter::new("mock")) as Arc<dyn PlatformAdapter>)
+    }));
 
     // gate 参数变化：reconcile 应用成功并如实上报 applied。
     std::fs::write(&path, format!("{base}{}", channel_toml(false))).unwrap();
@@ -12281,4 +12409,278 @@ async fn reload_config_reconciles_channels_and_guards_channelless_daemon() {
         "rejected reload must not swap the snapshot"
     );
     kernel2.stop().await;
+}
+
+// ── 评审修复守护：Start 探活 / 停机等待 / 回滚 e2e / 缺文件警示 ──────
+
+/// 守护故障（P1-1 Start 分支）：热启动新增 channel 时坏凭据谎报
+/// 「已启动」——凭据错误在 receiver 里无限重试永不上浮。探活失败
+/// 必须让 reconcile 报错、实例不入表（由调用方以旧配置回滚）。
+#[tokio::test]
+async fn reload_with_bad_credentials_new_channel_fails_start() {
+    let (_pool, store) = create_test_pool().await;
+    let hub = ChannelHub::new(store);
+    hub.set_adapter_factory(Arc::new(|_| Ok(Arc::new(NotReadyAdapter))));
+    let intake = CancellationToken::new();
+
+    let err = hub
+        .reconcile(
+            &intake,
+            &[reconcile_test_channel("new", true)],
+            std::sync::Weak::new(),
+        )
+        .await
+        .expect_err("bad-credential start must fail the reload");
+    assert!(err.to_string().contains("readiness probe"), "{err}");
+    assert!(
+        hub.instances.get("new").is_none(),
+        "probe-failed instance must not be registered"
+    );
+    intake.cancel();
+}
+
+/// 探活期间持续「产出」的 mock：计数即产出节拍。重建切换后旧
+/// receiver 必须已退出（计数冻结）——stop 只 cancel 不 await 时，
+/// 旧 receiver 会与新实例并发产出（telegram 同 token 双 poller
+/// 409、飞书重推重复消息）。
+struct ProducingAdapter {
+    produced: Arc<std::sync::atomic::AtomicUsize>,
+    exited: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl PlatformAdapter for ProducingAdapter {
+    async fn run_receiver(
+        &self,
+        _incoming: mpsc::Sender<ChannelEvent>,
+        cancel: CancellationToken,
+    ) -> std::result::Result<(), crate::channels::ChannelError> {
+        loop {
+            tokio::select! {
+                () = cancel.cancelled() => break,
+                () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {
+                    self.produced.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        self.exited
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn send_message(
+        &self,
+        _external_chat_id: &str,
+        _blocks: Vec<ContentBlock>,
+        _reply_msg_id: Option<&str>,
+    ) -> std::result::Result<Option<String>, crate::channels::ChannelError> {
+        Ok(None)
+    }
+}
+
+/// 守护故障（B1）：stop_instance 只 cancel 不 await → reconcile 立即
+/// 拉同名新实例，旧 receiver 还在跑 = 双实例并发窗口。修复后
+/// reconcile 返回时旧三环必须已终止（exited 置位、产出计数冻结）。
+#[tokio::test]
+async fn rebuild_waits_for_old_receiver_to_exit_before_switching() {
+    use std::sync::atomic::Ordering;
+    let (_pool, store) = create_test_pool().await;
+    let hub = ChannelHub::new(store);
+
+    let produced = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let state = (Arc::clone(&produced), Arc::clone(&exited));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    hub.set_adapter_factory(Arc::new(move |_| {
+        if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            Ok(Arc::new(ProducingAdapter {
+                produced: Arc::clone(&state.0),
+                exited: Arc::clone(&state.1),
+            }) as Arc<dyn PlatformAdapter>)
+        } else {
+            Ok(Arc::new(MockAdapter::new("rebuilt")) as Arc<dyn PlatformAdapter>)
+        }
+    }));
+
+    let config = reconcile_test_channel("mock", true);
+    let intake = CancellationToken::new();
+    hub.reconcile(&intake, &[config.clone()], std::sync::Weak::new())
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert!(
+        produced.load(Ordering::Relaxed) > 0,
+        "old receiver must be producing before the rebuild"
+    );
+
+    // 凭据轮换 → 蓝绿重建：探活就绪 → 停旧（await）→ 新实例转正。
+    let mut rotated = config.clone();
+    rotated.platform = PlatformConfig::Feishu {
+        app_id: "rotated-id".into(),
+        app_secret: "rotated-secret".into(),
+    };
+    hub.reconcile(&intake, &[rotated], std::sync::Weak::new())
+        .await
+        .unwrap();
+
+    assert!(
+        exited.load(Ordering::Relaxed),
+        "old receiver must have fully exited before reconcile returns"
+    );
+    let frozen = produced.load(Ordering::Relaxed);
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(
+        produced.load(Ordering::Relaxed),
+        frozen,
+        "old receiver must not produce anything after the rebuild"
+    );
+    assert_eq!(hub.instances.len(), 1, "exactly one instance after rebuild");
+    intake.cancel();
+}
+
+/// 守护故障（S4）：reload_config 回滚路径零 e2e 覆盖——「reconcile
+/// 失败 → 旧配置再 reconcile → rollback_disk → 区分已回滚/回滚不
+/// 完整」任一环节断裂都会让坏配置半生效。坏凭据触发探活失败，
+/// 必须：报错如实（已回滚 + 旧连接保留 + 备份路径）、磁盘回滚、
+/// 被拒版本留 .bak、内存快照不 commit、旧实例原样保留。
+#[tokio::test]
+async fn reload_config_rolls_back_when_channel_apply_fails() {
+    let _guard = crate::config::env_test_lock();
+    let channel_toml = |app_id: &str| {
+        format!(
+            "[[channels]]\nname = \"bot\"\nenabled = true\n\
+             [channels.platform]\ntype = \"feishu\"\napp_id = \"{app_id}\"\napp_secret = \"s\"\n"
+        )
+    };
+    let tmp = tempfile::TempDir::new().unwrap();
+    let base = format!(
+        "data_dir = \"{}\"\n{}",
+        tmp.path().display(),
+        channel_toml("good-id")
+    );
+    let kernel = build_reload_test_kernel(tmp.path(), &base).await;
+    let path = tmp.path().join("config.toml");
+    let hub = kernel.channel_manager().expect("hub exists with channels");
+
+    // build_kernel 不起 channel（start_all 在 server 启动路径）——先以
+    // 好凭据 mock 把旧实例拉起：蓝绿重建的「旧连接保留」要有旧连接可保。
+    hub.set_adapter_factory(Arc::new(|_| {
+        Ok(Arc::new(MockAdapter::new("mock")) as Arc<dyn PlatformAdapter>)
+    }));
+    hub.start_all(
+        kernel.intake_token(),
+        CancellationToken::new(),
+        kernel.config_store().get().channels.clone(),
+        Arc::downgrade(&kernel),
+    )
+    .await
+    .unwrap();
+    assert!(hub.instances.get("bot").is_some());
+
+    // 坏凭据：重建探活恒失败（ws 连不上）。
+    hub.set_adapter_factory(Arc::new(|_| Ok(Arc::new(NotReadyAdapter))));
+    let rejected = format!(
+        "data_dir = \"{}\"\n{}",
+        tmp.path().display(),
+        channel_toml("bad-id")
+    );
+    std::fs::write(&path, &rejected).unwrap();
+
+    let err = kernel.reload_config().await.unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("rolled back"), "{msg}");
+    assert!(msg.contains("old connection kept"), "{msg}");
+    assert!(msg.contains("backed up to"), "{msg}");
+
+    // 磁盘回滚到上一份生效内容；被拒版本留有 .bak（内容逐字节一致）。
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), base);
+    let backup = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|n| n.starts_with("config.toml.rejected-") && n.ends_with(".bak"))
+        .expect("rejected config backup must exist");
+    assert_eq!(
+        std::fs::read_to_string(tmp.path().join(backup)).unwrap(),
+        rejected
+    );
+
+    // 内存快照未 commit；旧实例原样保留（蓝绿：未被取消/替换）。
+    let snapshot = kernel.config_store().get();
+    assert!(
+        matches!(&snapshot.channels[0].platform, PlatformConfig::Feishu { app_id, .. } if app_id == "good-id"),
+        "snapshot must keep the old credentials"
+    );
+    let instance = hub.instances.get("bot").expect("old instance must survive");
+    assert!(
+        matches!(&instance.config.platform, PlatformConfig::Feishu { app_id, .. } if app_id == "good-id"),
+        "live instance must keep the old credentials"
+    );
+
+    kernel.stop().await;
+}
+
+/// 守护故障（Q1）：删掉 config.toml 后 reload 静默收敛到默认——
+/// 全部 channel 被停掉而输出无一字警示。语义保留（收敛默认），
+/// 但响应必须带 warning，且实例/快照如实收敛。
+#[tokio::test]
+async fn reload_config_warns_and_stops_channels_when_config_file_deleted() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _guard = crate::config::env_test_lock();
+    // data_dir 走 env override：配置文件保持「无 data_dir 行」的默认
+    // 形态——否则删文件先撞 C 类（data_dir）拒绝，走不到收敛路径。
+    std::env::set_var("YOMI_DATA_DIR", tmp.path());
+    let path = tmp.path().join("config.toml");
+    std::fs::write(
+        &path,
+        "[[channels]]\nname = \"bot\"\nenabled = true\n\
+         [channels.platform]\ntype = \"feishu\"\napp_id = \"a\"\napp_secret = \"s\"\n",
+    )
+    .unwrap();
+    let mut config = crate::config::Config::from_file(&path).unwrap();
+    config.apply_env_overrides();
+    config.finalize();
+    std::env::set_var("YOMI_CONFIG", &path);
+    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    std::env::remove_var("YOMI_CONFIG");
+    let hub = kernel.channel_manager().expect("hub exists with channels");
+    // build_kernel 不起 channel（start_all 在 server 启动路径）——以 mock
+    // 工厂把实例拉起（真 feishu adapter 的 receiver 会打真实网络）。
+    hub.set_adapter_factory(Arc::new(|_| {
+        Ok(Arc::new(MockAdapter::new("mock")) as Arc<dyn PlatformAdapter>)
+    }));
+    hub.start_all(
+        kernel.intake_token(),
+        CancellationToken::new(),
+        config.channels.clone(),
+        Arc::downgrade(&kernel),
+    )
+    .await
+    .unwrap();
+    assert!(hub.instances.get("bot").is_some());
+
+    // 删文件 → reload：收敛到默认（channel 全停），响应必须警示。
+    std::fs::remove_file(&path).unwrap();
+    let resp = kernel.reload_config().await.unwrap();
+    assert_eq!(resp["changed"], true);
+    let warning = resp["warning"]
+        .as_str()
+        .expect("missing-file reload must carry a warning");
+    assert!(warning.contains("not found"), "{warning}");
+    assert!(
+        hub.instances.get("bot").is_none(),
+        "channels converge to defaults (none)"
+    );
+    assert!(kernel.config_store().get().channels.is_empty());
+
+    // 文件仍缺失的再次 reload：无变化短路，警示依然在。
+    let resp = kernel.reload_config().await.unwrap();
+    assert_eq!(resp["changed"], false);
+    assert!(
+        resp["warning"].as_str().unwrap().contains("not found"),
+        "unchanged short-circuit must keep the missing-file warning"
+    );
+
+    kernel.stop().await;
+    std::env::remove_var("YOMI_DATA_DIR");
 }

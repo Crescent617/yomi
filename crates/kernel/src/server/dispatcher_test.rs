@@ -132,8 +132,16 @@ async fn test_config_wire_round_trip() {
     let config_path = root.path().join("config.toml");
     let original = "max_checkpoints = 7\n";
     std::fs::write(&config_path, original).unwrap();
-    let (client, _socket_dir, shutdown) =
-        setup_with_config_path(Some(config_path.clone()), None).await;
+    // SetConfig 写盘走 ConfigStore 的路径（单点事实源）：用 YOMI_CONFIG
+    // 把 store 路径指到临时文件。进程级 env 与其它测试组共用一把锁
+    // （build_kernel 期间持有即可——store 路径在构建时定格）。
+    let (client, _socket_dir, shutdown) = {
+        let _guard = crate::config::env_test_lock();
+        std::env::set_var("YOMI_CONFIG", &config_path);
+        let built = setup_with_config_path(Some(config_path.clone()), None).await;
+        std::env::remove_var("YOMI_CONFIG");
+        built
+    };
 
     let config = client.get_config().await.unwrap();
     assert_eq!(config.content, original);

@@ -45,12 +45,13 @@ YOMI_TEST_CONFIG_ENV = "configured"
 }
 
 /// Serializes tests that mutate process env and the global injected-env
-/// registry — they race when run on parallel test threads.
-static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// registry — they race when run on parallel test threads. 与 channels
+/// 等其它测试组共用同一把进程级锁（`crate::config::env_test_lock`，
+/// 毒化容忍）。
 
 #[test]
 fn inject_env_overrides_existing_values() {
-    let _guard = ENV_TEST_LOCK.lock().unwrap();
+    let _guard = crate::config::env_test_lock();
     let key = format!("YOMI_TEST_ENV_{}", crate::types::MessageId::new().as_str());
     std::env::set_var(&key, "host");
     let mut config = Config::default();
@@ -64,7 +65,7 @@ fn inject_env_overrides_existing_values() {
 
 #[test]
 fn inject_env_sets_missing_values() {
-    let _guard = ENV_TEST_LOCK.lock().unwrap();
+    let _guard = crate::config::env_test_lock();
     let key = format!("YOMI_TEST_ENV_{}", crate::types::MessageId::new().as_str());
     let mut config = Config::default();
     config.env.insert(key.clone(), "configured".to_string());
@@ -77,7 +78,7 @@ fn inject_env_sets_missing_values() {
 
 #[test]
 fn inject_env_replaces_values_set_by_an_earlier_injection() {
-    let _guard = ENV_TEST_LOCK.lock().unwrap();
+    let _guard = crate::config::env_test_lock();
     let key = format!("YOMI_TEST_ENV_{}", crate::types::MessageId::new().as_str());
     let mut first = Config::default();
     first.env.insert(key.clone(), "first".to_string());
@@ -94,7 +95,7 @@ fn inject_env_replaces_values_set_by_an_earlier_injection() {
 
 #[test]
 fn injected_env_names_tracks_all_configured_values() {
-    let _guard = ENV_TEST_LOCK.lock().unwrap();
+    let _guard = crate::config::env_test_lock();
     let fresh_key = format!("YOMI_TEST_ENV_{}", crate::types::MessageId::new().as_str());
     let host_key = format!("YOMI_TEST_ENV_{}", crate::types::MessageId::new().as_str());
     std::env::set_var(&host_key, "host");
@@ -116,7 +117,7 @@ fn injected_env_names_tracks_all_configured_values() {
 
 #[test]
 fn inject_env_does_not_clear_removed_values() {
-    let _guard = ENV_TEST_LOCK.lock().unwrap();
+    let _guard = crate::config::env_test_lock();
     let key = format!("YOMI_TEST_ENV_{}", crate::types::MessageId::new().as_str());
     let mut config = Config::default();
     config.env.insert(key.clone(), "configured".to_string());
@@ -131,7 +132,7 @@ fn inject_env_does_not_clear_removed_values() {
 
 #[test]
 fn inject_env_rejects_invalid_names() {
-    let _guard = ENV_TEST_LOCK.lock().unwrap();
+    let _guard = crate::config::env_test_lock();
     let mut config = Config::default();
     config
         .env
@@ -684,7 +685,7 @@ fn socket_auth_hash_is_redacted_from_effective_config() {
 
 #[test]
 fn socket_auth_hash_env_overrides_file() {
-    let _guard = ENV_TEST_LOCK.lock().unwrap();
+    let _guard = crate::config::env_test_lock();
 
     std::env::set_var(env_names::SOCKET_AUTH_HASH, "blake3:env");
     let mut config: Config = toml::from_str(r#"socket_auth_hash = "blake3:file""#).unwrap();
@@ -707,7 +708,7 @@ fn skill_scan_depth_defaults_to_one_and_parses_from_toml() {
 
 #[test]
 fn skill_scan_depth_env_overrides_file() {
-    let _guard = ENV_TEST_LOCK.lock().unwrap();
+    let _guard = crate::config::env_test_lock();
 
     std::env::set_var(env_names::SKILL_SCAN_DEPTH, "3");
     let mut config: Config = toml::from_str("skill_scan_depth = 2").unwrap();
