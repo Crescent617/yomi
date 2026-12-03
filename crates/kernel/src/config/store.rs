@@ -144,52 +144,87 @@ pub fn diff_configs(old: &Config, new: &Config) -> ConfigDiff {
         serde_json::to_value(a).ok() != serde_json::to_value(b).ok()
     }
 
+    // 穷尽解构（编译期护栏）：Config 新增字段会让这里编译失败，
+    // 强制作者当场给新字段归类——手工枚举漏一个字段就是静默漏报。
+    let Config {
+        agent: old_agent,
+        env: old_env,
+        tasks: old_tasks,
+        auto_approve: old_auto_approve,
+        data_dir: old_data_dir,
+        log_dir: old_log_dir,
+        skill_folders: old_skill_folders,
+        skill_scan_depth: old_skill_scan_depth,
+        features: old_features,
+        max_checkpoints: old_max_checkpoints,
+        gc: old_gc,
+        socket_auth_hash: old_socket_auth_hash,
+        channels: old_channels,
+        models: old_models,
+    } = old;
+    let Config {
+        agent: new_agent,
+        env: new_env,
+        tasks: new_tasks,
+        auto_approve: new_auto_approve,
+        data_dir: new_data_dir,
+        log_dir: new_log_dir,
+        skill_folders: new_skill_folders,
+        skill_scan_depth: new_skill_scan_depth,
+        features: new_features,
+        max_checkpoints: new_max_checkpoints,
+        gc: new_gc,
+        socket_auth_hash: new_socket_auth_hash,
+        channels: new_channels,
+        models: new_models,
+    } = new;
+
     let mut diff = ConfigDiff::default();
 
     // C 类：必须整机重启
-    if old.data_dir != new.data_dir {
+    if old_data_dir != new_data_dir {
         diff.restart_required.push("data_dir");
     }
-    if old.log_dir != new.log_dir {
+    if old_log_dir != new_log_dir {
         diff.restart_required.push("log_dir");
     }
-    if old.socket_auth_hash != new.socket_auth_hash {
+    if old_socket_auth_hash != new_socket_auth_hash {
         diff.restart_required.push("socket_auth_hash");
     }
-    if old.env != new.env {
+    if old_env != new_env {
         diff.restart_required.push("env");
     }
-    if old.skill_folders != new.skill_folders {
+    if old_skill_folders != new_skill_folders {
         diff.restart_required.push("skill_folders");
     }
-    if old.skill_scan_depth != new.skill_scan_depth {
+    if old_skill_scan_depth != new_skill_scan_depth {
         diff.restart_required.push("skill_scan_depth");
     }
 
     // B 类：channel 实例级 reconcile
-    diff.channels_changed = old.channels != new.channels;
+    diff.channels_changed = old_channels != new_channels;
 
     // 其余段：快照替换即生效于「现读快照」的消费方；P0 尚未接线的
     // 段如实归入 pending_restart。
-    if changed(&old.agent, &new.agent) {
+    if changed(old_agent, new_agent) {
         diff.pending_restart.push("agent");
     }
-    if changed(&old.tasks, &new.tasks) {
+    if changed(old_tasks, new_tasks) {
         diff.pending_restart.push("tasks");
     }
-    if old.auto_approve != new.auto_approve {
+    if old_auto_approve != new_auto_approve {
         diff.pending_restart.push("auto_approve");
     }
-    if changed(&old.features, &new.features) {
+    if changed(old_features, new_features) {
         diff.pending_restart.push("features");
     }
-    if old.max_checkpoints != new.max_checkpoints {
+    if old_max_checkpoints != new_max_checkpoints {
         diff.pending_restart.push("max_checkpoints");
     }
-    if changed(&old.gc, &new.gc) {
+    if changed(old_gc, new_gc) {
         diff.pending_restart.push("gc");
     }
-    if changed(&old.models, &new.models) {
+    if changed(old_models, new_models) {
         diff.pending_restart.push("models");
     }
 

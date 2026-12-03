@@ -426,13 +426,23 @@ impl Kernel {
                     tracing::warn!(error = %re, "reload rollback: channel reconcile failed");
                     rollback_failures.push(format!("instance rollback failed: {re}"));
                 }
-                if let Err(re) = store.rollback_disk() {
-                    tracing::warn!(error = %re, "reload rollback: disk restore failed");
-                    rollback_failures.push(format!("disk rollback failed: {re}"));
+                // 被拒的盘上内容（用户草稿 / bind 新凭据）由 rollback_disk
+                // 备份成 .bak——路径写进错误消息，用户的编辑成果不丢。
+                let mut backup_note = String::new();
+                match store.rollback_disk() {
+                    Ok(Some(backup)) => {
+                        backup_note =
+                            format!("; rejected config backed up to {}", backup.display());
+                    }
+                    Ok(None) => {}
+                    Err(re) => {
+                        tracing::warn!(error = %re, "reload rollback: disk restore failed");
+                        rollback_failures.push(format!("disk rollback failed: {re}"));
+                    }
                 }
                 if rollback_failures.is_empty() {
                     return Err(KernelError::config(format!(
-                        "reload apply failed, rolled back to previous config: {e}"
+                        "reload apply failed, rolled back to previous config: {e}{backup_note}"
                     )));
                 }
                 return Err(KernelError::config(format!(
