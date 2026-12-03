@@ -26,7 +26,9 @@ pub struct ConfigDiff {
 
 impl ConfigDiff {
     pub fn is_empty(&self) -> bool {
-        self.restart_required.is_empty() && !self.channels_changed && self.pending_restart.is_empty()
+        self.restart_required.is_empty()
+            && !self.channels_changed
+            && self.pending_restart.is_empty()
     }
 }
 

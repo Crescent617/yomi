@@ -98,6 +98,21 @@ impl ChannelInstance {
             cancel: CancellationToken::new(),
         }
     }
+
+    /// 测试用构造（带外部持有的 cancel，供 reconcile 停实例测试断言取消行为）。
+    #[cfg(test)]
+    pub(crate) fn test_instance_with_cancel(
+        config: ChannelConfig,
+        adapter: Arc<dyn PlatformAdapter>,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            config,
+            status: Arc::new(AtomicU8::new(STATUS_IDLE)),
+            adapter,
+            cancel,
+        }
+    }
 }
 
 /// 热更视图：每消息从实例表取当前配置——reload 的 reconcile 会就地

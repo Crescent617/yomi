@@ -407,9 +407,10 @@ impl Kernel {
 
         let mut applied: Vec<&str> = Vec::new();
         if plan.diff.channels_changed {
-            let hub = self.channel_manager.clone().ok_or_else(|| {
-                KernelError::config("channel manager unavailable for reload")
-            })?;
+            let hub = self
+                .channel_manager
+                .clone()
+                .ok_or_else(|| KernelError::config("channel manager unavailable for reload"))?;
             let weak = self.self_weak.get().cloned().ok_or_else(|| {
                 KernelError::config("config reload unavailable: kernel self-reference not set")
             })?;
