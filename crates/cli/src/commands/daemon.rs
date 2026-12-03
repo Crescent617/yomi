@@ -4,7 +4,7 @@ use clap::Subcommand;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// `yomi reload`：让 daemon 从磁盘热更配置（不整机重启）。命中必须
+/// `yomi config reload`：让 daemon 从磁盘热更配置（不整机重启）。命中必须
 /// 重启的字段（C 类）时 daemon 拒绝并说明，此时请 `yomi daemon restart`。
 pub async fn reload(_global: &GlobalArgs) -> Result<()> {
     let kernel = crate::daemon::connect_strict().await?;
