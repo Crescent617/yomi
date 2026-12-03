@@ -133,11 +133,51 @@ impl ConfigStore {
     }
 
     /// 应用失败后把磁盘回滚写回上一份生效内容（复用原子写路径）。
-    pub fn rollback_disk(&self) -> Result<()> {
+    /// 覆盖前把盘上当前内容（被拒版本——可能含 bind 刚落的凭据或
+    /// 用户手编草稿）备份到 `{config}.rejected-{ts}.bak`，备份路径
+    /// 随返回值给出（`None` = 盘上内容与回滚目标一致或备份失败）。
+    pub fn rollback_disk(&self) -> Result<Option<PathBuf>> {
         let content = self.inner.last_good.lock().unwrap().clone();
+        let backup = match std::fs::read_to_string(&self.inner.path) {
+            Ok(current) if current != content => {
+                let backup = rejected_backup_path(&self.inner.path);
+                // 备份是安全网不是硬门槛：失败只告警，回滚照常
+                // （被拒内容可能含 app_secret，按 0600 私有写）。
+                match crate::channels::bind::write_private_file(&backup, &current) {
+                    Ok(()) => {
+                        tracing::warn!(
+                            path = %backup.display(),
+                            "reload rollback: rejected config backed up"
+                        );
+                        Some(backup)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "reload rollback: failed to back up rejected config"
+                        );
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
         Config::set_kernel_config_at(&self.inner.path, &content)
-            .map_err(|e| KernelError::config(format!("config disk rollback failed: {e}")))
+            .map_err(|e| KernelError::config(format!("config disk rollback failed: {e}")))?;
+        Ok(backup)
     }
+}
+
+/// 被拒配置的备份路径：`config.toml` → `config.toml.rejected-{ts}.bak`
+/// （对任意扩展名的配置路径都成立）。
+fn rejected_backup_path(path: &Path) -> PathBuf {
+    let ts = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let mut name = path
+        .file_name()
+        .map(std::ffi::OsString::from)
+        .unwrap_or_default();
+    name.push(format!(".rejected-{ts}.bak"));
+    path.with_file_name(name)
 }
 
 /// 两个生效配置的分类 diff。
