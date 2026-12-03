@@ -128,6 +128,12 @@ pub struct Kernel {
     /// `stop()` 末尾提前 take+drop 释放，使 restart 时新 kernel 构建
     /// 前锁必然空闲；进程崩溃则由 OS 自动释放。
     daemon_guard: std::sync::Mutex<Option<crate::daemon_lock::DataDirGuard>>,
+    /// 运行期配置快照（配置热更的唯一生效入口见 [`Kernel::reload_config`]）。
+    config_store: crate::config::ConfigStore,
+    /// 自引用弱句柄：reload 的 channel reconcile 需要 `Weak<Kernel>`
+    /// 启动新实例（与 `server/mod.rs` 的 `Arc::downgrade` 惯例同源），
+    /// 由 `build_kernel` 在 Arc 建成后填充。
+    self_weak: std::sync::OnceLock<std::sync::Weak<Kernel>>,
 }
 
 const SESSION_JSONL_CHUNK_BYTES: u64 = 256 * 1024;
@@ -352,6 +358,89 @@ impl Kernel {
         }
     }
 
+    /// Get the runtime config store (hot-reload snapshot handle).
+    pub fn config_store(&self) -> crate::config::ConfigStore {
+        self.config_store.clone()
+    }
+
+    /// 由 `build_kernel` 在 Arc 建成后填充自引用（reload 的 channel
+    /// reconcile 需要 `Weak<Kernel>` 启动新实例）。
+    pub(crate) fn set_self_weak(&self, weak: std::sync::Weak<Kernel>) {
+        let _ = self.self_weak.set(weak);
+    }
+
+    /// 配置热更的唯一生效入口（wire `Reload` / `yomi reload`）：
+    /// 读盘 → 校验 → diff → 分发应用 → 全部成功才替换快照。
+    ///
+    /// - C 类（data_dir / log_dir / socket 监听与 auth / `[env]` /
+    ///   skill_folders）命中：整体拒绝，返回「需重启」错误，盘与内存都不动；
+    /// - channels 变化：`ChannelHub::reconcile` 实例级收敛（凭据重建、
+    ///   增删启停、gate 参数就地热更，飞书 ws 零断连）；应用失败回滚
+    ///   实例状态并把磁盘写回上一份生效配置（内存快照保持旧值）；
+    /// - 其余段：替换快照，P0 的消费方仍读启动副本，如实上报
+    ///   `pending_restart`。
+    ///
+    /// 全局互斥：同一时刻只允许一个 reload 进行中。
+    pub async fn reload_config(&self) -> Result<serde_json::Value> {
+        let store = &self.config_store;
+        let _guard = store.reload_lock().await;
+        let plan = store.prepare_reload()?;
+        if plan.diff.is_empty() {
+            return Ok(serde_json::json!({ "changed": false }));
+        }
+
+        let mut restart_required = plan.diff.restart_required.clone();
+        // 启动时无 channels 的 daemon 没有 channel store/hub：新增
+        // channel 无法就地拉起，归重启项（删除无从谈起——没有实例在跑）。
+        if plan.diff.channels_changed
+            && self.channel_manager.is_none()
+            && !plan.new_config.channels.is_empty()
+        {
+            restart_required.push("channels");
+        }
+        if !restart_required.is_empty() {
+            return Err(KernelError::config(format!(
+                "config changes require a daemon restart (`yomi daemon restart`): {}",
+                restart_required.join(", ")
+            )));
+        }
+
+        let mut applied: Vec<&str> = Vec::new();
+        if plan.diff.channels_changed {
+            let hub = self.channel_manager.clone().ok_or_else(|| {
+                KernelError::config("channel manager unavailable for reload")
+            })?;
+            let weak = self.self_weak.get().cloned().ok_or_else(|| {
+                KernelError::config("config reload unavailable: kernel self-reference not set")
+            })?;
+            if let Err(e) = hub
+                .reconcile(&self.intake, &plan.new_config.channels, weak.clone())
+                .await
+            {
+                // 应用失败：实例状态向旧配置回滚 + 磁盘写回上一份生效
+                // 内容；内存快照不 commit（保持旧值）。
+                if let Err(re) = hub.reconcile(&self.intake, &plan.old.channels, weak).await {
+                    tracing::warn!(error = %re, "reload rollback: channel reconcile failed");
+                }
+                if let Err(re) = store.rollback_disk() {
+                    tracing::warn!(error = %re, "reload rollback: disk restore failed");
+                }
+                return Err(KernelError::config(format!(
+                    "reload apply failed, rolled back to previous config: {e}"
+                )));
+            }
+            applied.push("channels");
+        }
+
+        let response = serde_json::json!({
+            "changed": true,
+            "applied": applied,
+            "pending_restart": plan.diff.pending_restart,
+        });
+        store.commit(plan);
+        Ok(response)
+    }
+
     /// Get the disposable persistent KV cache (`None` when it failed to open).
     pub fn kv_cache(&self) -> Option<Arc<crate::kv_cache::KvCache>> {
         self.kv_cache.clone()
@@ -464,6 +553,7 @@ impl Kernel {
         update_session_title: bool,
         config_auto_approve: Level,
         daemon_guard: Option<crate::daemon_lock::DataDirGuard>,
+        config_store: crate::config::ConfigStore,
     ) -> Result<Arc<Self>> {
         let session_store = storage.session_store();
         let message_store = storage.message_store();
@@ -613,6 +703,8 @@ impl Kernel {
             intake,
             started_at: Utc::now(),
             daemon_guard: std::sync::Mutex::new(daemon_guard),
+            config_store,
+            self_weak: std::sync::OnceLock::new(),
         }))
     }
 

@@ -60,6 +60,8 @@ enum Commands {
     Doc(DocArgs),
     /// Show version
     Version,
+    /// Hot-reload daemon config from disk (no restart; restart-required changes are rejected)
+    Reload(GlobalArgs),
     /// Manage daemon (internal use)
     #[command(subcommand)]
     Daemon(commands::daemon::DaemonCommands),
@@ -464,6 +466,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Some(Commands::Daemon(cmd)) => commands::daemon::run(cmd, &args.tui.global).await,
+        Some(Commands::Reload(global)) => commands::daemon::reload(&global).await,
         None => tui::run(args.tui).await,
     }
 }

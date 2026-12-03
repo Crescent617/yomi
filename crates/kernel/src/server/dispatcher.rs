@@ -119,6 +119,7 @@ impl KernelServer {
                     ),
                 }
             }
+            ReqMethod::Reload => rpc_body("reload_failed", self.kernel.reload_config().await),
             ReqMethod::ChannelBindBegin { platform, domain } => rpc_body(
                 "channel_bind_begin_failed",
                 self.kernel

@@ -4,6 +4,42 @@ use clap::Subcommand;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// `yomi reload`：让 daemon 从磁盘热更配置（不整机重启）。命中必须
+/// 重启的字段（C 类）时 daemon 拒绝并说明，此时请 `yomi daemon restart`。
+pub async fn reload(_global: &GlobalArgs) -> Result<()> {
+    let kernel = crate::daemon::connect_strict().await?;
+    let result = kernel::client::KernelApi::reload(&kernel).await?;
+    if result.get("changed") == Some(&serde_json::Value::Bool(false)) {
+        println!("Config unchanged; nothing to reload");
+        return Ok(());
+    }
+    println!("Config reloaded");
+    let names = |key: &str| -> Vec<String> {
+        result
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let applied = names("applied");
+    if !applied.is_empty() {
+        println!("hot-applied: {}", applied.join(", "));
+    }
+    let pending = names("pending_restart");
+    if !pending.is_empty() {
+        println!(
+            "note: {} changed but fully applies on the next daemon restart",
+            pending.join(", ")
+        );
+    }
+    Ok(())
+}
+
 #[derive(Subcommand)]
 pub enum DaemonCommands {
     /// Start daemon server (internal)

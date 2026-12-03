@@ -120,7 +120,7 @@ pub enum ChannelStatus {
 }
 
 /// One external platform channel instance (e.g. a Feishu app)
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[allow(clippy::struct_excessive_bools)] // feature toggles are naturally bools
 pub struct ChannelConfig {
@@ -261,7 +261,7 @@ impl Default for ChannelConfig {
 }
 
 /// Platform adapter credentials; the variant is selected by the `type` tag
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PlatformConfig {
     Telegram {

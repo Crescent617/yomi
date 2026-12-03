@@ -7,6 +7,9 @@ use crate::utils::path::{default_skill_folders, expand_tilde, DEFAULT_DATA_DIR};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+pub mod store;
+pub use store::ConfigStore;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;

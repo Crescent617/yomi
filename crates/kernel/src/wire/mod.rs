@@ -147,6 +147,10 @@ pub enum ReqMethod {
         content: String,
     },
     Restart,
+    /// 配置热更：从磁盘重读 config.toml 并应用（不整机重启）。命中
+    /// 必须重启的字段（C 类）时拒绝并返回「需重启」错误。返回
+    /// `{ changed, applied, pending_restart }`。
+    Reload,
 
     // ── 扫码绑定（/bind feishu）─────────────────────────────────────
     /// 申请绑定链接：返回 `{ bind_id, url, expires_in_secs, poll_interval_ms }`。

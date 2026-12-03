@@ -82,6 +82,9 @@ pub(crate) struct ChannelInstance {
     pub(crate) config: ChannelConfig,
     status: Arc<AtomicU8>,
     pub(crate) adapter: Arc<dyn PlatformAdapter>,
+    /// 单实例取消令牌（intake 的子 token）：reconcile 停/重建实例用，
+    /// 不影响其他实例与全局 intake。
+    cancel: CancellationToken,
 }
 
 impl ChannelInstance {
@@ -92,7 +95,27 @@ impl ChannelInstance {
             config,
             status: Arc::new(AtomicU8::new(STATUS_IDLE)),
             adapter,
+            cancel: CancellationToken::new(),
         }
+    }
+}
+
+/// 热更视图：每消息从实例表取当前配置——reload 的 reconcile 会就地
+/// 更新 `instance.config`（gate 参数热更，ws 不断连）；实例缺席
+/// （停止中）退回启动快照。
+#[derive(Clone)]
+struct LiveChannelConfig {
+    instances: Arc<DashMap<String, ChannelInstance>>,
+    name: String,
+    startup: ChannelConfig,
+}
+
+impl LiveChannelConfig {
+    fn get(&self) -> ChannelConfig {
+        self.instances
+            .get(&self.name)
+            .map(|instance| instance.config.clone())
+            .unwrap_or_else(|| self.startup.clone())
     }
 }
 
@@ -267,7 +290,11 @@ impl ChannelHub {
 
         let adapter_gate = Arc::clone(&adapter);
         let name_gate = name.clone();
-        let config_gate = config.clone();
+        let config_gate = LiveChannelConfig {
+            instances: Arc::clone(&self.instances),
+            name: name.clone(),
+            startup: config.clone(),
+        };
         let ask_gate = Arc::clone(&self.ask);
 
         // Gated messages awaiting serial dispatch (session routing,
@@ -275,7 +302,11 @@ impl ChannelHub {
         let (dispatch_tx, dispatch_rx) = mpsc::channel::<(ChannelMessage, Gate, bool)>(256);
         let adapter_dispatch = Arc::clone(&adapter);
         let name_dispatch = name.clone();
-        let config_dispatch = config.clone();
+        let config_dispatch = LiveChannelConfig {
+            instances: Arc::clone(&self.instances),
+            name: name.clone(),
+            startup: config.clone(),
+        };
         let store_dispatch = Arc::clone(&self.store);
         let obs_dispatch = Arc::clone(&self.obs);
         let kernel_dispatch = kernel.clone();
@@ -312,7 +343,7 @@ impl ChannelHub {
                             ChannelEvent::DocPermissionApplied(req) => {
                                 let (name, config, store, adapter) = (
                                     name_gate.clone(),
-                                    config_gate.clone(),
+                                    config_gate.get(),
                                     Arc::clone(&store),
                                     Arc::clone(&adapter_gate),
                                 );
@@ -330,13 +361,14 @@ impl ChannelHub {
                             // user access control — the event only fires
                             // for chats the bot actually joined.
                             ChannelEvent::BotAddedToChat { chat_id } => {
-                                if config_gate
+                                let config = config_gate.get();
+                                if config
                                     .disabled_events
                                     .iter()
                                     .any(|e| e == crate::channels::EVENT_WELCOME)
-                                    || config_gate.blocked_chats.contains(&chat_id)
-                                    || (!config_gate.allowed_chats.is_empty()
-                                        && !config_gate.allowed_chats.contains(&chat_id))
+                                    || config.blocked_chats.contains(&chat_id)
+                                    || (!config.allowed_chats.is_empty()
+                                        && !config.allowed_chats.contains(&chat_id))
                                 {
                                     debug!(channel = %name_gate, chat_id, "welcome card skipped (disabled or chat not allowed)");
                                     continue;
@@ -356,7 +388,7 @@ impl ChannelHub {
                             ChannelEvent::CardAction(action) => {
                                 let (name, config, store, adapter, kernel_weak, ask_reg) = (
                                     name_gate.clone(),
-                                    config_gate.clone(),
+                                    config_gate.get(),
                                     Arc::clone(&store),
                                     Arc::clone(&adapter_gate),
                                     kernel.clone(),
@@ -465,7 +497,7 @@ impl ChannelHub {
                             ChannelEvent::DocCommentAdded(notice) => {
                                 let (name, config, store, adapter, dispatch) = (
                                     name_gate.clone(),
-                                    config_gate.clone(),
+                                    config_gate.get(),
                                     Arc::clone(&store),
                                     Arc::clone(&adapter_gate),
                                     dispatch_tx.clone(),
@@ -484,7 +516,7 @@ impl ChannelHub {
                             ChannelEvent::MessageReaction(notice) => {
                                 let (name, config, store, adapter, kernel_w) = (
                                     name_gate.clone(),
-                                    config_gate.clone(),
+                                    config_gate.get(),
                                     Arc::clone(&store),
                                     Arc::clone(&adapter_gate),
                                     kernel.clone(),
@@ -502,13 +534,14 @@ impl ChannelHub {
                             warn!("kernel gone, stopping gate loop");
                             break;
                         }
-                        let (gate, reaction, watch_on) = gate_message(&config_gate, &store, &msg).await;
+                        let gate_config = config_gate.get();
+                        let (gate, reaction, watch_on) = gate_message(&gate_config, &store, &msg).await;
                         // Fire-and-forget: a slow reactions API must not
                         // stall the gate. Silent messages (no reaction
                         // decided) skip the spawn entirely.
                         if reaction.is_some() {
                             let adapter = Arc::clone(&adapter_gate);
-                            let config = config_gate.clone();
+                            let config = gate_config;
                             let react_msg = msg.clone();
                             tokio::spawn(async move {
                                 send_gate_reaction(&adapter, &config, &react_msg, reaction).await;
@@ -551,6 +584,9 @@ impl ChannelHub {
                             warn!("kernel gone, stopping dispatch loop");
                             break;
                         };
+                        // 热更视图：每条消息取当前 channel 配置（gate 参数
+                        // 改动随 reload 即时生效，无需重启实例）。
+                        let config = config_dispatch.get();
                         // Watch tee: in a watch-on chat every plain
                         // message (mention or not) is mirrored to the
                         // chat's own session. `watch_on` is the gate-time
@@ -569,7 +605,7 @@ impl ChannelHub {
                                 &store_dispatch,
                                 &coord,
                                 &msg,
-                                config_dispatch.platform.image_ref_tag(),
+                                config.platform.image_ref_tag(),
                             )
                             .await;
                         }
@@ -579,7 +615,7 @@ impl ChannelHub {
                         if gate == Gate::NotAddressed {
                             record_passive_receipt(
                                 &name_dispatch,
-                                &config_dispatch,
+                                &config,
                                 &store_dispatch,
                                 &obs_dispatch,
                                 &msg,
@@ -590,7 +626,7 @@ impl ChannelHub {
                         }
                         let handled = handle_incoming_message(
                             &name_dispatch,
-                            &config_dispatch,
+                            &config,
                             &store_dispatch,
                             coord,
                             msg.clone(),
@@ -603,7 +639,7 @@ impl ChannelHub {
                         // still skips its window — best-effort).
                         if handled.is_ok() {
                             advance_history_cursor(
-                                &config_dispatch,
+                                &config,
                                 &store_dispatch,
                                 &name_dispatch,
                                 &msg,
@@ -614,7 +650,7 @@ impl ChannelHub {
                             Ok(Some(reply_text)) => {
                                 let rit = resolve_reply_in_thread(
                                     &store_dispatch,
-                                    &config_dispatch,
+                                    &config,
                                     &msg,
                                 )
                                 .await;
@@ -663,10 +699,103 @@ impl ChannelHub {
             config,
             status: Arc::clone(&status),
             adapter,
+            cancel: token,
         };
 
         self.instances.insert(name, instance);
         Ok(())
+    }
+
+    /// 停掉单个实例：从实例表移除并取消其接收三环（ws 断开只影响
+    /// 本实例）。实例缺席是 no-op。
+    fn stop_instance(&self, name: &str) {
+        if let Some((_, instance)) = self.instances.remove(name) {
+            info!(channel = %name, "stopping channel instance");
+            instance.cancel.cancel();
+        }
+    }
+
+    /// 配置热更的 channel 对账（设计文档 B 类）：以运行实例为准向
+    /// `target` 收敛——
+    /// - 删除 / enabled 翻 off：stop 该实例；
+    /// - 新增 / enabled 翻 on：start 该实例；
+    /// - 凭据（platform）变更：stop + start 单实例重建（仅此处断 ws）；
+    /// - 其余字段差异：就地替换 `instance.config`（A 类热更，gate/dispatch
+    ///   每消息现读，ws 零断连）。
+    ///
+    /// 返回所有 start 失败的聚合错误；已成功的操作不回滚（调用方
+    /// 负责以旧配置再次 reconcile 回滚）。
+    pub async fn reconcile(
+        &self,
+        intake: &CancellationToken,
+        target: &[ChannelConfig],
+        kernel: std::sync::Weak<Kernel>,
+    ) -> Result<()> {
+        // 先停：运行中但 target 里不存在或已禁用的实例。
+        let running: Vec<String> = self
+            .instances
+            .iter()
+            .map(|entry| entry.key().clone())
+            .collect();
+        for name in running {
+            let keep = target.iter().any(|c| c.name == name && c.enabled);
+            if !keep {
+                self.stop_instance(&name);
+            }
+        }
+
+        #[derive(PartialEq)]
+        enum Action {
+            Start,
+            Rebuild,
+            Update,
+            None,
+        }
+        let mut errors = Vec::new();
+        for config in target.iter().filter(|c| c.enabled) {
+            let action = match self.instances.get(&config.name) {
+                None => Action::Start,
+                Some(instance) if instance.config.platform != config.platform => Action::Rebuild,
+                Some(instance) if instance.config != *config => Action::Update,
+                Some(_) => Action::None,
+            };
+            match action {
+                Action::Start | Action::Rebuild => {
+                    if action == Action::Rebuild {
+                        info!(channel = %config.name, "channel credentials changed; rebuilding instance");
+                        self.stop_instance(&config.name);
+                    }
+                    if let Err(e) = self
+                        .start_instance(config.clone(), intake.child_token(), kernel.clone())
+                        .await
+                    {
+                        error!(channel = %config.name, error = %e, "failed to start channel on reload");
+                        errors.push(e);
+                    }
+                }
+                Action::Update => {
+                    info!(channel = %config.name, "channel config hot-applied");
+                    if let Some(mut instance) = self.instances.get_mut(&config.name) {
+                        instance.config = config.clone();
+                    }
+                }
+                Action::None => {}
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::types::KernelError::config(format!(
+                "{} channels failed to apply: {}",
+                errors.len(),
+                errors
+                    .iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )))
+        }
     }
 
     /// Start a single background task that subscribes to the global event bus

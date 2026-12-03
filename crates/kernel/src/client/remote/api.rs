@@ -67,6 +67,10 @@ impl KernelApi for RemoteKernel {
         self.call_unit(ReqMethod::SetConfig { content }).await
     }
 
+    async fn reload(&self) -> Result<serde_json::Value> {
+        self.call_json(ReqMethod::Reload).await
+    }
+
     async fn restart(&self) -> Result<()> {
         let old_instance_id = self.server_instance_id().await?;
         self.call(ReqMethod::Restart).await?;
