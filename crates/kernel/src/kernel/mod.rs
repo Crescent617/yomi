@@ -709,7 +709,9 @@ impl Kernel {
             kv_cache: storage.kv_cache(),
             channel_manager,
             ext_routes: dashmap::DashMap::new(),
-            bind_sessions: crate::channels::bind::BindSessions::new(),
+            bind_sessions: crate::channels::bind::BindSessions::with_config_store(
+                config_store.clone(),
+            ),
             notification_bus,
             shutdown,
             intake,

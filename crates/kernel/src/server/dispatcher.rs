@@ -92,13 +92,16 @@ impl KernelServer {
                 )
             }
             ReqMethod::SetConfig { content } => {
-                let path = self
-                    .config_path
-                    .clone()
-                    .unwrap_or_else(crate::config::Config::write_path);
+                // 写盘路径单点化：store.path() 是配置路径的唯一事实源
+                // （与 reload 读盘同一路径），且与 reload 的
+                // prepare→commit 共用一把锁串行（TOCTOU 修复）——
+                // 写盘不再被 reload 窗口静默架空。
                 rpc_body(
                     "set_config_failed",
-                    crate::config::Config::set_kernel_config_at(&path, &content)
+                    self.kernel
+                        .config_store()
+                        .set_config_guarded(&content)
+                        .await
                         .map(|()| serde_json::Value::Null),
                 )
             }
