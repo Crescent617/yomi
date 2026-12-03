@@ -727,3 +727,62 @@ async fn test_config_get_set_share_store_path_when_file_missing() {
     shutdown.cancel();
 }
 
+/// review S1：reload 走独立长超时（默认 90s，同 restart 轮询预算
+/// 一档）——channel reconcile 的探活/stop 串行叠加可超通用 RPC
+/// 超时（30s），通用超时会报「失败」而 daemon 持锁继续落定。
+/// 用 reload_lock 人为压住服务端 reload，验证 reload 的响应预算
+/// 来自自有字段而非通用超时。
+#[tokio::test]
+async fn test_reload_uses_its_own_rpc_timeout() {
+    let root = TempDir::new().unwrap();
+    let config_path = root.path().join("config.toml");
+    // 整个测试持有 env 锁：reload 的 parse_effective_config 会读进程
+    // env（YOMI_DATA_DIR 等），且 store 路径必须指向受控文件——不能
+    // 让 reload 读到开发者真实的 ~/.yomi/config.toml。
+    let _guard = crate::config::env_test_lock();
+    let _env = crate::config::EnvGuard::set("YOMI_CONFIG", &config_path);
+    // 隔离宿主进程带进来的 YOMI_DATA_DIR override：data_dir 必须
+    // 来自文件，才能与启动快照一致（reload 无变化短路）。
+    let _data_dir_env = crate::config::EnvGuard::remove("YOMI_DATA_DIR");
+    let (mut client, kernel, tmp, shutdown) = setup_with_restart_tx(None).await;
+    // 盘上内容与启动快照一致（data_dir 同 build）→ reload 无变化短路。
+    std::fs::write(
+        &config_path,
+        format!("data_dir = \"{}\"\n", tmp.path().display()),
+    )
+    .unwrap();
+
+    assert!(
+        client.reload_timeout > std::time::Duration::from_secs(30),
+        "reload budget must exceed the generic RPC timeout (30s)"
+    );
+
+    // 压住 reload_lock：服务端 reload 阻塞到 guard 释放。
+    let store = kernel.config_store();
+    let guard = store.reload_lock().await;
+
+    // 自有预算收紧到 1s：必须等满预算才超时（证明 reload 用的是
+    // 这个字段，而不是共享的 30s 常量）。
+    client.reload_timeout = std::time::Duration::from_secs(1);
+    let started = std::time::Instant::now();
+    let err = client
+        .reload()
+        .await
+        .expect_err("reload blocked on the lock must time out");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(1),
+        "reload must wait out its own budget, got {:?}",
+        started.elapsed()
+    );
+    assert!(
+        err.to_string().contains("timed out"),
+        "expected an RPC timeout, got: {err}"
+    );
+    drop(guard);
+
+    // 超时只影响那一次调用：锁释放后 reload 正常完成。
+    let resp = client.reload().await.unwrap();
+    assert_eq!(resp["changed"], false);
+
+    shutdown.cancel();
+}
