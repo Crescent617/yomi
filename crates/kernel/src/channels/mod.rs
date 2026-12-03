@@ -1056,6 +1056,15 @@ pub trait PlatformAdapter: Send + Sync {
         cancel: CancellationToken,
     ) -> Result<(), ChannelError>;
 
+    /// 蓝绿重建探活：等待 adapter 首次连接就绪（或明确失败）并报告
+    /// 结果。凭据类错误常在 receiver 里无限重试、永不上浮——reconcile
+    /// 的 Rebuild 以此为准决定切换还是保留旧连接。
+    ///
+    /// 默认立即就绪：无异步凭据校验的平台（telegram 等）不受影响。
+    async fn await_ready(&self, _timeout: std::time::Duration) -> bool {
+        true
+    }
+
     /// Send a message (text, image, etc.) back to the platform.
     ///
     /// `reply_msg_id` is the original message ID to reply to. For Feishu, this

@@ -110,6 +110,11 @@ pub struct FeishuAdapter {
     /// self-heals. Memory only: a cold cache after restart costs one
     /// contact call per user.
     user_names: tokio::sync::Mutex<LruCache<String, (std::time::Instant, Option<String>)>>,
+    /// 蓝绿探活信号：receiver 首次「ws_endpoint + connect_wss」的结果
+    /// （true=连上，false=明确失败）。只记第一次——后续重连成败不改判。
+    /// 凭据错误在 receiver 的重试循环里永不上浮，这是 reconcile 重建
+    /// 探活（`await_ready`）唯一的诚实判据。
+    ready: tokio::sync::watch::Sender<Option<bool>>,
 }
 
 pub(crate) fn cached_token(cache: Option<&TokenCache>) -> Option<String> {
@@ -162,7 +167,20 @@ impl FeishuAdapter {
             seen_messages: Mutex::new(LruCache::new(DEDUP_CAP)),
             thread_roots: tokio::sync::Mutex::new(LruCache::new(THREAD_ROOT_CAP)),
             user_names: tokio::sync::Mutex::new(LruCache::new(USER_NAME_CAP)),
+            ready: tokio::sync::watch::channel(None).0,
         }
+    }
+
+    /// 落首次探活结果（set-once：只记第一次，后续重连不改判）。
+    fn note_ready(&self, ok: bool) {
+        self.ready.send_if_modified(|slot| {
+            if slot.is_none() {
+                *slot = Some(ok);
+                true
+            } else {
+                false
+            }
+        });
     }
 
     /// Point the adapter at a different API base URL (tests only).
@@ -737,6 +755,8 @@ impl PlatformAdapter for FeishuAdapter {
             let (url, service_id) = match self.ws_endpoint().await {
                 Ok(ep) => ep,
                 Err(e) => {
+                    // 首次失败落探活信号（set-once：只记第一次）。
+                    self.note_ready(false);
                     error!(error = %e, "ws endpoint failed, retrying");
                     tokio::select! {
                         () = cancel.cancelled() => break,
@@ -750,10 +770,12 @@ impl PlatformAdapter for FeishuAdapter {
             let ws_stream = match crate::utils::http::connect_wss(&url).await {
                 Ok(stream) => {
                     info!("Feishu ws connected");
+                    self.note_ready(true);
                     retry = std::time::Duration::from_secs(5);
                     stream
                 }
                 Err(e) => {
+                    self.note_ready(false);
                     error!(error = %e, "ws connect failed, retrying");
                     tokio::select! {
                         () = cancel.cancelled() => break,
@@ -842,6 +864,26 @@ impl PlatformAdapter for FeishuAdapter {
         }
 
         Ok(())
+    }
+
+    /// 蓝绿重建探活：等待首次「ws_endpoint + connect_wss」的结果。
+    /// 连上 `true`；首次明确失败或超时 `false`——凭据错误时 receiver
+    /// 会无限重试，探活方不能把「还在重试」当成「已就绪」。
+    async fn await_ready(&self, timeout: std::time::Duration) -> bool {
+        let mut rx = self.ready.subscribe();
+        tokio::time::timeout(timeout, async move {
+            loop {
+                if let Some(ready) = *rx.borrow_and_update() {
+                    return ready;
+                }
+                // sender 与 adapter 同寿命，closed 实际不可达；按未就绪兜底。
+                if rx.changed().await.is_err() {
+                    return false;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false)
     }
 
     async fn send_message(

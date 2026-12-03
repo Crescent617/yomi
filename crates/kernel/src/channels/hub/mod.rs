@@ -48,6 +48,36 @@ const STATUS_CONNECTING: u8 = 1;
 
 const STATUS_ERROR: u8 = 3;
 
+/// 蓝绿重建的探活超时：新实例首次 ws 连通（或明确失败）的等待上限。
+/// 凭据错误时 receiver 无限重试不上浮，`await_ready` 是唯一诚实信号。
+const REBUILD_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// `stop_instance` 等待接收三环（receiver/gate/dispatch）退出的上限。
+/// 超时记 warn 继续——不让一个赖着不退的实例堵死整个 reload。
+const STOP_AWAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 已拉起 receiver、尚未接入消息处理（gate/dispatch）的实例——
+/// 蓝绿重建的「绿」侧与常规启动的公共前半段产物。探活成功由
+/// [`ChannelHub::activate_instance`] 转正；失败直接 cancel，缓冲在
+/// incoming 队列里的事件随实例一并丢弃。
+struct PreparedInstance {
+    instance: ChannelInstance,
+    incoming_rx: mpsc::Receiver<ChannelEvent>,
+    recv_handle: tokio::task::JoinHandle<()>,
+    kernel: std::sync::Weak<Kernel>,
+}
+
+/// 测试接缝：替代 `build_adapter` 的工厂——reconcile 的重建探活
+/// 需要就绪信号可控的 mock（真 adapter 的 `await_ready` 依赖真实网络）。
+#[cfg(test)]
+type AdapterFactory = Arc<
+    dyn Fn(
+            &crate::channels::PlatformConfig,
+        ) -> std::result::Result<Arc<dyn PlatformAdapter>, crate::channels::ChannelError>
+        + Send
+        + Sync,
+>;
+
 /// Watchdog sweep interval for dead-session status cards.
 const WATCHDOG_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_mins(1);
 
@@ -85,6 +115,11 @@ pub(crate) struct ChannelInstance {
     /// 单实例取消令牌（intake 的子 token）：reconcile 停/重建实例用，
     /// 不影响其他实例与全局 intake。
     cancel: CancellationToken,
+    /// 接收三环的收尾句柄（watcher：recv→gate→dispatch 全部退出后
+    /// 完成）：`stop_instance` 据此 await 终止，杜绝同名双实例并发
+    /// 窗口（旧 receiver 未退尽，新实例已拉起——telegram 同 token
+    /// 双 poller 409、飞书重推重复消息）。
+    done: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ChannelInstance {
@@ -96,6 +131,7 @@ impl ChannelInstance {
             status: Arc::new(AtomicU8::new(STATUS_IDLE)),
             adapter,
             cancel: CancellationToken::new(),
+            done: None,
         }
     }
 
@@ -111,6 +147,7 @@ impl ChannelInstance {
             status: Arc::new(AtomicU8::new(STATUS_IDLE)),
             adapter,
             cancel,
+            done: None,
         }
     }
 }
@@ -141,6 +178,8 @@ pub struct ChannelHub {
     instances: Arc<DashMap<String, ChannelInstance>>,
     obs: Arc<ObsTracker>,
     ask: Arc<AskCardRegistry>,
+    #[cfg(test)]
+    adapter_factory: std::sync::Mutex<Option<AdapterFactory>>,
 }
 
 impl ChannelHub {
@@ -150,7 +189,15 @@ impl ChannelHub {
             instances: Arc::new(DashMap::new()),
             obs: Arc::new(ObsTracker::new()),
             ask: Arc::new(AskCardRegistry::new()),
+            #[cfg(test)]
+            adapter_factory: std::sync::Mutex::new(None),
         }
+    }
+
+    /// 测试用：注入 adapter 工厂（reconcile 重建探活的可控 mock）。
+    #[cfg(test)]
+    pub(crate) fn set_adapter_factory(&self, factory: AdapterFactory) {
+        *self.adapter_factory.lock().unwrap() = Some(factory);
     }
 
     /// Channel mapping store（`ext_route` 的 pseudo-channel 映射复用）。
@@ -255,12 +302,40 @@ impl ChannelHub {
         }
     }
 
+    /// adapter 构造收口：测试可注入工厂（重建探活需要就绪信号可控的
+    /// mock——真 adapter 的 `await_ready` 依赖真实网络），生产恒走
+    /// [`build_adapter`]。
+    fn make_adapter(
+        &self,
+        platform: &crate::channels::PlatformConfig,
+    ) -> std::result::Result<Arc<dyn PlatformAdapter>, crate::channels::ChannelError> {
+        #[cfg(test)]
+        if let Some(factory) = self.adapter_factory.lock().unwrap().clone() {
+            return factory(platform);
+        }
+        build_adapter(platform)
+    }
+
     async fn start_instance(
         &self,
         config: ChannelConfig,
         token: CancellationToken,
         kernel: std::sync::Weak<Kernel>,
     ) -> Result<()> {
+        let prepared = self.prepare_instance(config, token, kernel).await?;
+        self.activate_instance(prepared);
+        Ok(())
+    }
+
+    /// 拉起实例的 receiver（平台 ws 连接）但不接入消息处理——常规
+    /// 启动与蓝绿重建探活（[`Self::rebuild_instance`]）共用的前半段。
+    /// 探活窗口内到达的事件缓冲在 incoming 队列（cap 256）。
+    async fn prepare_instance(
+        &self,
+        config: ChannelConfig,
+        token: CancellationToken,
+        kernel: std::sync::Weak<Kernel>,
+    ) -> Result<PreparedInstance> {
         let name = config.name.clone();
         info!(channel = %name, "starting channel");
         for event in &config.disabled_events {
@@ -277,12 +352,11 @@ impl ChannelHub {
             }
         }
 
-        let adapter = build_adapter(&config.platform)?;
+        let adapter = self.make_adapter(&config.platform)?;
         let status = Arc::new(AtomicU8::new(STATUS_CONNECTING));
 
         let (incoming_tx, incoming_rx) = mpsc::channel::<ChannelEvent>(256);
         let sub_cancel = token.child_token();
-        let store = Arc::clone(&self.store);
 
         let adapter_clone = Arc::clone(&adapter);
         let cancel_clone = sub_cancel.clone();
@@ -302,6 +376,36 @@ impl ChannelHub {
                 }
             }
         });
+
+        Ok(PreparedInstance {
+            instance: ChannelInstance {
+                config,
+                status,
+                adapter,
+                cancel: token,
+                done: None,
+            },
+            incoming_rx,
+            recv_handle,
+            kernel,
+        })
+    }
+
+    /// 实例转正：spawn gate/dispatch 三环并登记实例表。蓝绿探活期间
+    /// 缓冲在 incoming 队列里的事件由 gate 按序接管（不丢不重）；
+    /// 全程用正式名——store 映射、路由、历史游标不会落临时名。
+    fn activate_instance(&self, prepared: PreparedInstance) {
+        let PreparedInstance {
+            mut instance,
+            incoming_rx,
+            recv_handle,
+            kernel,
+        } = prepared;
+        let name = instance.config.name.clone();
+        let config = instance.config.clone();
+        let adapter = Arc::clone(&instance.adapter);
+        let sub_cancel = instance.cancel.child_token();
+        let store = Arc::clone(&self.store);
 
         let adapter_gate = Arc::clone(&adapter);
         let name_gate = name.clone();
@@ -703,38 +807,132 @@ impl ChannelHub {
         });
 
         let name_done = name.clone();
-        let _handle = tokio::spawn(async move {
+        // 三环收尾 watcher：句柄登记进实例，`stop_instance` await 它
+        // 确保旧任务真正退出后才放行同名新实例。
+        let done = tokio::spawn(async move {
             let _ = recv_handle.await;
             let _ = gate_handle.await;
             let _ = dispatch_handle.await;
             info!(channel = %name_done, "channel instance fully shut down");
         });
-
-        let instance = ChannelInstance {
-            config,
-            status: Arc::clone(&status),
-            adapter,
-            cancel: token,
-        };
+        instance.done = Some(done);
 
         self.instances.insert(name, instance);
-        Ok(())
     }
 
-    /// 停掉单个实例：从实例表移除并取消其接收三环（ws 断开只影响
-    /// 本实例）。实例缺席是 no-op。
-    fn stop_instance(&self, name: &str) {
+    /// 停掉单个实例：从实例表移除、取消接收三环并 await 其终止
+    /// （超时记 warn 继续——不让赖着不退的实例堵死 reload）。
+    /// 实例缺席是 no-op。
+    async fn stop_instance(&self, name: &str) {
         if let Some((_, instance)) = self.instances.remove(name) {
             info!(channel = %name, "stopping channel instance");
             instance.cancel.cancel();
+            // 等三环真正退出再放行：否则紧随其后的同名 Start/Rebuild
+            // 会拉出双实例并发窗口（telegram 同 token 双 poller 409、
+            // 飞书重推重复消息）。
+            if let Some(done) = instance.done {
+                if tokio::time::timeout(STOP_AWAIT_TIMEOUT, done)
+                    .await
+                    .is_err()
+                {
+                    warn!(
+                        channel = %name,
+                        "channel instance did not shut down within {STOP_AWAIT_TIMEOUT:?}; continuing"
+                    );
+                }
+            }
+        }
+    }
+
+    /// 探活失败的清场：取消并等 receiver 退出（带超时兜底），不留
+    /// 孤儿任务。gate/dispatch 尚未 spawn，无其它残留。
+    async fn discard_prepared(prepared: PreparedInstance) {
+        prepared.instance.cancel.cancel();
+        if tokio::time::timeout(STOP_AWAIT_TIMEOUT, prepared.recv_handle)
+            .await
+            .is_err()
+        {
+            warn!("probed-out instance receiver did not exit in time; continuing");
+        }
+    }
+
+    /// 凭据重建（蓝绿式）：新实例先只拉起 receiver 探活（不接入消息
+    /// 处理、不动旧实例），就绪才停旧实例（await 终止）转正；失败/
+    /// 超时停掉新实例、旧连接原样保留并报错。坏凭据不再先杀好连接——
+    /// ws 凭据错误在 receiver 里无限重试永不上浮，`await_ready` 是
+    /// 唯一的诚实信号。
+    async fn rebuild_instance(
+        &self,
+        config: ChannelConfig,
+        token: CancellationToken,
+        kernel: std::sync::Weak<Kernel>,
+    ) -> Result<()> {
+        let name = config.name.clone();
+        let prepared = self.prepare_instance(config, token, kernel).await?;
+        if prepared
+            .instance
+            .adapter
+            .await_ready(REBUILD_PROBE_TIMEOUT)
+            .await
+        {
+            info!(channel = %name, "rebuild probe ready; switching over");
+            // 先等旧实例三环退尽再转正：同名双实例并发窗口（telegram
+            // 同 token 双 poller 409、飞书重推重复消息）就此封死。
+            self.stop_instance(&name).await;
+            self.activate_instance(prepared);
+            Ok(())
+        } else {
+            warn!(
+                channel = %name,
+                "rebuild probe failed; keeping old connection"
+            );
+            Self::discard_prepared(prepared).await;
+            Err(crate::types::KernelError::config(format!(
+                "channel `{name}` credential rebuild failed the readiness probe \
+                 (bad credentials or platform unreachable); old connection kept"
+            )))
+        }
+    }
+
+    /// 热启动（reconcile 的 Start 分支）：拉起 receiver 后先探活再
+    /// 转正——新增/重新启用的 channel 凭据错误时不再谎报「已启动」
+    /// （凭据错误在 receiver 里无限重试永不上浮）。探活失败撤掉
+    /// 新实例并报错，由调用方以旧配置 reconcile 回滚。启动路径
+    /// （[`Self::start_all`]）不探活：daemon 启动不该被平台可达性
+    /// 卡住，receiver 自重试自愈。
+    async fn start_instance_probed(
+        &self,
+        config: ChannelConfig,
+        token: CancellationToken,
+        kernel: std::sync::Weak<Kernel>,
+    ) -> Result<()> {
+        let name = config.name.clone();
+        let prepared = self.prepare_instance(config, token, kernel).await?;
+        if prepared
+            .instance
+            .adapter
+            .await_ready(REBUILD_PROBE_TIMEOUT)
+            .await
+        {
+            self.activate_instance(prepared);
+            Ok(())
+        } else {
+            warn!(channel = %name, "start probe failed; instance not activated");
+            Self::discard_prepared(prepared).await;
+            Err(crate::types::KernelError::config(format!(
+                "channel `{name}` failed the readiness probe on start \
+                 (bad credentials or platform unreachable)"
+            )))
         }
     }
 
     /// 配置热更的 channel 对账（设计文档 B 类）：以运行实例为准向
     /// `target` 收敛——
-    /// - 删除 / enabled 翻 off：stop 该实例；
-    /// - 新增 / enabled 翻 on：start 该实例；
-    /// - 凭据（platform）变更：stop + start 单实例重建（仅此处断 ws）；
+    /// - 删除 / enabled 翻 off：stop 该实例（await 三环终止，超时兜底）；
+    /// - 新增 / enabled 翻 on：探活式热启动（[`Self::start_instance_probed`]，
+    ///   坏凭据不再谎报「已启动」）；
+    /// - 凭据（platform）变更：蓝绿重建（[`Self::rebuild_instance`]，
+    ///   仅此处断 ws——且探活失败时旧连接原样保留）；
     /// - 其余字段差异：就地替换 `instance.config`（A 类热更，gate/dispatch
     ///   每消息现读，ws 零断连）。
     ///
@@ -755,7 +953,7 @@ impl ChannelHub {
         for name in running {
             let keep = target.iter().any(|c| c.name == name && c.enabled);
             if !keep {
-                self.stop_instance(&name);
+                self.stop_instance(&name).await;
             }
         }
 
@@ -775,16 +973,22 @@ impl ChannelHub {
                 Some(_) => Action::None,
             };
             match action {
-                Action::Start | Action::Rebuild => {
-                    if action == Action::Rebuild {
-                        info!(channel = %config.name, "channel credentials changed; rebuilding instance");
-                        self.stop_instance(&config.name);
-                    }
+                Action::Start => {
                     if let Err(e) = self
-                        .start_instance(config.clone(), intake.child_token(), kernel.clone())
+                        .start_instance_probed(config.clone(), intake.child_token(), kernel.clone())
                         .await
                     {
                         error!(channel = %config.name, error = %e, "failed to start channel on reload");
+                        errors.push(e);
+                    }
+                }
+                Action::Rebuild => {
+                    info!(channel = %config.name, "channel credentials changed; rebuilding instance (blue-green)");
+                    if let Err(e) = self
+                        .rebuild_instance(config.clone(), intake.child_token(), kernel.clone())
+                        .await
+                    {
+                        error!(channel = %config.name, error = %e, "failed to rebuild channel on reload");
                         errors.push(e);
                     }
                 }
