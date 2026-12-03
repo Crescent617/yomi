@@ -1,6 +1,7 @@
 //! Feishu message/card text extraction and rewriting (pure parsing layer).
 
 use serde_json::json;
+use std::fmt::Write as _;
 
 /// Placeholder text Feishu ITSELF substitutes when a client can't render
 /// a card (it shows up in message bodies read back from the API). This
@@ -139,7 +140,9 @@ impl FeishuAdapter {
     /// The header title counts as readable text: for yomi's own status
     /// cards it is the *only* transient signal — the live body rides
     /// inside a collapsible panel (stripped here), so a running card
-    /// reads as e.g. "🐾 Typing…" instead of nothing.
+    /// reads as e.g. "🐾 Typing…" instead of nothing. Details panels are
+    /// the exception: their body is authored content and folds back into
+    /// the neutral `<details>` form (see `collect_card_markdown`).
     pub(crate) fn extract_card_text(content: &serde_json::Value) -> String {
         let title = content["header"]["title"]["content"]
             .as_str()
@@ -159,11 +162,9 @@ impl FeishuAdapter {
             .as_array()
             .or_else(|| content["elements"].as_array())
             .map(|els| {
-                els.iter()
-                    .filter(|e| e["tag"].as_str() == Some("markdown"))
-                    .filter_map(|e| e["content"].as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n")
+                let mut parts = Vec::new();
+                collect_card_markdown(els, &mut parts);
+                parts.join("\n")
             })
             .unwrap_or_default();
         if !from_markdown.is_empty() {
@@ -370,10 +371,16 @@ impl FeishuAdapter {
         // Platform-neutral `<@USER_ID>` contract → feishu <at> syntax.
         let text =
             crate::channels::utils::rewrite_mentions(text, &|id| format!("<at id={id}></at>"));
+        let mut elements = Vec::new();
+        let mut details_index = 0usize;
+        crate::channels::render::details::push_markdown(&mut elements, &text, &mut details_index);
+        if elements.is_empty() {
+            elements.push(json!({ "tag": "markdown", "content": text }));
+        }
         json!({
             "schema": "2.0",
             "body": {
-                "elements": [{ "tag": "markdown", "content": text }]
+                "elements": elements
             }
         })
         .to_string()
@@ -537,6 +544,52 @@ pub(crate) fn strip_bot_mention(
         })
         .trim()
         .to_string()
+}
+
+/// Collect readable markdown from card elements in order: a `markdown`
+/// element contributes its content verbatim; a details panel (`element_id`
+/// `yomi_details_*`) folds back into the neutral `<details>` form so a
+/// quoted or relayed card keeps its fold (and its body — the block is
+/// authored content, not process noise). Every other collapsible panel is
+/// the run trace and stays stripped: that narrative is human-only.
+fn collect_card_markdown(elements: &[serde_json::Value], out: &mut Vec<String>) {
+    for element in elements {
+        match element["tag"].as_str() {
+            Some("markdown") => {
+                if let Some(content) = element["content"].as_str() {
+                    out.push(content.to_string());
+                }
+            }
+            Some("collapsible_panel") => {
+                let is_details = element["element_id"].as_str().is_some_and(|id| {
+                    id.starts_with(crate::channels::render::details::ELEMENT_ID_PREFIX)
+                });
+                if !is_details {
+                    continue;
+                }
+                let title = element["header"]["title"]["content"]
+                    .as_str()
+                    .map_or("", str::trim);
+                let mut body = Vec::new();
+                collect_card_markdown(
+                    element["elements"].as_array().map_or(&[], Vec::as_slice),
+                    &mut body,
+                );
+                if body.is_empty() {
+                    continue;
+                }
+                let mut block = String::from("<details>");
+                if !title.is_empty() {
+                    let _ = write!(block, "\n<summary>{title}</summary>");
+                }
+                block.push('\n');
+                block.push_str(&body.join("\n"));
+                block.push_str("\n</details>");
+                out.push(block);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Rewrite a card's native `<at id=ou_x>name</at>` mention tags into the
