@@ -40,6 +40,9 @@ pub struct ReloadPlan {
     /// 新配置的原始文件内容（`commit` 时记为 `last_good`）
     pub content: String,
     pub diff: ConfigDiff,
+    /// 配置文件缺失（NotFound 按空内容=默认配置处理）：reload 响应
+    /// 必须如实警示「收敛到默认」——删文件停掉全部 channel 不能无声。
+    pub file_missing: bool,
 }
 
 struct StoreInner {
@@ -119,6 +122,7 @@ impl ConfigStore {
             new_config,
             content,
             diff,
+            file_missing,
         })
     }
 
