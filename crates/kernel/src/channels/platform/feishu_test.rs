@@ -3076,3 +3076,152 @@ async fn e2e_feishu_inline_image_card_accepted() {
         .expect("card send");
     assert!(msg_id.is_some());
 }
+
+// ── review S4: ws_endpoint 失败分类与探活锁存 ───────────────────────
+
+/// 固定响应 stub：对所有请求回同一 `status/body`，返回 base_url 与
+/// 已服务请求数句柄（供测试等第一次请求落地后再断言）。
+async fn fixed_response_stub(
+    status: &'static str,
+    body: &'static str,
+) -> (String, Arc<Mutex<usize>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(Mutex::new(0usize));
+    let hits_srv = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let hits = Arc::clone(&hits_srv);
+            tokio::spawn(async move {
+                let _ = read_request(&mut sock).await;
+                *hits.lock().unwrap() += 1;
+                let head = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len(),
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body.as_bytes()).await;
+            });
+        }
+    });
+    (format!("http://{addr}"), hits)
+}
+
+async fn wait_until(cond: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("condition not met within 2s");
+}
+
+/// 起一个只跑 receiver 的任务（凭据/端点由 stub 决定），返回 join 句柄。
+fn spawn_receiver(
+    adapter: Arc<super::FeishuAdapter>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let _ = adapter.run_receiver(tx, cancel).await;
+    })
+}
+
+#[tokio::test]
+async fn ws_endpoint_classifies_http_5xx_as_transient() {
+    let (base, _hits) = fixed_response_stub("500 Internal Server Error", "oops").await;
+    let adapter = super::FeishuAdapter::new("id".into(), "secret".into()).with_base_url(base);
+    let err = adapter.ws_endpoint().await.unwrap_err();
+    assert!(err.transient, "5xx must be retryable: {}", err.error);
+}
+
+#[tokio::test]
+async fn ws_endpoint_classifies_4xx_and_api_code_as_fatal() {
+    let (base, _hits) = fixed_response_stub("401 Unauthorized", "{}").await;
+    let adapter = super::FeishuAdapter::new("id".into(), "secret".into()).with_base_url(base);
+    let err = adapter.ws_endpoint().await.unwrap_err();
+    assert!(!err.transient, "4xx must be fatal: {}", err.error);
+
+    let (base, _hits) = fixed_response_stub(
+        "200 OK",
+        r#"{"code":1,"msg":"invalid app_id or app_secret"}"#,
+    )
+    .await;
+    let adapter = super::FeishuAdapter::new("id".into(), "secret".into()).with_base_url(base);
+    let err = adapter.ws_endpoint().await.unwrap_err();
+    assert!(
+        !err.transient,
+        "business rejection must be fatal: {}",
+        err.error
+    );
+}
+
+/// 瞬时 endpoint 失败（5xx）不得锁存探活 false：receiver 的退避重试
+/// 本可成功，锁存会让 `await_ready` 立刻误判死刑。
+#[tokio::test]
+async fn receiver_does_not_latch_ready_on_transient_endpoint_failure() {
+    let (base, hits) = fixed_response_stub("500 Internal Server Error", "oops").await;
+    let adapter =
+        Arc::new(super::FeishuAdapter::new("id".into(), "secret".into()).with_base_url(base));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let run = spawn_receiver(Arc::clone(&adapter), cancel.clone());
+
+    wait_until(|| *hits.lock().unwrap() >= 1).await;
+    // 给 receiver 一个落锁存的窗口（若有 bug 会在此间写入 Some(false)）。
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(
+        adapter.ready.borrow().is_none(),
+        "transient failure must leave the probe undecided"
+    );
+
+    cancel.cancel();
+    run.await.unwrap();
+}
+
+/// 明确的鉴权/凭据拒绝（业务码非 0）必须锁存探活 false——
+/// `await_ready` 靠它判死，坏凭据不再让 reload 干等超时。
+#[tokio::test]
+async fn receiver_latches_ready_failure_on_fatal_endpoint_error() {
+    let (base, _hits) = fixed_response_stub(
+        "200 OK",
+        r#"{"code":1,"msg":"invalid app_id or app_secret"}"#,
+    )
+    .await;
+    let adapter =
+        Arc::new(super::FeishuAdapter::new("id".into(), "secret".into()).with_base_url(base));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let run = spawn_receiver(Arc::clone(&adapter), cancel.clone());
+
+    wait_until(|| matches!(*adapter.ready.borrow(), Some(false))).await;
+
+    cancel.cancel();
+    run.await.unwrap();
+}
+
+/// endpoint 成功（凭据已被证明有效）但 ws 连不上：网络类瞬时错误，
+/// 不得锁存探活 false。
+#[tokio::test]
+async fn receiver_does_not_latch_ready_on_ws_connect_failure() {
+    let (base, hits) = fixed_response_stub(
+        "200 OK",
+        r#"{"code":0,"msg":"ok","data":{"URL":"ws://127.0.0.1:1/ws?service_id=42"}}"#,
+    )
+    .await;
+    let adapter =
+        Arc::new(super::FeishuAdapter::new("id".into(), "secret".into()).with_base_url(base));
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let run = spawn_receiver(Arc::clone(&adapter), cancel.clone());
+
+    wait_until(|| *hits.lock().unwrap() >= 1).await;
+    // 连接拒绝是即时的；给一个落锁存的窗口再断言。
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        adapter.ready.borrow().is_none(),
+        "ws connect failure must leave the probe undecided"
+    );
+
+    cancel.cancel();
+    run.await.unwrap();
+}
