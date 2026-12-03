@@ -63,9 +63,9 @@ jobs:
   # （kernel 的 teloxide-core 走默认 native-tls，linux 目标会拉
   # openssl-sys），原生腿没有这层。
   # 两条腿都钉 22.04（glibc 2.35）：产物能跑在树莓派 OS bookworm
-  # （2.36）、Debian 12 上；24.04 是 2.39 装不上，且 ubuntu-latest
-  # 是移动目标，不钉死会随漂移悄悄抬高 glibc 门槛（docker 基底
-  # trixie 2.41 不受影响）。
+  # （2.36）、Debian 12 上。ubuntu-latest 是移动目标，已经滚到 26.04，
+  # 24.04 起（glibc 2.39）就装不进 Debian 12，不钉死会随漂移继续抬高
+  # glibc 门槛（docker 基底 trixie 2.41 不受影响）。
   # docker 镜像仍只出 x86_64（多架构镜像需要 buildx+QEMU，等有真实
   # arm64 镜像需求再说）。
   build-linux:
