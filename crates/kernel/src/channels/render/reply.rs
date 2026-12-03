@@ -340,6 +340,9 @@ impl RunReplyBuffer {
         if self.entries.is_empty() {
             return None;
         }
+        // This panel is the whole card on the freeze path, so its own
+        // counter starts at zero.
+        let mut details_index = 0usize;
         Some(entries_panel(
             &self.entries,
             self.dropped,
@@ -353,6 +356,7 @@ impl RunReplyBuffer {
                 usage_out: self.usage_out,
                 ..Default::default()
             }),
+            &mut details_index,
         ))
     }
 
@@ -533,32 +537,37 @@ fn img_element(img: &InlineImage) -> serde_json::Value {
     })
 }
 
-/// Push one body text as elements split at attachment tokens: a token
-/// naming a pre-uploaded image becomes an `img` element in place
-/// (consumed from `anchored`); unmatched tokens drop silently (that
-/// image went the post-reply file route). Whitespace-only segments
-/// between tokens are skipped.
+/// Push one body text as elements: details blocks become collapsed panels
+/// (Feishu markdown has no raw HTML) and every plain run splits at
+/// attachment tokens — a token naming a pre-uploaded image becomes an `img`
+/// element in place (consumed from `anchored`), inside the panel when the
+/// block held it; unmatched tokens drop silently (that image went the
+/// post-reply file route). Whitespace-only runs are skipped. `details_index`
+/// is the card-wide panel counter (ids must be unique per card).
 fn push_anchored_segments(
     elements: &mut Vec<serde_json::Value>,
     text: &str,
     anchored: &mut Vec<&InlineImage>,
+    details_index: &mut usize,
 ) {
-    for seg in crate::utils::attachments::token_segments(text) {
-        match seg {
-            crate::utils::attachments::TokenSegment::Text(t) => {
-                let t = t.trim();
-                if !t.is_empty() {
-                    elements.push(json!({ "tag": "markdown", "content": t }));
+    super::details::push_blocks(elements, text, details_index, &mut |elements, text| {
+        for seg in crate::utils::attachments::token_segments(text) {
+            match seg {
+                crate::utils::attachments::TokenSegment::Text(t) => {
+                    let t = t.trim();
+                    if !t.is_empty() {
+                        elements.push(json!({ "tag": "markdown", "content": t }));
+                    }
                 }
-            }
-            crate::utils::attachments::TokenSegment::Anchor(declared) => {
-                if let Some(pos) = anchored.iter().position(|img| img.declared == declared) {
-                    let img = anchored.remove(pos);
-                    elements.push(img_element(img));
+                crate::utils::attachments::TokenSegment::Anchor(declared) => {
+                    if let Some(pos) = anchored.iter().position(|img| img.declared == declared) {
+                        let img = anchored.remove(pos);
+                        elements.push(img_element(img));
+                    }
                 }
             }
         }
-    }
+    });
 }
 
 /// Render the Feishu reply card (schema 2.0, no header): an optional notice
@@ -608,6 +617,9 @@ pub(crate) fn render_card(reply: &FinalReply, notice: Option<&str>) -> Option<St
     // runs only: a text that emits nothing (token-only, image not
     // uploaded) earns no divider — leading or trailing.
     let mut parts: Vec<Vec<serde_json::Value>> = Vec::new();
+    // Card-wide details-panel counter: body texts and the process panel
+    // share one card, so panel ids must not restart per text.
+    let mut details_index = 0usize;
     for (idx, text) in body_texts.iter().enumerate() {
         // Truncate before mention rewrite: `<@id>` → `<at id=..></at>`
         // expands, and rewriting first would let the cut land mid-tag
@@ -624,7 +636,7 @@ pub(crate) fn render_card(reply: &FinalReply, notice: Option<&str>) -> Option<St
         let text =
             crate::channels::utils::rewrite_mentions(&text, &|id| format!("<at id={id}></at>"));
         let mut part = Vec::new();
-        push_anchored_segments(&mut part, &text, &mut anchored);
+        push_anchored_segments(&mut part, &text, &mut anchored, &mut details_index);
         if !part.is_empty() {
             parts.push(part);
         }
@@ -647,6 +659,7 @@ pub(crate) fn render_card(reply: &FinalReply, notice: Option<&str>) -> Option<St
             &reply.entries,
             reply.dropped_entries,
             &reply_trace_title(reply),
+            &mut details_index,
         ));
     }
 
@@ -715,12 +728,17 @@ pub(crate) fn render_plain(reply: &FinalReply) -> String {
 /// entries holding intermediate texts render as a process panel (full
 /// texts + folded tool runs); tool-only entries render as the classic
 /// collapsed tool-trace panel.
-fn entries_panel(entries: &[TraceEntry], dropped_entries: usize, title: &str) -> serde_json::Value {
+fn entries_panel(
+    entries: &[TraceEntry],
+    dropped_entries: usize,
+    title: &str,
+    details_index: &mut usize,
+) -> serde_json::Value {
     if entries
         .iter()
         .any(|e| matches!(e, TraceEntry::Narration(_)))
     {
-        process_panel(entries, dropped_entries, title)
+        process_panel(entries, dropped_entries, title, details_index)
     } else {
         trace_panel(
             &trace_lines_with_marker(entries, dropped_entries, true),
@@ -752,7 +770,12 @@ fn trace_lines_with_marker(
 /// panel. Panels are stripped on bot read paths regardless of
 /// `expanded` — the narrative is human-only, like the live card's
 /// whisper.
-fn process_panel(entries: &[TraceEntry], dropped_entries: usize, title: &str) -> serde_json::Value {
+fn process_panel(
+    entries: &[TraceEntry],
+    dropped_entries: usize,
+    title: &str,
+    details_index: &mut usize,
+) -> serde_json::Value {
     let mut body: Vec<serde_json::Value> = Vec::new();
     if dropped_entries > 0 {
         body.push(json!({
@@ -775,7 +798,8 @@ fn process_panel(entries: &[TraceEntry], dropped_entries: usize, title: &str) ->
                 let text = crate::channels::utils::rewrite_mentions(&text, &|id| {
                     format!("<at id={id}></at>")
                 });
-                body.push(json!({ "tag": "markdown", "content": balance_fences(&text) }));
+                let text = balance_fences(&text);
+                super::details::push_markdown(&mut body, &text, details_index);
                 i += 1;
             }
             TraceEntry::Tool(_) => {
@@ -1090,66 +1114,19 @@ pub(crate) fn md_safe(text: &str) -> String {
 /// markdown, and a truncated stream (cancel, byte cap) can end inside a
 /// ``` block — Feishu then degrades the whole element to plain text
 /// with raw tags leaking (see [`md_safe`]). Appends the matching fence
-/// when the text ends inside one. Follows CommonMark conservatively so
-/// already-balanced text is never altered: inside a fence only a *bare*
-/// run of the same marker char, at least as long as the opener, closes
-/// (an info-string line like ``````rust``` is content); lines indented
-/// 4+ spaces are code blocks, not fences. Inline markers (`` ` ``,
-/// `**`) are too ambiguous to auto-close. Unlike `utils/markdown.rs`
-/// (```-only region mapping), this deliberately recognizes `~~~` too —
+/// when the text ends inside one. The fence rules live in
+/// [`FenceTracker`](crate::utils::markdown::FenceTracker); unlike
+/// `utils/markdown.rs`'s ```-only region mapping it recognizes `~~~` too —
 /// the cost of a missed close is a degraded card element.
 pub(crate) fn balance_fences(text: &str) -> std::borrow::Cow<'_, str> {
-    // The open fence's marker char and run length, if any.
-    let mut open: Option<(char, usize)> = None;
+    let mut fence = crate::utils::markdown::FenceTracker::new();
     for line in text.lines() {
-        // CommonMark: up to 3 leading spaces; 4+ is an indented code
-        // block (not a fence). Tab-indented lines fail the marker
-        // prefix check below on their own.
-        let spaces = line.len() - line.trim_start_matches(' ').len();
-        if spaces > 3 {
-            continue;
-        }
-        let trimmed = &line[spaces..];
-        let Some((c, len)) = fence_run(trimmed) else {
-            continue;
-        };
-        match open {
-            // Marker chars are ASCII, so `len` is also the byte
-            // index of the run's end. CommonMark closers allow
-            // only spaces/tabs after the run.
-            Some((oc, olen))
-                if c == oc
-                    && len >= olen
-                    && trimmed[len..]
-                        .trim_matches(|ch| ch == ' ' || ch == '\t')
-                        .is_empty() =>
-            {
-                open = None;
-            }
-            // A backtick opener's info string may not contain a
-            // backtick (CommonMark) — such a line is a paragraph,
-            // not a fence (````bash echo `date``` style sloppy
-            // markdown-about-markdown).
-            None if c != '`' || !trimmed[len..].contains('`') => open = Some((c, len)),
-            Some(_) | None => {}
-        }
+        fence.feed(line);
     }
-    match open {
-        Some((c, len)) => format!("{text}\n{}", c.to_string().repeat(len)).into(),
+    match fence.open_fence() {
+        Some((marker, len)) => format!("{text}\n{}", marker.to_string().repeat(len)).into(),
         None => text.into(),
     }
-}
-
-/// The fence marker char and run length when a (space-trimmed) line
-/// starts with a code fence (a run of ≥3 backticks or tildes).
-fn fence_run(line: &str) -> Option<(char, usize)> {
-    let mut chars = line.chars();
-    let c = chars.next()?;
-    if c != '`' && c != '~' {
-        return None;
-    }
-    let len = 1 + chars.take_while(|&x| x == c).count();
-    (len >= 3).then_some((c, len))
 }
 
 fn fmt_tool_elapsed(ms: u64) -> String {
