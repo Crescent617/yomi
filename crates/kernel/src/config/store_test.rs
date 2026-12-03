@@ -119,14 +119,23 @@ fn rollback_disk_restores_last_good() {
     // 模拟：写入新配置 → prepare → 应用失败 → 磁盘回滚
     std::fs::write(&path, "max_checkpoints = 9\n").unwrap();
     let _plan = store.prepare_reload().unwrap();
-    store.rollback_disk().unwrap();
+    let backup = store.rollback_disk().unwrap();
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "max_checkpoints = 5\n"
     );
+    // 被拒版本（9）留有备份。
+    let backup = backup.expect("rejected content must be backed up");
+    assert_eq!(
+        std::fs::read_to_string(&backup).unwrap(),
+        "max_checkpoints = 9\n"
+    );
 
     // 回滚后 re-prepare：与快照一致，空 diff
     assert!(store.prepare_reload().unwrap().diff.is_empty());
+
+    // 盘上内容与回滚目标一致：无被拒版本，不产生备份。
+    assert!(store.rollback_disk().unwrap().is_none());
 }
 
 #[test]
@@ -143,7 +152,7 @@ fn commit_updates_last_good_for_next_rollback() {
 
     // 第二次变更应用失败：回滚到 7（上一次成功应用的），不是 5
     std::fs::write(&path, "max_checkpoints = 9\n").unwrap();
-    store.rollback_disk().unwrap();
+    assert!(store.rollback_disk().unwrap().is_some());
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "max_checkpoints = 7\n"
@@ -186,6 +195,10 @@ fn deleted_config_file_commits_default_and_rolls_back_to_default() {
     std::fs::remove_file(&path).unwrap();
     let plan = store.prepare_reload().unwrap();
     assert!(plan.content.is_empty());
+    assert!(
+        plan.file_missing,
+        "missing config file must be flagged for the reload warning"
+    );
     assert_eq!(
         plan.diff.pending_restart,
         ["max_checkpoints"],
@@ -198,8 +211,8 @@ fn deleted_config_file_commits_default_and_rolls_back_to_default() {
     );
 
     // 之后一次失败应用的磁盘回滚：写回空内容（=默认配置），
-    // 既不报错也不复活已删除的旧配置。
-    store.rollback_disk().unwrap();
+    // 既不报错也不复活已删除的旧配置。文件已不在，无被拒版本可备份。
+    assert!(store.rollback_disk().unwrap().is_none());
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
         "",
@@ -208,5 +221,82 @@ fn deleted_config_file_commits_default_and_rolls_back_to_default() {
     assert!(
         store.prepare_reload().unwrap().diff.is_empty(),
         "rolled-back disk must match the committed snapshot"
+    );
+}
+
+// ── Adversarial: 写盘串行化与回滚备份（SDET P1-2 追加） ─────────────
+
+/// 守护故障：写盘与 reload 的 TOCTOU——reload prepare→commit 窗口内
+/// 落盘的修改被静默架空（快照按旧盘内容 commit，写入要等下次 reload
+/// 才生效，甚至可能被回滚抹掉）。串行化后：写盘阻塞在 reload 锁后，
+/// 锁释放才落盘，结果可预期。
+#[tokio::test]
+async fn set_config_during_reload_is_serialized() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_config_path(&dir);
+    std::fs::write(&path, "max_checkpoints = 5\n").unwrap();
+    let initial = crate::config::parse_effective_config("max_checkpoints = 5\n").unwrap();
+    let store = ConfigStore::new(initial, path.clone());
+
+    // 模拟 reload 的 prepare→commit 窗口持锁。
+    let guard = store.reload_lock().await;
+    let store2 = store.clone();
+    let writer =
+        tokio::spawn(async move { store2.set_config_guarded("max_checkpoints = 7\n").await });
+
+    // 写盘必须阻塞在 reload 锁后，盘保持旧内容。
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !writer.is_finished(),
+        "set_config must wait for the in-flight reload to finish"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "max_checkpoints = 5\n",
+        "no write may land inside the reload window"
+    );
+
+    // reload 结束（锁释放）：写盘落定，内容可预期。
+    drop(guard);
+    writer.await.unwrap().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "max_checkpoints = 7\n"
+    );
+}
+
+/// 守护故障：rollback_disk 把盘上修改（bind 新落的凭据、用户手编
+/// 草稿）无备份抹掉。回滚必须先把被拒版本备份到
+/// `{config}.rejected-{ts}.bak` 并如实返回路径。
+#[test]
+fn failed_reload_preserves_rejected_content_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = temp_config_path(&dir);
+    std::fs::write(&path, "max_checkpoints = 5\n").unwrap();
+    let initial = crate::config::parse_effective_config("max_checkpoints = 5\n").unwrap();
+    let store = ConfigStore::new(initial, path.clone());
+
+    // 被拒版本：含「用户编辑成果」的草稿。
+    let rejected = "max_checkpoints = 9\n# 还没保存进快照的手编草稿\n";
+    std::fs::write(&path, rejected).unwrap();
+
+    let backup = store
+        .rollback_disk()
+        .unwrap()
+        .expect("rejected content must be backed up before rollback");
+    assert_eq!(
+        std::fs::read_to_string(&backup).unwrap(),
+        rejected,
+        "backup must hold the rejected version byte-for-byte"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "max_checkpoints = 5\n",
+        "disk rolls back to last good"
+    );
+    let fname = backup.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(
+        fname.starts_with("config.toml.rejected-") && fname.ends_with(".bak"),
+        "unexpected backup name: {fname}"
     );
 }
