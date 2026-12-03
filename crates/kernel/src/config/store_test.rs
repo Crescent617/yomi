@@ -101,7 +101,7 @@ fn prepare_reload_rejects_invalid_toml() {
 fn prepare_reload_missing_file_is_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = temp_config_path(&dir); // 不存在
-    // 与生产一致：初始快照是 effective 配置（init_kernel 已 finalize）
+                                       // 与生产一致：初始快照是 effective 配置（init_kernel 已 finalize）
     let initial = crate::config::parse_effective_config("").unwrap();
     let store = ConfigStore::new(initial, path);
     // review S1：缺文件直接报错、保持现状——「按默认收敛」会停掉全部 channel。

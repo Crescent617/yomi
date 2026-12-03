@@ -412,8 +412,8 @@ impl Kernel {
 
         // 回退后无任何实际变化：短路。restart_required 仍如实上报——
         // 盘上的 C 类意图在重启前每次 reload 都会提醒。
-        let snapshot_changed = serde_json::to_value(&plan.new_config).ok()
-            != serde_json::to_value(&*plan.old).ok();
+        let snapshot_changed =
+            serde_json::to_value(&plan.new_config).ok() != serde_json::to_value(&*plan.old).ok();
         if !snapshot_changed {
             let mut resp = serde_json::json!({ "changed": false });
             if !restart_required.is_empty() {
