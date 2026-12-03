@@ -45,12 +45,13 @@ YOMI_TEST_CONFIG_ENV = "configured"
 }
 
 /// Serializes tests that mutate process env and the global injected-env
-/// registry — they race when run on parallel test threads.
-static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// registry — they race when run on parallel test threads. 与 channels
+/// 等其它测试组共用同一把进程级锁（`crate::config::env_test_lock`，
+/// 毒化容忍）。
 
 #[test]
 fn inject_env_overrides_existing_values() {
-    let _guard = ENV_TEST_LOCK.lock().unwrap();
+    let _guard = crate::config::env_test_lock();
     let key = format!("YOMI_TEST_ENV_{}", crate::types::MessageId::new().as_str());
     std::env::set_var(&key, "host");
     let mut config = Config::default();
@@ -64,7 +65,7 @@ fn inject_env_overrides_existing_values() {
 
 #[test]
 fn inject_env_sets_missing_values() {
-    let _guard = ENV_TEST_LOCK.lock().unwrap();
+    let _guard = crate::config::env_test_lock();
     let key = format!("YOMI_TEST_ENV_{}", crate::types::MessageId::new().as_str());
     let mut config = Config::default();
     config.env.insert(key.clone(), "configured".to_string());
@@ -77,7 +78,7 @@ fn inject_env_sets_missing_values() {
 
 #[test]
 fn inject_env_replaces_values_set_by_an_earlier_injection() {
-    let _guard = ENV_TEST_LOCK.lock().unwrap();
+    let _guard = crate::config::env_test_lock();
     let key = format!("YOMI_TEST_ENV_{}", crate::types::MessageId::new().as_str());
     let mut first = Config::default();
     first.env.insert(key.clone(), "first".to_string());
@@ -94,7 +95,7 @@ fn inject_env_replaces_values_set_by_an_earlier_injection() {
 
 #[test]
 fn injected_env_names_tracks_all_configured_values() {
-    let _guard = ENV_TEST_LOCK.lock().unwrap();
+    let _guard = crate::config::env_test_lock();
     let fresh_key = format!("YOMI_TEST_ENV_{}", crate::types::MessageId::new().as_str());
     let host_key = format!("YOMI_TEST_ENV_{}", crate::types::MessageId::new().as_str());
     std::env::set_var(&host_key, "host");
@@ -116,7 +117,7 @@ fn injected_env_names_tracks_all_configured_values() {
 
 #[test]
 fn inject_env_does_not_clear_removed_values() {
-    let _guard = ENV_TEST_LOCK.lock().unwrap();
+    let _guard = crate::config::env_test_lock();
     let key = format!("YOMI_TEST_ENV_{}", crate::types::MessageId::new().as_str());
     let mut config = Config::default();
     config.env.insert(key.clone(), "configured".to_string());
@@ -131,7 +132,7 @@ fn inject_env_does_not_clear_removed_values() {
 
 #[test]
 fn inject_env_rejects_invalid_names() {
-    let _guard = ENV_TEST_LOCK.lock().unwrap();
+    let _guard = crate::config::env_test_lock();
     let mut config = Config::default();
     config
         .env
@@ -684,7 +685,7 @@ fn socket_auth_hash_is_redacted_from_effective_config() {
 
 #[test]
 fn socket_auth_hash_env_overrides_file() {
-    let _guard = ENV_TEST_LOCK.lock().unwrap();
+    let _guard = crate::config::env_test_lock();
 
     std::env::set_var(env_names::SOCKET_AUTH_HASH, "blake3:env");
     let mut config: Config = toml::from_str(r#"socket_auth_hash = "blake3:file""#).unwrap();
@@ -707,7 +708,7 @@ fn skill_scan_depth_defaults_to_one_and_parses_from_toml() {
 
 #[test]
 fn skill_scan_depth_env_overrides_file() {
-    let _guard = ENV_TEST_LOCK.lock().unwrap();
+    let _guard = crate::config::env_test_lock();
 
     std::env::set_var(env_names::SKILL_SCAN_DEPTH, "3");
     let mut config: Config = toml::from_str("skill_scan_depth = 2").unwrap();
@@ -730,4 +731,41 @@ fn skill_scan_depth_zero_is_clamped_to_default_in_finalize() {
         config.skill_scan_depth,
         crate::skill::DEFAULT_SKILL_SCAN_DEPTH
     );
+}
+
+/// EnvGuard（测试基建）：drop 必须恢复旧值 / 删除新建变量——断言
+/// panic 时靠它兜底清理，不污染后续测试。
+#[test]
+fn env_guard_restores_previous_state_on_drop() {
+    const KEY: &str = "YOMI_ENV_GUARD_SELF_TEST";
+    let _lock = env_test_lock();
+
+    // 原本不存在：drop 后删除。
+    std::env::remove_var(KEY);
+    {
+        let _guard = EnvGuard::set(KEY, "first");
+        assert_eq!(std::env::var(KEY).unwrap(), "first");
+        let _inner = EnvGuard::set(KEY, "second");
+        assert_eq!(std::env::var(KEY).unwrap(), "second");
+    }
+    assert!(
+        std::env::var(KEY).is_err(),
+        "guard must remove a previously-unset var"
+    );
+
+    // 原本存在：drop 后恢复旧值。
+    std::env::set_var(KEY, "outer");
+    {
+        let _guard = EnvGuard::set(KEY, "inner");
+        assert_eq!(std::env::var(KEY).unwrap(), "inner");
+    }
+    assert_eq!(std::env::var(KEY).unwrap(), "outer");
+
+    // remove：drop 后恢复被删的值。
+    {
+        let _guard = EnvGuard::remove(KEY);
+        assert!(std::env::var(KEY).is_err());
+    }
+    assert_eq!(std::env::var(KEY).unwrap(), "outer");
+    std::env::remove_var(KEY);
 }

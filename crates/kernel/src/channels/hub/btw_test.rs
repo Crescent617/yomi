@@ -139,7 +139,7 @@ async fn test_kernel() -> Arc<crate::kernel::Kernel> {
     };
     kconfig.finalize();
     // The TempDir leaks with the kernel's lifetime — fine for tests.
-    crate::build_kernel(&kconfig, false).await.unwrap()
+    crate::build_kernel(&kconfig, false, None).await.unwrap()
 }
 
 /// Create a real session so the arm's session-existence check passes.

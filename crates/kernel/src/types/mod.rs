@@ -851,7 +851,7 @@ pub enum SessionError {
     #[error("Connection lost during operation")]
     ConnectionLost,
     /// RPC request timed out.
-    #[error("RPC request timed out (30s)")]
+    #[error("RPC request timed out")]
     RequestTimeout,
     /// Failed to send a request across the wire.
     #[error("Failed to send request: {0}")]

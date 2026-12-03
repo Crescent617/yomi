@@ -178,7 +178,7 @@ async fn flood_91_sessions_all_delivered() {
     });
     config.finalize();
 
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     kernel.start();
     let hub = kernel.channel_manager().expect("channel hub must exist");
 
@@ -374,7 +374,7 @@ async fn watch_session_events_never_reach_delivery() {
     });
     config.finalize();
 
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     kernel.start();
     let hub = kernel.channel_manager().expect("channel hub must exist");
     let token = CancellationToken::new();
@@ -512,7 +512,7 @@ async fn watch_delivery_gate_kind_at_speech() {
     });
     config.finalize();
 
-    let kernel = crate::build_kernel(&config, false).await.unwrap();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
     kernel.start();
     let hub = kernel.channel_manager().expect("channel hub must exist");
     let token = CancellationToken::new();

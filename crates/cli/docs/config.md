@@ -6,7 +6,8 @@
 | --- | --- |
 | `yomi config show` | 打印生效配置（含全部默认值） |
 | `yomi config get <key>` | 读单值（嵌套 key 如 `agent.default_model`）；不存在即 exit 1 |
-| `yomi config set <key> <value>` | 写值（支持嵌套 key，如 `env.SEARXNG_URL`）；**之后必须 `daemon restart` 生效** |
+| `yomi config set <key> <value>` | 写值（支持嵌套 key，如 `env.SEARXNG_URL`）；改完 `yomi config reload` 生效（分段规则见下） |
+| `yomi config reload` | 让 daemon 从磁盘热更配置（不重启）：channels 段即时生效；结构性字段保持原值并点名提示需重启 |
 | `yomi config schema` | 打印配置的 JSON Schema（由代码生成，永不漂移；仓库 `docs/config-schema.json` 即其输出，有测试锁定） |
 
 相关：`yomi daemon auth-hash [密码]`——算 socket 密码的 blake3 哈希。省略密码则从 stdin 读（不进 shell history）；`--generate` 生成随机高熵 token，输出明文 token + 哈希 + 配置指引（抗暴力破解全靠 token 熵，推荐）。
@@ -16,6 +17,11 @@
 - 配置文件默认 `~/.yomi/config.toml`（`-c/--config` 全局可换）。
 - `get`/`set` 按 `.` 分隔走 JSON 对象取值，数组字段（如 `[[models]]`）无法按键索引——改数组请直接编辑配置文件。
 - `[env]` 段：启动时注入进程环境且**覆盖宿主同名变量**；改与删都须 `daemon restart` 才生效——重启子进程会先清掉旧注入值再重读 `[env]`。
+- 改完配置如何生效（`yomi config reload` 的分段规则）：
+  - **即时生效**：`[[channels]]` 全段——gate 参数（`require_mention`、白名单等）就地热更；增删启停与凭据轮换走实例级重建（先探活再切换，凭据改错保留旧连接）。
+  - **只更新快照、下次重启才完全生效**：`[agent]`、`[tasks]`、`[[models]]`、`[gc]`、`[features]`、`auto_approve`、`max_checkpoints`——reload 响应里列在 `pending_restart`。
+  - **必须重启**：`data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、`skill_folders`、`skill_scan_depth`——reload 不拒绝，这些字段保持当前生效值并在输出里点名（`requires daemon restart`），磁盘保留你的修改，重启后生效。
+  - 失败语义：应用失败时内存保持旧配置、磁盘回滚到上一份生效内容（被拒的盘上内容备份为 `config.toml.rejected-<时间>.bak`，路径在错误消息里）；配置文件缺失时 reload 直接报错、保持现状。
 - GUI 另从 `~/.env`（Windows 为 `%USERPROFILE%\.env`）读环境变量，改后重启 GUI。
 - 出站连接遵循标准代理环境变量：`[env]` 里设 `HTTPS_PROXY`（大小写皆可，`ALL_PROXY` 兜底）后，飞书长连接与 REST 调用一起走该 HTTP 代理；`NO_PROXY` 列出的主机直连。都未设时全部直连。
 - 通道访问控制：`allowed_*`/`blocked_*` 是全局名单；`chat_users` 按群追加授权（`chat_id → 用户列表`，`"*"` = 该群全员开放，thread 继承，blocked 优先）。

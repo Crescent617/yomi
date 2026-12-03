@@ -4,6 +4,50 @@ use clap::Subcommand;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// `yomi config reload`：让 daemon 从磁盘热更配置（不整机重启）。命中必须
+/// 重启的字段（C 类）时其余改动照常生效，这些字段保持原值并在输出里点名，
+/// 想让它生效请 `yomi daemon restart`。
+pub async fn reload(_global: &GlobalArgs) -> Result<()> {
+    let kernel = crate::daemon::connect_strict().await?;
+    let result = kernel::client::KernelApi::reload(&kernel).await?;
+    let names = |key: &str| -> Vec<String> {
+        result
+            .get(key)
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if result.get("changed") == Some(&serde_json::Value::Bool(false)) {
+        println!("Config unchanged; nothing to reload");
+    } else {
+        println!("Config reloaded");
+        let applied = names("applied");
+        if !applied.is_empty() {
+            println!("hot-applied: {}", applied.join(", "));
+        }
+        let pending = names("pending_restart");
+        if !pending.is_empty() {
+            println!(
+                "note: {} changed but fully applies on the next daemon restart",
+                pending.join(", ")
+            );
+        }
+    }
+    let restart = names("restart_required");
+    if !restart.is_empty() {
+        println!(
+            "requires daemon restart to apply (kept at current values): {}",
+            restart.join(", ")
+        );
+    }
+    Ok(())
+}
+
 #[derive(Subcommand)]
 pub enum DaemonCommands {
     /// Start daemon server (internal)
@@ -139,11 +183,8 @@ pub async fn run(cmd: DaemonCommands, global: &GlobalArgs) -> Result<()> {
 
             let (restart_tx, mut restart_rx) = tokio::sync::mpsc::channel(1);
             let restart_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let server = kernel::server::KernelServer::with_lifecycle(
-                Arc::clone(&kernel),
-                config_file,
-                Some(restart_tx),
-            );
+            let server =
+                kernel::server::KernelServer::with_lifecycle(Arc::clone(&kernel), Some(restart_tx));
             server.start(&config).await;
             let shutdown = tokio_util::sync::CancellationToken::new();
             let restart_shutdown = shutdown.clone();

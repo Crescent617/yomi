@@ -120,7 +120,7 @@ pub enum ChannelStatus {
 }
 
 /// One external platform channel instance (e.g. a Feishu app)
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[allow(clippy::struct_excessive_bools)] // feature toggles are naturally bools
 pub struct ChannelConfig {
@@ -261,7 +261,7 @@ impl Default for ChannelConfig {
 }
 
 /// Platform adapter credentials; the variant is selected by the `type` tag
-#[derive(Debug, Clone, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PlatformConfig {
     Telegram {
@@ -1055,6 +1055,17 @@ pub trait PlatformAdapter: Send + Sync {
         incoming: mpsc::Sender<ChannelEvent>,
         cancel: CancellationToken,
     ) -> Result<(), ChannelError>;
+
+    /// 蓝绿重建探活：等待 adapter 首次连接就绪（或明确失败）并报告
+    /// 结果。凭据类错误常在 receiver 里无限重试、永不上浮——reconcile
+    /// 的 Rebuild 以此为准决定切换还是保留旧连接。
+    ///
+    /// 默认立即就绪 = 盲切：生产适配器必须显式实现（feishu 看 ws
+    /// 握手结果，telegram 用一次 getMe 分辨坏 token），否则凭据改错
+    /// 时重建会杀掉好连接换一个永远连不上的（review M1）。
+    async fn await_ready(&self, _timeout: std::time::Duration) -> bool {
+        true
+    }
 
     /// Send a message (text, image, etc.) back to the platform.
     ///

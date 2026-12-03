@@ -128,9 +128,20 @@ pub struct Kernel {
     /// `stop()` 末尾提前 take+drop 释放，使 restart 时新 kernel 构建
     /// 前锁必然空闲；进程崩溃则由 OS 自动释放。
     daemon_guard: std::sync::Mutex<Option<crate::daemon_lock::DataDirGuard>>,
+    /// 运行期配置快照（配置热更的唯一生效入口见 [`Kernel::reload_config`]）。
+    config_store: crate::config::ConfigStore,
+    /// 自引用弱句柄：reload 的 channel reconcile 需要 `Weak<Kernel>`
+    /// 启动新实例（与 `server/mod.rs` 的 `Arc::downgrade` 惯例同源），
+    /// 由 `build_kernel` 在 Arc 建成后填充。
+    self_weak: std::sync::OnceLock<std::sync::Weak<Kernel>>,
 }
 
 const SESSION_JSONL_CHUNK_BYTES: u64 = 256 * 1024;
+
+/// reload 的 channel 收敛总上限（apply 与 rollback 各算各的）：
+/// 单 channel 最坏 10s 探活 + 5s 停等，串行 N 个也不能无限拖住
+/// reload 锁（set_config 与 /bind 都在等它）。
+const RELOAD_RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// Wall-clock duration until the next local midnight (fallback: 24h).
 /// Recomputed before every auto-gc sleep, so clock changes and OS
@@ -352,6 +363,148 @@ impl Kernel {
         }
     }
 
+    /// Get the runtime config store (hot-reload snapshot handle).
+    pub fn config_store(&self) -> crate::config::ConfigStore {
+        self.config_store.clone()
+    }
+
+    /// 由 `build_kernel` 在 Arc 建成后填充自引用（reload 的 channel
+    /// reconcile 需要 `Weak<Kernel>` 启动新实例）。
+    pub(crate) fn set_self_weak(&self, weak: std::sync::Weak<Kernel>) {
+        let _ = self.self_weak.set(weak);
+    }
+
+    /// 配置热更的唯一生效入口（wire `Reload` / `yomi config reload`）：
+    /// 读盘 → 校验 → diff → 分发应用 → 全部成功才替换快照。
+    ///
+    /// - C 类（data_dir / log_dir / socket 监听与 auth / `[env]` /
+    ///   skill_folders）命中：不整体拒绝——这些字段保持生效值，其余
+    ///   照常应用；磁盘保留用户完整意图（重启后生效），响应如实列出
+    ///   `restart_required`；
+    /// - 配置文件缺失：直接报错、保持现状（「按默认收敛」会停掉全部
+    ///   channel，误删文件不能造成这种破坏）；
+    /// - channels 变化：`ChannelHub::reconcile` 实例级收敛（凭据重建、
+    ///   增删启停、gate 参数就地热更，飞书 ws 零断连），有总时长上限
+    ///   （[`RELOAD_RECONCILE_TIMEOUT`]）；应用失败回滚实例状态并把
+    ///   磁盘写回上一份生效配置（内存快照保持旧值）；
+    /// - 其余段：替换快照，P0 的消费方仍读启动副本，如实上报
+    ///   `pending_restart`。
+    ///
+    /// 全局互斥：同一时刻只允许一个 reload 进行中。
+    pub async fn reload_config(&self) -> Result<serde_json::Value> {
+        let store = &self.config_store;
+        let _guard = store.reload_lock().await;
+        let mut plan = store.prepare_reload()?;
+
+        let mut restart_required = plan.diff.restart_required.clone();
+        // 启动时无 channels 的 daemon 没有 channel store/hub：新增
+        // channel 无法就地拉起，归重启项（删除无从谈起——没有实例在跑）。
+        if plan.diff.channels_changed
+            && self.channel_manager.is_none()
+            && !plan.new_config.channels.is_empty()
+        {
+            restart_required.push("channels");
+            plan.new_config.channels.clone_from(&plan.old.channels);
+        }
+        // C 类字段回退为生效值：快照只承诺真实生效的部分，磁盘保留
+        // 用户意图（重启后生效）。未变的字段拷了等于没拷。
+        crate::config::revert_restart_fields(&mut plan.new_config, &plan.old);
+
+        // 回退后无任何实际变化：短路。restart_required 仍如实上报——
+        // 盘上的 C 类意图在重启前每次 reload 都会提醒。
+        let snapshot_changed =
+            serde_json::to_value(&plan.new_config).ok() != serde_json::to_value(&*plan.old).ok();
+        if !snapshot_changed {
+            let mut resp = serde_json::json!({ "changed": false });
+            if !restart_required.is_empty() {
+                resp["restart_required"] = serde_json::json!(restart_required);
+            }
+            return Ok(resp);
+        }
+
+        let mut applied: Vec<&str> = Vec::new();
+        if plan.new_config.channels != plan.old.channels {
+            let hub = self
+                .channel_manager
+                .clone()
+                .ok_or_else(|| KernelError::config("channel manager unavailable for reload"))?;
+            let weak = self.self_weak.get().cloned().ok_or_else(|| {
+                KernelError::config("config reload unavailable: kernel self-reference not set")
+            })?;
+            // 总时长上限（review S5）：单 channel 最坏 10s 探活 + 5s
+            // 停等，串行 N 个不能无限拖住 reload 锁（set_config 与
+            // /bind 都在等）。超时按应用失败走回滚；被 drop 的
+            // reconcile future 可能留下未登记的 receiver 任务，错误
+            // 消息如实说明。
+            let apply = hub.reconcile(&self.intake, &plan.new_config.channels, weak.clone());
+            let apply_result = match tokio::time::timeout(RELOAD_RECONCILE_TIMEOUT, apply).await {
+                Ok(r) => r,
+                Err(_) => Err(KernelError::config(format!(
+                    "channel reconcile exceeded the {}s cap; \
+                     some channel operations may still finish in the background",
+                    RELOAD_RECONCILE_TIMEOUT.as_secs()
+                ))),
+            };
+            if let Err(e) = apply_result {
+                // 应用失败：实例状态向旧配置回滚 + 磁盘写回上一份生效
+                // 内容；内存快照不 commit（保持旧值）。回滚本身也可能
+                // 失败——错误消息必须如实区分，不许谎称已回滚。
+                let mut rollback_failures = Vec::new();
+                let rollback = hub.reconcile(&self.intake, &plan.old.channels, weak);
+                match tokio::time::timeout(RELOAD_RECONCILE_TIMEOUT, rollback).await {
+                    Ok(Err(re)) => {
+                        tracing::warn!(error = %re, "reload rollback: channel reconcile failed");
+                        rollback_failures.push(format!("instance rollback failed: {re}"));
+                    }
+                    Err(_) => {
+                        tracing::warn!("reload rollback: channel reconcile timed out");
+                        rollback_failures.push(format!(
+                            "instance rollback exceeded the {}s cap",
+                            RELOAD_RECONCILE_TIMEOUT.as_secs()
+                        ));
+                    }
+                    Ok(Ok(())) => {}
+                }
+                // 被拒的盘上内容（用户草稿 / bind 新凭据）由 rollback_disk
+                // 备份成 .bak——路径写进错误消息，用户的编辑成果不丢。
+                let mut backup_note = String::new();
+                match store.rollback_disk() {
+                    Ok(Some(backup)) => {
+                        backup_note =
+                            format!("; rejected config backed up to {}", backup.display());
+                    }
+                    Ok(None) => {}
+                    Err(re) => {
+                        tracing::warn!(error = %re, "reload rollback: disk restore failed");
+                        rollback_failures.push(format!("disk rollback failed: {re}"));
+                    }
+                }
+                if rollback_failures.is_empty() {
+                    return Err(KernelError::config(format!(
+                        "reload apply failed, rolled back to previous config: {e}{backup_note}"
+                    )));
+                }
+                return Err(KernelError::config(format!(
+                    "reload apply failed: {e}; ROLLBACK INCOMPLETE ({}) — \
+                     running state may diverge from disk, restart recommended{backup_note}",
+                    rollback_failures.join("; ")
+                )));
+            }
+            applied.push("channels");
+        }
+
+        let mut response = serde_json::json!({
+            "changed": true,
+            "applied": applied,
+            "pending_restart": plan.diff.pending_restart,
+        });
+        if !restart_required.is_empty() {
+            response["restart_required"] = serde_json::json!(restart_required);
+        }
+        store.commit(plan);
+        Ok(response)
+    }
+
     /// Get the disposable persistent KV cache (`None` when it failed to open).
     pub fn kv_cache(&self) -> Option<Arc<crate::kv_cache::KvCache>> {
         self.kv_cache.clone()
@@ -464,6 +617,7 @@ impl Kernel {
         update_session_title: bool,
         config_auto_approve: Level,
         daemon_guard: Option<crate::daemon_lock::DataDirGuard>,
+        config_store: crate::config::ConfigStore,
     ) -> Result<Arc<Self>> {
         let session_store = storage.session_store();
         let message_store = storage.message_store();
@@ -607,12 +761,16 @@ impl Kernel {
             kv_cache: storage.kv_cache(),
             channel_manager,
             ext_routes: dashmap::DashMap::new(),
-            bind_sessions: crate::channels::bind::BindSessions::new(),
+            bind_sessions: crate::channels::bind::BindSessions::with_config_store(
+                config_store.clone(),
+            ),
             notification_bus,
             shutdown,
             intake,
             started_at: Utc::now(),
             daemon_guard: std::sync::Mutex::new(daemon_guard),
+            config_store,
+            self_weak: std::sync::OnceLock::new(),
         }))
     }
 

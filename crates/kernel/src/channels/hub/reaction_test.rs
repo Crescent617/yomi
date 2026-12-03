@@ -253,7 +253,7 @@ async fn idle_session_drops_without_steer() {
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     let sid = kernel
         .create_session(crate::kernel::CreateSessionInput {
             origin: crate::storage::SessionOrigin::User,
@@ -360,7 +360,7 @@ async fn watch_setup(
         ..crate::config::Config::default()
     };
     kconfig.finalize();
-    let kernel = crate::build_kernel(&kconfig, false).await.unwrap();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     let sid = kernel
         .create_session(crate::kernel::CreateSessionInput {
             origin: crate::storage::SessionOrigin::User,

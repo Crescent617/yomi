@@ -7,10 +7,13 @@ use crate::utils::path::{default_skill_folders, expand_tilde, DEFAULT_DATA_DIR};
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+pub mod store;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Mutex, OnceLock};
+pub use store::{revert_restart_fields, ConfigStore};
 
 static INJECTED_ENV: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
 
@@ -892,6 +895,57 @@ fn atomic_write_config(path: &Path, content: &str) -> std::io::Result<()> {
     temp_file.as_file().sync_all()?;
     temp_file.persist(&path).map_err(|error| error.error)?;
     Ok(())
+}
+
+/// 进程级 env（`YOMI_CONFIG`、注入式 env 注册表等）的测试互斥锁：
+/// config / channels / server 各测试组都会临时改进程 env，并行
+/// `cargo test` 下必须共用同一把锁，否则组间互踩（真实出现过的
+/// flake——两组各持一把私有锁等于没锁）。
+#[cfg(test)]
+pub(crate) static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 取进程 env 测试锁（毒化容忍）：某个 env 测试 panic 不该把锁毒化、
+/// 让其余十几把不相干的测试连环 `PoisonError`——panic 的测试自己已经
+/// 红了，后来者按自身断言成败即可。
+#[cfg(test)]
+pub(crate) fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 测试用 env RAII guard：drop 时恢复旧值（原本不存在则删除）——
+/// 断言 panic 也不会把脏 env 泄漏给后续测试。与 [`env_test_lock`]
+/// 搭配使用（guard 管清理，锁管互斥）。
+#[cfg(test)]
+pub(crate) struct EnvGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+#[cfg(test)]
+impl EnvGuard {
+    pub(crate) fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, prev }
+    }
+
+    /// 删除变量（drop 时恢复原值）——用于隔离宿主环境泄漏进测试
+    /// 进程的 env（如 daemon 导出的 `YOMI_DATA_DIR`）。
+    pub(crate) fn remove(key: &'static str) -> Self {
+        let prev = std::env::var_os(key);
+        std::env::remove_var(key);
+        Self { key, prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match &self.prev {
+            Some(prev) => std::env::set_var(self.key, prev),
+            None => std::env::remove_var(self.key),
+        }
+    }
 }
 
 #[cfg(test)]

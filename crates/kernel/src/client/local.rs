@@ -43,6 +43,10 @@ impl KernelApi for Kernel {
         ))
     }
 
+    async fn reload(&self) -> Result<serde_json::Value> {
+        Self::reload_config(self).await
+    }
+
     async fn read_file(
         &self,
         source: crate::utils::file_read::FileSource,

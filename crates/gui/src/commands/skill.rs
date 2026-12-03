@@ -26,10 +26,13 @@ pub async fn list_session_skills(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn reload_config(_state: State<'_, AppState>) -> Result<(), GuiError> {
-    Err(GuiError::kernel(kernel::types::KernelError::from(
-        kernel::types::SessionError::Other(
-            "Restart the application for configuration changes to take effect".to_string(),
-        ),
-    )))
+pub async fn reload_config(state: State<'_, AppState>) -> Result<(), GuiError> {
+    // 与 `yomi config reload` 同一入口（wire Reload → Kernel::reload_config）：
+    // channel 段即时生效，需重启的字段由 daemon 如实上报。
+    state
+        .kernel_snapshot()
+        .reload()
+        .await
+        .map_err(GuiError::kernel)?;
+    Ok(())
 }
