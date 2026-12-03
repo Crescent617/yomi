@@ -3476,12 +3476,7 @@ async fn channel_new_thread_runs_task_in_session_keyed_by_anchor() {
     let hub = ChannelHub::new(Arc::clone(&store));
     hub.instances.insert(
         "mock".to_string(),
-        ChannelInstance {
-            config: config.clone(),
-            state: tokio::sync::watch::channel(ChannelRuntimeState::default()).1,
-            cancel: tokio_util::sync::CancellationToken::new(),
-            adapter: Arc::clone(&adapter),
-        },
+        ChannelInstance::test_instance(config.clone(), Arc::clone(&adapter)),
     );
 
     // Default: the task text itself is the anchor.
@@ -3547,18 +3542,16 @@ async fn channel_new_thread_runs_task_in_session_keyed_by_anchor() {
         .is_err());
     hub.instances.insert(
         "tg".to_string(),
-        ChannelInstance {
-            config: ChannelConfig {
+        ChannelInstance::test_instance(
+            ChannelConfig {
                 name: "tg".to_string(),
                 platform: PlatformConfig::Telegram {
                     token: "fake".into(),
                 },
                 ..config.clone()
             },
-            state: tokio::sync::watch::channel(ChannelRuntimeState::default()).1,
-            cancel: tokio_util::sync::CancellationToken::new(),
-            adapter: Arc::clone(&adapter),
-        },
+            Arc::clone(&adapter),
+        ),
     );
     let err = hub
         .create_thread_in_chat(&kernel, Some("tg"), "telegram", "chat", None, "x")
@@ -11977,12 +11970,7 @@ fn insert_test_instance(
     let cancel = CancellationToken::new();
     hub.instances.insert(
         config.name.clone(),
-        ChannelInstance {
-            config: config.clone(),
-            state: tokio::sync::watch::channel(ChannelRuntimeState::default()).1,
-            cancel: cancel.clone(),
-            adapter,
-        },
+        ChannelInstance::test_instance_with_cancel(config.clone(), adapter, cancel.clone()),
     );
     (mock, cancel)
 }
@@ -12060,7 +12048,10 @@ async fn reconcile_rebuilds_instance_on_credential_change() {
         .await
         .unwrap();
 
-    assert!(cancel.is_cancelled(), "old-credential instance must be torn down");
+    assert!(
+        cancel.is_cancelled(),
+        "old-credential instance must be torn down"
+    );
     let instance = hub.instances.get("mock").unwrap();
     assert!(
         !Arc::ptr_eq(&instance.adapter, &adapter_before),
@@ -12139,7 +12130,10 @@ async fn live_channel_config_reads_instance_config_and_falls_back() {
     };
 
     // 实例缺席：退回启动快照。
-    assert!(live.get().require_mention, "absent instance falls back to startup snapshot");
+    assert!(
+        live.get().require_mention,
+        "absent instance falls back to startup snapshot"
+    );
 
     // 实例在且被 reconcile 就地更新：现读 instance.config。
     let mut updated = startup.clone();
@@ -12273,8 +12267,11 @@ async fn reload_config_reconciles_channels_and_guards_channelless_daemon() {
     let tmp2 = tempfile::TempDir::new().unwrap();
     let base2 = format!("data_dir = \"{}\"\n", tmp2.path().display());
     let kernel2 = build_reload_test_kernel(tmp2.path(), &base2).await;
-    std::fs::write(tmp2.path().join("config.toml"), format!("{base2}{}", channel_toml(true)))
-        .unwrap();
+    std::fs::write(
+        tmp2.path().join("config.toml"),
+        format!("{base2}{}", channel_toml(true)),
+    )
+    .unwrap();
     let err = kernel2.reload_config().await.unwrap_err();
     let msg = err.to_string();
     assert!(msg.contains("restart"), "{msg}");
