@@ -61,8 +61,11 @@ jobs:
   # aarch64 走原生 arm64 runner（`ubuntu-22.04-arm`，公有仓库免费），
   # 不交叉编译、也不用 docker / QEMU：交叉腿要为目标平台准备 OpenSSL
   # （kernel 的 teloxide-core 走默认 native-tls，linux 目标会拉
-  # openssl-sys），原生腿没有这层。选 22.04 是为了 glibc 2.35——产物
-  # 能跑在树莓派 OS bookworm（2.36）、Debian 12 上；24.04 是 2.39，装不上。
+  # openssl-sys），原生腿没有这层。
+  # 两条腿都钉 22.04（glibc 2.35）：产物能跑在树莓派 OS bookworm
+  # （2.36）、Debian 12 上；24.04 是 2.39 装不上，且 ubuntu-latest
+  # 是移动目标，不钉死会随漂移悄悄抬高 glibc 门槛（docker 基底
+  # trixie 2.41 不受影响）。
   # docker 镜像仍只出 x86_64（多架构镜像需要 buildx+QEMU，等有真实
   # arm64 镜像需求再说）。
   build-linux:
@@ -77,7 +80,7 @@ jobs:
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
+            os: ubuntu-22.04
             # x86_64 用 clang 避坑 aws-lc（见 Install clang 步）
             cc: clang
             cxx: clang++
