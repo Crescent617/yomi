@@ -1,4 +1,4 @@
-use super::map_outside_fences;
+use super::{map_outside_fences, FenceTracker};
 
 fn upper(segment: &str, out: &mut String) {
     out.push_str(&segment.to_uppercase());
@@ -50,4 +50,49 @@ fn multiple_fences_split_runs() {
 #[test]
 fn empty_text_maps_to_empty() {
     assert_eq!(map_outside_fences("", &upper), "");
+}
+
+#[test]
+fn fence_tracker_follows_commonmark_closers() {
+    // Same-char run at least as long closes; info-string lines are openers.
+    let mut fence = FenceTracker::new();
+    for line in ["```rust", "code", "```"] {
+        fence.feed(line);
+    }
+    assert!(!fence.is_open(), "closer must close the block");
+
+    // A shorter run does not close; a bare longer one does.
+    let mut fence = FenceTracker::new();
+    for line in ["````", "```", "code", "`````"] {
+        fence.feed(line);
+    }
+    assert!(!fence.is_open());
+
+    // Wrong marker char never closes a backtick fence.
+    let mut fence = FenceTracker::new();
+    for line in ["```", "~~~", "```"] {
+        fence.feed(line);
+    }
+    assert!(
+        !fence.is_open(),
+        "the bare ``` after the ~~~ content closes the original fence"
+    );
+
+    // Indented 4+ spaces is an indented code block, not a fence.
+    let mut fence = FenceTracker::new();
+    fence.feed("    ```");
+    assert!(!fence.is_open());
+
+    // An opener is reported back so the caller can append its closer.
+    let mut fence = FenceTracker::new();
+    fence.feed("````");
+    fence.feed("rust");
+    assert_eq!(fence.open_fence(), Some(('`', 4)));
+
+    // CRLF lines close like LF ones.
+    let mut fence = FenceTracker::new();
+    fence.feed("```\r");
+    assert!(fence.is_open());
+    fence.feed("```\r");
+    assert!(!fence.is_open());
 }

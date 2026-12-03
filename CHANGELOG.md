@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- 飞书回复里的 `<details>`/`<summary>` 折叠块渲染成真正可折叠的面板：摘要是面板标题，标题前带箭头，展开时箭头转向下方，默认收起；此前标签会当字面文本显示。正文里嵌套的折叠块同样嵌套呈现。
 - 浏览器可以直连 daemon 的 ws 监听：鉴权 token 可放在子协议 `yomi.auth.<token>` 里（浏览器无法给 WebSocket 设请求头），服务端回显 `yomi.v1`；带 `Authorization` 头的客户端行为不变。
 - Release 新增 Linux ARM64 命令行产物（`yomi-<版本>-aarch64-unknown-linux-gnu.tar.gz`）：树莓派、ARM 服务器等 aarch64 Linux 设备可直接下载使用。
 

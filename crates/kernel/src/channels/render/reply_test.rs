@@ -1444,3 +1444,140 @@ fn render_plain_skips_token_only_narrations() {
         "no blank lines in trace: {plain:?}"
     );
 }
+
+/// A run whose final answer carries a `<details>` block: the block leaves
+/// the markdown element and becomes a collapsed panel (Feishu markdown has
+/// no raw HTML), surrounding prose intact and in order.
+#[test]
+fn render_card_folds_details_block_into_panel() {
+    let mut buf = RunReplyBuffer::new();
+    buf.record_model_end(
+        "结论如下。\n\n<details>\n<summary>原始数据</summary>\n\n| a | b |\n|---|---|\n| 1 | 2 |\n</details>\n\n以上。",
+    );
+    let reply = buf.into_reply();
+    let card: serde_json::Value =
+        serde_json::from_str(&render_card(&reply, None).unwrap()).unwrap();
+    let elements = card["body"]["elements"].as_array().unwrap();
+    let tags: Vec<&str> = elements
+        .iter()
+        .map(|e| e["tag"].as_str().unwrap())
+        .collect();
+    assert_eq!(tags, vec!["markdown", "collapsible_panel", "markdown"]);
+    let panel = &elements[1];
+    assert_eq!(panel["element_id"], "yomi_details_0");
+    assert_eq!(panel["expanded"], false);
+    assert_eq!(panel["header"]["title"]["content"], "原始数据");
+    assert!(panel["elements"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("| 1 | 2 |"));
+    assert_eq!(elements[0]["content"], "结论如下。");
+    assert_eq!(elements[2]["content"], "以上。");
+    // The raw HTML tags never reach the platform markdown element.
+    assert!(!card.to_string().contains("<details>"));
+}
+
+/// Mid-run narrations render inside the process panel — a details block
+/// there folds into a nested panel (ids stay unique within the card).
+#[test]
+fn process_panel_narration_folds_details_too() {
+    let mut buf = RunReplyBuffer::new();
+    buf.record_model_end("先看一眼。\n\n<details>\n<summary>过程</summary>\n过程正文\n</details>");
+    buf.record_tool_start("t1", "shell", None);
+    buf.record_tool_end("t1", 5, false);
+    buf.record_model_end("最终答案要足够长，才会把前一条推进过程面板里——占位占位占位。");
+    let reply = buf.into_reply();
+    let card: serde_json::Value =
+        serde_json::from_str(&render_card(&reply, None).unwrap()).unwrap();
+    let elements = card["body"]["elements"].as_array().unwrap();
+    let process = elements
+        .iter()
+        .find(|e| e["tag"] == "collapsible_panel" && e.get("element_id").is_none())
+        .expect("process panel");
+    let inner = process["elements"].as_array().unwrap();
+    let folded = inner
+        .iter()
+        .find(|e| e["element_id"] == "yomi_details_0")
+        .expect("details panel inside the process panel");
+    assert_eq!(folded["header"]["title"]["content"], "过程");
+    assert_eq!(folded["elements"][0]["content"], "过程正文");
+}
+
+/// Panel ids are card-wide: two body texts that both carry a details block,
+/// plus a mid-run narration, must not restart the counter (a duplicate
+/// `element_id` breaks the card-2.0 uniqueness rule and the platform rejects
+/// the card).
+#[test]
+fn details_panel_ids_stay_unique_across_the_card() {
+    let opening = "开场\n\n<details>\n<summary>开场数据</summary>\n开场正文\n</details>";
+    let early = format!(
+        "早前正文\n\n<details>\n<summary>早前数据</summary>\n{}\n</details>",
+        "x".repeat(80)
+    );
+    let final_text =
+        "最终答案\n\n<details>\n<summary>最终数据</summary>\n最终正文\n</details>\n收尾";
+    let mut buf = RunReplyBuffer::new();
+    buf.record_model_end(opening);
+    buf.record_tool_start("t1", "shell", None);
+    buf.record_tool_end("t1", 5, false);
+    buf.record_model_end(&early);
+    buf.record_tool_start("t2", "shell", None);
+    buf.record_tool_end("t2", 5, false);
+    buf.record_model_end(final_text);
+    let reply = buf.into_reply();
+    // Two body segments (the long opening text stayed in the panel).
+    assert_eq!(reply.body_texts().len(), 2);
+
+    let card: serde_json::Value =
+        serde_json::from_str(&render_card(&reply, None).unwrap()).unwrap();
+    let mut ids = Vec::new();
+    collect_panel_ids(&card["body"]["elements"], &mut ids);
+    assert_eq!(
+        ids,
+        vec!["yomi_details_0", "yomi_details_1", "yomi_details_2"],
+        "body segments and the process panel share one counter: {card}"
+    );
+}
+
+fn collect_panel_ids(elements: &serde_json::Value, out: &mut Vec<String>) {
+    let Some(elements) = elements.as_array() else {
+        return;
+    };
+    for element in elements {
+        if let Some(id) = element["element_id"].as_str() {
+            out.push(id.to_string());
+        }
+        collect_panel_ids(&element["elements"], out);
+    }
+}
+
+/// An inline image anchored inside a details block rides inside its panel:
+/// the block is cut before the token split, so the fold never halves mid-
+/// block and the tag can't leak as literal text.
+#[test]
+fn image_token_inside_details_stays_in_the_panel() {
+    let mut buf = RunReplyBuffer::new();
+    buf.record_model_end(
+        "结果在这里。\n\n<details>\n<summary>截图</summary>\n\n<yomi_attachments>\nout/a.png\n</yomi_attachments>\n</details>",
+    );
+    let mut reply = buf.into_reply();
+    reply.set_inline_images(vec![InlineImage {
+        key: "img_k1".to_string(),
+        alt: "a.png".to_string(),
+        path: std::path::PathBuf::from("/tmp/a.png"),
+        declared: "out/a.png".to_string(),
+    }]);
+    let card: serde_json::Value =
+        serde_json::from_str(&render_card(&reply, None).unwrap()).unwrap();
+    let elements = card["body"]["elements"].as_array().unwrap();
+    let tags: Vec<&str> = elements
+        .iter()
+        .map(|e| e["tag"].as_str().unwrap())
+        .collect();
+    assert_eq!(tags, vec!["markdown", "collapsible_panel"], "{card}");
+    let inner = elements[1]["elements"].as_array().unwrap();
+    assert!(
+        inner.iter().any(|e| e["tag"] == "img"),
+        "image lost from the panel: {card}"
+    );
+}

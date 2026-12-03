@@ -940,6 +940,63 @@ fn extract_history_content_reads_card_markdown() {
     assert_eq!(text, "真实内容");
 }
 
+/// `<details>` blocks leave the markdown element as collapsed panels
+/// (`element_id` `yomi_details_*`) and fold back into the neutral form on
+/// the read path — quoting the card keeps both the fold and its body. A
+/// panel without that id is the run trace: stripped, as before.
+#[test]
+fn card_details_block_round_trips_through_history_read() {
+    let card = super::FeishuAdapter::build_card(
+        "答案\n\n<details>\n<summary>展开看</summary>\n折叠正文\n</details>\n\n收尾",
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&card).unwrap();
+    let elements = parsed["body"]["elements"].as_array().unwrap();
+    let tags: Vec<&str> = elements
+        .iter()
+        .map(|e| e["tag"].as_str().unwrap())
+        .collect();
+    assert_eq!(tags, vec!["markdown", "collapsible_panel", "markdown"]);
+    assert_eq!(elements[1]["element_id"], "yomi_details_0");
+    assert_eq!(elements[1]["expanded"], false);
+    assert!(!elements[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("<details>"));
+
+    let item = json!({ "msg_type": "interactive", "body": { "content": card } });
+    let (text, _) = super::FeishuAdapter::extract_history_content(&item);
+    assert_eq!(
+        text,
+        "答案\n<details>\n<summary>展开看</summary>\n折叠正文\n</details>\n收尾"
+    );
+
+    // Nested blocks round-trip too.
+    let card = super::FeishuAdapter::build_card(
+        "<details>\n<summary>外层</summary>\n外层正文\n<details>\n<summary>内层</summary>\n内层正文\n</details>\n</details>",
+    );
+    let item = json!({ "msg_type": "interactive", "body": { "content": card } });
+    let (text, _) = super::FeishuAdapter::extract_history_content(&item);
+    assert_eq!(
+        text,
+        "<details>\n<summary>外层</summary>\n外层正文\n<details>\n<summary>内层</summary>\n内层正文\n</details>\n</details>"
+    );
+
+    // A trace panel (no details id) stays stripped even when its body looks
+    // like a details block.
+    let card = json!({
+        "schema": "2.0",
+        "body": { "elements": [
+            { "tag": "markdown", "content": "答案" },
+            { "tag": "collapsible_panel", "elements": [
+                { "tag": "markdown", "content": "<details>\n<summary>轨迹</summary>\n噪声\n</details>" },
+            ] },
+        ] },
+    });
+    let item = json!({ "msg_type": "interactive", "body": { "content": card.to_string() } });
+    let (text, _) = super::FeishuAdapter::extract_history_content(&item);
+    assert_eq!(text, "答案");
+}
+
 /// Stickers keep their `file_key` in history context (quoting one must not
 /// lose it); a missing key degrades to the bare placeholder.
 #[test]
