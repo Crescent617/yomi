@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.38] - 2026-12-04
+
 ### Fixed
 
 - 长时间操作不再被误判断开：此前一次请求超过 6 秒（`yomi daemon reload` 重建频道、装扩展包时 clone）就被客户端当作连接失效，报「连接已关闭」而 daemon 其实正在做、之后照样生效；现在两端的心跳按「收到任何一帧」判活。
