@@ -26,11 +26,11 @@ async fn derive_carries_values_the_consumers_read() {
     let mut config = with_default_model(Config::default());
     config.agent.max_iterations = 7;
     config.agent.name = "小嘟".to_string();
-    let snapshot = derive(&config).await.unwrap();
+    let snapshot = derive(&config).await;
     assert_eq!(snapshot.agent.max_iterations, 7);
     assert_eq!(snapshot.agent.name, "小嘟");
     assert_eq!(snapshot.auto_approve, config.auto_approve);
-    // 意图侧仍可经 Deref 读到原始文件值
+    // 消费侧（`agent`）与意图侧（`file`）同源：前者给运行期读，后者给 diff 用
     assert_eq!(
         snapshot.agent.max_iterations,
         snapshot.file.agent.max_iterations
@@ -46,7 +46,6 @@ fn restart_only_covers_exactly_the_built_resources() {
     let mut values = base.clone();
     values.agent.max_iterations = 42;
     values.features.all = !values.features.all;
-    values.max_checkpoints = 9;
     values.gc.auto = !values.gc.auto;
     values.tasks.fast_model = Some("other".to_string());
     values.models.push(crate::provider::ModelConfig {
@@ -70,6 +69,13 @@ fn restart_only_covers_exactly_the_built_resources() {
     scan.skill_scan_depth = 2;
     assert_eq!(diff(&base, &scan).restart_only, vec!["skill_scan_depth"]);
 
+    let mut checkpoints = base.clone();
+    checkpoints.max_checkpoints = 9;
+    assert_eq!(
+        diff(&base, &checkpoints).restart_only,
+        vec!["max_checkpoints"]
+    );
+
     let mut socket = base.clone();
     socket.socket_auth_hash = Some("blake3:00".to_string());
     assert_eq!(diff(&base, &socket).restart_only, vec!["socket_auth_hash"]);
@@ -79,11 +85,11 @@ fn restart_only_covers_exactly_the_built_resources() {
 async fn store_reports_drift_and_never_touches_disk() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    let original = "max_checkpoints = 3\n".to_string();
+    let original = "[agent]\nmax_iterations = 3\n".to_string();
     std::fs::write(&path, &original).unwrap();
 
     let config = with_default_model(parse_effective_config(&original).unwrap());
-    let store = ConfigStore::new(derive(&config).await.unwrap(), path.clone());
+    let store = ConfigStore::new(derive(&config).await, path.clone());
     assert_eq!(store.path(), path.as_path());
 
     // 盘没变：无漂移
@@ -91,18 +97,19 @@ async fn store_reports_drift_and_never_touches_disk() {
     assert!(!status.drift, "{status:?}");
 
     // 值类漂移：hot 列出段名，盘上内容原样保留
-    let edited = "max_checkpoints = 9\n".to_string();
+    let edited = "[agent]\nmax_iterations = 9\n".to_string();
     std::fs::write(&path, &edited).unwrap();
     let status = store.status();
     assert!(status.drift);
-    assert_eq!(status.hot, vec!["max_checkpoints".to_string()]);
+    assert_eq!(status.hot, vec!["agent".to_string()]);
     assert!(status.restart_only.is_empty());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
 
     // 资源类漂移：restart_only 列出段名
-    std::fs::write(&path, "skill_scan_depth = 3\n").unwrap();
+    std::fs::write(&path, "max_checkpoints = 3\n").unwrap();
     let status = store.status();
-    assert_eq!(status.restart_only, vec!["skill_scan_depth".to_string()]);
+    assert_eq!(status.restart_only, vec!["max_checkpoints".to_string()]);
+    assert!(status.hot.contains(&"agent".to_string()), "{status:?}");
 
     // 盘上配置坏了：如实报 invalid，且不改盘
     std::fs::write(&path, "max_checkpoints = \"not a number\"\n").unwrap();
@@ -118,22 +125,20 @@ async fn store_reports_drift_and_never_touches_disk() {
 async fn commit_swaps_the_snapshot_and_clears_last_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
-    let original = "max_checkpoints = 1\n".to_string();
+    let original = "[agent]\nmax_iterations = 1\n".to_string();
     std::fs::write(&path, &original).unwrap();
     let config = with_default_model(parse_effective_config(&original).unwrap());
-    let store = ConfigStore::new(derive(&config).await.unwrap(), path.clone());
-    assert_eq!(store.get().file.max_checkpoints, 1);
+    let store = ConfigStore::new(derive(&config).await, path.clone());
+    assert_eq!(store.get().file.agent.max_iterations, 1);
 
     store.note_error("boom".to_string());
     assert_eq!(store.status().last_error.as_deref(), Some("boom"));
 
-    let edited = "max_checkpoints = 5\n".to_string();
+    let edited = "[agent]\nmax_iterations = 5\n".to_string();
     std::fs::write(&path, &edited).unwrap();
-    let next = derive(&parse_effective_config(&edited).unwrap())
-        .await
-        .unwrap();
+    let next = derive(&parse_effective_config(&edited).unwrap()).await;
     store.commit(next);
-    assert_eq!(store.get().file.max_checkpoints, 5);
+    assert_eq!(store.get().file.agent.max_iterations, 5);
     assert!(!store.status().drift, "commit 之后盘与内存应一致");
     assert!(
         store.status().last_error.is_none(),
@@ -146,19 +151,21 @@ async fn set_config_guarded_writes_the_store_path_without_applying() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.toml");
     let store = ConfigStore::new(
-        derive(&with_default_model(Config::default()))
-            .await
-            .unwrap(),
+        derive(&with_default_model(Config::default())).await,
         path.clone(),
     );
     store
-        .set_config_guarded("max_checkpoints = 4\n")
+        .set_config_guarded("[agent]\nmax_iterations = 4\n")
         .await
         .unwrap();
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
-        "max_checkpoints = 4\n"
+        "[agent]\nmax_iterations = 4\n"
     );
     // 写盘不动内存：生效仍走 reload（下一个工作单元）
-    assert_ne!(store.get().file.max_checkpoints, 4);
+    let default_max_iterations = crate::agent::AgentConfig::default().max_iterations;
+    assert_eq!(
+        store.get().file.agent.max_iterations,
+        default_max_iterations
+    );
 }

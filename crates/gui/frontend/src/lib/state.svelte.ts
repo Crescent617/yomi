@@ -608,7 +608,8 @@ export const appState = $state({
   configSection: "application" as ConfigSection,
   config_dirty: false,
   config_restart_required: false,
-  config_applied: false,
+  /** `null` = 还没问到 daemon（或问不到）：界面不猜，按未知显示。 */
+  config_applied: null as boolean | null,
 });
 
 export function requestActivePanel(panel: ActivePanel): boolean {

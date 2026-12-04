@@ -45,8 +45,8 @@ pub struct Snapshot {
 ///
 /// `config` 必须是 [`parse_effective_config`] 的产物（env overrides +
 /// finalize + validate 都已做过）：重名模型、越界参数在解析阶段就被拒了，
-/// 这里不再重复校验——校验只有一道门。
-pub async fn derive(config: &Config) -> Result<Snapshot> {
+/// 这里不再重复校验——校验只有一道门，所以这里没有失败路径。
+pub async fn derive(config: &Config) -> Snapshot {
     let agent = crate::build_agent_config(config).await;
 
     let models: BTreeMap<String, ModelConfig> = config
@@ -62,7 +62,7 @@ pub async fn derive(config: &Config) -> Result<Snapshot> {
         );
     }
 
-    Ok(Snapshot {
+    Snapshot {
         file: config.clone(),
         agent,
         models: Arc::new(models),
@@ -70,7 +70,7 @@ pub async fn derive(config: &Config) -> Result<Snapshot> {
         gc: config.gc.clone(),
         auto_approve: config.auto_approve,
         update_session_title: config.features.update_session_title_enabled(),
-    })
+    }
 }
 
 /// 一次 reload 的差异分类。
@@ -150,6 +150,11 @@ pub fn diff(old: &Config, new: &Config) -> Diff {
     if old_skill_scan_depth != new_skill_scan_depth {
         result.restart_only.push("skill_scan_depth");
     }
+    // 检查点存储按它构造（`FilesystemCheckpointStore` 把上限存成字段，
+    // 每次写入凭它裁剪 manifest），启动后再改只能重启。
+    if old_max_checkpoints != new_max_checkpoints {
+        result.restart_only.push("max_checkpoints");
+    }
 
     // 值类：重新派生后换快照。
     if old_agent != new_agent {
@@ -163,9 +168,6 @@ pub fn diff(old: &Config, new: &Config) -> Diff {
     }
     if old_features != new_features {
         result.hot.push("features");
-    }
-    if old_max_checkpoints != new_max_checkpoints {
-        result.hot.push("max_checkpoints");
     }
     if old_gc != new_gc {
         result.hot.push("gc");
@@ -259,11 +261,16 @@ impl ConfigStore {
         }
     }
 
-    /// 应用成功后替换快照（失败路径不清 `last_error` 以外的任何东西）。
-    pub(crate) fn commit(&self, snapshot: Snapshot) {
+    /// 清掉上次失败（reload 成功，包括「无差异」短路）。
+    pub(crate) fn clear_error(&self) {
         if let Ok(mut slot) = self.inner.last_error.lock() {
             *slot = None;
         }
+    }
+
+    /// 应用成功后替换快照（失败路径不清 `last_error` 以外的任何东西）。
+    pub(crate) fn commit(&self, snapshot: Snapshot) {
+        self.clear_error();
         self.inner.snapshot.store(Arc::new(snapshot));
     }
 

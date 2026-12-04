@@ -232,7 +232,9 @@ pub struct GcConfig {
     /// Run `VACUUM` + WAL truncate after deletion
     pub vacuum: bool,
     /// Run gc automatically in the daemon (opt-in; performs real deletions).
-    /// Runs once at startup and then every day at local midnight.
+    /// The daemon's gc loop re-reads this each round, so turning it on or off
+    /// applies without a restart; a round runs once at startup and then every
+    /// day at local midnight.
     pub auto: bool,
 }
 
@@ -526,7 +528,12 @@ impl Config {
     }
 
     /// Validate configuration after file and environment overrides are applied.
+    ///
+    /// 这是唯一的校验门：启动（`init_kernel`）、reload、写盘
+    /// （`validate_editable_config`）都走到这里，所以重名 `[[models]]` 之类
+    /// 的规则只写一次——分开写会出现「启动放行、reload 报错」的两套标准。
     pub fn validate(&self) -> std::result::Result<(), KernelError> {
+        self.validate_unique_model_names()?;
         let compactor = &self.agent.compactor;
         if !(compactor.threshold_ratio.is_finite()
             && 0.0 < compactor.threshold_ratio
@@ -563,6 +570,18 @@ impl Config {
                     model.name
                 )));
             }
+        }
+        Ok(())
+    }
+
+    /// `[[models]]` 的 `name` 必须唯一：重名会被运行期模型表静默覆盖
+    /// （`name` 缺省就是 `default`，写两条不带 name 的模型即撞车）。
+    fn validate_unique_model_names(&self) -> std::result::Result<(), KernelError> {
+        let mut names = std::collections::HashSet::new();
+        if self.models.iter().any(|model| !names.insert(&model.name)) {
+            return Err(KernelError::config(
+                "Invalid config: duplicate model name in [[models]]",
+            ));
         }
         Ok(())
     }
@@ -813,7 +832,6 @@ pub(crate) fn parse_effective_config(content: &str) -> std::result::Result<Confi
     } else {
         toml::from_str(content).map_err(|e| KernelError::config(format!("Invalid TOML: {e}")))?
     };
-    ensure_unique_models(&config)?;
     config.validate_env_entries()?;
     config.apply_env_overrides();
     config.finalize();
@@ -821,26 +839,15 @@ pub(crate) fn parse_effective_config(content: &str) -> std::result::Result<Confi
     Ok(config)
 }
 
-fn ensure_unique_models(config: &Config) -> std::result::Result<(), KernelError> {
-    let mut model_names = std::collections::HashSet::new();
-    if config
-        .models
-        .iter()
-        .any(|model| !model_names.insert(&model.name))
-    {
-        return Err(KernelError::config(
-            "Invalid config: duplicate model name in [[models]]",
-        ));
-    }
-    Ok(())
-}
-
+/// 写盘前校验：先过 [`Config::validate`]（重名 `[[models]]` 等规则就在那里，
+/// 报错顺序与启动路径一致），再额外要求 `default_model` 指向真实模型——
+/// 启动路径有 `finalize` 兜底改写，写盘路径不该悄悄替用户改值。
 fn validate_editable_config(content: &str) -> std::result::Result<(), KernelError> {
     let config: Config =
         toml::from_str(content).map_err(|e| KernelError::config(format!("Invalid TOML: {e}")))?;
 
-    ensure_unique_models(&config)?;
     config.validate_env_entries()?;
+    config.validate()?;
 
     if !config.models.is_empty()
         && !config
@@ -853,7 +860,7 @@ fn validate_editable_config(content: &str) -> std::result::Result<(), KernelErro
         ));
     }
 
-    config.validate()
+    Ok(())
 }
 
 fn resolve_config_write_target(path: &Path) -> std::io::Result<PathBuf> {

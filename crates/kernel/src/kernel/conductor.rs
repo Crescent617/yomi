@@ -62,6 +62,9 @@ pub struct ActiveSessionSnapshot {
 /// spawn 与旁问共用的会话上下文（`resolve_session_context` 的产物）：
 /// 历史、prompt、skills、工具集输入——旁问快照与主 loop 同源的载体。
 struct SessionContext {
+    /// 解析会话上下文时的那份配置快照：prompt、工具位、spawn 参数全用它，
+    /// 一次工作单元只读一次（reload 落在中间不会拼出半新半旧的组合）。
+    cfg: Arc<crate::config::Snapshot>,
     history: Vec<Arc<Message>>,
     /// dangling 工具批关账合成的 cancelled 结果（未落盘——落盘是
     /// spawn 的修复职责，在 `wake_agent` 完成；旁问是只读观察者，
@@ -710,6 +713,9 @@ impl Conductor {
     /// 无副作用——关账合成结果的落盘是 spawn 的修复职责
     /// （`wake_agent`），旁问只读。
     async fn resolve_session_context(&self, sid: &SessionId) -> SessionContext {
+        // 一个工作单元内只取一次快照：历史关账、blocklist、prompt、工具位
+        // 都由同一份配置决定，reload 落在中间不会拼出半新半旧的组合。
+        let cfg = self.cfg();
         // 读历史前先排空该 session 的落盘队列：respawn 常紧跟在
         // cancel/正常收尾之后，而 marker 与工具结果走总线+池是异步
         // 落盘——不等排空可能读到缺一截的历史。读取路径对延迟敏
@@ -744,7 +750,7 @@ impl Conductor {
         // 知情决策而非痕迹被抹后的无意识重跑。
         let (history, closed) = crate::agent::MessageBuffer::close_dangling_tool_batches(
             &history,
-            self.cfg().agent.max_tool_output_length,
+            cfg.agent.max_tool_output_length,
         );
         if !closed.is_empty() {
             tracing::debug!(
@@ -823,7 +829,7 @@ impl Conductor {
             Some(hub) if !is_sub_agent => hub.session_channel_supports_cards(sid).await,
             _ => false,
         };
-        let mut tool_blocklist = self.cfg().agent.tool_blocklist.clone();
+        let mut tool_blocklist = cfg.agent.tool_blocklist.clone();
         if !tool_blocklist
             .iter()
             .any(|p| p == crate::tools::ask_user::ASK_USER_TOOL_NAME)
@@ -869,10 +875,10 @@ impl Conductor {
         // narrower predicate than the ask_user blocklist above, which
         // covers every sub-agent outright.
         let base_prompt = crate::prompt::compose_system_prompt(crate::prompt::SystemPromptParts {
-            base_prompt: self.cfg().agent.system_prompt.clone(),
+            base_prompt: cfg.agent.system_prompt.clone(),
             template_body: template.as_ref().map(|t| t.body.clone()),
             is_sub_agent,
-            enable_attachments: self.cfg().agent.enable_attachments,
+            enable_attachments: cfg.agent.enable_attachments,
             channel_routed,
             watch: watch_routing.map(|routing| {
                 (
@@ -896,16 +902,16 @@ impl Conductor {
         // Resolve tool flags here — session-level policy lives in the
         // conductor, not the agent: sub-agent sessions must not spawn
         // further sub-agents, nor manage cron jobs.
-        let tool_flags =
-            crate::tools::ToolFlags::new(self.cfg().agent.enable_subagent && !is_sub_agent)
-                .with_cron(self.cfg().agent.enable_cron_tool && !is_sub_agent)
-                .with_todo(self.cfg().agent.enable_todo_tool);
+        let tool_flags = crate::tools::ToolFlags::new(cfg.agent.enable_subagent && !is_sub_agent)
+            .with_cron(cfg.agent.enable_cron_tool && !is_sub_agent)
+            .with_todo(cfg.agent.enable_todo_tool);
 
         // tools/ 目录外挂（现场扫描快照）：代理工具的收口与内建一致
         // （blocklist 与撞名让位在 `ToolRegistry::assemble` 收口）。
         let ext_tools = crate::tools::ext::scan(&self.data_dir).await;
 
         SessionContext {
+            cfg,
             history,
             closed,
             session_info,
@@ -937,11 +943,12 @@ impl Conductor {
             workspace_skill_dir,
         );
         let skills = self.agent_shared.skill_loader.load(skill_folders).await;
+        let cfg = self.cfg();
         let composed = crate::prompt::compose_system_prompt(crate::prompt::SystemPromptParts {
-            base_prompt: self.cfg().agent.system_prompt.clone(),
+            base_prompt: cfg.agent.system_prompt.clone(),
             template_body: None,
             is_sub_agent: false,
-            enable_attachments: self.cfg().agent.enable_attachments,
+            enable_attachments: cfg.agent.enable_attachments,
             channel_routed: false,
             watch: None,
             rules_chat: None,
@@ -1170,14 +1177,16 @@ impl Conductor {
                 .with_per_session(permission_state, checkpoint_store),
         );
 
+        // spawn 参数与原 prompt 用同一份快照（`SessionContext` 里那份），
+        // `with_per_session` 也已把 compactor 对齐到它。
         let args = AgentSpawnArgs::new(ctx.base_prompt, sid.0.clone(), mailbox, ctx.cwd.clone())
             .with_skills(ctx.skills)
             .with_arc_history(ctx.history)
-            .with_max_iterations(self.cfg().agent.max_iterations)
-            .with_tool_loop_guard(self.cfg().agent.tool_loop_guard())
+            .with_max_iterations(ctx.cfg.agent.max_iterations)
+            .with_tool_loop_guard(ctx.cfg.agent.tool_loop_guard())
             .with_tool_flags(ctx.tool_flags)
             .with_tool_blocklist(ctx.tool_blocklist)
-            .with_max_tool_output_length(self.cfg().agent.max_tool_output_length)
+            .with_max_tool_output_length(ctx.cfg.agent.max_tool_output_length)
             .with_cancel_token(cancel_token.clone())
             .with_input_bus(self.input_bus.clone())
             .with_ext_tools(ctx.ext_tools);

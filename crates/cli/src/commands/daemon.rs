@@ -7,12 +7,14 @@ use std::time::Duration;
 /// `yomi daemon reload`：重读 config.toml 并应用到运行中的 daemon（不整机重启）。
 ///
 /// 值类字段（`agent` / `models` / `tasks` / `gc` / `channels` / `features` /
-/// `auto_approve` / `max_checkpoints` …）reload 即生效；资源类字段
-/// （`data_dir` / `log_dir` / `socket_auth_hash` / `[env]` / `skill_folders` /
-/// `skill_scan_depth`）只能重启，命中就被拒并列名——没有「部分生效」这种状态。
+/// `auto_approve` …）reload 即生效；资源类字段（`data_dir` / `log_dir` /
+/// `socket_auth_hash` / `[env]` / `skill_folders` / `skill_scan_depth` /
+/// `max_checkpoints`）只能重启，命中就被拒并列名——没有「部分生效」这种状态。
 pub async fn reload(_global: &GlobalArgs) -> Result<()> {
     let kernel = crate::daemon::connect_strict().await?;
-    let result = kernel::client::KernelApi::reload(&kernel).await?;
+    let result = kernel::client::KernelApi::reload(&kernel)
+        .await
+        .map_err(|e| older_daemon_hint("daemon reload", e))?;
     let names = |key: &str| -> Vec<String> {
         result
             .get(key)
@@ -37,11 +39,28 @@ pub async fn reload(_global: &GlobalArgs) -> Result<()> {
     Ok(())
 }
 
+/// 比 CLI 老的 daemon 不认识 `Reload` / `ConfigStatus`：wire 回
+/// `unsupported_method` 并把整个方法枚举打出来。这里翻译成一句话——
+/// 枚举里那些方法名对用户没有信息量。
+fn older_daemon_hint(action: &str, error: impl std::fmt::Display) -> anyhow::Error {
+    let text = error.to_string();
+    if text.contains("unsupported_method") {
+        anyhow::anyhow!(
+            "this daemon is older than the CLI and does not support `{action}`; \
+             restart it (`yomi daemon restart`) to run the current build"
+        )
+    } else {
+        anyhow::anyhow!(text)
+    }
+}
+
 /// `yomi daemon config`：盘上与运行中的差异——哪些能热更、哪些要重启、
 /// 盘上那份是否根本解析不了、上次 reload 为什么失败。
 pub async fn config_diff(_global: &GlobalArgs) -> Result<()> {
     let kernel = crate::daemon::connect_strict().await?;
-    let status = kernel::client::KernelApi::config_status(&kernel).await?;
+    let status = kernel::client::KernelApi::config_status(&kernel)
+        .await
+        .map_err(|e| older_daemon_hint("daemon config", e))?;
     println!("config file: {}", status.path);
     if status.drift {
         if !status.hot.is_empty() {

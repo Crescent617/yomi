@@ -60,8 +60,13 @@ export function errorMessage(e: unknown): string {
 
 /// daemon 的原话，去掉传输层包装：`RPC error [code]: Configuration error: …`
 /// 只留最后那句可读的——界面里直接显示错误时用这个。
+/// 唯一例外是老 daemon 不认识新方法：它回的是整个方法枚举，翻译成一句话。
 export function daemonErrorMessage(e: unknown): string {
-  return errorMessage(e)
+  const text = errorMessage(e);
+  if (text.includes("unsupported_method")) {
+    return "The daemon is older than this app and does not support this command; restart it to run the current build.";
+  }
+  return text
     .replace(/^RPC error \[[^\]]*\]:\s*/, "")
     .replace(/^(Configuration|Storage|Session|Agent) error:\s*/, "");
 }
@@ -954,12 +959,20 @@ export async function getConfigStatus(): Promise<ConfigStatus> {
   return invokeCmd("config_status");
 }
 
-/** 让 daemon 从磁盘重读配置（不整机重启）；同 `yomi daemon reload`。 */
+/**
+ * 让 daemon 从磁盘重读配置（不整机重启）；同 `yomi daemon reload`。
+ *
+ * channel 蓝绿重建（探活 + 关旧实例，服务端上界 3 分钟）会撑爆默认 30s，
+ * 所以这里跟 `yomi daemon reload` 的客户端预算对齐。
+ */
 export async function reloadConfig(): Promise<{
   changed: boolean;
   applied: string[];
 }> {
-  return invokeCmd("reload_config");
+  const promise = invoke<{ changed: boolean; applied: string[] }>(
+    "reload_config",
+  );
+  return withTimeout(promise, 240_000, "reload_config");
 }
 
 export async function getConfig(): Promise<{

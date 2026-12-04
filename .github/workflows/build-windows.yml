@@ -134,3 +134,5 @@ jobs:
           files: |
             target/release/bundle/msi/*.msi
             yomi-*-x86_64-pc-windows-msvc.zip
+          # 路径没命中就失败：静默「成功但没有产物」的发布比失败更难查。
+          fail_on_unmatched_files: true

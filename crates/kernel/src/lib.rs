@@ -229,7 +229,7 @@ pub async fn build_kernel(
 
     // 运行期配置快照：派生一次（system_prompt 渲染、模型表校验、feature 拍平），
     // 之后所有消费方都从 store 现读，不再各自留启动副本。
-    let snapshot = crate::config::derive(config).await?;
+    let snapshot = crate::config::derive(config).await;
     let config_path = config_file.map_or_else(Config::write_path, std::path::Path::to_path_buf);
     let config_store = crate::config::ConfigStore::new(snapshot, config_path);
 

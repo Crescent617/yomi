@@ -173,7 +173,7 @@ pub async fn run(args: TuiArgs) -> Result<()> {
 }
 
 pub(crate) async fn create_local_kernel(config: &Config) -> Result<Arc<kernel::Kernel>> {
-    // config_file=None：TUI 本地内核不承接 reload RPC（`yomi config
+    // config_file=None：TUI 本地内核不承接 reload RPC（`yomi daemon
     // reload` 走 daemon），store 锚到 write_path 即可。
     let kernel = kernel::build_kernel(config, false, None)
         .await
