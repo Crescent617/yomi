@@ -928,6 +928,32 @@ export async function saveConfigToml(content: string): Promise<void> {
   return invokeCmd("save_config_toml", { content });
 }
 
+/** 盘上配置与运行中的差异（同 `yomi config status`）。 */
+export interface ConfigStatus {
+  path: string;
+  drift: boolean;
+  /** 盘上 reload 即可生效的段 */
+  hot: string[];
+  /** 盘上必须重启才生效的段 */
+  restart_only: string[];
+  /** 盘上那份解析失败的原因 */
+  invalid?: string;
+  /** 最近一次 reload 失败的原因 */
+  last_error?: string;
+}
+
+export async function getConfigStatus(): Promise<ConfigStatus> {
+  return invokeCmd("config_status");
+}
+
+/** 让 daemon 从磁盘重读配置（不整机重启）；同 `yomi config reload`。 */
+export async function reloadConfig(): Promise<{
+  changed: boolean;
+  applied: string[];
+}> {
+  return invokeCmd("reload_config");
+}
+
 export async function getConfig(): Promise<{
   model: string;
   context_window: number;
