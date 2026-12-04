@@ -12077,7 +12077,7 @@ async fn reconcile_rebuilds_instance_on_credential_change() {
         !Arc::ptr_eq(&instance.adapter, &adapter_before),
         "credential change must rebuild the adapter (new ws credentials)"
     );
-    assert_eq!(instance.config, rotated);
+    assert_eq!(*instance.config, rotated);
     intake.cancel();
 }
 
@@ -12186,7 +12186,7 @@ async fn reload_with_bad_credentials_keeps_old_connection() {
         Arc::ptr_eq(&instance.adapter, &adapter_before),
         "old adapter must stay in place"
     );
-    assert_eq!(instance.config, config, "old config untouched");
+    assert_eq!(*instance.config, config, "old config untouched");
     assert_eq!(hub.instances.len(), 1, "no staging residue in the map");
     intake.cancel();
 }
@@ -12226,7 +12226,7 @@ async fn reload_with_good_credentials_replaces_instance() {
         !Arc::ptr_eq(&instance.adapter, &adapter_before),
         "credential change must swap in the rebuilt adapter"
     );
-    assert_eq!(instance.config, rotated);
+    assert_eq!(*instance.config, rotated);
     assert_eq!(hub.instances.len(), 1, "no staging residue in the map");
     intake.cancel();
 }
@@ -12300,7 +12300,7 @@ async fn live_channel_config_reads_instance_config_and_falls_back() {
     let live = LiveChannelConfig {
         instances: Arc::clone(&hub.instances),
         name: "mock".to_string(),
-        startup: startup.clone(),
+        startup: Arc::new(startup.clone()),
     };
 
     // 实例缺席：退回启动快照。
