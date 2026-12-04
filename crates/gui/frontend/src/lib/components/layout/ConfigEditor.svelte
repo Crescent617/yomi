@@ -132,7 +132,7 @@
   }
 
   /// 三态（未应用 / 已应用 / 需重启）只有 daemon 知道：盘与运行中差在哪
-  /// 由 `config status` 决定，界面不自己推断。放在这里是为了 Save / Reload /
+  /// 由 `yomi daemon config` 决定，界面不自己推断。放在这里是为了 Save / Revert /
   /// Apply 与挂载都走同一条判断。
   async function syncAppliedState() {
     const status = await api.getConfigStatus().catch(() => null);
@@ -181,7 +181,7 @@
     if (
       dirty &&
       !window.confirm(
-        "Reload from daemon and discard your unsaved config changes?",
+        "Discard your unsaved changes and re-read the file from the daemon?",
       )
     ) {
       return;
@@ -261,7 +261,7 @@
   onMount(() => {
     void (async () => {
       await loadFromDisk(true);
-      // 盘上那份与运行中的差异（`yomi config status`）：有漂移就提示未应用，
+      // 盘上那份与运行中的差异（`yomi daemon config`）：有漂移就提示未应用，
       // 上次 reload 失败的原话也一并带出来。
       await syncAppliedState();
       await tick();
@@ -308,7 +308,7 @@
         class="inline-flex items-center gap-1 rounded-md border border-border bg-secondary/40 px-2.5 py-1 text-xs text-foreground transition-colors hover:bg-secondary/80 disabled:opacity-50"
       >
         <RotateCcw class="w-3 h-3 {reloading ? 'animate-spin' : ''}" />
-        Reload
+        Revert
       </button>
       <button
         type="button"

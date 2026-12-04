@@ -1,4 +1,4 @@
-//! 配置热更的生效入口：wire `Reload` 与 `yomi config reload`。
+//! 配置热更的生效入口：wire `Reload` 与 `yomi daemon reload`。
 //!
 //! 契约见 [`crate::config::effective`] 的模块文档，这里只负责编排：
 //! 读盘 → 校验 → 分类 → 派生 → 资源 reconcile → 换快照。
@@ -28,7 +28,7 @@ const _: () = assert!(
     "client budget must exceed worst-case apply + rollback"
 );
 
-/// 失败统一走这里：先记进 `last_error`（`yomi config status` 读得到），
+/// 失败统一走这里：先记进 `last_error`（`yomi daemon config` 读得到），
 /// 再把同一句话作为错误返回——两处不各写一句。
 fn refuse(store: &config::ConfigStore, message: String) -> KernelError {
     store.note_error(message.clone());
@@ -130,7 +130,7 @@ impl Kernel {
         }))
     }
 
-    /// 盘与内存的差异报告（wire `ConfigStatus` / `yomi config status`）。
+    /// 盘与内存的差异报告（wire `ConfigStatus` / `yomi daemon config`）。
     #[must_use]
     pub fn config_status(&self) -> StatusReport {
         self.config_store.status()

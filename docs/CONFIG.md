@@ -36,9 +36,7 @@ KIMI_AGENT_API_KEY = "sk-..."
 
 ## 修改后如何生效
 
-改完配置文件，用 `yomi config reload` 让运行中的 daemon 热更（不整机重启）。
-`yomi config status` 会告诉你盘上那份与运行中的差在哪、能不能热更。
-
+改完配置文件，`yomi daemon reload` 让运行中的 daemon 重读并应用，不必重启。
 字段只有两类：
 
 | 分类 | 字段 | reload 行为 |
@@ -46,9 +44,8 @@ KIMI_AGENT_API_KEY = "sk-..."
 | 值类 | 其余全部：`[agent]`、`[[models]]`、`[tasks]`、`[gc]`、`[features]`、`[[channels]]`、`auto_approve`、`max_checkpoints` | 立即生效。`[[channels]]` 走实例级收敛：gate 参数就地换、增删启停与凭据轮换走蓝绿重建（先探活再切换，凭据改错保留旧连接） |
 | 资源类 | `data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、`skill_folders`、`skill_scan_depth` | 拒绝并点名，改完 `yomi daemon restart`。这些在进程启动时已构建（数据库句柄、日志订阅、监听器、进程环境、技能扫描器），换不掉 |
 
-没有「部分生效」：命中资源类字段时，值类改动也不落——要么整份生效，要么整份不动。
-daemon 不改你的文件，reload 失败只把原因写进 `yomi config status` 的 `last_error`，
-盘上内容原样留着。
+命中资源类字段时整份都不落——要么全部生效，要么全部不动。daemon 不改写你的文件：
+reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 
 ---
 

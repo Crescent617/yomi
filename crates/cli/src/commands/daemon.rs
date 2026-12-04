@@ -4,7 +4,7 @@ use clap::Subcommand;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// `yomi config reload`：让 daemon 从磁盘热更配置（不整机重启）。
+/// `yomi daemon reload`：重读 config.toml 并应用到运行中的 daemon（不整机重启）。
 ///
 /// 值类字段（`agent` / `models` / `tasks` / `gc` / `channels` / `features` /
 /// `auto_approve` / `max_checkpoints` …）reload 即生效；资源类字段
@@ -37,16 +37,15 @@ pub async fn reload(_global: &GlobalArgs) -> Result<()> {
     Ok(())
 }
 
-/// `yomi config status`：盘上与运行中的差异——哪些能热更、哪些要重启、
-/// 盘上那份是否根本解析不了、上次 reload 为什么失败。daemon 没在跑也能
-/// 回答前两项之外的「上次失败原因」以外的部分（此时它只报盘上的内容）。
-pub async fn config_status(_global: &GlobalArgs) -> Result<()> {
+/// `yomi daemon config`：盘上与运行中的差异——哪些能热更、哪些要重启、
+/// 盘上那份是否根本解析不了、上次 reload 为什么失败。
+pub async fn config_diff(_global: &GlobalArgs) -> Result<()> {
     let kernel = crate::daemon::connect_strict().await?;
     let status = kernel::client::KernelApi::config_status(&kernel).await?;
     println!("config file: {}", status.path);
     if status.drift {
         if !status.hot.is_empty() {
-            println!("applies on `yomi config reload`: {}", status.hot.join(", "));
+            println!("applies on `yomi daemon reload`: {}", status.hot.join(", "));
         }
         if !status.restart_only.is_empty() {
             println!(
@@ -79,6 +78,10 @@ pub enum DaemonCommands {
     Restart,
     /// Check daemon status
     Status,
+    /// Re-read config.toml and apply it to the running daemon (no restart)
+    Reload,
+    /// Show how config.toml differs from what the daemon is running
+    Config,
     /// Print the daemon singleton lock file path for the configured data dir
     LockPath,
     /// Compute the blake3 hash of a socket auth password
@@ -289,6 +292,8 @@ pub async fn run(cmd: DaemonCommands, global: &GlobalArgs) -> Result<()> {
             crate::daemon::restart_daemon().await?;
             println!("Daemon restarted");
         }
+        DaemonCommands::Reload => return reload(global).await,
+        DaemonCommands::Config => return config_diff(global).await,
         DaemonCommands::Status => {
             let status = crate::daemon::daemon_status().await?;
             println!("{status}");
