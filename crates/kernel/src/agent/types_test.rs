@@ -230,3 +230,59 @@ fn shared_reads_models_default_and_approve_level_from_the_store() {
         crate::permission::Level::Dangerous
     );
 }
+
+/// `agent.compactor` 是值类字段：每次 spawn 由 `with_per_session` 对齐到调用方
+/// 手里那份快照（同一次 run 的 prompt 与参数必须来自同一份配置）。
+#[test]
+fn with_per_session_refreshes_compactor_from_the_snapshot() {
+    let mut models = BTreeMap::new();
+    models.insert("default".to_string(), model("default"));
+    let shared = AgentShared::with_data_dir(
+        crate::config::test_store(Arc::new(models), "default"),
+        None,
+        None,
+        Some(crate::compactor::Compactor::default()),
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        std::path::PathBuf::from("."),
+    );
+    let before = shared
+        .with_per_session(&shared.snapshot(), None, None)
+        .compactor
+        .expect("compactor is installed")
+        .threshold_ratio;
+
+    // 模拟一次 reload：阈值调低。
+    let mut config = crate::config::Config::default();
+    config.models = vec![model("default")];
+    config.agent.compactor.threshold_ratio = 0.5;
+    shared
+        .config
+        .commit(futures::executor::block_on(crate::config::derive(&config)));
+
+    let after = shared
+        .with_per_session(&shared.snapshot(), None, None)
+        .compactor
+        .expect("compactor is installed")
+        .threshold_ratio;
+    assert_eq!(after, 0.5);
+    assert_ne!(before, after);
+}
+
+/// 不装压缩器的 shared（测试与无压缩器路径）不会被 `with_per_session`
+/// 凭空装一个：`None` 的语义要保持。
+#[test]
+fn with_per_session_keeps_a_missing_compactor_missing() {
+    let mut models = BTreeMap::new();
+    models.insert("default".to_string(), model("default"));
+    let shared = shared_with(models, "default", None);
+    assert!(shared.compactor.is_none());
+    assert!(shared
+        .with_per_session(&shared.snapshot(), None, None)
+        .compactor
+        .is_none());
+}

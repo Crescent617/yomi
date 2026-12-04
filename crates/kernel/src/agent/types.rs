@@ -515,11 +515,13 @@ impl AgentShared {
     /// Create a new `AgentShared` with per-session resources added
     ///
     /// 每 spawn 一次（= 一次 run 的工作单元边界）。per-session 输入由调用方
-    /// 传入；值类配置在这里对齐到当前快照——`agent.compactor` 就是这样跟着
-    /// reload 走的（其余值类字段由各消费者现读）。
+    /// 传入；值类配置对齐到调用方手里那份快照——`agent.compactor` 就是这样
+    /// 跟着 reload 走的（其余值类字段由各消费者现读）。快照由调用方传入而
+    /// 不是这里现读：同一次 spawn 的 prompt 与参数必须来自同一份配置。
     #[must_use]
     pub fn with_per_session(
         &self,
+        snapshot: &crate::config::Snapshot,
         permission_state: Option<crate::permission::PermissionState>,
         checkpoint_store: Option<Arc<dyn crate::checkpoint::CheckpointStore>>,
     ) -> Self {
@@ -527,7 +529,7 @@ impl AgentShared {
         let compactor = self
             .compactor
             .as_ref()
-            .map(|_| self.config.get().agent.compactor.clone());
+            .map(|_| snapshot.agent.compactor.clone());
         Self {
             permission_state,
             checkpoint_store,

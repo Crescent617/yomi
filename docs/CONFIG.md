@@ -130,7 +130,7 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 | `keep_pinned` | boolean | 跳过置顶会话 | `true` |
 | `sweep_orphans` | boolean | 清扫孤儿文件 | `true` |
 | `vacuum` | boolean | 删除后执行 VACUUM | `false` |
-| `auto` | boolean | daemon 启动时 + 每日 0 点自动执行（真实删除）；每轮现读，改后下一轮生效 | `false` |
+| `auto` | boolean | daemon 启动时 + 每日 0 点自动执行（真实删除）；每轮现读，改后下一轮生效（关掉立即停，打开要等到下一个 0 点） | `false` |
 
 `yomi gc` 命令行参数未指定时回落到此配置。
 

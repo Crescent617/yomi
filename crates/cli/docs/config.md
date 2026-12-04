@@ -20,7 +20,7 @@
 - `[env]` 段：启动时注入进程环境且**覆盖宿主同名变量**；改与删都须 `daemon restart` 才生效——重启子进程会先清掉旧注入值再重读 `[env]`。
 - 改完配置如何生效（`yomi daemon reload` 的分段规则）：
   - **值类（其余全部）**：立即生效。`[[channels]]` 走实例级收敛——gate 参数（`require_mention`、白名单等）就地换；增删启停与凭据轮换走蓝绿重建（先探活再切换，凭据改错保留旧连接）。
-  - **资源类**：`data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、`skill_folders`、`skill_scan_depth`——进程启动时已构建，reload 拒绝并点名，改完 `yomi daemon restart`。
+  - **资源类**：`data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、`skill_folders`、`skill_scan_depth`、`max_checkpoints`——进程启动时已构建，reload 拒绝并点名，改完 `yomi daemon restart`。
   - 没有部分生效：命中资源类时值类改动也不落。daemon 不改你的文件，失败原因见 `yomi daemon config`，盘上内容原样保留。
 - GUI 另从 `~/.env`（Windows 为 `%USERPROFILE%\.env`）读环境变量，改后重启 GUI。
 - 出站连接遵循标准代理环境变量：`[env]` 里设 `HTTPS_PROXY`（大小写皆可，`ALL_PROXY` 兜底）后，飞书长连接与 REST 调用一起走该 HTTP 代理；`NO_PROXY` 列出的主机直连。都未设时全部直连。

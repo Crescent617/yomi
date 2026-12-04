@@ -937,8 +937,14 @@ export async function getConfigToml(): Promise<{
   return invokeCmd("get_config_toml");
 }
 
+/**
+ * 写盘（服务端同 reload 抢同一把写盘锁，一次 reload 在飞时要排队）。
+ * 默认 30s 会在排队时误报 "Save failed"，而 daemon 随后照样落盘——
+ * 预算跟 reload 对齐。
+ */
 export async function saveConfigToml(content: string): Promise<void> {
-  return invokeCmd("save_config_toml", { content });
+  const promise = invoke<void>("save_config_toml", { content });
+  return withTimeout(promise, 240_000, "save_config_toml");
 }
 
 /** 盘上配置与运行中的差异（同 `yomi daemon config`）。 */

@@ -18,14 +18,20 @@ use super::Kernel;
 /// 最坏 10s 探活 + 5s 停等，串行 N 个也不能无限拖住 reload 锁。
 pub const RELOAD_RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 
-/// reload RPC 的客户端预算：最坏 = apply + 回滚两次收敛，再留一分钟余量。
+/// 等 reload 锁的上限：另一个 reload 或 `SetConfig` 正在跑时排队，超时就
+/// 报「忙」而不是无限等——wait 不设上限，reload 的总时长就没有上界，下面
+/// 的客户端预算也就形同虚设。
+pub const RELOAD_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// reload RPC 的客户端预算：最坏 = 等锁 + apply + 回滚两次收敛，再留余量。
 /// 客户端比服务端短会让 client 先报失败、daemon 还在锁里落定，所以两者的
 /// 关系用编译期断言钉住。
 pub const RELOAD_CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(3);
 
 const _: () = assert!(
-    RELOAD_CLIENT_TIMEOUT.as_secs() > 2 * RELOAD_RECONCILE_TIMEOUT.as_secs(),
-    "client budget must exceed worst-case apply + rollback"
+    RELOAD_CLIENT_TIMEOUT.as_secs()
+        > RELOAD_LOCK_WAIT.as_secs() + 2 * RELOAD_RECONCILE_TIMEOUT.as_secs(),
+    "client budget must exceed worst-case lock wait + apply + rollback"
 );
 
 /// 失败统一走这里：先记进 `last_error`（`yomi daemon config` 读得到），
@@ -41,7 +47,14 @@ impl Kernel {
     /// 返回 `{ changed, applied }`：`applied` 是这次真正生效的段。
     pub async fn reload_config(&self) -> Result<serde_json::Value> {
         let store = self.config_store.clone();
-        let _guard = store.reload_lock().await;
+        let _guard = tokio::time::timeout(RELOAD_LOCK_WAIT, store.reload_lock())
+            .await
+            .map_err(|_| {
+                // 排队超时是「忙」，不是配置错误：不记 last_error。
+                KernelError::config(
+                    "another config change is still in progress; try `yomi daemon reload` again",
+                )
+            })?;
 
         let path = store.path().to_path_buf();
         let content = match std::fs::read_to_string(&path) {

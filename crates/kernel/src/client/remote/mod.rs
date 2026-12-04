@@ -35,8 +35,15 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const RELOAD_TIMEOUT: Duration = crate::kernel::reload::RELOAD_CLIENT_TIMEOUT;
 /// Heartbeat interval in seconds.
 const HEARTBEAT_INTERVAL_SECS: u64 = 2;
-/// Heartbeat timeout in seconds (3 missed heartbeats).
+/// Heartbeat timeout in seconds (3 missed keepalives).
 const HEARTBEAT_TIMEOUT_SECS: u64 = 6;
+
+// 服务端的保活必须比这里的判死窗口短，否则长 RPC（读循环阻塞）期间
+// 连接会被自己人判死：客户端报失败，daemon 还在锁里落定。
+const _: () = assert!(
+    crate::server::KEEPALIVE_INTERVAL.as_secs() * 2 <= HEARTBEAT_TIMEOUT_SECS,
+    "server keepalive must be at most half the client's liveness window"
+);
 
 type PendingMap = dashmap::DashMap<
     u64,
@@ -220,6 +227,14 @@ impl RemoteKernel {
                         let msg = match decode_inbound(&payload) {
                             InboundFrame::Msg(m) => {
                                 consecutive_bad_frames = 0;
+                                // 收到任何一帧都说明对端活着：服务端的读循环
+                                // 在长 RPC（reload 的频道探活、扩展安装）期间
+                                // 是阻塞的，回不了 Pong，但它自己的保活 Ping
+                                // 照样从 writer 侧发出——心跳判活看的是「有没有
+                                // 帧进来」，不是「有没有 Pong」。
+                                *last_pong
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) = tokio::time::Instant::now();
                                 *m
                             }
                             InboundFrame::Undecodable { error, .. } => {

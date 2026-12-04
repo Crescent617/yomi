@@ -48,7 +48,7 @@
   const dirty = $derived(content !== disk_content);
 
   const restartMessage =
-    "Restart the daemon?\n\nOnly needed for data_dir / log_dir / socket_auth_hash / [env] / skill folders / skill scan depth — everything else applies with Apply. All running sessions and tasks will be interrupted; chat history is preserved.";
+    "Restart the daemon?\n\nOnly needed for data_dir / log_dir / socket_auth_hash / [env] / skill folders / skill scan depth / max_checkpoints — everything else applies with Apply. All running sessions and tasks will be interrupted; chat history is preserved.";
 
   const daemonButtonTitle = $derived(
     dirty
@@ -224,12 +224,16 @@
   }
 
   async function apply() {
-    if (dirty || applying || saving || loading || reloading) return;
+    if (dirty || applying || saving || loading || reloading || restarting)
+      return;
     applying = true;
     applyError = null;
     try {
       const result = await api.reloadConfig();
       await syncAppliedState();
+      // 右侧「生效配置」面板跟的是运行中的值，Apply 之后要重取。
+      const toml = await api.getConfigToml().catch(() => null);
+      if (toml) full_config = toml.full_config;
       showNotification(
         result.changed && result.applied.length > 0
           ? `Applied: ${result.applied.join(", ")}`
@@ -328,10 +332,18 @@
       <button
         type="button"
         onclick={apply}
-        disabled={dirty || applying || saving || loading || reloading}
+        disabled={dirty ||
+          applying ||
+          saving ||
+          loading ||
+          reloading ||
+          restarting ||
+          appState.config_restart_required}
         title={dirty
           ? "Save the config first"
-          : "Apply the saved config to the running daemon (no restart)"}
+          : appState.config_restart_required
+            ? "Saved changes touch restart-only fields — use Restart"
+            : "Apply the saved config to the running daemon (no restart)"}
         class="inline-flex items-center gap-1 rounded-md border border-success/30 bg-success/10 px-2.5 py-1 text-xs font-medium text-success transition-colors hover:border-success/40 hover:bg-success/15 disabled:pointer-events-none disabled:opacity-50"
       >
         <Zap class="w-3 h-3 {applying ? 'animate-pulse' : ''}" />
@@ -342,7 +354,7 @@
         <button
           type="button"
           onclick={() => (restartConfirmOpen = true)}
-          disabled={restarting || dirty}
+          disabled={restarting || dirty || applying}
           class="inline-flex items-center gap-1 rounded-md border border-warning/30 bg-warning/10 px-2.5 py-1 text-xs font-medium text-warning transition-colors hover:border-warning/40 hover:bg-warning/15 disabled:pointer-events-none disabled:opacity-50"
         >
           <RefreshCw class="w-3 h-3 {restarting ? 'animate-spin' : ''}" />
