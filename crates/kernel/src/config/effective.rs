@@ -238,7 +238,7 @@ impl ConfigStore {
     }
 
     /// 配置文件的读写路径（单点事实源：reload 读它，`/bind` 与 `SetConfig`
-    /// 写它，CLI 的 `config status` 比对它）。
+    /// 写它，CLI 的 `yomi daemon config` 比对它）。
     pub fn path(&self) -> &Path {
         &self.inner.path
     }
@@ -267,7 +267,7 @@ impl ConfigStore {
         self.inner.snapshot.store(Arc::new(snapshot));
     }
 
-    /// 盘与内存的差异报告：`config status` 的唯一数据源。
+    /// 盘与内存的差异报告：`yomi daemon config` 的唯一数据源。
     ///
     /// 只做解析 + diff，不做派生（status 不该因为一份坏配置而失败在派生上）。
     pub fn status(&self) -> StatusReport {
@@ -300,7 +300,7 @@ impl ConfigStore {
     }
 }
 
-/// `config status` 的返回结构。
+/// `yomi daemon config` 的返回结构。
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StatusReport {
     pub path: String,

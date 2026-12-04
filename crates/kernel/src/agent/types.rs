@@ -436,7 +436,7 @@ pub struct AgentShared {
     /// changes. Empty when not running under a daemon.
     pub cron_scheduler: Arc<std::sync::Mutex<Option<Arc<crate::cron::CronScheduler>>>>,
     /// 运行期配置快照的唯一来源：模型表、默认模型、审批级别都从这里现读，
-    /// 所以 `yomi config reload` 之后新建的会话立刻用上新值。构造时注入一次，
+    /// 所以 `yomi daemon reload` 之后新建的会话立刻用上新值。构造时注入一次，
     /// 之后只被 reload 换掉——没有第二份副本可漂移。
     pub config: crate::config::ConfigStore,
 }

@@ -107,7 +107,7 @@ pub trait KernelApi: Send + Sync {
     /// 返回 `{ changed, applied }`。
     async fn reload(&self) -> Result<serde_json::Value>;
 
-    /// 盘上与运行中的配置差异（wire `ConfigStatus`）：`yomi config status`。
+    /// 盘上与运行中的配置差异（wire `ConfigStatus`）：`yomi daemon config`。
     async fn config_status(&self) -> Result<crate::config::StatusReport>;
 
     // ── Files ────────────────────────────────────────────────────────────

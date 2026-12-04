@@ -936,7 +936,7 @@ export async function saveConfigToml(content: string): Promise<void> {
   return invokeCmd("save_config_toml", { content });
 }
 
-/** 盘上配置与运行中的差异（同 `yomi config status`）。 */
+/** 盘上配置与运行中的差异（同 `yomi daemon config`）。 */
 export interface ConfigStatus {
   path: string;
   drift: boolean;
@@ -954,7 +954,7 @@ export async function getConfigStatus(): Promise<ConfigStatus> {
   return invokeCmd("config_status");
 }
 
-/** 让 daemon 从磁盘重读配置（不整机重启）；同 `yomi config reload`。 */
+/** 让 daemon 从磁盘重读配置（不整机重启）；同 `yomi daemon reload`。 */
 export async function reloadConfig(): Promise<{
   changed: boolean;
   applied: string[];

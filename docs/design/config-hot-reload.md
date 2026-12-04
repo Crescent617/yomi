@@ -1,14 +1,14 @@
 # 配置热更新（config hot-reload）
 
-`yomi config reload` 让运行中的 daemon 从磁盘重读配置，不整机重启。字段分两类
-的规则、用户视角的生效方式见 [`docs/CONFIG.md`](../CONFIG.md)「修改后如何生效」——
-本文只写实现侧为什么这样切、以及不变量是什么。
+`yomi daemon reload` 让运行中的 daemon 从磁盘重读配置，不整机重启；差异查询是
+`yomi daemon config`。字段两分的规则与用户视角见 [`docs/CONFIG.md`](../CONFIG.md)
+「修改后如何生效」——本文只写实现侧的切法与不变量。
 
 ## 三条契约
 
 1. **盘是意图**。配置文件是用户的文档。daemon 的任何失败路径都不写它：不校验
    回写、不回滚、不备份、不落 `.bak`。失败只记进 `ConfigStore` 的 `last_error`，
-   由 `yomi config status` 展示。
+   由 `yomi daemon config` 展示。
 2. **内存是已生效**。`ConfigStore` 持有最近一次成功应用后派生出的 `Snapshot`。
    工作单元（一次 agent run、一条频道消息、一轮 GC、一次模型解析）在开始时取一次
    快照，生命周期内不变——所以热更的语义是「下一个工作单元生效」，不是「正在跑的
@@ -30,7 +30,7 @@
 5. `derive()` 派生新快照（system_prompt 渲染、feature 拍平、模型表建表）。
 6. `[[channels]]` 有差异 → `ChannelHub::reconcile` 实例级收敛（见下），
    失败则以旧配置再收敛一次还原实例，仍报错、仍不 commit。
-7. `commit()` 一次换快照。响应 `{changed, hot, reconciled}`。
+7. `commit()` 一次换快照。响应 `{changed, applied}`。
 
 ## 为什么消费方必须现读快照
 
@@ -69,8 +69,9 @@ channel 凭据/平台变化才重建（唯一断 ws 的分支）：起新实例 
 
 | 主题 | 位置 |
 | --- | --- |
-| 快照、diff、分类、status | `crates/kernel/src/config/effective.rs` |
-| reload 编排 | `crates/kernel/src/kernel/reload.rs` |
-| 实例收敛与蓝绿 | `crates/kernel/src/channels/hub/mod.rs`（`reconcile` / `rebuild_instance`） |
+| 快照、diff、分类、`daemon config` 的数据源 | `crates/kernel/src/config/effective.rs` |
+| reload 编排与超时预算 | `crates/kernel/src/kernel/reload.rs` |
+| 实例生命周期（起/探活/转正/停/重建） | `crates/kernel/src/channels/hub/instance.rs` |
+| 实例对账 | `crates/kernel/src/channels/hub/reconcile.rs` |
 | wire 入口 | `ReqMethod::Reload`、`ReqMethod::ConfigStatus` |
-| CLI | `yomi config reload`、`yomi config status` |
+| CLI | `yomi daemon reload`、`yomi daemon config` |
