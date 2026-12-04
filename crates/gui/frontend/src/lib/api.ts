@@ -58,6 +58,14 @@ export function errorMessage(e: unknown): string {
   }
 }
 
+/// daemon 的原话，去掉传输层包装：`RPC error [code]: Configuration error: …`
+/// 只留最后那句可读的——界面里直接显示错误时用这个。
+export function daemonErrorMessage(e: unknown): string {
+  return errorMessage(e)
+    .replace(/^RPC error \[[^\]]*\]:\s*/, "")
+    .replace(/^(Configuration|Storage|Session|Agent) error:\s*/, "");
+}
+
 export interface DebugFileChunk {
   content: string;
   path: string;

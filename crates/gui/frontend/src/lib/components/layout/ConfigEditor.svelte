@@ -131,10 +131,22 @@
     }
   }
 
+  /// 三态（未应用 / 已应用 / 需重启）只有 daemon 知道：盘与运行中差在哪
+  /// 由 `config status` 决定，界面不自己推断。放在这里是为了 Save / Reload /
+  /// Apply 与挂载都走同一条判断。
+  async function syncAppliedState() {
+    const status = await api.getConfigStatus().catch(() => null);
+    if (!status) return;
+    appState.config_applied = !status.drift;
+    appState.config_restart_required =
+      status.drift && status.restart_only.length > 0;
+    if (status.invalid) applyError = status.invalid;
+    else if (status.last_error) applyError = status.last_error;
+  }
+
   async function loadFromDisk(initial = false): Promise<boolean> {
     if (initial) loading = true;
     else reloading = true;
-    const previousDiskContent = disk_content;
     try {
       const toml = await api.getConfigToml();
       content = toml.content;
@@ -150,10 +162,6 @@
         editor = await createConfigEditor(toml.content);
       }
       flagErrorLine(null);
-      if (!initial && toml.content !== previousDiskContent) {
-        appState.config_restart_required = true;
-        appState.config_applied = false;
-      }
       return true;
     } catch (e: unknown) {
       console.error("Failed to load config:", e);
@@ -179,6 +187,7 @@
       return;
     }
     if (await loadFromDisk()) {
+      await syncAppliedState();
       showNotification("Reloaded from daemon", "success");
     }
   }
@@ -192,10 +201,10 @@
     try {
       await api.saveConfigToml(snapshot);
       disk_content = snapshot;
-      // 写完只是落盘：值类字段要 Apply 才生效，资源类字段才需要重启。
-      appState.config_restart_required = false;
-      appState.config_applied = false;
+      // 写完只是落盘：值类字段要 Apply 才生效，资源类字段才需要重启——
+      // 到底是哪一种，问 daemon。
       applyError = null;
+      await syncAppliedState();
       showNotification("Config saved to daemon", "success");
     } catch (e: unknown) {
       console.error("Failed to save config:", e);
@@ -213,8 +222,7 @@
     applyError = null;
     try {
       const result = await api.reloadConfig();
-      appState.config_applied = true;
-      appState.config_restart_required = false;
+      await syncAppliedState();
       showNotification(
         result.changed && result.applied.length > 0
           ? `Applied: ${result.applied.join(", ")}`
@@ -224,7 +232,7 @@
     } catch (e: unknown) {
       // daemon 拒绝（资源类字段 / 解析失败 / channel 起不来）时内存与磁盘
       // 都不动，原话就是最准的说明——原样显示，不加工。
-      const message = api.errorMessage(e);
+      const message = api.daemonErrorMessage(e);
       applyError = message;
       appState.config_applied = false;
       appState.config_restart_required = message.includes("daemon restart");
@@ -255,18 +263,7 @@
       await loadFromDisk(true);
       // 盘上那份与运行中的差异（`yomi config status`）：有漂移就提示未应用，
       // 上次 reload 失败的原话也一并带出来。
-      const status = await api.getConfigStatus().catch(() => null);
-      if (status) {
-        if (status.drift) {
-          appState.config_applied = false;
-          appState.config_restart_required = status.restart_only.length > 0;
-        } else {
-          appState.config_applied = true;
-          appState.config_restart_required = false;
-        }
-        if (status.invalid) applyError = status.invalid;
-        else if (status.last_error) applyError = status.last_error;
-      }
+      await syncAppliedState();
       await tick();
       if (!container) return;
       editor = await createConfigEditor(content);

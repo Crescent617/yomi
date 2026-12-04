@@ -15,10 +15,6 @@ test.use({ deviceScaleFactor: 2, viewport: { width: 720, height: 640 } });
 
 const HOME = "/Users/demo";
 
-function entry(name: string, kind: "dir" | "file", size = 0) {
-  return { name, kind, size, mtime_ms: 1764000000000 };
-}
-
 // 14 个可见目录（够在 640px 视口内滚出滚动条）+ 2 个隐藏目录
 // （picker 会过滤它们，留着验证过滤行为）+ 1 个文件。
 const homeDirs = [
