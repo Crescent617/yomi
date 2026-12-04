@@ -38,6 +38,8 @@
 
   let restarting = $state(false);
   let restartConfirmOpen = $state(false);
+  let applying = $state(false);
+  let applyError = $state<string | null>(null);
   let effectiveCollapsed = $state(false);
 
   let container = $state<HTMLElement>();
@@ -46,12 +48,12 @@
   const dirty = $derived(content !== disk_content);
 
   const restartMessage =
-    "Restart the daemon to apply config changes?\n\nAll running sessions and tasks will be interrupted. Chat history is preserved.";
+    "Restart the daemon?\n\nOnly needed for data_dir / log_dir / socket_auth_hash / [env] / skill folders / skill scan depth — everything else applies with Apply. All running sessions and tasks will be interrupted; chat history is preserved.";
 
   const daemonButtonTitle = $derived(
     dirty
       ? "Save config changes before restarting"
-      : "Restart the daemon to apply config changes",
+      : "Restart the daemon (only some fields need it)",
   );
 
   const saveStatus = $derived.by(() => {
@@ -59,10 +61,10 @@
     if (saveError) return "Save failed";
     if (dirty) return "Unsaved changes";
     if (appState.config_restart_required) {
-      return "Saved to daemon · Restart required";
+      return "Saved · restart required";
     }
     if (appState.config_applied) return "Applied";
-    return "Saved to daemon";
+    return "Saved · not applied";
   });
 
   const saveStatusClass = $derived(
@@ -190,8 +192,10 @@
     try {
       await api.saveConfigToml(snapshot);
       disk_content = snapshot;
-      appState.config_restart_required = true;
+      // 写完只是落盘：值类字段要 Apply 才生效，资源类字段才需要重启。
+      appState.config_restart_required = false;
       appState.config_applied = false;
+      applyError = null;
       showNotification("Config saved to daemon", "success");
     } catch (e: unknown) {
       console.error("Failed to save config:", e);
@@ -200,6 +204,33 @@
       showNotification("Save failed", "error");
     } finally {
       saving = false;
+    }
+  }
+
+  async function apply() {
+    if (dirty || applying || saving || loading || reloading) return;
+    applying = true;
+    applyError = null;
+    try {
+      const result = await api.reloadConfig();
+      appState.config_applied = true;
+      appState.config_restart_required = false;
+      showNotification(
+        result.changed && result.applied.length > 0
+          ? `Applied: ${result.applied.join(", ")}`
+          : "Config unchanged",
+        "success",
+      );
+    } catch (e: unknown) {
+      // daemon 拒绝（资源类字段 / 解析失败 / channel 起不来）时内存与磁盘
+      // 都不动，原话就是最准的说明——原样显示，不加工。
+      const message = api.errorMessage(e);
+      applyError = message;
+      appState.config_applied = false;
+      appState.config_restart_required = message.includes("daemon restart");
+      showNotification("Apply failed", "error");
+    } finally {
+      applying = false;
     }
   }
 
@@ -222,6 +253,20 @@
   onMount(() => {
     void (async () => {
       await loadFromDisk(true);
+      // 盘上那份与运行中的差异（`yomi config status`）：有漂移就提示未应用，
+      // 上次 reload 失败的原话也一并带出来。
+      const status = await api.getConfigStatus().catch(() => null);
+      if (status) {
+        if (status.drift) {
+          appState.config_applied = false;
+          appState.config_restart_required = status.restart_only.length > 0;
+        } else {
+          appState.config_applied = true;
+          appState.config_restart_required = false;
+        }
+        if (status.invalid) applyError = status.invalid;
+        else if (status.last_error) applyError = status.last_error;
+      }
       await tick();
       if (!container) return;
       editor = await createConfigEditor(content);
@@ -277,6 +322,18 @@
         <Save class="w-3 h-3" />
         Save
       </button>
+      <button
+        type="button"
+        onclick={apply}
+        disabled={dirty || applying || saving || loading || reloading}
+        title={dirty
+          ? "Save the config first"
+          : "Apply the saved config to the running daemon (no restart)"}
+        class="inline-flex items-center gap-1 rounded-md border border-success/30 bg-success/10 px-2.5 py-1 text-xs font-medium text-success transition-colors hover:border-success/40 hover:bg-success/15 disabled:pointer-events-none disabled:opacity-50"
+      >
+        <Zap class="w-3 h-3 {applying ? 'animate-pulse' : ''}" />
+        {applying ? "Applying…" : "Apply"}
+      </button>
       <div class="h-5 w-px bg-border"></div>
       <span title={daemonButtonTitle}>
         <button
@@ -310,6 +367,20 @@
           <div bind:this={container} class="absolute inset-0"></div>
         </div>
 
+        {#if applyError && !saveError}
+          <div
+            class="flex w-full shrink-0 items-start gap-2 border-t border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning"
+          >
+            <AlertCircle class="mt-0.5 h-3.5 w-3.5 shrink-0" />
+            <span class="whitespace-pre-wrap">{applyError}</span>
+            <button
+              type="button"
+              class="ml-auto shrink-0 rounded p-0.5 hover:bg-warning/20"
+              title="Dismiss"
+              onclick={() => (applyError = null)}>✕</button
+            >
+          </div>
+        {/if}
         {#if saveError}
           <button
             type="button"

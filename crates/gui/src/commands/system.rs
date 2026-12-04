@@ -151,6 +151,29 @@ pub async fn save_config_toml(state: State<'_, AppState>, content: String) -> Re
         .map_err(GuiError::kernel)
 }
 
+/// `yomi config reload` 的 GUI 入口（同一具名入口：wire `Reload` →
+/// `Kernel::reload_config`）。返回 `{ changed, applied }`；资源类字段命中时
+/// 报错、内存与磁盘都不动。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn reload_config(state: State<'_, AppState>) -> Result<serde_json::Value, GuiError> {
+    state
+        .kernel_snapshot()
+        .reload()
+        .await
+        .map_err(GuiError::kernel)
+}
+
+/// 盘上与运行中的差异（`yomi config status` 的 GUI 入口）。
+#[tauri::command(rename_all = "snake_case")]
+pub async fn config_status(state: State<'_, AppState>) -> Result<serde_json::Value, GuiError> {
+    let status = state
+        .kernel_snapshot()
+        .config_status()
+        .await
+        .map_err(GuiError::kernel)?;
+    serde_json::to_value(status).map_err(|e| GuiError::unknown(e.to_string()))
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub async fn get_config(state: State<'_, AppState>) -> Result<serde_json::Value, GuiError> {
     let kernel_config = state

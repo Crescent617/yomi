@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - 新增 `yomi config reload`：daemon 从磁盘热更配置、不整机重启，改完不必再重启 daemon。模型、默认模型、审批级别、`agent`、`tasks`、`gc`、`features`、`max_checkpoints` 以及整个 `[[channels]]` 段都立即生效（`require_mention` 等 gate 参数就地换；增删启停与凭据轮换走实例重建，先探活再切换，凭据改错保留旧连接）。
 - 新增 `yomi config status`：盘上配置与运行中的差异——哪些段能热更、哪些要重启、盘上那份解析不了的原因、上次 reload 为什么失败。
+- GUI 配置编辑器新增「Apply」：保存后不必重启 daemon 就能让改动生效（原先只有 Restart 一条路）。被拒的改动（资源类字段写错、TOML 语法错、channel 起不来）在编辑器里原话显示，daemon 不会改你的文件。
 - `data_dir`/`log_dir`/`socket_auth_hash`/`[env]`/`skill_folders`/`skill_scan_depth` 改完仍需 `yomi daemon restart`：这些在进程启动时已构建，`yomi config reload` 会拒绝并点名，且同一份改动里的其它字段也不会被单独应用（要么整份生效，要么整份不动）。daemon 不再改写你的配置文件：reload 失败时盘上内容原样保留，原因写在 `yomi config status` 里。
 - 飞书回复里的 `<details>`/`<summary>` 折叠块渲染成真正可折叠的面板：摘要是面板标题，标题前带箭头，展开时箭头转向下方，默认收起；此前标签会当字面文本显示。正文里嵌套的折叠块同样嵌套呈现。
 - 浏览器可以直连 daemon 的 ws 监听：鉴权 token 可放在子协议 `yomi.auth.<token>` 里（浏览器无法给 WebSocket 设请求头），服务端回显 `yomi.v1`；带 `Authorization` 头的客户端行为不变。
