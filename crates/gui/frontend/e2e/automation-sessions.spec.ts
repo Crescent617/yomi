@@ -107,13 +107,7 @@ async function boot(
   );
 
   await page.addInitScript(
-    ({
-      project,
-      conversations,
-      automation,
-      activeSessionId,
-      automationPageSize,
-    }) => {
+    ({ project, conversations, automation, automationPageSize }) => {
       const w = window as unknown as {
         __invokeLog: { cmd: string; args?: Record<string, unknown> }[];
         __TAURI_INTERNALS__: Record<string, unknown>;
