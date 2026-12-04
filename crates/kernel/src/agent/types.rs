@@ -513,15 +513,25 @@ impl AgentShared {
     }
 
     /// Create a new `AgentShared` with per-session resources added
+    ///
+    /// 每 spawn 一次（= 一次 run 的工作单元边界）。per-session 输入由调用方
+    /// 传入；值类配置在这里对齐到当前快照——`agent.compactor` 就是这样跟着
+    /// reload 走的（其余值类字段由各消费者现读）。
     #[must_use]
     pub fn with_per_session(
         &self,
         permission_state: Option<crate::permission::PermissionState>,
         checkpoint_store: Option<Arc<dyn crate::checkpoint::CheckpointStore>>,
     ) -> Self {
+        // `None` 表示这个 shared 不装压缩器（测试与无压缩器路径），保持原样。
+        let compactor = self
+            .compactor
+            .as_ref()
+            .map(|_| self.config.get().agent.compactor.clone());
         Self {
             permission_state,
             checkpoint_store,
+            compactor,
             channel_hub: self.channel_hub.clone(),
             event_bus: self.event_bus.clone(),
             background_tasks: Arc::clone(&self.background_tasks),

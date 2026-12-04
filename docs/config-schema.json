@@ -243,7 +243,7 @@
       "description": "Garbage-collection policy for expired session resources (`[gc]` section).\n\nThese are *policy* settings: what to collect and, for the daemon, how\noften. Whether a run actually deletes (`dry_run`) is a per-invocation\nflag and deliberately not configurable here.",
       "properties": {
         "auto": {
-          "description": "Run gc automatically in the daemon (opt-in; performs real deletions).\nRuns once at startup and then every day at local midnight.",
+          "description": "Run gc automatically in the daemon (opt-in; performs real deletions).\nThe daemon's gc loop re-reads this each round, so turning it on or off\napplies without a restart; a round runs once at startup and then every\nday at local midnight.",
           "type": "boolean"
         },
         "keep_pinned": {

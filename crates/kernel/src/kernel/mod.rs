@@ -465,8 +465,8 @@ impl Kernel {
     /// 参数都在运行期经它现读，构造时不再另收一份副本。
     ///
     /// # Errors
-    /// 配置校验（含重名 `[[models]]`）在 [`crate::config::derive`] 里已经做过；
-    /// 这里只可能因存储/池初始化失败而报错。
+    /// 配置校验（含重名 `[[models]]`）在解析阶段（[`crate::config::parse_effective_config`]
+    /// → `Config::validate`）已经做过；这里只可能因存储/池初始化失败而报错。
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         storage: &StorageSet,
@@ -609,51 +609,53 @@ impl Kernel {
         self.start_auto_gc();
     }
 
-    /// Garbage-collect expired session resources when `[gc] auto` is enabled.
-    /// Runs once at startup (catching up for downtime and missed midnights)
-    /// and then every day at local midnight; per-run failures are logged and
-    /// never interrupt the loop.
+    /// Garbage-collect expired session resources.
+    ///
+    /// 循环常驻，每轮现读 `[gc]`：`auto` 关掉只跳过本轮，`retention_days`
+    /// 之类改了下一轮即生效（值类字段，不重启）。循环本身是与进程同寿命的
+    /// 一条后台任务，不随 reload 重建。先跑一轮兜停机期间的过期会话，之后
+    /// 每日本地零点一轮；单轮失败只记日志，不中断循环。
     fn start_auto_gc(&self) {
-        if !self.cfg().gc.auto {
-            return;
-        }
+        let config = self.config_store.clone();
         let storage = self.storage.clone();
-        let base_opts = crate::storage::GcOptions::from_config(&self.cfg().gc, false);
         let conductor = self.conductor.clone();
         let agent_shared = self.agent_shared.clone();
         let input_bus = self.input_bus.clone();
         let token = self.shutdown.child_token();
         tokio::spawn(async move {
             loop {
-                // Refresh exclusions every round: sessions with a live agent
-                // must keep their data even when long expired.
-                let mut opts = base_opts.clone();
-                opts.exclude_sessions = conductor.loaded_session_ids();
-                match storage.gc().run(&opts).await {
-                    Ok(report) => {
-                        // 清除与 delete_session 同语义：被清扫的会话不
-                        // 再接收输入、不再 spawn，残留后台 shell 杀掉
-                        // （活会话已被 exclude_sessions 排除，这里主要
-                        // 兜"后台任务在跑但 agent 未加载"的边角）。
-                        for sid in &report.sessions {
-                            conductor.tombstone_session(sid);
-                            let _ =
-                                input_bus.publish(sid.clone(), crate::agent::AgentInput::Cancel);
-                            terminate_shell_tasks(
-                                agent_shared.background_tasks.shell_tasks_for(sid),
-                            )
-                            .await;
+                let gc = config.get().gc.clone();
+                if gc.auto {
+                    // Refresh exclusions every round: sessions with a live agent
+                    // must keep their data even when long expired.
+                    let mut opts = crate::storage::GcOptions::from_config(&gc, false);
+                    opts.exclude_sessions = conductor.loaded_session_ids();
+                    match storage.gc().run(&opts).await {
+                        Ok(report) => {
+                            // 清除与 delete_session 同语义：被清扫的会话不
+                            // 再接收输入、不再 spawn，残留后台 shell 杀掉
+                            // （活会话已被 exclude_sessions 排除，这里主要
+                            // 兜"后台任务在跑但 agent 未加载"的边角）。
+                            for sid in &report.sessions {
+                                conductor.tombstone_session(sid);
+                                let _ = input_bus
+                                    .publish(sid.clone(), crate::agent::AgentInput::Cancel);
+                                terminate_shell_tasks(
+                                    agent_shared.background_tasks.shell_tasks_for(sid),
+                                )
+                                .await;
+                            }
+                            tracing::info!(
+                                sessions = report.sessions.len(),
+                                orphan_files = report.orphan_files_deleted,
+                                assets = report.assets_deleted,
+                                bytes_reclaimed = report.bytes_reclaimed,
+                                errors = report.errors.len(),
+                                "auto gc completed"
+                            );
                         }
-                        tracing::info!(
-                            sessions = report.sessions.len(),
-                            orphan_files = report.orphan_files_deleted,
-                            assets = report.assets_deleted,
-                            bytes_reclaimed = report.bytes_reclaimed,
-                            errors = report.errors.len(),
-                            "auto gc completed"
-                        );
+                        Err(e) => tracing::warn!("auto gc failed: {e}"),
                     }
-                    Err(e) => tracing::warn!("auto gc failed: {e}"),
                 }
                 tokio::select! {
                     biased;

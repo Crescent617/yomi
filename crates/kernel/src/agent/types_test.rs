@@ -220,7 +220,7 @@ fn shared_reads_models_default_and_approve_level_from_the_store() {
     config.models = next_models.values().cloned().collect();
     config.agent.default_model = "alt".to_string();
     config.auto_approve = crate::permission::Level::Dangerous;
-    let snapshot = futures::executor::block_on(crate::config::derive(&config)).unwrap();
+    let snapshot = futures::executor::block_on(crate::config::derive(&config));
 
     shared.config.commit(snapshot);
     assert!(shared.models_map().contains_key("alt"));

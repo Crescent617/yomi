@@ -134,6 +134,8 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: yomi-*-${{ matrix.target }}.tar.gz
+          # 路径没命中就失败：静默「成功但没有产物」的发布比失败更难查。
+          fail_on_unmatched_files: true
 
       # ---- docker 镜像（仅 x86_64；复用上面编出的二进制，不再用 nix 从头编译）----
       - name: Prepare build context
@@ -237,6 +239,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: yomi-*-aarch64-apple-darwin.tar.gz
+          fail_on_unmatched_files: true
 
       - name: Install rcodesign & write signing key
         # rcodesign 直接读 p12 签名，不走钥匙串/SecurityAgent——apple
@@ -286,6 +289,7 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: ${{ steps.sha.outputs.dmg }}
+          fail_on_unmatched_files: true
 
   # ==================== Windows 构建 ====================
   # 与 windows-e2e.yml 的手动打包共用 .github/workflows/build-windows.yml

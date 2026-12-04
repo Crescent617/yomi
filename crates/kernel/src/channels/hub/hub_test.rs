@@ -12322,13 +12322,12 @@ async fn live_channel_config_reads_instance_config_and_falls_back() {
 // ── Kernel::reload_config 端到端（唯一生效入口的接线守护） ───────────
 
 /// YOMI_CONFIG 是进程级 env（build_kernel 用它锚定 store 的配置路径）：
-/// 本组测试串行化 env 窗口。锁与 config_test.rs 等其它
-/// 测试组共享（`crate::config::env_test_lock`，毒化容忍）——各持一把
-/// 私有锁在并行 cargo test 下互不相斥，等于没锁（真实出现过的 flake）。
-
-/// 调用方必须持有 `env_test_lock()` 直到 kernel.stop() 之后——不只
-/// build 期间：reload_config 也会经 parse_effective_config 读进程 env
-/// （YOMI_DATA_DIR 等），锁提前释放会与别的 env 测试互踩。
+/// 本组测试串行化 env 窗口。锁与 config_test.rs 等其它测试组共享
+/// （`crate::config::env_test_lock`，毒化容忍）——各持一把私有锁在并行
+/// cargo test 下互不相斥，等于没锁（真实出现过的 flake）。调用方必须
+/// 持有 `env_test_lock()` 直到 `kernel.stop()` 之后——不只 build 期间：
+/// `reload_config` 也会经 `parse_effective_config` 读进程 env
+/// （`YOMI_DATA_DIR` 等），锁提前释放会与别的 env 测试互踩。
 async fn build_reload_test_kernel(dir: &std::path::Path, content: &str) -> Arc<Kernel> {
     let path = dir.join("config.toml");
     std::fs::write(&path, content).unwrap();
@@ -12350,12 +12349,14 @@ async fn build_reload_test_kernel(dir: &std::path::Path, content: &str) -> Arc<K
 async fn reload_config_applies_values_and_refuses_restart_only_fields() {
     let _guard = crate::config::env_test_lock();
     // data_dir/log_dir 断言依赖文件值：隔离宿主进程带进来的 env
-    // override（YOMI_DATA_DIR/YOMI_LOG_DIR 会盖掉文件里的 data_dir）。
+    // override（YOMI_DATA_DIR/YOMI_LOG_DIR 会盖掉文件里的 data_dir），
+    // 值类换的那个字段同理。
     let _data_dir_env = crate::config::EnvGuard::remove("YOMI_DATA_DIR");
     let _log_dir_env = crate::config::EnvGuard::remove("YOMI_LOG_DIR");
+    let _max_iterations_env = crate::config::EnvGuard::remove("YOMI_MAX_ITERATIONS");
     let tmp = tempfile::TempDir::new().unwrap();
     let base = format!(
-        "data_dir = \"{}\"\nmax_checkpoints = 5\n",
+        "data_dir = \"{}\"\n\n[agent]\nmax_iterations = 5\n",
         tmp.path().display()
     );
     let kernel = build_reload_test_kernel(tmp.path(), &base).await;
@@ -12366,16 +12367,16 @@ async fn reload_config_applies_values_and_refuses_restart_only_fields() {
     assert_eq!(resp["changed"], false);
 
     // 值类：立刻生效（快照换成盘上的值），如实报出段名。
-    let hot = base.replace("max_checkpoints = 5", "max_checkpoints = 7");
+    let hot = base.replace("max_iterations = 5", "max_iterations = 7");
     std::fs::write(&path, &hot).unwrap();
     let resp = kernel.reload_config().await.unwrap();
     assert_eq!(resp["changed"], true);
-    assert_eq!(resp["applied"], serde_json::json!(["max_checkpoints"]));
-    assert_eq!(kernel.config_store().get().file.max_checkpoints, 7);
+    assert_eq!(resp["applied"], serde_json::json!(["agent"]));
+    assert_eq!(kernel.config_store().get().file.agent.max_iterations, 7);
     assert!(!kernel.config_status().drift, "applied config == disk");
 
     // 资源类：拒绝并点名，内存与磁盘都不动（盘是用户的意图，daemon 不写它）。
-    let restart_only = format!("{hot}log_dir = \"/tmp/yomi-reload-restart-only\"\n");
+    let restart_only = format!("log_dir = \"/tmp/yomi-reload-restart-only\"\n{hot}");
     std::fs::write(&path, &restart_only).unwrap();
     let err = kernel.reload_config().await.unwrap_err().to_string();
     assert!(err.contains("log_dir"), "{err}");
@@ -12396,11 +12397,11 @@ async fn reload_config_applies_values_and_refuses_restart_only_fields() {
     assert!(status.last_error.unwrap().contains("log_dir"));
 
     // 混合改动：值类一起被拒——「全部成功才生效」，没有半生效状态。
-    let mixed = restart_only.replace("max_checkpoints = 7", "max_checkpoints = 8");
+    let mixed = restart_only.replace("max_iterations = 7", "max_iterations = 8");
     std::fs::write(&path, &mixed).unwrap();
     assert!(kernel.reload_config().await.is_err());
     assert_eq!(
-        kernel.config_store().get().file.max_checkpoints,
+        kernel.config_store().get().file.agent.max_iterations,
         7,
         "a partially applicable reload applies nothing"
     );
@@ -12412,8 +12413,8 @@ async fn reload_config_applies_values_and_refuses_restart_only_fields() {
     )
     .unwrap();
     let resp = kernel.reload_config().await.unwrap();
-    assert_eq!(resp["applied"], serde_json::json!(["max_checkpoints"]));
-    assert_eq!(kernel.config_store().get().file.max_checkpoints, 8);
+    assert_eq!(resp["applied"], serde_json::json!(["agent"]));
+    assert_eq!(kernel.config_store().get().file.agent.max_iterations, 8);
     assert!(!kernel.config_status().drift);
 
     kernel.stop().await;

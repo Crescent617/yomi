@@ -41,8 +41,8 @@ KIMI_AGENT_API_KEY = "sk-..."
 
 | 分类 | 字段 | reload 行为 |
 | --- | --- | --- |
-| 值类 | 其余全部：`[agent]`、`[[models]]`、`[tasks]`、`[gc]`、`[features]`、`[[channels]]`、`auto_approve`、`max_checkpoints` | 立即生效。`[[channels]]` 走实例级收敛：gate 参数就地换、增删启停与凭据轮换走蓝绿重建（先探活再切换，凭据改错保留旧连接） |
-| 资源类 | `data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、`skill_folders`、`skill_scan_depth` | 拒绝并点名，改完 `yomi daemon restart`。这些在进程启动时已构建（数据库句柄、日志订阅、监听器、进程环境、技能扫描器），换不掉 |
+| 值类 | 其余全部：`[agent]`（含 `[agent.compactor]`，新 run 用新值）、`[[models]]`、`[tasks]`、`[gc]`、`[features]`、`[[channels]]`、`auto_approve` | 立即生效。`[[channels]]` 走实例级收敛：gate 参数就地换、增删启停与凭据轮换走蓝绿重建（先探活再切换，凭据改错保留旧连接） |
+| 资源类 | `data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、`skill_folders`、`skill_scan_depth`、`max_checkpoints` | 拒绝并点名，改完 `yomi daemon restart`。这些在进程启动时已构建（数据库句柄、日志订阅、监听器、进程环境、技能扫描器、检查点存储），换不掉 |
 
 命中资源类字段时整份都不落——要么全部生效，要么全部不动。daemon 不改写你的文件：
 reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
@@ -96,7 +96,7 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 | `tool_blocklist` | string[] | 工具禁用列表（正则） | `[]` |
 | `max_tool_output_length` | integer | 最大工具输出（字节） | `40000` |
 
-**`[agent.compactor]` — 上下文压缩：**
+**`[agent.compactor]` — 上下文压缩（新起的 run 用新值，进行中的 run 不变）：**
 
 | 字段 | 类型 | 说明 | 默认值 |
 |---|---|---|---|
@@ -117,7 +117,7 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 | `log_dir` | string | 日志目录 | `<data_dir>/logs` |
 | `skill_folders` | string[] | 技能目录，按优先级从低到高排列：同名 skill 由靠后的目录胜出 | `~/.agents/skills`、`<data_dir>/skills` |
 | `skill_scan_depth` | integer | 技能目录扫描深度（相对各 skill 根目录向下的目录层数）：`1` 只索引 `<根>/<技能>/SKILL.md`，`2` 同时索引 `<根>/<分组>/<技能>/SKILL.md`（名为 `分组:技能`），以此类推；`0` 会被钳制为 `1` 并告警；改后需重启 daemon | `1` |
-| `max_checkpoints` | integer | 每会话检查点上限 | `5` |
+| `max_checkpoints` | integer | 每会话检查点上限；改后需重启 daemon（检查点存储按它构造） | `5` |
 | `socket_auth_hash` | string | daemon socket 鉴权哈希（`blake3:<hex>`，`yomi daemon auth-hash --generate` 生成）；仅 ws/wss 监听校验，unix socket 靠文件权限；未配置 = 无鉴权。浏览器连不上自定义头，token 走子协议 `yomi.auth.<token>`（服务端回显 `yomi.v1`） | — |
 
 ---
@@ -130,7 +130,7 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 | `keep_pinned` | boolean | 跳过置顶会话 | `true` |
 | `sweep_orphans` | boolean | 清扫孤儿文件 | `true` |
 | `vacuum` | boolean | 删除后执行 VACUUM | `false` |
-| `auto` | boolean | daemon 启动时 + 每日 0 点自动执行（真实删除） | `false` |
+| `auto` | boolean | daemon 启动时 + 每日 0 点自动执行（真实删除）；每轮现读，改后下一轮生效 | `false` |
 
 `yomi gc` 命令行参数未指定时回落到此配置。
 

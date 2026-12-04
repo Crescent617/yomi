@@ -1,3 +1,7 @@
+//! 串行化会改进程 env 与全局注入表的测试：并行线程下它们互踩。与
+//! channels 等其它测试组共用同一把进程级锁（`crate::config::env_test_lock`，
+//! 毒化容忍）。
+
 use super::*;
 
 mod test_helpers {
@@ -43,11 +47,6 @@ YOMI_TEST_CONFIG_ENV = "configured"
         Some("configured")
     );
 }
-
-/// Serializes tests that mutate process env and the global injected-env
-/// registry — they race when run on parallel test threads. 与 channels
-/// 等其它测试组共用同一把进程级锁（`crate::config::env_test_lock`，
-/// 毒化容忍）。
 
 #[test]
 fn inject_env_overrides_existing_values() {

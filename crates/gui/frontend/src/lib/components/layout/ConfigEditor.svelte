@@ -57,13 +57,15 @@
   );
 
   const saveStatus = $derived.by(() => {
+    if (loading) return "Loading…";
     if (saving) return "Saving…";
     if (saveError) return "Save failed";
     if (dirty) return "Unsaved changes";
     if (appState.config_restart_required) {
       return "Saved · restart required";
     }
-    if (appState.config_applied) return "Applied";
+    if (appState.config_applied === true) return "Applied";
+    if (appState.config_applied === null) return "Apply state unknown";
     return "Saved · not applied";
   });
 
@@ -72,7 +74,7 @@
       ? "text-error"
       : dirty || appState.config_restart_required
         ? "text-warning"
-        : appState.config_applied
+        : appState.config_applied === true
           ? "text-success"
           : "text-muted-foreground",
   );
@@ -136,7 +138,12 @@
   /// Apply 与挂载都走同一条判断。
   async function syncAppliedState() {
     const status = await api.getConfigStatus().catch(() => null);
-    if (!status) return;
+    if (!status) {
+      // 问不到（daemon 版本旧、连不上）：已应用与否是未知，不显示成「未应用」。
+      appState.config_applied = null;
+      appState.config_restart_required = false;
+      return;
+    }
     appState.config_applied = !status.drift;
     appState.config_restart_required =
       status.drift && status.restart_only.length > 0;
@@ -231,11 +238,10 @@
       );
     } catch (e: unknown) {
       // daemon 拒绝（资源类字段 / 解析失败 / channel 起不来）时内存与磁盘
-      // 都不动，原话就是最准的说明——原样显示，不加工。
-      const message = api.daemonErrorMessage(e);
-      applyError = message;
-      appState.config_applied = false;
-      appState.config_restart_required = message.includes("daemon restart");
+      // 都不动，原话就是最准的说明——原样显示，不加工。三态再问一次
+      // daemon：「需重启」由 `daemon config` 的 restart_only 判定，不猜文案。
+      applyError = api.daemonErrorMessage(e);
+      await syncAppliedState();
       showNotification("Apply failed", "error");
     } finally {
       applying = false;

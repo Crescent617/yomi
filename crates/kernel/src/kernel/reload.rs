@@ -69,6 +69,8 @@ impl Kernel {
         let current = store.get();
         let diff = config::diff(&current.file, &file);
         if diff.is_empty() {
+            // 盘与内存已经一致：上次失败的痕迹到此为止。
+            store.clear_error();
             return Ok(serde_json::json!({ "changed": false }));
         }
         if !diff.restart_only.is_empty() {
@@ -93,7 +95,7 @@ impl Kernel {
         }
 
         // 值类：重新派生（system_prompt 渲染、feature 拍平、模型表校验都在这里）。
-        let snapshot = config::derive(&file).await?;
+        let snapshot = config::derive(&file).await;
 
         if reconcile_channels {
             let hub = self

@@ -64,7 +64,13 @@ impl KernelApi for RemoteKernel {
     }
 
     async fn set_config(&self, content: String) -> Result<()> {
-        self.call_unit(ReqMethod::SetConfig { content }).await
+        // SetConfig 在 daemon 侧与 reload 抢同一把写盘锁：一次 reload 正在
+        // 收敛 channel 时它可能等上几分钟，用通用 RPC 预算会先报超时、
+        // 而 daemon 随后照样落盘——两边预算对齐。
+        self.ensure_connected().await?;
+        self.call_raw_with_timeout(ReqMethod::SetConfig { content }, self.reload_timeout)
+            .await?;
+        Ok(())
     }
 
     async fn reload(&self) -> Result<serde_json::Value> {
