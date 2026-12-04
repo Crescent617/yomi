@@ -93,7 +93,9 @@ async fn auto_gc_collects_expired_sessions_on_start() {
     kernel.stop().await;
 }
 
-/// With `gc.auto = false` (the default) `Kernel::start` spawns no gc pass.
+/// With `gc.auto = false` (the default) the gc loop is idle: it is always
+/// spawned (so `[gc]` stays a value-class field — turning `auto` on applies
+/// to the next round), but a round with `auto = false` must collect nothing.
 #[tokio::test]
 async fn auto_gc_disabled_by_default() {
     use crate::storage::StorageSet;

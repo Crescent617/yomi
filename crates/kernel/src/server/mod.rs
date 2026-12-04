@@ -12,6 +12,16 @@ mod dispatcher;
 mod event_buffer;
 use event_buffer::{EventBuffer, SessionSubscribers};
 
+/// 连接保活间隔：服务端 writer 侧独立发 `Ping`。
+///
+/// 读循环是同步 dispatch 的（一个请求处理完才读下一帧），所以长 RPC
+/// ——`Reload` 的频道探活/停等、扩展包安装的 clone——期间它既读不到
+/// 客户端的 `Ping`，也回不了 `Pong`。保活因此不能挂在读循环上：writer
+/// 是独立任务，照样能把心跳发出去，客户端据此知道对端没死。间隔必须
+/// 小于客户端的心跳超时（`client::remote` 的 `HEARTBEAT_TIMEOUT_SECS`，
+/// 那边有编译期断言）。
+pub(crate) const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(2);
+
 fn should_clear_event_buffer(event: &Event) -> bool {
     matches!(
         event,
@@ -466,11 +476,20 @@ impl KernelServer {
         let (send_tx, mut send_rx) = mpsc::channel::<WireMsg>(OUTBOUND_CHANNEL_SIZE);
 
         let cancel_writer = cancel.clone();
+        let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
+        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let writer = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     biased;
                     () = cancel_writer.cancelled() => break,
+                    _ = keepalive.tick() => {
+                        // 保活读循环阻塞期间也要发得出去（见 KEEPALIVE_INTERVAL）。
+                        if let Err(e) = send_frame(&mut write_half, &WireMsg::Ping).await {
+                            tracing::warn!("Keepalive send failed, closing connection: {e}");
+                            break;
+                        }
+                    }
                     maybe_msg = send_rx.recv() => {
                         match maybe_msg {
                             Some(msg) => {

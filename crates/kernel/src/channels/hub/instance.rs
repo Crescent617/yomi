@@ -27,6 +27,33 @@ struct PreparedInstance {
     incoming_rx: mpsc::Receiver<ChannelEvent>,
     recv_handle: tokio::task::JoinHandle<()>,
     kernel: std::sync::Weak<Kernel>,
+    /// 探活期间的取消兜底：`PreparedInstance` 被就地丢弃（reload 的总时长
+    /// 上限到了、future 被 drop，正常路径走不到 `discard_prepared`）时也要
+    /// 把 receiver 停掉——否则它带着平台连接活下来、没登记进实例表，回滚再
+    /// 起同名频道就成了同一 token 双 poller。
+    cancel_on_drop: CancelOnDrop,
+}
+
+/// 只做一件事：被丢弃时取消它守着的 token（`disarm` 之后不再取消）。
+struct CancelOnDrop(Option<CancellationToken>);
+
+impl CancelOnDrop {
+    fn new(token: CancellationToken) -> Self {
+        Self(Some(token))
+    }
+
+    /// 实例转正时交出所有权：这个 token 是实例的取消令牌，不能跟着守卫一起丢。
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(token) = self.0.take() {
+            token.cancel();
+        }
+    }
 }
 
 /// A running channel instance.
@@ -166,12 +193,13 @@ impl ChannelHub {
                 config: Arc::new(config),
                 status,
                 adapter,
-                cancel: token,
+                cancel: token.clone(),
                 done: None,
             },
             incoming_rx,
             recv_handle,
             kernel,
+            cancel_on_drop: CancelOnDrop::new(token),
         })
     }
 
@@ -184,7 +212,10 @@ impl ChannelHub {
             incoming_rx,
             recv_handle,
             kernel,
+            cancel_on_drop,
         } = prepared;
+        // 转正：取消令牌随实例走，守卫不再负责取消。
+        cancel_on_drop.disarm();
         let name = instance.config.name.clone();
         let config = instance.config.clone();
         let adapter = Arc::clone(&instance.adapter);

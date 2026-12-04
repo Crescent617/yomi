@@ -1172,10 +1172,11 @@ impl Conductor {
         let permission_state = Some(crate::permission::PermissionState::new(auto_approve_level));
 
         let checkpoint_store = ctx.base_clone.checkpoint_store.clone();
-        let shared = Arc::new(
-            ctx.base_clone
-                .with_per_session(permission_state, checkpoint_store),
-        );
+        let shared = Arc::new(ctx.base_clone.with_per_session(
+            &ctx.cfg,
+            permission_state,
+            checkpoint_store,
+        ));
 
         // spawn 参数与原 prompt 用同一份快照（`SessionContext` 里那份），
         // `with_per_session` 也已把 compactor 对齐到它。
