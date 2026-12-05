@@ -11,6 +11,8 @@ import { getActiveSession, taskRevision } from "../../state.svelte";
 export const sessionTasks = $state<{ list: api.TaskSummary[] }>({ list: [] });
 
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+/** 上一次拉的是哪个会话：换了会话才清空，账本变更时保留旧内容免得闪。 */
+let listSessionId: string | null = null;
 
 async function load(sessionId: string): Promise<void> {
   try {
@@ -37,10 +39,12 @@ $effect.root(() => {
       clearTimeout(refreshTimer);
       refreshTimer = null;
     }
-    if (!sessionId) {
+    // 换了会话先清空：否则会先看到上一个会话的任务，等下一轮拉取才换。
+    if (sessionId !== listSessionId) {
       sessionTasks.list = [];
-      return;
+      listSessionId = sessionId ?? null;
     }
+    if (!sessionId) return;
     refreshTimer = setTimeout(() => {
       refreshTimer = null;
       void load(sessionId);

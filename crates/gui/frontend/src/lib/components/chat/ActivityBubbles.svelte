@@ -2,33 +2,28 @@
   import {
     Bot,
     BookOpen,
-    Check,
     CheckCircle2,
     Circle,
-    Copy,
     ListChecks,
     Loader2,
     Paperclip,
     Terminal,
   } from "lucide-svelte";
-  import { onDestroy, onMount } from "svelte";
+  import { onMount } from "svelte";
   import { fly, scale } from "svelte/transition";
   import {
     getActiveSession,
     requestActivePanel,
     requestTaskFocus,
     runningSessions,
-    showNotification,
     streamingMessages,
   } from "../../state.svelte";
-  import * as api from "../../api";
   import { railVisible } from "../../session-rail.svelte";
-  import { clock } from "../../clock.svelte";
-  import { elapsedLabel } from "../layout/status-activity";
   import PopoverPanel from "../ui/PopoverPanel.svelte";
   import AttachmentChips from "./AttachmentChips.svelte";
   import RunningSubagents from "./RunningSubagents.svelte";
   import { loadedSkills } from "./loaded-skills";
+  import ShellLine from "./ShellLine.svelte";
   import TaskLine from "../tasks/TaskLine.svelte";
   import { sessionTasks as sessionTasksState } from "./session-tasks.svelte";
   import { sessionAttachments } from "./session-attachments";
@@ -172,28 +167,6 @@
     activeSessionId = sessionId;
     expanded = null;
   });
-
-  // ── Background shell log-path copy ──────────────────────────────────────
-  let copiedShellPath = $state<string | null>(null);
-  let copyResetTimer: ReturnType<typeof setTimeout> | undefined;
-
-  onDestroy(() => {
-    if (copyResetTimer) clearTimeout(copyResetTimer);
-  });
-
-  async function copyShellLogPath(outputPath: string) {
-    try {
-      await navigator.clipboard.writeText(outputPath);
-      copiedShellPath = outputPath;
-      if (copyResetTimer) clearTimeout(copyResetTimer);
-      copyResetTimer = setTimeout(() => (copiedShellPath = null), 1500);
-    } catch (error) {
-      showNotification(
-        `Failed to copy shell log path: ${api.errorMessage(error)}`,
-        "error",
-      );
-    }
-  }
 
   const bubbleClass =
     "group flex items-center rounded-l-full border border-r-0 border-border bg-background/95 py-1.5 pl-2.5 pr-2 shadow-md backdrop-blur transition-colors hover:bg-secondary/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
@@ -414,45 +387,8 @@
               {/snippet}
               <div class="py-1">
                 {#each activeShells as shell (shell.task_id)}
-                  <div
-                    class="popover-list-item flex w-full items-start gap-2 px-3 py-2"
-                  >
-                    <Terminal class="mt-0.5 h-3.5 w-3.5 shrink-0 text-info" />
-                    <span class="min-w-0 flex-1">
-                      <span
-                        class="block truncate font-mono text-xs font-medium"
-                        title={shell.command}
-                      >
-                        {shell.command}
-                      </span>
-                      <span
-                        class="block truncate text-[10px] text-muted-foreground"
-                      >
-                        PID {shell.pid} · {elapsedLabel(
-                          shell.started_at,
-                          clock.now,
-                        )}
-                      </span>
-                    </span>
-                    <button
-                      type="button"
-                      class="inline-flex h-6 shrink-0 items-center gap-1 rounded px-1.5 text-[10px] text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
-                      onclick={() => void copyShellLogPath(shell.output_path)}
-                      title={`Copy log path: ${shell.output_path}`}
-                      aria-label={`Copy log path for ${shell.task_id}`}
-                    >
-                      {#if copiedShellPath === shell.output_path}
-                        <Check class="h-3 w-3 text-success" />
-                        <span>Copied</span>
-                      {:else}
-                        <Copy class="h-3 w-3" />
-                        <span>Log</span>
-                      {/if}
-                    </button>
-                    <span
-                      class="mt-2 h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-info"
-                      aria-hidden="true"
-                    ></span>
+                  <div class="popover-list-item w-full">
+                    <ShellLine {shell} />
                   </div>
                 {/each}
               </div>
