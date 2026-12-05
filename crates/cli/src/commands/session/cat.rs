@@ -187,7 +187,9 @@ fn format_transcript_with_lines(
             }
             let ts = ts.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S");
             let coord = line_no.map_or_else(String::new, |n| format!(" · L{n}"));
-            let _ = writeln!(out, "=== {label} · {ts}{coord} ===\n{body}\n");
+            // 标题行不加 `===` 两头的装饰：这条输出 agent 也会读，重复的分隔符
+            // 白花 token；`##` 既够分辨，又是模型最熟的格式。
+            let _ = writeln!(out, "## {label} · {ts}{coord}\n{body}\n");
         };
     for msg in converted {
         let msg_line = match &msg {

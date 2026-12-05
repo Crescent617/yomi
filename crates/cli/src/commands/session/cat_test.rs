@@ -30,9 +30,9 @@ fn user_and_assistant_text_only() {
         Message::assistant("hi there"),
     ];
     let out = format_transcript(messages, &data_dir(), false, false);
-    assert!(out.contains("=== user · "));
+    assert!(out.contains("## user · "));
     assert!(out.contains("hello"));
-    assert!(out.contains("=== assistant · "));
+    assert!(out.contains("## assistant · "));
     assert!(out.contains("hi there"));
     assert!(!out.contains("system prompt"));
 }
@@ -94,7 +94,7 @@ fn steer_message_is_labeled() {
         "true".to_string(),
     )]));
     let out = format_transcript(vec![msg], &data_dir(), false, false);
-    assert!(out.contains("=== user (steer) · "));
+    assert!(out.contains("## user (steer) · "));
 }
 
 #[test]
@@ -105,11 +105,11 @@ fn tool_message_shows_name_args_and_result() {
         "file contents",
     );
     let out = format_transcript(messages, &data_dir(), true, false);
-    assert!(out.contains("=== tool · read · "));
+    assert!(out.contains("## tool · read · "));
     assert!(out.contains(r#"args: {"path":"/tmp/x.rs"}"#));
     assert!(out.contains("file contents"));
     // tool-call-only assistant turn itself stays hidden
-    assert!(!out.contains("=== assistant · "));
+    assert!(!out.contains("## assistant · "));
 }
 
 #[test]
@@ -174,9 +174,9 @@ fn dangling_tool_call_is_shown_as_interrupted() {
         arguments: serde_json::json!({"command": "make"}),
     }]);
     let out = format_transcript(vec![assistant], &data_dir(), true, false);
-    assert!(out.contains("=== assistant · "));
+    assert!(out.contains("## assistant · "));
     assert!(out.contains("let me check"));
-    assert!(out.contains("=== tool · shell · "));
+    assert!(out.contains("## tool · shell · "));
     assert!(out.contains(r#"args: {"command":"make"}"#));
     assert!(out.contains("(no result — interrupted?)"));
 }
@@ -193,7 +193,7 @@ fn tools_hidden_without_flag() {
     }]);
     messages.push(dangling_assistant);
     let out = format_transcript(messages, &data_dir(), false, false);
-    assert!(!out.contains("=== tool · "));
+    assert!(!out.contains("## tool · "));
     assert!(!out.contains("args: "));
     assert!(!out.contains("no result"));
     // user/assistant text still shown
