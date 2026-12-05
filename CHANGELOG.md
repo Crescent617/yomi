@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-05
+
 ### Changed
 
 - 其余列表命令（`cron list`、`session list`、`usage`、扩展列表、信箱）与 `task list` 用同一套排版：终端里是带框线的表格，输出接到管道时去掉框线与行尾空格，只留对齐的列。
