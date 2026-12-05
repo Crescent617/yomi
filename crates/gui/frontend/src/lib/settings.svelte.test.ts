@@ -47,6 +47,26 @@ describe("GUI preference normalization", () => {
     storeMocks.save.mockClear();
   });
 
+  test("defaults the session rail to auto", () => {
+    expect(defaultGuiPreferences.layout.session_rail).toBe("auto");
+  });
+
+  test("keeps a chosen session rail mode and rejects unknown values", () => {
+    const chosen = {
+      ...snapshotGuiPreferences(),
+      layout: { ...defaultGuiPreferences.layout, session_rail: "rail" },
+    } as GuiPreferences;
+    replaceGuiPreferences(chosen);
+    expect(snapshotGuiPreferences().layout.session_rail).toBe("rail");
+
+    const bogus = {
+      ...snapshotGuiPreferences(),
+      layout: { ...defaultGuiPreferences.layout, session_rail: "sideways" },
+    } as unknown as GuiPreferences;
+    replaceGuiPreferences(bogus);
+    expect(snapshotGuiPreferences().layout.session_rail).toBe("auto");
+  });
+
   test("defaults activity group expansion to while_running", () => {
     expect(defaultGuiPreferences.chat.activityGroupExpansion).toBe(
       "while_running",

@@ -15,6 +15,8 @@ const LEGACY_HOME_MODEL_KEY = "home_model";
 export type ThemePreference = "light" | "dark" | "system";
 export type FontSizePreference = "xs" | "sm" | "base" | "lg" | "xl";
 export type SidebarViewPreference = "sessions" | "projects";
+/** 会话右侧栏：自动跟随窗口 / 常开 / 只用小气泡。 */
+export type SessionRailMode = "auto" | "rail" | "bubbles";
 export type ActivityGroupExpansionPreference =
   | "collapsed"
   | "expanded"
@@ -37,6 +39,8 @@ export interface GuiPreferences {
     sidebarWidth: number;
     sidebar_view: SidebarViewPreference;
     show_project_sessions_only: boolean;
+    /** 会话右侧栏的显示方式，跟着用户选一次就记住。 */
+    session_rail: SessionRailMode;
   };
   notifications: {
     enabled: boolean;
@@ -95,6 +99,7 @@ export const defaultGuiPreferences: GuiPreferences = {
     sidebarWidth: 256,
     sidebar_view: "projects",
     show_project_sessions_only: false,
+    session_rail: "auto",
   },
   notifications: {
     enabled: true,
@@ -182,6 +187,12 @@ function normalizeActivityGroupExpansion(
     : defaultGuiPreferences.chat.activityGroupExpansion;
 }
 
+function normalizeSessionRail(value: unknown): SessionRailMode {
+  return value === "auto" || value === "rail" || value === "bubbles"
+    ? value
+    : defaultGuiPreferences.layout.session_rail;
+}
+
 function normalizeGuiPreferences(
   value?: Partial<GuiPreferences> | null,
 ): GuiPreferences {
@@ -213,6 +224,7 @@ function normalizeGuiPreferences(
         (typeof layout?.show_all_sessions === "boolean"
           ? !layout.show_all_sessions
           : defaultGuiPreferences.layout.show_project_sessions_only),
+      session_rail: normalizeSessionRail(layout?.session_rail),
     },
     notifications: {
       enabled:
@@ -307,6 +319,7 @@ async function loadLegacyPreferences(s: Store): Promise<GuiPreferences> {
       sidebar_view: defaultGuiPreferences.layout.sidebar_view,
       show_project_sessions_only:
         defaultGuiPreferences.layout.show_project_sessions_only,
+      session_rail: defaultGuiPreferences.layout.session_rail,
     },
     notifications: {
       enabled:
