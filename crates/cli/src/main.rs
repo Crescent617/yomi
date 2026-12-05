@@ -15,7 +15,7 @@ use commands::tui;
 #[command(name = "yomi")]
 #[command(
     about = "Yomi agent kernel CLI — manage sessions, cron, skills, config, channels and the daemon",
-    long_about = "Yomi is an agent kernel: a daemon hosts sessions (TUI, headless runs, channel sessions, cron-triggered runs). This CLI is its control surface, used by humans and by the agent itself for self-management.\n\nTask map:\n  do work now       run (headless) | tui | session send (running session)\n  inspect sessions  session list | cat | search | mailbox | wait\n  schedule work     cron create | list | trigger\n  configure         config show | get | set | schema\n  apply config      daemon reload | daemon config\n  extend            extension install | list | remove\n  built-in manual   doc (e.g. `yomi doc skills`)",
+    long_about = "Yomi is an agent kernel: a daemon hosts sessions (TUI, headless runs, channel sessions, cron-triggered runs). This CLI is its control surface, used by humans and by the agent itself for self-management.\n\nCommand map:\n  do work now       run (headless) | tui | session send (running session)\n  inspect sessions  session list | cat | search | mailbox | wait\n  schedule work     cron create | list | trigger\n  track work        task create | list | show | comment | update | status | assign\n  configure         config show | get | set | schema\n  apply config      daemon reload | daemon config\n  extend            extension install | list | remove\n  built-in manual   doc (e.g. `yomi doc skills`)",
     version
 )]
 struct Args {
@@ -50,6 +50,8 @@ enum Commands {
     Rpc(RpcArgs),
     /// Manage cron jobs
     Cron(CronArgs),
+    /// Manage tasks (see `yomi doc tasks`)
+    Task(TaskArgs),
     /// Install, list and remove extension packages (see `yomi doc extension`)
     Extension(ExtensionArgs),
     /// Drive platform channels (open a thread with a fresh session)
@@ -320,6 +322,114 @@ pub struct RpcArgs {
 }
 
 #[derive(Parser)]
+struct TaskArgs {
+    #[command(flatten)]
+    global: GlobalArgs,
+    #[command(subcommand)]
+    command: TaskCommands,
+}
+
+#[derive(Subcommand)]
+enum TaskCommands {
+    /// Create a task
+    ///
+    /// The task's session runs in `-d/--dir` (omitted = the agent's default
+    /// working directory). Without `--start` the task waits for a comment.
+    ///
+    /// Keep it short: the body holds the goal, acceptance and constraints,
+    /// plus the path to any long material.
+    Create {
+        /// Task title (one line)
+        title: String,
+        /// Body (markdown): goal, acceptance, constraints, paths to files with the details
+        #[arg(long)]
+        body: Option<String>,
+        /// Parent task id (subtask; depth limit 2)
+        #[arg(long)]
+        parent: Option<String>,
+        /// Project id
+        #[arg(long)]
+        project: Option<String>,
+        /// Pin the task to this existing session
+        #[arg(long)]
+        session: Option<String>,
+        /// Source tag (default: cli)
+        #[arg(long)]
+        source: Option<String>,
+        /// Deliver the task to the agent now, without waiting for a comment
+        #[arg(long)]
+        start: bool,
+    },
+    /// List tasks (most recent activity first)
+    List {
+        /// Filter by status: open / blocked / done / cancelled
+        #[arg(long)]
+        status: Option<String>,
+        /// Max tasks to show
+        #[arg(long, default_value = "50")]
+        limit: usize,
+    },
+    /// Show one task: status, sub-tasks, recent log
+    Show {
+        /// Task id
+        id: String,
+    },
+    /// Write a comment (a human comment also wakes the agent)
+    ///
+    /// Inside a task turn the task comes from `$YOMI_SESSION_ID`, so
+    /// `yomi task comment "note"` works; otherwise pass the task id first.
+    Comment {
+        /// `"text"` inside a task turn, else `<id> "text"`; with --file, just the id
+        #[arg(num_args = 0..=2)]
+        args: Vec<String>,
+        /// Read the comment from a file instead of the positional text
+        #[arg(long)]
+        file: Option<String>,
+    },
+    /// Move a task to another session (or a fresh one); does not deliver
+    Assign {
+        /// Task id
+        id: String,
+        /// Bind to this existing session
+        #[arg(long)]
+        session: Option<String>,
+        /// Bind to a new session created for this task
+        #[arg(long)]
+        new: bool,
+    },
+    /// Update a task's title or body (does not change its status)
+    Update {
+        /// Task id
+        id: String,
+        /// New title
+        #[arg(long)]
+        title: Option<String>,
+        /// New body (markdown): goal, acceptance, constraints, paths to files with the details
+        #[arg(long)]
+        body: Option<String>,
+    },
+    /// Change a task's status
+    ///
+    /// Inside a task turn the task comes from `$YOMI_SESSION_ID`, so the id
+    /// can be left out.
+    Status {
+        /// open / blocked / done / cancelled (`open` only reopens a blocked task)
+        status: String,
+        /// Task id (optional inside a task turn)
+        id: Option<String>,
+        /// One-line note stored with the change
+        #[arg(long)]
+        note: Option<String>,
+        /// For `blocked`: what it waits on (human / dependency / environment; default: human)
+        #[arg(long)]
+        on: Option<String>,
+        /// For `blocked`: why
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Parser)]
 struct CronArgs {
     #[command(flatten)]
     global: GlobalArgs,
@@ -430,8 +540,28 @@ enum CronCommands {
     },
 }
 
+/// Exit quietly when the reader of our stdout goes away (`yomi task show 12 | head`).
+/// Without this the process panics on the first failed write to stdout.
+#[cfg(unix)]
+fn restore_sigpipe() {
+    extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    const SIGPIPE: i32 = 13;
+    const SIG_DFL: usize = 0;
+    // SAFETY: restoring a signal disposition to the OS default has no other effect.
+    unsafe {
+        signal(SIGPIPE, SIG_DFL);
+    }
+}
+
+#[cfg(not(unix))]
+fn restore_sigpipe() {}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    restore_sigpipe();
+
     // Install rustls crypto provider before any TLS operations.
     // This is required by rustls 0.23+ when multiple crypto providers
     // are available in the dependency tree.
@@ -455,6 +585,7 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Rpc(args)) => commands::rpc::run(args).await,
         Some(Commands::Cron(args)) => run_cron(args).await,
+        Some(Commands::Task(args)) => run_task(args).await,
         Some(Commands::Extension(args)) => run_extension(args).await,
         Some(Commands::Channel(args)) => commands::channel::run(args).await,
         Some(Commands::Doctor(global)) => commands::doctor::run(&global).await,
@@ -553,6 +684,54 @@ async fn run_extension(args: ExtensionArgs) -> Result<()> {
         }
         ExtensionCommands::List => commands::extension::list(&args.global).await,
         ExtensionCommands::Remove { name } => commands::extension::remove(&args.global, name).await,
+    }
+}
+
+async fn run_task(args: TaskArgs) -> Result<()> {
+    match args.command {
+        TaskCommands::Create {
+            title,
+            body,
+            parent,
+            project,
+            session,
+            source,
+            start,
+        } => {
+            commands::task::create(
+                &args.global,
+                commands::task::CreateArgs {
+                    title,
+                    body,
+                    parent,
+                    project,
+                    session,
+                    source,
+                    start,
+                },
+            )
+            .await
+        }
+        TaskCommands::List { status, limit } => {
+            commands::task::list(&args.global, status, limit).await
+        }
+        TaskCommands::Show { id } => commands::task::show(&args.global, id).await,
+        TaskCommands::Comment { args: rest, file } => {
+            commands::task::comment(&args.global, rest, file).await
+        }
+        TaskCommands::Update { id, title, body } => {
+            commands::task::update(&args.global, id, title, body).await
+        }
+        TaskCommands::Assign { id, session, new } => {
+            commands::task::assign(&args.global, id, session, new).await
+        }
+        TaskCommands::Status {
+            status,
+            id,
+            note,
+            on,
+            reason,
+        } => commands::task::status(&args.global, status, id, note, on, reason).await,
     }
 }
 

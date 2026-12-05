@@ -32,8 +32,13 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "cron",
-        summary: "定时任务：create/update/trigger、一次性任务、precheck 门、退出码 42",
+        summary: "定时任务（cron job）：create/update/trigger、一次性触发、precheck 门、退出码 42",
         content: include_str!("../../docs/cron.md"),
+    },
+    Topic {
+        name: "tasks",
+        summary: "任务账本：命令、日志与轮次、状态机、GUI",
+        content: include_str!("../../docs/tasks.md"),
     },
     Topic {
         name: "daemon",
@@ -152,6 +157,7 @@ mod tests {
             "config",
             "sessions",
             "cron",
+            "tasks",
             "daemon",
             "extensions",
             "debug",
