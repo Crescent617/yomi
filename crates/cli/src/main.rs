@@ -398,8 +398,8 @@ enum TaskCommands {
     Assign {
         /// Task id
         id: String,
-        /// Bind to this existing session
-        #[arg(long)]
+        /// Bind to this existing session; without a value = this shell's session
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
         session: Option<String>,
         /// Bind to a new session created for this task
         #[arg(long)]

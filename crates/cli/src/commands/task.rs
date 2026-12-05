@@ -101,8 +101,8 @@ async fn current_session(global: &GlobalArgs) -> Result<SessionId> {
         .await
         .map_err(|_| {
             anyhow::anyhow!(
-                "this shell has no session of its own; pass `yomi task list --session <id>`, \
-                 or drop `--session` to list every task"
+                "this shell has no session of its own; pass `--session <sess_…>` with the \
+                 one you mean"
             )
         })?;
     Ok(SessionId::from(id.as_str()))
@@ -495,7 +495,7 @@ pub async fn update(
 
 /// 改绑会话：只改绑定，不投递（要跑起来就写评论）。
 pub async fn assign(
-    _global: &GlobalArgs,
+    global: &GlobalArgs,
     id: String,
     session: Option<String>,
     new: bool,
@@ -503,9 +503,17 @@ pub async fn assign(
     let kernel = connect().await?;
     let task_id = parse_id(&id)?;
     let target = match (session, new) {
-        (Some(raw), false) => AssignTarget::Session(SessionId::from(raw.as_str())),
         (None, true) => AssignTarget::New,
-        _ => anyhow::bail!("pass exactly one of --session <sess_…> / --new"),
+        (Some(raw), false) => {
+            let raw = raw.trim().to_string();
+            let session = if raw.is_empty() {
+                current_session(global).await?
+            } else {
+                SessionId::from(raw.as_str())
+            };
+            AssignTarget::Session(session)
+        }
+        _ => anyhow::bail!("pass exactly one of --session [<sess_…>] / --new"),
     };
     let (_id, author) = caller(&kernel, Some(&id)).await?;
     let task = kernel
