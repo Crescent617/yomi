@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.2] - 2026-12-06
+
+### Changed
+
+- `yomi task assign --session` 不给值时就绑到「我这个 shell 的会话」，与 `yomi task list --session` 同一个认定：agent 回来认领自己那张卡不用再拼 `sess_…`。
+- `yomi doc tasks` 的文本跟上现在的行为（先建不绑会话的卡、`assign` 只改绑定不投递、`blocked` 的解释只走 `--reason`）。
+
 ## [0.13.1] - 2026-12-05
 
 ### Changed
