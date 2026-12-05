@@ -81,6 +81,8 @@ pub async fn read_file_bytes(
     }
 }
 
+pub use crate::types::SessionTasks;
+
 /// Unified API for both local (in-process) and remote (IPC) kernels.
 #[async_trait]
 pub trait KernelApi: Send + Sync {
@@ -333,6 +335,49 @@ pub trait KernelApi: Send + Sync {
     ) -> Result<bool>;
     async fn delete_cron_job(&self, id: &crate::cron::CronJobId) -> Result<bool>;
     async fn trigger_cron_job(&self, id: &crate::cron::CronJobId) -> Result<()>;
+
+    // ── Tasks（任务账本；设计 docs/design/task-system.md）──────────────────
+    async fn task_create(&self, input: crate::tasks::NewTask) -> Result<crate::storage::Task>;
+    async fn task_list(
+        &self,
+        filter: crate::storage::TaskFilter,
+    ) -> Result<Vec<crate::tasks::TaskSummary>>;
+    async fn task_show(&self, id: &crate::types::TaskId) -> Result<crate::tasks::TaskDetail>;
+    /// 各状态的条数（面板的 tab 计数与标题）。
+    async fn task_counts(&self) -> Result<crate::storage::TaskCounts>;
+    async fn task_comment(
+        &self,
+        id: &crate::types::TaskId,
+        author: crate::storage::LogAuthor,
+        content: String,
+    ) -> Result<crate::storage::Task>;
+    async fn task_status(
+        &self,
+        id: &crate::types::TaskId,
+        change: crate::tasks::StatusChange,
+        by: crate::storage::LogAuthor,
+    ) -> Result<crate::storage::Task>;
+    /// 改标题 / 正文（不动状态、不投递）。
+    async fn task_update(
+        &self,
+        id: &crate::types::TaskId,
+        edit: crate::tasks::TaskEdit,
+        by: crate::storage::LogAuthor,
+    ) -> Result<crate::storage::Task>;
+    /// 改绑会话（不投递）。
+    async fn task_assign(
+        &self,
+        id: &crate::types::TaskId,
+        target: crate::tasks::AssignTarget,
+        by: crate::storage::LogAuthor,
+    ) -> Result<crate::storage::Task>;
+    /// 会话 → 任务（agent 轮内用 `YOMI_SESSION_ID` 解析身份）：`running` 是
+    /// 挂着未收口轮次的，`bound` 是绑定在本会话上、还没结案的。
+    /// `None` = 这个 daemon 不认识该会话。
+    async fn tasks_of_session(
+        &self,
+        session_id: &crate::types::SessionId,
+    ) -> Result<Option<SessionTasks>>;
 
     // ── Extension packages（扩展包；设计 docs/design/ext-packages.md）──
     async fn extension_install(&self, source: String) -> Result<crate::extension::InstallReport>;

@@ -111,7 +111,6 @@ async fn cancel_persists_cancelled_results_for_unfinished_calls() {
         None,
         None,
         None,
-        None,
         Vec::new(),
         None,
     ));
@@ -263,7 +262,6 @@ async fn closed_out_history_does_not_re_execute_batch() {
             None,
             None,
             None,
-            None,
             Vec::new(),
             None,
         ));
@@ -359,7 +357,6 @@ async fn identical_call_loop_warns_then_breaks_turn() {
     let shared = Arc::new(AgentShared::new(
         Arc::new(BTreeMap::new()),
         "test".to_string(),
-        None,
         None,
         None,
         None,
@@ -495,7 +492,6 @@ async fn fresh_results_do_not_trip_the_guard() {
         None,
         None,
         None,
-        None,
         Vec::new(),
         None,
     ));
@@ -586,7 +582,6 @@ mod dispatch {
         let shared = Arc::new(AgentShared::new(
             Arc::new(BTreeMap::new()),
             "test".to_string(),
-            None,
             None,
             None,
             None,

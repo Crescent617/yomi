@@ -107,6 +107,8 @@ pub struct Kernel {
     pub(crate) bind_sessions: crate::channels::bind::BindSessions,
     /// Global notification bus for state changes and other broadcasts.
     notification_bus: Arc<crate::notification::NotificationBus>,
+    /// 任务账本服务（唯一写入口；RPC / CLI / GUI 都经它）。
+    tasks: Arc<crate::tasks::TaskService>,
     /// Global shutdown token for graceful stop.
     shutdown: tokio_util::sync::CancellationToken,
     /// Intake 闸：`stop()` 第一步 cancel——扇出到 conductor spawn 闸、
@@ -471,7 +473,6 @@ impl Kernel {
     pub fn new(
         storage: &StorageSet,
         config_store: crate::config::ConfigStore,
-        task_store: Option<Arc<crate::tools::task::TaskStore>>,
         skill_folders: Vec<std::path::PathBuf>,
         skill_scan_depth: usize,
         enable_cron: bool,
@@ -520,7 +521,6 @@ impl Kernel {
 
         let agent_shared = AgentShared::with_data_dir(
             config_store.clone(),
-            task_store,
             Some(todo_storage),
             Some(agent_config.compactor.clone()),
             Some(session_store),
@@ -546,9 +546,22 @@ impl Kernel {
         let agent_shared = agent_shared.with_channel_manager(channel_manager.clone());
         let event_bus = crate::comms::EventBus::new();
         let agent_shared = agent_shared.with_event_bus(event_bus.clone());
-        let agent_shared = Arc::new(agent_shared);
-
+        // 任务服务要在 agent_shared 定稿前建好（agent 需要轮次上报口），
+        // 因此 input_bus / notification_bus 提前创建。
         let input_bus = InputBus::new();
+        let notification_bus = Arc::new(crate::notification::NotificationBus::new());
+        let tasks = crate::tasks::TaskService::new(
+            storage.task_store(),
+            storage.session_store(),
+            Arc::clone(&input_bus),
+            notification_bus.clone(),
+        );
+        let agent_shared = agent_shared.with_turn_tracker(tasks.tracker());
+        let agent_shared = Arc::new(agent_shared);
+        agent_shared
+            .background_tasks
+            .set_notification_bus(notification_bus.clone());
+
         let cron_runner = crate::cron::CronActionRunner::new(
             agent_shared.session_store.clone(),
             Some(Arc::clone(&input_bus)),
@@ -556,10 +569,6 @@ impl Kernel {
         );
         let rx = input_bus.subscribe_all();
         let intake = tokio_util::sync::CancellationToken::new();
-        let notification_bus = Arc::new(crate::notification::NotificationBus::new());
-        agent_shared
-            .background_tasks
-            .set_notification_bus(notification_bus.clone());
         let conductor = Arc::new(Conductor::new(
             agent_shared.clone(),
             config_store.clone(),
@@ -593,6 +602,7 @@ impl Kernel {
             ext_routes: dashmap::DashMap::new(),
             bind_sessions: crate::channels::bind::BindSessions::new(config_store.clone()),
             notification_bus,
+            tasks,
             shutdown,
             intake,
             started_at: Utc::now(),
@@ -607,6 +617,46 @@ impl Kernel {
         let token = self.shutdown.clone();
         tokio::spawn(async move { conductor.run(token).await });
         self.start_auto_gc();
+        self.start_task_reaper();
+    }
+
+    /// 任务结算器：先订阅 `Stopped`，再对账启动前没结束的轮次。
+    ///
+    /// 顺序有讲究：先订阅才不会有「订阅窗口内结束的 turn」漏记账。
+    ///
+    /// 对账只在**独占 data_dir 的进程**（拿到 daemon 锁的那个）上进行：
+    /// 本地 kernel（`yomi tui` 本地模式）与 daemon 共用同一个库，它启动时
+    /// 库里的 `turn_started` 全是 daemon 正在跑的轮次，一并收拾就会把别人
+    /// 的轮次标成 `shutdown`。
+    fn start_task_reaper(&self) {
+        let Some(event_bus) = self.agent_shared.event_bus.clone() else {
+            return;
+        };
+        let tasks = Arc::clone(&self.tasks);
+        crate::tasks::spawn_turn_reaper(
+            Arc::clone(&tasks),
+            &event_bus,
+            self.shutdown.child_token(),
+        );
+        if !self.owns_data_dir() {
+            return;
+        }
+        let started_at = self.started_at;
+        tokio::spawn(async move {
+            match crate::tasks::reconcile_at_startup(&tasks, started_at).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(settled = n, "task reconcile: closed interrupted turns"),
+                Err(e) => tracing::warn!("task reconcile failed: {e}"),
+            }
+        });
+    }
+
+    /// 这个 kernel 是否独占了 data_dir（持有 daemon 单例锁）。
+    fn owns_data_dir(&self) -> bool {
+        match self.daemon_guard.lock() {
+            Ok(guard) => guard.is_some(),
+            Err(poisoned) => poisoned.into_inner().is_some(),
+        }
     }
 
     /// Garbage-collect expired session resources.
@@ -1807,12 +1857,12 @@ impl Kernel {
             return false;
         };
         let removed = mb.remove(&crate::types::MailboxItemId::from(item_id)).await;
-        if removed {
+        if removed.is_some() {
             self.conductor.emit_mailbox_changed(session_id, &mb).await;
         } else {
             tracing::debug!(session_id = %session_id.0, item_id, "mailbox retract: item not pending");
         }
-        removed
+        removed.is_some()
     }
 
     /// Promote a queued user message to a steer (atomic server-side move —
@@ -1826,12 +1876,21 @@ impl Kernel {
             tracing::debug!(session_id = %session_id.0, item_id, "mailbox steer-promote: item not pending");
             return false;
         };
-        let AgentInput::User { content, .. } = entry else {
-            // 控制输入（Compact/Rewind 等）不能提升——原样塞回，不能
+        let AgentInput::User { content, origin } = entry else {
+            // 控制输入（Compact/Rewind 等）不能提升——按原位置退回，不能
             // 静默吞掉（Rewind 挂着 result_tx，吞了调用方永远等不到）。
-            mb.push(entry).await;
+            mb.push_front(entry).await;
+            self.conductor.emit_mailbox_changed(session_id, &mb).await;
             return false;
         };
+        // 任务信封不参与提升：steer 不带来源标记，提升后这一轮结束不会
+        // 有 `Stopped` 带回 `task_id` 与轮次序号，账本里那条 `turn_started`
+        // 就收不了口（要等下次启动对账）。按原位置退回，让调用方改写。
+        if matches!(origin, Some(crate::types::InputOrigin::Task { .. })) {
+            mb.push_front(AgentInput::User { content, origin }).await;
+            self.conductor.emit_mailbox_changed(session_id, &mb).await;
+            return false;
+        }
         // 注意：提升为 steer 会丢弃 origin（steer 不带来源标记）。一条
         // 被提升的 cron 消息不再产生自己的回执——job 的 last_error 滞留
         // 到下一次运行。可接受：steer 提升是人对排队消息的显式干预。
@@ -1852,10 +1911,78 @@ impl Kernel {
             return 0;
         };
         let removed = mb.clear_scope(scope).await;
-        if removed > 0 {
+        if !removed.is_empty() {
             self.conductor.emit_mailbox_changed(session_id, &mb).await;
         }
-        removed
+        removed.len()
+    }
+
+    // ── Tasks（任务账本；唯一写入口是 `TaskService`）────────────────────
+    //
+    // 这些薄方法只是把服务层暴露给本进程客户端（`KernelApi::for Kernel`）
+    // 与 RPC 分发，本身不含逻辑。
+
+    /// 任务服务句柄（结算器 / 测试用）。
+    pub fn tasks(&self) -> Arc<crate::tasks::TaskService> {
+        Arc::clone(&self.tasks)
+    }
+
+    pub async fn task_create(&self, input: crate::tasks::NewTask) -> Result<crate::storage::Task> {
+        self.tasks.create(input).await
+    }
+
+    pub async fn task_list(
+        &self,
+        filter: crate::storage::TaskFilter,
+    ) -> Result<Vec<crate::tasks::TaskSummary>> {
+        self.tasks.list(&filter).await
+    }
+
+    pub async fn task_show(&self, id: &crate::types::TaskId) -> Result<crate::tasks::TaskDetail> {
+        self.tasks.show(id).await
+    }
+
+    /// 各状态的条数（面板的 tab 计数与标题）。
+    pub async fn task_counts(&self) -> Result<crate::storage::TaskCounts> {
+        self.tasks.counts().await
+    }
+
+    /// 写一句评论。`author` 由调用方决定：CLI/agent 走 Human/Agent。
+    pub async fn task_comment(
+        &self,
+        id: &crate::types::TaskId,
+        author: crate::storage::LogAuthor,
+        body: String,
+    ) -> Result<crate::storage::Task> {
+        self.tasks.comment(id, author, &body).await
+    }
+
+    pub async fn task_status(
+        &self,
+        id: &crate::types::TaskId,
+        change: crate::tasks::StatusChange,
+        by: crate::storage::LogAuthor,
+    ) -> Result<crate::storage::Task> {
+        self.tasks.status(id, change, by).await
+    }
+
+    /// 改标题 / 正文（不动状态、不投递）。
+    pub async fn task_update(
+        &self,
+        id: &crate::types::TaskId,
+        edit: crate::tasks::TaskEdit,
+        by: crate::storage::LogAuthor,
+    ) -> Result<crate::storage::Task> {
+        self.tasks.update(id, edit, by).await
+    }
+
+    pub async fn task_assign(
+        &self,
+        id: &crate::types::TaskId,
+        target: crate::tasks::AssignTarget,
+        by: crate::storage::LogAuthor,
+    ) -> Result<crate::storage::Task> {
+        self.tasks.assign(id, target, by).await
     }
 
     /// Feed the session-title path with a user message's own text.

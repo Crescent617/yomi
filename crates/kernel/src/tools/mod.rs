@@ -20,7 +20,6 @@ pub mod shell;
 pub mod skill_load;
 pub mod sleep;
 pub mod subagent;
-pub mod task;
 pub mod todo;
 #[cfg(feature = "websearch")]
 pub mod websearch;

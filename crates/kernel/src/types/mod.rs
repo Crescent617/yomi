@@ -111,6 +111,40 @@ define_id!(SessionId => "sess_");
 define_id!(ProjectId => "proj_");
 define_id!(MessageId => "msg_");
 define_id!(CronJobId => "cron_");
+
+/// 任务的编号：`tasks` 表的自增主键。
+///
+/// 不用 ULID：任务号是给人看和给人敲的（`yomi task show 12`、界面上 `#12`），
+/// 31 个字符的 `task_01M9…` 在列表里挤掉标题、在聊天里没法转述。账本只存在
+/// 单个 daemon 的库里，不需要跨机器的全局唯一。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+#[repr(transparent)]
+pub struct TaskId(pub i64);
+
+impl TaskId {
+    /// 还没插库的任务用这个编号（`INSERT` 时由库分配真编号）。
+    pub const UNSAVED: Self = Self(0);
+
+    /// 手敲的写法：`12` 或 `#12`。
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let digits = raw.trim().trim_start_matches('#');
+        digits.parse::<i64>().ok().filter(|id| *id > 0).map(Self)
+    }
+}
+
+impl std::fmt::Display for TaskId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl From<i64> for TaskId {
+    fn from(id: i64) -> Self {
+        Self(id)
+    }
+}
 define_id!(EventId => "evt_");
 define_id!(MailboxItemId => "mbx_");
 define_id!(BtwId => "btw_");
@@ -120,11 +154,33 @@ define_id!(BtwId => "btw_");
 /// 一条用户输入的来源标记：随 `AgentInput::User` 穿过 bus/邮箱/turn，
 /// turn 的终态事件（`AgentStatus::Stopped`）原样带回——异步发起方按
 /// 身份对账（「这个 turn 结束 = 我那一单跑完了」），不靠「session +
-/// 时序」猜。cron 是目前唯一的使用者；新增来源在此加变体。
+/// 时序」猜。目前的使用者：cron（每次触发对账）、task（日志里记轮次）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case", rename_all_fields = "snake_case")]
 pub enum InputOrigin {
-    Cron { job_id: CronJobId },
+    Cron {
+        job_id: CronJobId,
+    },
+    /// 账本里的一轮。`turn_seq` 是那一轮的 `turn_started` 日志序号：agent 取走
+    /// 输入时记下它，收尾事件原样带回，`turn_ended` 按它认领「关的是哪一轮」
+    /// ——同一会话连续跑两轮时，迟到的收尾事件不会关掉后面那一轮。
+    /// 取走时记轮次失败（写库超时/db 错误）则为 `None`，那时不做认领。
+    Task {
+        task_id: TaskId,
+        #[serde(default)]
+        turn_seq: Option<i64>,
+    },
+}
+
+/// 一个会话上的任务：agent 在轮内用 `YOMI_SESSION_ID` 认自己是谁。
+///
+/// `running` 是挂着未收口轮次的（「我这个会话正在跑哪件事」）；`bound` 是
+/// 绑定在本会话上、还没结案的任务（轮次收口之后 agent 还要接着说话时，
+/// 用它认出说的是哪件事）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SessionTasks {
+    pub running: Vec<TaskId>,
+    pub bound: Vec<TaskId>,
 }
 
 // ─── Specialised extensions ─────────────────────────────────────────────

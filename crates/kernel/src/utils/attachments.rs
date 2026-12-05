@@ -226,13 +226,15 @@ pub async fn resolve_safe_path(base: &Path, path: &str) -> Option<PathBuf> {
 
 /// Resolve a declared attachment path to an existing file.
 ///
-/// Absolute paths are taken as-is; relative paths must stay inside `base`
-/// (the session workspace) — `..` components and symlink escapes are
-/// rejected. Returns `None` when the path is unsafe, missing, or not a
-/// regular file.
+/// `~/…` is expanded to the home directory first (`~user` is not expanded and
+/// stays a relative path). Absolute paths are taken as-is; relative paths must
+/// stay inside `base` (the session workspace) — `..` components and symlink
+/// escapes are rejected. Returns `None` when the path is unsafe, missing, or
+/// not a regular file.
 pub async fn resolve_attachment(base: Option<&Path>, path: &str) -> Option<PathBuf> {
-    let candidate = if Path::new(path).is_absolute() {
-        tokio::fs::canonicalize(path).await.ok()?
+    let expanded = crate::utils::path::expand_tilde(path);
+    let candidate = if expanded.is_absolute() {
+        tokio::fs::canonicalize(&expanded).await.ok()?
     } else {
         resolve_safe_path(base?, path).await?
     };

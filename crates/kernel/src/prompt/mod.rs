@@ -15,7 +15,7 @@ pub struct SystemPromptBuilder<'a> {
     data_dir: Option<&'a std::path::Path>,
 }
 
-const SKILL_SECTION_HEADER: &str = "# Skills\nIMPORTANT: before replying, you must scan available skills and load skill content with `read` tool when task hits its description.\n\n";
+const SKILL_SECTION_HEADER: &str = "# Skills\nIMPORTANT: before replying, you must scan available skills and load skill content with `read` tool when a request matches its description.\n\n";
 
 /// 空态提示：无条目时 path 线索随之缺席，agent 无从推断新 skill 的安装
 /// 落点。只给全局层一个推荐路径，不罗列三层目录（2026-09-25 hrli：精简优先）。
@@ -30,7 +30,7 @@ const SKILL_EMPTY_HINT: &str =
 /// shows clickable items. Appended to the base prompt by the conductor
 /// at spawn time. Sub-agents never get it: a sub-agent's parent decides
 /// what becomes an attachment.
-pub(crate) const ATTACHMENTS_SECTION: &str = "# Attachments\nTo attach files to your reply, include an attachments block, one path per line (absolute, or relative to the workspace). On card-capable surfaces, only images render inline, at the block's position; other files go as follow-up file messages:\n\n<yomi_attachments>\noutput/plot.png\n</yomi_attachments>\n\nTo show this syntax to the user instead of attaching files, wrap it in a fenced code block.";
+pub(crate) const ATTACHMENTS_SECTION: &str = "# Attachments\nTo attach files to your reply, include an attachments block, one path per line (absolute, `~/`-prefixed, or relative to the workspace). On card-capable surfaces, only images render inline, at the block's position; other files go as follow-up file messages:\n\n<yomi_attachments>\noutput/plot.png\n</yomi_attachments>\n\nTo show this syntax to the user instead of attaching files, wrap it in a fenced code block.";
 
 /// Mention contract for channel-routed sessions: `<@USER_ID>` in a reply
 /// is rewritten by each platform adapter into its native mention (feishu
@@ -401,7 +401,7 @@ impl<'a> SystemPromptBuilder<'a> {
         // `yomi doc`（编进二进制、版本锁死）是权威文档源。
         let _ = write!(
             prompt,
-            "agent kernel: Yomi (manual: `yomi doc [topic]` — about skills, config, sessions, cron, daemon, extensions, debug)\nDate: {}",
+            "agent kernel: Yomi (manual: `yomi doc [topic]` — about skills, config, sessions, cron, tasks, daemon, extensions, debug)\nDate: {}",
             Local::now().format("%Y-%m-%d")
         );
         if let Some(cwd) = self.working_dir {

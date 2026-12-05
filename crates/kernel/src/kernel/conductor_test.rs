@@ -133,7 +133,6 @@ async fn orphan_harness_with(
         String::new(),
         None,
         None,
-        None,
         Some(session_store),
         Some(Arc::clone(&message_store)),
         None,

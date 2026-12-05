@@ -125,7 +125,7 @@ static DESC: LazyLock<String> = LazyLock::new(|| {
             "Execute a shell command; use it only when genuinely needed — prefer read, edit, and grep for file work. Do not run dangerous operations (e.g. git push, rm -rf) unless the user asked. Commands run non-interactively (stdin closed, no terminal): sudo/password/ssh-confirmation prompts fail immediately.\n\n",
             "stdout and stderr are captured together; stderr lines are prefixed `[stderr] `. Set `background: true` only when you don't need the result now (servers, unknown-duration scripts). A synchronous call waits at most {}s, then detaches to the background — the result arrives later as a notification. ",
             "{}",
-            " To stop a background task, kill its whole process group: `kill -TERM -- -<pid>` (unix) or `taskkill /T /F /PID <pid>` (Windows) — a bare `kill <pid>` orphans children.",
+            " To stop a background shell, kill its whole process group: `kill -TERM -- -<pid>` (unix) or `taskkill /T /F /PID <pid>` (Windows) — a bare `kill <pid>` orphans children.",
             " Print `yomi://image/<path>` alone on a line to attach that image file to the result."
         ),
         FRONT_WAIT.as_secs(),
@@ -161,7 +161,7 @@ impl Tool for ShellTool {
                 },
                 "background": {
                     "type": "boolean",
-                    "description": "Run command in background. When true, returns immediately with task_id, pid, and output file path. Output will be sent via notification when complete.",
+                    "description": "Run command in background. When true, returns immediately with a shell id, pid, and output file path. Output will be sent via notification when complete.",
                     "default": false
                 }
             },
@@ -393,7 +393,7 @@ impl ShellTool {
         let flat: std::result::Result<RunOutcome, String> = match done.await {
             Ok(Ok(outcome)) => Ok(outcome),
             Ok(Err(e)) => Err(e.to_string()),
-            Err(e) => Err(format!("task join failed: {e}")),
+            Err(e) => Err(format!("shell join failed: {e}")),
         };
         let (output, cut, images) =
             match read_run_output(&output_path, &working_dir, max_tool_output_length).await {
@@ -540,7 +540,7 @@ impl ShellTool {
         )
         .await?;
         let text = format!(
-            "Task {} started (PID: {}).\nOutput file: {}\n{}\nYou will be notified when it completes.",
+            "Background shell {} started (PID: {}).\nOutput file: {}\n{}\nYou will be notified when it completes.",
             run.task_id,
             run.pid,
             run.output_path.display(),
@@ -792,7 +792,7 @@ fn detach_notice(
     max_tool_output_length: usize,
 ) -> String {
     let head = format!(
-        "Task {task_id} still running after {}s — detached to background (PID: {pid}).\nOutput file: {}\n{}\nThe result will be sent as a notification when it finishes.",
+        "Background shell {task_id} still running after {}s — detached to background (PID: {pid}).\nOutput file: {}\n{}\nThe result will be sent as a notification when it finishes.",
         FRONT_WAIT.as_secs(),
         output_path.display(),
         crate::tools::ASYNC_LAUNCH_GUIDE
@@ -800,14 +800,13 @@ fn detach_notice(
     let Some(tail) = tail.filter(|tail| !tail.trim().is_empty()) else {
         return head;
     };
-    let budget = max_tool_output_length.saturating_sub(head.len());
+    // 分隔行也算在预算里：整条 notice 不该超过调用方给的输出上限。
+    const SEP: &str = "\n\n--- last output (may be incomplete) ---\n";
+    let budget = max_tool_output_length.saturating_sub(head.len() + SEP.len());
     if budget == 0 {
         return head;
     }
-    format!(
-        "{head}\n\n--- last output (may be incomplete) ---\n{}",
-        format_stream(tail, budget)
-    )
+    format!("{head}{SEP}{}", format_stream(tail, budget))
 }
 
 /// 读日志末尾最多 `max_bytes` 字节（从中间切进去时丢掉被截断的首行）。

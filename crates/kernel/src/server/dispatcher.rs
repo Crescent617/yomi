@@ -731,6 +731,226 @@ impl KernelServer {
                 }
             }
 
+            // ── Tasks ───────────────────────────────────────────────────────
+            ReqMethod::TaskCreate {
+                title,
+                body,
+                parent_id,
+                project_id,
+                working_dir,
+                session_id,
+                source,
+                start,
+            } => {
+                let input = crate::tasks::NewTask {
+                    title,
+                    body: body.unwrap_or_default(),
+                    source,
+                    parent_id: parent_id.map(crate::types::TaskId),
+                    project_id: project_id.map(|id| crate::types::ProjectId::from(id.as_str())),
+                    working_dir,
+                    session_id: session_id.map(|id| crate::types::SessionId::from(id.as_str())),
+                    template: None,
+                    start: start.unwrap_or(false),
+                };
+                match self.kernel.task_create(input).await {
+                    Ok(task) => ok_body(task),
+                    Err(e) => rpc_error("task_create_failed", e.to_string()),
+                }
+            }
+
+            ReqMethod::TaskList {
+                status,
+                parent_id,
+                session_id,
+                active_only,
+                limit,
+            } => {
+                let filter = crate::storage::TaskFilter {
+                    status: match status {
+                        Some(raw) => match crate::storage::TaskStatus::parse(&raw) {
+                            Some(status) => Some(status),
+                            None => {
+                                return rpc_error(
+                                    "task_list_failed",
+                                    format!("unknown task status: {raw}"),
+                                )
+                            }
+                        },
+                        None => None,
+                    },
+                    parent_id: parent_id.map(crate::types::TaskId),
+                    bound_to: session_id
+                        .map(|id| crate::types::SessionId::from(id.as_str())),
+                    active_only: active_only.unwrap_or(false),
+                    limit: limit.unwrap_or(50),
+                };
+                match self.kernel.task_list(filter).await {
+                    Ok(tasks) => ok_body(tasks),
+                    Err(e) => rpc_error("task_list_failed", e.to_string()),
+                }
+            }
+
+            ReqMethod::TaskCounts => match self.kernel.task_counts().await {
+                Ok(counts) => ok_body(counts),
+                Err(e) => rpc_error("task_counts_failed", e.to_string()),
+            },
+
+            ReqMethod::TaskShow { id } => {
+                let id = crate::types::TaskId(id);
+                match self.kernel.task_show(&id).await {
+                    Ok(detail) => ok_body(detail),
+                    Err(e) => rpc_error("task_show_failed", e.to_string()),
+                }
+            }
+
+            ReqMethod::TaskComment {
+                id,
+                content,
+                author,
+            } => {
+                let author = match author {
+                    Some(raw) => match crate::storage::LogAuthor::parse(&raw) {
+                        Some(author) => author,
+                        None => {
+                            return rpc_error(
+                                "task_comment_failed",
+                                format!("unknown author: {raw} (human / agent)"),
+                            )
+                        }
+                    },
+                    None => crate::storage::LogAuthor::Human,
+                };
+                let id = crate::types::TaskId(id);
+                match self.kernel.task_comment(&id, author, content).await {
+                    Ok(task) => ok_body(task),
+                    Err(e) => rpc_error("task_comment_failed", e.to_string()),
+                }
+            }
+
+            ReqMethod::TaskStatus {
+                id,
+                status,
+                note,
+                on,
+                reason,
+                by,
+            } => {
+                let by = match by {
+                    Some(raw) => match crate::storage::LogAuthor::parse(&raw) {
+                        Some(author) => author,
+                        None => {
+                            return rpc_error(
+                                "task_status_failed",
+                                format!("unknown author: {raw} (human / agent)"),
+                            )
+                        }
+                    },
+                    None => crate::storage::LogAuthor::Human,
+                };
+                let change = match status.as_str() {
+                    "done" => crate::tasks::StatusChange::Done { note },
+                    "cancelled" => crate::tasks::StatusChange::Cancelled { note },
+                    "open" => crate::tasks::StatusChange::Open { note },
+                    "blocked" => {
+                        let on = on.unwrap_or_else(|| "human".to_string());
+                        let Some(on) = crate::storage::BlockedOn::parse(&on) else {
+                            return rpc_error(
+                                "task_status_failed",
+                                format!(
+                                    "unknown blocked_on value: {on} \
+                                     (human / dependency / environment)"
+                                ),
+                            );
+                        };
+                        crate::tasks::StatusChange::Blocked { on, reason }
+                    }
+                    other => {
+                        return rpc_error(
+                            "task_status_failed",
+                            format!("unknown status: {other} (open / blocked / done / cancelled)"),
+                        )
+                    }
+                };
+                let id = crate::types::TaskId(id);
+                match self.kernel.task_status(&id, change, by).await {
+                    Ok(task) => ok_body(task),
+                    Err(e) => rpc_error("task_status_failed", e.to_string()),
+                }
+            }
+
+            ReqMethod::TaskUpdate {
+                id,
+                title,
+                body,
+                by,
+            } => {
+                let by = match by {
+                    Some(raw) => match crate::storage::LogAuthor::parse(&raw) {
+                        Some(author) => author,
+                        None => {
+                            return rpc_error("task_update_failed", format!("unknown author: {raw}"))
+                        }
+                    },
+                    None => crate::storage::LogAuthor::Human,
+                };
+                let edit = crate::tasks::TaskEdit { title, body };
+                match self.kernel.task_update(&crate::types::TaskId(id), edit, by).await {
+                    Ok(task) => ok_body(task),
+                    Err(e) => rpc_error("task_update_failed", e.to_string()),
+                }
+            }
+
+            ReqMethod::TaskAssign {
+                id,
+                session_id,
+                new_session,
+                by,
+            } => {
+                let by = match by {
+                    Some(raw) => match crate::storage::LogAuthor::parse(&raw) {
+                        Some(author) => author,
+                        None => {
+                            return rpc_error(
+                                "task_assign_failed",
+                                format!("unknown author: {raw} (human / agent)"),
+                            )
+                        }
+                    },
+                    None => crate::storage::LogAuthor::Human,
+                };
+                let target = match (session_id, new_session.unwrap_or(false)) {
+                    (Some(raw), false) => {
+                        crate::tasks::AssignTarget::Session(crate::types::SessionId::from(
+                            raw.as_str(),
+                        ))
+                    }
+                    (None, true) => crate::tasks::AssignTarget::New,
+                    _ => {
+                        return rpc_error(
+                            "task_assign_failed",
+                            "pass exactly one of session_id / new_session".to_string(),
+                        )
+                    }
+                };
+                match self
+                    .kernel
+                    .task_assign(&crate::types::TaskId(id), target, by)
+                    .await
+                {
+                    Ok(task) => ok_body(task),
+                    Err(e) => rpc_error("task_assign_failed", e.to_string()),
+                }
+            }
+
+            ReqMethod::TaskCurrent { session_id } => {
+                let session_id = crate::types::SessionId::from(session_id.as_str());
+                match self.kernel.tasks().current(&session_id).await {
+                    Ok(tasks) => ok_body(tasks),
+                    Err(e) => rpc_error("task_current_failed", e.to_string()),
+                }
+            }
+
             // ── Usage ───────────────────────────────────────────────────────
             ReqMethod::GetUsageSummary { days } => {
                 let days = days.unwrap_or(365);

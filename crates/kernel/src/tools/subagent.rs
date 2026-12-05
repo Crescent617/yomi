@@ -89,7 +89,7 @@ impl SubagentTool {
             self.shared.subagent_claims.remove(&session_id);
             tracing::warn!("Failed to publish subagent input: {}", e);
             return (
-                format!("Failed to queue subagent task: {e}"),
+                format!("Failed to queue the subagent: {e}"),
                 SubAgentStatus::Failed(format!("InputBus full: {e}")),
             );
         }
@@ -230,8 +230,8 @@ impl SubagentTool {
                     }
                     StopReason::MaxIterations { .. } => {
                         status = SubAgentStatus::Failed(
-                            "Task did not complete within the allowed iterations. \
-                             Consider: 1) Breaking the task into smaller sub-tasks, \
+                            "The subagent did not finish within the allowed iterations. \
+                             Consider: 1) Breaking the work into smaller steps, \
                              or 2) Adjusting the iteration limit if needed."
                                 .to_string(),
                         );
@@ -241,7 +241,7 @@ impl SubagentTool {
                         status = SubAgentStatus::Failed(format!(
                             "Stopped: `{tool}` was called {count} times in a row with \
                              identical arguments and identical results. Change approach \
-                             or break the task into smaller steps."
+                             or give it a narrower goal."
                         ));
                         break;
                     }
@@ -302,13 +302,13 @@ impl Tool for SubagentTool {
     }
 
     fn desc(&self) -> &'static str {
-        r#"Launch a new agent to handle complex, multi-step tasks autonomously.
+        r#"Launch a new agent to handle complex, multi-step work autonomously.
 
 ## When to Use
 - Research requiring multiple file reads or searches
 - Implementation across multiple files
 - Complex analysis that would clutter context
-- Tasks that can be parallelized — call this tool multiple times in one response to launch independent subagents concurrently
+- Work that can be parallelized — call this tool multiple times in one response to launch independent subagents concurrently
 
 ## Execution Mode
 - Use `wait_for_completion: true` when you need to wait for this execution to finish before continuing. You can still use the returned agent ID with `post_message` for later follow-up.
@@ -392,7 +392,7 @@ Brief the agent like a smart colleague who just walked in — it has no context.
         // Prevent recursive spawning
         if self.parent_session_id.starts_with(crate::types::SUB_PREFIX) {
             return Ok(ToolOutput::error(
-                "Sub-agents cannot spawn other sub-agents. Use the parent agent to coordinate multiple tasks.",
+                "Sub-agents cannot spawn other sub-agents. Let the parent agent coordinate the pieces.",
             ));
         }
 
@@ -527,7 +527,7 @@ Brief the agent like a smart colleague who just walked in — it has no context.
                 let result_text = agent_prefix(
                     &session_id,
                     format!(
-                        "Subagent with task '{description}' spawned in background. {} Results will be sent automatically when complete.",
+                        "Subagent '{description}' spawned in background. {} Results will be sent automatically when complete.",
                         crate::tools::ASYNC_LAUNCH_GUIDE
                     ),
                 );
@@ -560,23 +560,23 @@ Brief the agent like a smart colleague who just walked in — it has no context.
                     let steer = match &status {
                         SubAgentStatus::Completed => agent_prefix(
                             &session_id,
-                            format!("Task '{description}' completed:\n{output}"),
+                            format!("Subagent '{description}' completed:\n{output}"),
                         ),
                         SubAgentStatus::Failed(e) => agent_prefix(
                             &session_id,
-                            format!("Task '{description}' failed:\n{output}\n[error: {e}]"),
+                            format!("Subagent '{description}' failed:\n{output}\n[error: {e}]"),
                         ),
                         SubAgentStatus::Cancelled => {
                             if output.is_empty() {
                                 agent_prefix(
                                     &session_id,
-                                    format!("Task '{description}' {RESUME_HINT}"),
+                                    format!("Subagent '{description}' {RESUME_HINT}"),
                                 )
                             } else {
                                 agent_prefix(
                                     &session_id,
                                     format!(
-                                        "Task '{description}' cancelled:\n{output}\n[{RESUME_HINT}]"
+                                        "Subagent '{description}' cancelled:\n{output}\n[{RESUME_HINT}]"
                                     ),
                                 )
                             }

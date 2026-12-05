@@ -25,7 +25,6 @@ fn shared_with(
         crate::config::test_store(Arc::new(models), default_model),
         None,
         None,
-        None,
         session_store,
         None,
         None,
@@ -239,7 +238,6 @@ fn with_per_session_refreshes_compactor_from_the_snapshot() {
     models.insert("default".to_string(), model("default"));
     let shared = AgentShared::with_data_dir(
         crate::config::test_store(Arc::new(models), "default"),
-        None,
         None,
         Some(crate::compactor::Compactor::default()),
         None,

@@ -229,7 +229,6 @@ async fn repeated_token_usage_events_are_recorded_once() {
         None,
         None,
         None,
-        None,
         Some(usage_store.clone()),
         None,
         Vec::new(),
@@ -295,7 +294,6 @@ async fn handle_clear_keeps_system_prompt() {
         None,
         None,
         None,
-        None,
         Vec::new(),
         None,
     ));
@@ -355,7 +353,6 @@ async fn apply_compacted_messages_keeps_system_prompt() {
     let shared = Arc::new(AgentShared::new(
         Arc::new(BTreeMap::new()),
         "test".to_string(),
-        None,
         None,
         None,
         None,
@@ -428,7 +425,6 @@ async fn force_full_compact_emits_event_bracket_on_early_failure() {
     let mut shared = AgentShared::new(
         Arc::new(BTreeMap::new()),
         "test".to_string(),
-        None,
         None,
         None,
         None,
@@ -532,7 +528,6 @@ async fn compaction_result_emits_compacted_outcome() {
         None,
         None,
         None,
-        None,
         Vec::new(),
         None,
     );
@@ -609,7 +604,6 @@ async fn cancelled_agent_exits_loop() {
     let shared = Arc::new(AgentShared::new(
         Arc::new(BTreeMap::new()),
         "test".to_string(),
-        None,
         None,
         None,
         None,
@@ -733,7 +727,6 @@ async fn retrying_event_carries_retry_after_wait() {
         None,
         None,
         None,
-        None,
         Vec::new(),
         None,
     );
@@ -844,7 +837,6 @@ async fn interrupted_marker_closes_pending_tool_batch() {
     let shared = Arc::new(AgentShared::new(
         Arc::new(models),
         "test".to_string(),
-        None,
         None,
         None,
         None,
@@ -969,7 +961,6 @@ async fn pre_tool_use_hook_denies_tool_call() {
         None,
         None,
         None,
-        None,
         Vec::new(),
         None,
         data_dir.path().to_path_buf(),
@@ -1065,7 +1056,6 @@ mod rewind_tests {
         let mut shared = AgentShared::new(
             Arc::new(models),
             "test".to_string(),
-            None,
             None,
             None,
             None,
@@ -1376,7 +1366,6 @@ async fn empty_completion_is_not_persisted_and_fails_turn_cleanly() {
         None,
         None,
         None,
-        None,
         Vec::new(),
         None,
     );
@@ -1477,7 +1466,6 @@ async fn stopped_event_carries_turn_origin() {
     let mut shared = AgentShared::new(
         Arc::new(models),
         "test".to_string(),
-        None,
         None,
         None,
         None,
@@ -1628,7 +1616,6 @@ async fn ext_tools_merge_shadow_and_blocklist() {
         None,
         None,
         None,
-        None,
         Vec::new(),
         None,
     ));
@@ -1687,7 +1674,6 @@ async fn interrupted_marker_user_cancel_stays_off_direct_store_write() {
     let shared = Arc::new(AgentShared::new(
         Arc::new(BTreeMap::new()),
         "test".to_string(),
-        None,
         None,
         None,
         None,
@@ -1765,7 +1751,6 @@ async fn interrupted_marker_user_cancel_is_published_to_bus() {
         AgentShared::new(
             Arc::new(BTreeMap::new()),
             "test".to_string(),
-            None,
             None,
             None,
             None,
@@ -1878,7 +1863,6 @@ async fn build_turn_hook_agent(session_id: &str) -> TurnHookHarness {
     );
     let mut shared = AgentShared::with_data_dir(
         crate::config::test_store(Arc::new(models), "test"),
-        None,
         None,
         None,
         None,
@@ -2336,7 +2320,6 @@ async fn loop_max_iterations_winds_down_visibly_without_turn_hooks() {
         None,
         None,
         None,
-        None,
         Vec::new(),
         None,
         data_dir.path().to_path_buf(),
@@ -2492,7 +2475,6 @@ async fn retry_budget_exhaustion_fails_the_turn() {
     let shared = Arc::new(AgentShared::new(
         Arc::new(models),
         "test".to_string(),
-        None,
         None,
         None,
         None,

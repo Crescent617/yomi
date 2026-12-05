@@ -29,6 +29,7 @@ pub mod message;
 pub mod pinned_session;
 pub mod project;
 pub mod session;
+pub mod task;
 pub mod todo;
 pub mod usage;
 
@@ -50,6 +51,10 @@ pub use project::{ProjectStore, SqliteProjectStore};
 pub use session::{
     format_age, NewSession, SessionInfo, SessionListScope, SessionOrigin, SessionOverrides,
     SessionStore, SqliteSessionStore,
+};
+pub use task::{
+    BlockedOn, LogAuthor, LogKind, SqliteTaskStore, Task, TaskCounts, TaskFilter, TaskLog,
+    TaskStatus, TaskStore, TaskTemplate, MAX_SUBTASK_DEPTH,
 };
 pub use todo::{
     strip_system_reminders, JsonTodoStore, TodoItem, TodoListData, TodoStatus, TodoStore,

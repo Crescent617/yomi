@@ -118,6 +118,16 @@ impl Mailbox {
         self.notify.notify_one();
     }
 
+    /// 放回队首：`take` 拿走的条目被拒时用它，排队顺序不变（编号会重发，
+    /// 调用方需要按新的快照刷新界面）。
+    pub async fn push_front(&self, input: AgentInput) {
+        self.normal
+            .lock()
+            .await
+            .push_front(MailboxEntry::new(input));
+        self.notify.notify_one();
+    }
+
     pub async fn push_steer(&self, content: Vec<ContentBlock>) {
         self.steer
             .lock()
@@ -216,15 +226,14 @@ impl Mailbox {
     }
 
     /// 撤回一条 pending（best-effort：已被消费则 false）。
-    pub async fn remove(&self, id: &MailboxItemId) -> bool {
+    pub async fn remove(&self, id: &MailboxItemId) -> Option<AgentInput> {
         {
             let mut q = self.steer.lock().await;
             if let Some(index) = q.iter().position(|e| &e.id == id) {
-                q.remove(index);
-                return true;
+                return Some(q.remove(index).expect("index from position").input);
             }
         }
-        self.take(id).await.is_some()
+        self.take(id).await
     }
 
     /// 从 normal 队列取出一条（移动语义；steer 队列不参与——steer 已
@@ -238,21 +247,23 @@ impl Mailbox {
     /// 按范围清空（管理面操作；不同于 cancel 的全清，不影响 agent 运行）。
     /// normal 队列只清用户消息：控制输入（Compact/Rewind/…）是内部瞬态项
     /// （且 Rewind 带挂起的 `result_tx`），不动它们。
-    pub async fn clear_scope(&self, scope: MailboxScope) -> usize {
-        let mut removed = 0;
+    pub async fn clear_scope(&self, scope: MailboxScope) -> Vec<AgentInput> {
+        let mut dropped = Vec::new();
         if matches!(scope, MailboxScope::Steer | MailboxScope::All) {
-            removed += self.steer.lock().await.drain(..).count();
+            dropped.extend(self.steer.lock().await.drain(..).map(|e| e.input));
         }
         if matches!(scope, MailboxScope::Queue | MailboxScope::All) {
             let mut q = self.normal.lock().await;
-            let before = q.len();
-            q.retain(|e| !matches!(e.input, AgentInput::User { .. }));
-            removed += before - q.len();
+            let (removed, kept) = q
+                .drain(..)
+                .partition::<VecDeque<_>, _>(|e| matches!(e.input, AgentInput::User { .. }));
+            *q = kept;
+            dropped.extend(removed.into_iter().map(|e| e.input));
         }
-        removed
+        dropped
     }
 
-    /// 清空双队列（cancel 时使用）
+    /// 清空双队列（cancel 时使用）。
     pub async fn clear(&self) {
         self.steer.lock().await.clear();
         self.normal.lock().await.clear();

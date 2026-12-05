@@ -381,6 +381,105 @@ pub enum ReqMethod {
         scope: crate::comms::MailboxScope,
     },
 
+    // ── Tasks（任务账本；设计 docs/design/task-system.md）──────────────────
+    /// 建任务。Result: `Task`。
+    TaskCreate {
+        title: String,
+        #[serde(default)]
+        body: Option<String>,
+        /// 父任务编号（自增主键）。
+        #[serde(default)]
+        parent_id: Option<i64>,
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        working_dir: Option<String>,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        source: Option<String>,
+        /// 建完立刻投给 agent。
+        #[serde(default)]
+        start: Option<bool>,
+    },
+    /// 列任务。Result: `TaskSummary[]`（按最近动静新→旧，编号倒序兜底）。
+    TaskList {
+        #[serde(default)]
+        status: Option<String>,
+        /// 只看某个父任务的子任务。
+        #[serde(default)]
+        parent_id: Option<i64>,
+        /// 只看绑定在这个会话上的任务（会话里的任务气泡用它）。
+        #[serde(default)]
+        session_id: Option<String>,
+        /// 只看没结案的（`open` / `blocked`）。
+        #[serde(default)]
+        active_only: Option<bool>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    /// 各状态的条数（面板的 tab 计数与标题）。Result: `TaskCounts`。
+    TaskCounts,
+    /// 任务详情（状态 + 整条日志）。Result: `TaskDetail`。
+    TaskShow {
+        id: i64,
+    },
+    /// 写一条评论。Result: `Task`。
+    TaskComment {
+        id: i64,
+        content: String,
+        /// `human`（默认）/ `agent`
+        #[serde(default)]
+        author: Option<String>,
+    },
+    /// 改状态。Result: `Task`。
+    TaskStatus {
+        id: i64,
+        /// `open` / `blocked` / `done` / `cancelled`
+        status: String,
+        #[serde(default)]
+        note: Option<String>,
+        /// `blocked` 专用：`human` / `dependency` / `environment`
+        #[serde(default)]
+        on: Option<String>,
+        #[serde(default)]
+        reason: Option<String>,
+        /// `human`（默认）/ `agent`
+        #[serde(default)]
+        by: Option<String>,
+    },
+    /// 改标题 / 正文。两项可省，但至少给一个。Result: `Task`。
+    TaskUpdate {
+        id: i64,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        body: Option<String>,
+        /// `human`（默认）/ `agent`
+        #[serde(default)]
+        by: Option<String>,
+    },
+    /// 改绑会话。`session_id` 与 `new_session` 二选一。Result: `Task`。
+    TaskAssign {
+        id: i64,
+        /// 换到这个已有会话。
+        #[serde(default)]
+        session_id: Option<String>,
+        /// 按任务模板新建一个会话。
+        #[serde(default)]
+        new_session: Option<bool>,
+        /// `human`（默认）/ `agent`
+        #[serde(default)]
+        by: Option<String>,
+    },
+    /// 会话 → 任务（agent 轮内用 `YOMI_SESSION_ID` 解析）。
+    /// Result: `SessionTasks { running: [12], bound: [12] }`，或 `null`——
+    /// `running` 是挂着未收口轮次的（「我在说哪件事」），`bound` 是绑定在
+    /// 本会话上、还没结案的任务；`null` 表示这个 daemon 不认识该会话。
+    TaskCurrent {
+        session_id: String,
+    },
+
     // ── Favorites ────────────────────────────────────────────────────────
     AddFavorite {
         #[schemars(with = "serde_json::Value")]

@@ -1087,6 +1087,9 @@ impl Conductor {
         self.btw.register(sid, request_id, task.abort_handle());
     }
 
+    /// 让这个会话的 agent 跑起来：关停闸与墓碑会话在这里拦住，其余情况
+    /// 按需 spawn 一个 run 去消费 mailbox。任务的轮次记账不在这里——它跟着
+    /// agent 取走输入那一刻走（`TurnTracker`）。
     async fn wake_agent(&self, sid: &SessionId, mailbox: Arc<Mailbox>) {
         // 关停闸：intake 关闭后一律不 spawn（含 Cancel/Shutdown 臂的
         // respawn——"重启打断后 run 被复活再被兜底杀"的根修）；消息留

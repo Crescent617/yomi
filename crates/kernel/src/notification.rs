@@ -38,6 +38,11 @@ pub enum Notification {
         steer: usize,
         queued: usize,
     },
+    /// 账本里这条任务变了（评论、派发、轮次、状态）：界面据此重新拉取。
+    /// 只说「变了」，不描述变在哪——读一次列表比猜字段便宜。
+    TaskChanged {
+        task_id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

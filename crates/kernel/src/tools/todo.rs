@@ -82,7 +82,7 @@ impl TodoTool {
             self.storage.save(&ctx.session_id, &json_str).await?;
         }
 
-        Ok(ToolOutput::text("Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with your current tasks if applicable"))
+        Ok(ToolOutput::text("Todos have been modified successfully. Ensure that you continue to use the todo list to track your progress. Please proceed with your current work if applicable"))
     }
 
     /// Handle update action (partial batch update)
@@ -162,17 +162,19 @@ impl Tool for TodoTool {
     }
 
     fn desc(&self) -> &'static str {
-        r"Manage todo list for tracking progress.
+        r"Manage your own todo list for tracking progress within this session.
 When to use:
-- Tasks with 3+ distinct steps
-- User provides multiple tasks or a list of things to do
+- Work with 3+ distinct steps
+- The user hands you several items at once
 - Complex refactoring or feature implementation
 
 Guidelines:
-- Include clear, actionable task descriptions
-- Mark task as `in_progress` by action `update` BEFORE starting work on them
-- Mark task as `completed` by action `update` IMMEDIATELY after finishing
-- Skip for trivial single-step tasks"
+- Include clear, actionable items
+- Mark an item `in_progress` by action `update` BEFORE starting it
+- Mark it `completed` by action `update` IMMEDIATELY after finishing
+- Skip for trivial single-step work
+
+This list is yours alone and holds the steps of the current work."
     }
 
     fn schema(&self) -> Value {
@@ -199,7 +201,7 @@ Guidelines:
                             },
                             "content": {
                                 "type": "string",
-                                "description": "The task description, must be concise and clear. No more than 100 words."
+                                "description": "What this step is, concise and clear. No more than 100 words."
                             },
                             "status": {
                                 "type": "string",
