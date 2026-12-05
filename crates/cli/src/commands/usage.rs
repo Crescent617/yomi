@@ -2,8 +2,7 @@ use crate::args::GlobalArgs;
 use anyhow::Result;
 use chrono::{Duration, Local, TimeZone};
 use comfy_table::{
-    modifiers::UTF8_ROUND_CORNERS, presets::UTF8_FULL, Attribute, Cell, Color, ContentArrangement,
-    Table,
+    modifiers::UTF8_ROUND_CORNERS, Attribute, Cell, Color, ContentArrangement, Table,
 };
 use kernel::storage::usage::UsageFilter;
 
@@ -137,7 +136,6 @@ pub async fn show(global: GlobalArgs, days: i64, filter: Option<UsageFilter>) ->
     // Build table
     let mut table = Table::new();
     table
-        .load_preset(UTF8_FULL)
         .apply_modifier(UTF8_ROUND_CORNERS)
         .set_content_arrangement(ContentArrangement::Dynamic)
         .set_header(vec![

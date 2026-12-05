@@ -82,7 +82,6 @@ pub async fn list(_global: &GlobalArgs) -> Result<()> {
             "SOURCE",
             "RESOURCES",
         ]);
-    table.load_preset(comfy_table::presets::NOTHING);
     for row in &rows {
         let resources = row
             .resources
