@@ -802,6 +802,28 @@ async fn envelope_keeps_the_trigger_apart_and_names_the_previous_outcome() {
 }
 
 #[tokio::test]
+async fn envelope_asks_for_a_status_not_a_comment() {
+    let mut h = Harness::new().await;
+    let task = h.new_task("查天气").await;
+    h.service
+        .comment(&task.id, LogAuthor::Human, "查一下明天的天气")
+        .await
+        .unwrap();
+    let (_, input) = h.next_input().await.unwrap();
+    let crate::agent::AgentInput::User { content, .. } = input else {
+        panic!("expected user input");
+    };
+    let text = text_of(&content);
+
+    assert!(
+        !text.contains("task comment"),
+        "信封不催评论，结论写在 --note 里: {text}"
+    );
+    assert!(text.contains("status done --note"), "{text}");
+    assert!(text.contains("note 是人要读的结论"), "{text}");
+}
+
+#[tokio::test]
 async fn text_limits_keep_the_ledger_to_pointers() {
     let h = Harness::new().await;
 

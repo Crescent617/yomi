@@ -70,9 +70,11 @@ agent 在任务轮次里跑命令时，内核已经注入了 `YOMI_SESSION_ID`�
 agent 把任务 `assign` 到别处之后，它自己的命令仍然算 agent。
 
 ```bash
-yomi task comment "查完表格，开始改脚本"
 yomi task status done --note "三个文件都改完了，测试通过"
 ```
+
+信封只催状态流转，不催评论：结论写进 `--note`，它就是人要读的那段；中间的
+进展想要留痕再自己补 `yomi task comment`。
 
 人和脚本在终端里操作，显式给 id：
 
@@ -95,7 +97,7 @@ yomi task status cancelled 7 --note "方向变了"
 agent 必须在轮内声明结局，否则任务停在 `open`，日志里只留下「一轮结束
 （completed）」：
 
-- `yomi task status done --note "一句话结果"` → 任务转 `done`
+- `yomi task status done --note "结论"` → 任务转 `done`
 - `yomi task status blocked --on human --reason "需要你定什么"` → 任务转
   `blocked`（`--on` 取值 `human` / `dependency` / `environment`，缺省 `human`，
   记的是在等谁：人、另一件事、还是外部条件）

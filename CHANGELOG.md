@@ -15,6 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 宽屏下会话右侧多一栏「This session」：这一轮会话挂着的任务、待办、正在跑的子代理与后台命令摊在这里，不用先点气泡；窄屏仍是标题旁的小气泡。
+- 会话标题右侧的按钮能定侧栏怎么出现：跟随窗口、常开、只用气泡，选过一次就记住。
+- 任务详情里状态变化带的说明整段显示成气泡，多行也照原样排，不再挤在时间线一行里被截断。
+
+### Changed
+
+- 任务信封不再提示 agent 写 `yomi task comment`：结论直接写在 `yomi task status done --note "…"` 里，note 是人要读的那段，长材料仍写文件、note 里给路径。
+
 ## [0.12.0] - 2026-12-05
 
 ### Added

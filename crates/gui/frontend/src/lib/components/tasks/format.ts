@@ -1,6 +1,25 @@
 // 任务面板的展示函数：卡片、列表、详情抽屉共用，只做纯计算。
 import type { LogKind, Task, TaskLog, TaskSummary } from "../../api";
 
+/**
+ * 时间线气泡的底色：谁说的话，颜色跟着作者；评论与状态 note 共用一种语气。
+ */
+export function bubbleTone(author: TaskLog["author"]): string {
+  return author === "human"
+    ? "bg-primary/10 text-foreground"
+    : "bg-secondary/60 text-foreground/90";
+}
+
+/** 时间线上那颗小点：轮次开始是信息色，结案成功色，阻塞警告色。 */
+export function entryDot(kind: LogKind, reason: string | null): string {
+  if (kind === "turn_started") return "bg-info";
+  if (kind !== "status") return "bg-border";
+  if (reason === "done") return "bg-success";
+  if (reason?.startsWith("blocked")) return "bg-warning";
+  if (reason === "cancelled") return "bg-border";
+  return "bg-primary";
+}
+
 /** 状态徽章的配色。 */
 export function statusPill(task: Task): string {
   if (task.status === "blocked") {

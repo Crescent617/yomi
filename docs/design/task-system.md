@@ -150,11 +150,11 @@ yomi task assign <编号> --session sess_… | --new
 讲的是「agent 怎么工作」这类长期不变的东西。一条规则只写一处，政策变了不会
 出现两版说法。
 
-agent 在信封里被告知两个动作：
+agent 在信封里只被告知状态流转：进展不催它写评论，结论就写在 `--note` 里，
+账本里少一半重复。note 是给人读的结论，几行都行；长材料写文件、note 里给路径。
 
 ```bash
-yomi task comment "一句话进展"
-yomi task status done --note "一句话结果"
+yomi task status done --note "结论"
 yomi task status blocked --on human --reason "需要你定什么"
 ```
 
