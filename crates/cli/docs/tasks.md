@@ -52,8 +52,8 @@ shell 的会话」——agent 的 shell 认 `YOMI_SESSION_ID`，人认当前目�
 
 ## 写进去多少字
 
-标题 60 字、正文 800 字、评论 2000 字上限，超了直接报错，报错里会提示把长材料
-写进文件、正文里只留路径。
+标题 60 字、正文 800 字、评论与状态说明（`--note` / `--reason`）2000 字上限，
+超了直接报错，报错里会提示把长材料写进文件、只在账本里留路径。
 
 理由是正文每一轮都会整段进信封：账本存的是「要做的事」和指向细节的指针，材料
 放在任务的工作目录里——那个目录就是 agent 跑命令的地方，它读得到。GUI 的建任务
@@ -71,8 +71,7 @@ agent 在任务轮次里跑命令时，内核已经注入了 `YOMI_SESSION_ID`�
 按人处理，并且要求显式给 id。
 
 身份只看**调用方是谁**：带着 `YOMI_SESSION_ID`、而且这个 daemon 认得那个
-会话，就是 agent 写的；否则算人。带不带 id、任务绑在哪个会话上都不影响——
-agent 把任务 `assign` 到别处之后，它自己的命令仍然算 agent。
+会话，就是 agent 写的；否则算人。判据与取舍见 `docs/design/task-system.md`。
 
 ```bash
 yomi task status done --note "三个文件都改完了，测试通过"
@@ -104,8 +103,13 @@ agent 必须在轮内声明结局，否则任务停在 `open`，日志里只留�
 
 - `yomi task status done --note "结论"` → 任务转 `done`
 - `yomi task status blocked --on human --reason "需要你定什么"` → 任务转
-  `blocked`（`--on` 取值 `human` / `dependency` / `environment`，缺省 `human`，
-  记的是在等谁：人、另一件事、还是外部条件）
+  `blocked`。`--on` 记的是在等谁，判据是「解开它需要什么」：等一个人拍板或
+  给信息给 `human`，等另一件事先做完给 `dependency`，等机器、凭证、外部服务
+  给 `environment`（缺省 `human`）。`blocked` 不收 `--note`，要说的就写在
+  `--reason` 里——它同时进日志，之后重开也翻得到。
+
+note 可以多行：`--note $'第一行\n第二行'`。它整段显示在任务详情里，长材料仍
+然写文件。
 
 人在终态之前都可以改状态；人把任务改成 `done` / `cancelled` 时会停掉正在跑的
 那一轮（agent 在轮内自己报 `done` 不停：它这一轮本来就要结束）。
@@ -152,8 +156,9 @@ daemon 重启或被杀会把没结束的轮次补一条「一轮结束（shutdow
 
 会话和任务之间有两个方向的跳转：
 
-- 会话右上角气泡栏里的任务气泡，列出绑定在当前会话上、还没结案的任务（最多
-  20 条），点一行切到 Tasks 面板并打开它；没有这类任务时气泡不出现。
+- 宽屏打开会话，右侧「This session」栏第一段就是本会话的任务（最多 5 条，
+  多出来的走「All N tasks →」）；窄屏是标题旁的任务气泡（最多 20 条）。两种都
+  点一行就切到 Tasks 面板并打开它。
 - 抽屉头部的会话按钮（`↗ session sess_…`）点回那个会话。
 
 改绑会话只在 CLI（`yomi task assign`）。

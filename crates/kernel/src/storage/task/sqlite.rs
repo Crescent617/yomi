@@ -40,40 +40,26 @@ impl SqliteTaskStore {
         Self { pool }
     }
 
-    /// 改任务行 + 追加日志，一个事务。返回 (改了没有, 日志 seq)。
+    /// 一次「改几列 + 追加日志」的事务：返回 (有没有改到行, 日志 seq)。
     async fn write(
         &self,
-        sql: &'static str,
-        task: &Task,
+        query: sqlx::query::Query<'_, sqlx::Sqlite, sqlx::sqlite::SqliteArguments>,
+        task_id: TaskId,
         logs: &[TaskLog],
     ) -> Result<(bool, Vec<i64>)> {
-        let template = template_json(task)?;
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| storage_err(format!("failed to begin task write: {e}")))?;
-        let done = update_task_query(sql, task, template)
+        let done = query
             .execute(&mut *tx)
             .await
             .map_err(|e| storage_err(format!("failed to save task: {e}")))?;
         if done.rows_affected() == 0 {
             return Ok((false, Vec::new()));
         }
-        let mut seqs = Vec::with_capacity(logs.len());
-        for entry in logs {
-            if entry.task_id != task.id {
-                return Err(storage_err(format!(
-                    "log entry for task {} cannot be written with task {}",
-                    entry.task_id, task.id
-                )));
-            }
-            let seq = append_log_query(entry)
-                .fetch_one(&mut *tx)
-                .await
-                .map_err(|e| storage_err(format!("failed to append task log: {e}")))?;
-            seqs.push(seq);
-        }
+        let seqs = append_logs(&mut tx, task_id, logs).await?;
         tx.commit()
             .await
             .map_err(|e| storage_err(format!("failed to commit task write: {e}")))?;
@@ -81,29 +67,28 @@ impl SqliteTaskStore {
     }
 }
 
-/// `UPDATE tasks` 的绑定清单：普通改行与「改行 + 写日志」的事务版本共用。
-fn update_task_query<'q>(
-    sql: &'static str,
-    task: &'q Task,
-    template: Option<String>,
-) -> sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments> {
-    sqlx::query(sql)
-        .bind(&task.title)
-        .bind(&task.body)
-        .bind(task.status.as_str())
-        .bind(task.blocked_on.map(BlockedOn::as_str))
-        .bind(&task.blocked_reason)
-        .bind(task.blocked_at.map(ts::fmt))
-        .bind(task.parent_id.map(|id| id.0))
-        .bind(task.depth as i64)
-        .bind(task.session_id.as_ref().map(|id| id.as_str()))
-        .bind(template)
-        .bind(task.project_id.as_ref().map(|id| id.as_str()))
-        .bind(&task.working_dir)
-        .bind(&task.source)
-        .bind(ts::fmt(task.updated_at))
-        .bind(task.closed_at.map(ts::fmt))
-        .bind(task.id.0)
+/// 同一个事务里追加日志，返回各自的 `seq`。串了任务编号的日志整批拒掉：
+/// 那是调用方的代码错，落库只会把两个任务的时间线搅在一起。
+async fn append_logs(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    task_id: TaskId,
+    logs: &[TaskLog],
+) -> Result<Vec<i64>> {
+    let mut seqs = Vec::with_capacity(logs.len());
+    for entry in logs {
+        if entry.task_id != task_id {
+            return Err(storage_err(format!(
+                "log entry for task {} cannot be written with task {task_id}",
+                entry.task_id
+            )));
+        }
+        let seq = append_log_query(entry)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|e| storage_err(format!("failed to append task log: {e}")))?;
+        seqs.push(seq);
+    }
+    Ok(seqs)
 }
 
 fn append_log_query(
@@ -164,6 +149,7 @@ fn to_sql_limit(limit: usize) -> i64 {
 // sqlx 0.9 要求 SQL 为 `&'static str`，故逐条写成字面量而不是 `format!`。
 const SQL_GET_TASK: &str = "SELECT id, title, body, status, blocked_on, blocked_reason, blocked_at, parent_id, depth, session_id, template, project_id, working_dir, source, created_at, updated_at, closed_at FROM tasks WHERE id = ?";
 const SQL_LIST_LOG: &str = "SELECT task_id, seq, kind, author, body, session_id, reason, ref_seq, created_at FROM task_log WHERE task_id = ? ORDER BY seq DESC LIMIT ?";
+const SQL_LAST_TURN_END: &str = "SELECT reason FROM task_log WHERE task_id = ? AND kind = 'turn_ended' ORDER BY seq DESC LIMIT 1";
 const SQL_TURN_COUNT: &str =
     "SELECT COUNT(*) FROM task_log WHERE task_id = ? AND kind = 'turn_started'";
 const SQL_COUNT_BY_STATUS: &str = "SELECT status, COUNT(*) FROM tasks GROUP BY status";
@@ -178,16 +164,21 @@ const SQL_DANGLING: &str = "SELECT l.task_id, l.seq, l.kind, l.author, l.body, l
 
 /// 关一轮：只有那一轮真的开着（`turn_started` 在、且没人扫过尾）才写，
 /// 条件写在语句里——重放与并发都不会写出第二条。
-const SQL_CLOSE_TURN: &str = "INSERT INTO task_log (task_id, seq, kind, author, body, session_id, reason, ref_seq, created_at) SELECT ?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM task_log WHERE task_id = ?1), 'turn_ended', 'system', '', NULL, ?3, ?2, ?4 WHERE EXISTS (SELECT 1 FROM task_log s WHERE s.task_id = ?1 AND s.seq = ?2 AND s.kind = 'turn_started') AND NOT EXISTS (SELECT 1 FROM task_log e WHERE e.task_id = ?1 AND e.kind = 'turn_ended' AND e.ref_seq = ?2) RETURNING seq";
+/// 「这一轮还开着吗」只问视图：开与关的判据定义在 `task_open_turn` 一处。
+const SQL_CLOSE_TURN: &str = "INSERT INTO task_log (task_id, seq, kind, author, body, session_id, reason, ref_seq, created_at) SELECT ?1, (SELECT COALESCE(MAX(seq), 0) + 1 FROM task_log WHERE task_id = ?1), 'turn_ended', 'system', '', NULL, ?3, ?2, ?4 WHERE EXISTS (SELECT 1 FROM task_open_turn o WHERE o.task_id = ?1 AND o.seq = ?2) RETURNING seq";
 
 /// 追加日志：`seq` 在任务内自增，`RETURNING` 带回分配到的值。
 const SQL_APPEND_LOG: &str = "INSERT INTO task_log (task_id, seq, kind, author, body, session_id, reason, ref_seq, created_at) SELECT ?1, COALESCE(MAX(seq), 0) + 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8 FROM task_log WHERE task_id = ?1 RETURNING seq";
 
-const SQL_UPDATE_TASK: &str = "UPDATE tasks SET title = ?, body = ?, status = ?, blocked_on = ?, blocked_reason = ?, blocked_at = ?, parent_id = ?, depth = ?, session_id = ?, template = ?, project_id = ?, working_dir = ?, source = ?, updated_at = ?, closed_at = ? WHERE id = ?";
+/// 只写文档那几列：别的列留给各自的写入方，谁也不拿旧快照盖别人。
+const SQL_SAVE_DOC: &str = "UPDATE tasks SET title = ?, body = ?, updated_at = ? WHERE id = ?";
 
-/// 终态不可改写：晚到的写入碰到已结案的任务就当没发生，而不是把 `done`
-/// 覆盖成 `blocked`。
-const SQL_UPDATE_TASK_UNLESS_CLOSED: &str = "UPDATE tasks SET title = ?, body = ?, status = ?, blocked_on = ?, blocked_reason = ?, blocked_at = ?, parent_id = ?, depth = ?, session_id = ?, template = ?, project_id = ?, working_dir = ?, source = ?, updated_at = ?, closed_at = ? WHERE id = ? AND status NOT IN ('done', 'cancelled')";
+/// 只写状态那几列。终态不可改写：晚到的写入碰到已结案的任务就当没发生，
+/// 而不是把 `done` 覆盖成 `blocked`。
+const SQL_SAVE_STATUS: &str = "UPDATE tasks SET status = ?, blocked_on = ?, blocked_reason = ?, blocked_at = ?, closed_at = ?, updated_at = ? WHERE id = ? AND status NOT IN ('done', 'cancelled')";
+
+/// 只写绑定那一列：换会话不该把状态或文档顺手带走。
+const SQL_SAVE_SESSION: &str = "UPDATE tasks SET session_id = ?, updated_at = ? WHERE id = ? AND status NOT IN ('done', 'cancelled')";
 
 impl TryFrom<TaskRow> for Task {
     type Error = crate::types::KernelError;
@@ -357,6 +348,15 @@ impl TaskStore for SqliteTaskStore {
         rows.into_iter().map(Task::try_from).collect()
     }
 
+    async fn last_turn_end(&self, task_id: &TaskId) -> Result<Option<Option<String>>> {
+        let reason: Option<Option<String>> = sqlx::query_scalar(SQL_LAST_TURN_END)
+            .bind(task_id.0)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| storage_err(format!("failed to read the last turn end: {e}")))?;
+        Ok(reason)
+    }
+
     async fn counts(&self) -> Result<TaskCounts> {
         let rows: Vec<(String, i64)> = sqlx::query_as(SQL_COUNT_BY_STATUS)
             .fetch_all(&self.pool)
@@ -376,24 +376,40 @@ impl TaskStore for SqliteTaskStore {
         Ok(counts)
     }
 
-    async fn save_task(&self, task: &Task, logs: &[TaskLog]) -> Result<Vec<i64>> {
-        let (written, seqs) = self.write(SQL_UPDATE_TASK, task, logs).await?;
+    async fn save_doc(&self, task: &Task, logs: &[TaskLog]) -> Result<Vec<i64>> {
+        let query = sqlx::query(SQL_SAVE_DOC)
+            .bind(&task.title)
+            .bind(&task.body)
+            .bind(ts::fmt(task.updated_at))
+            .bind(task.id.0);
+        let (written, seqs) = self.write(query, task.id, logs).await?;
         // 行不存在就是调用方拿了个没插库的任务（`Task::new` 的编号是 0）：
-        // 静默成功会让「改了状态」变成一句空话。
+        // 静默成功会让「改好了」变成一句空话。
         if !written {
             return Err(storage_err(format!("task {} does not exist", task.id)));
         }
         Ok(seqs)
     }
 
-    async fn save_task_unless_closed(
-        &self,
-        task: &Task,
-        logs: &[TaskLog],
-    ) -> Result<Option<Vec<i64>>> {
-        let (written, seqs) = self
-            .write(SQL_UPDATE_TASK_UNLESS_CLOSED, task, logs)
-            .await?;
+    async fn save_status(&self, task: &Task, logs: &[TaskLog]) -> Result<Option<Vec<i64>>> {
+        let query = sqlx::query(SQL_SAVE_STATUS)
+            .bind(task.status.as_str())
+            .bind(task.blocked_on.map(BlockedOn::as_str))
+            .bind(&task.blocked_reason)
+            .bind(task.blocked_at.map(ts::fmt))
+            .bind(task.closed_at.map(ts::fmt))
+            .bind(ts::fmt(task.updated_at))
+            .bind(task.id.0);
+        let (written, seqs) = self.write(query, task.id, logs).await?;
+        Ok(written.then_some(seqs))
+    }
+
+    async fn save_session(&self, task: &Task, logs: &[TaskLog]) -> Result<Option<Vec<i64>>> {
+        let query = sqlx::query(SQL_SAVE_SESSION)
+            .bind(task.session_id.as_ref().map(|id| id.as_str()))
+            .bind(ts::fmt(task.updated_at))
+            .bind(task.id.0);
+        let (written, seqs) = self.write(query, task.id, logs).await?;
         Ok(written.then_some(seqs))
     }
 

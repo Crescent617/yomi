@@ -224,7 +224,7 @@ pub async fn list(_global: &GlobalArgs, status: Option<String>, limit: usize) ->
             },
         ]);
     }
-    println!("{table}");
+    crate::output::print_table(&mut table);
     Ok(())
 }
 

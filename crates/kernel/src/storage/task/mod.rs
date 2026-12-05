@@ -331,8 +331,8 @@ impl Task {
 
 /// 列表页需要的一件事的「最近状态」：最后一条日志 + 这一轮是否还在跑。
 ///
-/// 「在跑」看的是**最近一条轮次日志**是不是 `turn_started`——中间插进来的
-/// 评论、状态变化不影响判断。
+/// 「在跑」问的是 `task_open_turn` 视图（有没有开着、没人收口的轮次），不是
+/// 「最近一条日志是不是 turn_started」——轮内还会夹评论和状态变化。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct TaskActivity {
@@ -380,18 +380,21 @@ pub trait TaskStore: Send + Sync {
     /// 各状态的条数（面板的 tab 计数）。
     async fn counts(&self) -> Result<TaskCounts>;
 
-    /// 改任务行；`logs` 非空时在同一事务里追加它们（行与日志同生共死），
-    /// 返回日志分配到的 `seq`（与入参同序）。行不存在时报错，不静默成功。
-    async fn save_task(&self, task: &Task, logs: &[TaskLog]) -> Result<Vec<i64>>;
+    // 下面三个写入各管自己那几列：整行写会把并发时的旧快照盖回去（改标题
+    // 顺手把 `status`/`blocked_on` 还原成读到的样子）。`logs` 在同一事务里
+    // 追加，行与日志同生共死。
 
-    /// 同上，但只在这条任务还没结案时生效：返回 `None` 表示它已经是
-    /// `done` / `cancelled`，什么都没写（终态不可改写，并发下的晚到写入
+    /// 只写文档：标题、正文、`updated_at`。结案的任务也能改——那是文档本身。
+    /// 行不存在时报错，不静默成功。
+    async fn save_doc(&self, task: &Task, logs: &[TaskLog]) -> Result<Vec<i64>>;
+
+    /// 只写状态：`status` / 阻塞信息 / `closed_at` / `updated_at`。返回
+    /// `None` 表示它已经结案，什么都没写（终态不可改写，并发下的晚到写入
     /// 不会把结案翻回去）。
-    async fn save_task_unless_closed(
-        &self,
-        task: &Task,
-        logs: &[TaskLog],
-    ) -> Result<Option<Vec<i64>>>;
+    async fn save_status(&self, task: &Task, logs: &[TaskLog]) -> Result<Option<Vec<i64>>>;
+
+    /// 只写绑定会话：`session_id` / `updated_at`。已结案时不写，返回 `None`。
+    async fn save_session(&self, task: &Task, logs: &[TaskLog]) -> Result<Option<Vec<i64>>>;
 
     /// 只追加一条日志，返回分配到的 `seq`。
     async fn append_log(&self, entry: &TaskLog) -> Result<i64>;
@@ -399,6 +402,9 @@ pub trait TaskStore: Send + Sync {
     async fn list_log(&self, task_id: &TaskId, limit: usize) -> Result<Vec<TaskLog>>;
     /// 跑过多少轮（`turn_started` 的条数），不受 `list_log` 条数上限影响。
     async fn turn_count(&self, task_id: &TaskId) -> Result<usize>;
+    /// 最近一次收口的轮次结局（`turn_ended.reason`）：信封用它说「上一轮怎么
+    /// 结束的」，同样不受日志窗口影响。
+    async fn last_turn_end(&self, task_id: &TaskId) -> Result<Option<Option<String>>>;
     /// 这条任务还没收口的那一轮（`turn_started` 存在、且没有指着它的
     /// `turn_ended`）；按开始序号取最新的一条。
     async fn open_turn(&self, task_id: &TaskId) -> Result<Option<TaskLog>>;

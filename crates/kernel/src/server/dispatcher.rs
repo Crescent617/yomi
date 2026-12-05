@@ -848,30 +848,11 @@ impl KernelServer {
                     },
                     None => crate::storage::LogAuthor::Human,
                 };
-                let change = match status.as_str() {
-                    "done" => crate::tasks::StatusChange::Done { note },
-                    "cancelled" => crate::tasks::StatusChange::Cancelled { note },
-                    "open" => crate::tasks::StatusChange::Open { note },
-                    "blocked" => {
-                        let on = on.unwrap_or_else(|| "human".to_string());
-                        let Some(on) = crate::storage::BlockedOn::parse(&on) else {
-                            return rpc_error(
-                                "task_status_failed",
-                                format!(
-                                    "unknown blocked_on value: {on} \
-                                     (human / dependency / environment)"
-                                ),
-                            );
-                        };
-                        crate::tasks::StatusChange::Blocked { on, reason }
-                    }
-                    other => {
-                        return rpc_error(
-                            "task_status_failed",
-                            format!("unknown status: {other} (open / blocked / done / cancelled)"),
-                        )
-                    }
-                };
+                let change =
+                    match crate::tasks::StatusChange::parse(&status, note, on, reason) {
+                        Ok(change) => change,
+                        Err(message) => return rpc_error("task_status_failed", message),
+                    };
                 let id = crate::types::TaskId(id);
                 match self.kernel.task_status(&id, change, by).await {
                     Ok(task) => ok_body(task),

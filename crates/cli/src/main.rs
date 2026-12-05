@@ -4,6 +4,7 @@ use clap::{Parser, Subcommand};
 mod args;
 mod commands;
 mod daemon;
+mod output;
 mod session;
 mod storage;
 mod utils;

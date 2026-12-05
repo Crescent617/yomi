@@ -45,7 +45,7 @@ pub async fn list(global: &GlobalArgs, session: Option<String>) -> Result<()> {
             },
         ]);
     }
-    println!("{table}");
+    crate::output::print_table(&mut table);
     Ok(())
 }
 

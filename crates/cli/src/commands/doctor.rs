@@ -5,7 +5,6 @@ use crate::args::GlobalArgs;
 use anyhow::Result;
 use kernel::client::KernelApi;
 use kernel::wire::ReqMethod;
-use std::io::IsTerminal;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Level {
@@ -277,7 +276,7 @@ pub async fn run(global: &GlobalArgs) -> Result<()> {
         .cloned()
         .unwrap_or(Level::Ok);
     // TTY 彩色面板；管道/重定向回落纯文本（cron 自检与日志场景）。
-    if std::io::stdout().is_terminal() {
+    if crate::output::for_humans() {
         fancy_report(&checks, &worst);
     } else {
         for c in &checks {
@@ -300,7 +299,7 @@ pub async fn run(global: &GlobalArgs) -> Result<()> {
 fn fancy_report(checks: &[Check], worst: &Level) {
     use comfy_table::{modifiers, presets, Color, ContentArrangement, Table};
 
-    debug_assert!(std::io::stdout().is_terminal());
+    debug_assert!(crate::output::for_humans());
     let color_on = std::env::var_os("NO_COLOR").is_none();
     let color_of = |level: &Level| match level {
         Level::Ok => Color::Green,

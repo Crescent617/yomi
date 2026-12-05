@@ -191,7 +191,7 @@ pub async fn show(global: GlobalArgs, days: i64, filter: Option<UsageFilter>) ->
         Cell::new(""),
     ]);
 
-    println!("{table}");
+    crate::output::print_table(&mut table);
 
     Ok(())
 }

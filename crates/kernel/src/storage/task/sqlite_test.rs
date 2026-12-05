@@ -204,17 +204,17 @@ async fn dangling_turns_respect_the_cutoff() {
 #[tokio::test]
 async fn bound_tasks_follow_the_session_column() {
     let store = store().await;
-    let bound = insert(&store, task("绑着")).await;
-    let other = insert(&store, task("没绑")).await;
-    let closed = insert(&store, task("已结案")).await;
     let session = session();
-
-    for (item, status) in [(&bound, TaskStatus::Open), (&closed, TaskStatus::Done)] {
-        let mut linked = item.clone();
-        linked.session_id = Some(session.clone());
-        linked.status = status;
-        store.save_task(&linked, &[]).await.unwrap();
-    }
+    let mut bound_task = task("绑着");
+    bound_task.session_id = Some(session.clone());
+    let bound = insert(&store, bound_task).await;
+    let other = insert(&store, task("没绑")).await;
+    let mut closed_task = task("已结案");
+    closed_task.session_id = Some(session.clone());
+    let closed = insert(&store, closed_task).await;
+    let mut done = closed.clone();
+    done.set_status(TaskStatus::Done);
+    store.save_status(&done, &[]).await.unwrap();
 
     let listed = store.tasks_bound_to_session(&session).await.unwrap();
     assert_eq!(listed, vec![bound.id], "只看 tasks.session_id，不看轮次");
@@ -265,14 +265,14 @@ async fn running_tasks_of_session_dedupes_a_task_with_two_open_turns() {
 }
 
 #[tokio::test]
-async fn save_task_unless_closed_leaves_closed_tasks_alone() {
+async fn save_status_leaves_closed_tasks_alone() {
     let store = store().await;
     let item = insert(&store, task("做完了")).await;
 
     let mut done = item.clone();
     done.set_status(TaskStatus::Done);
     let seqs = store
-        .save_task_unless_closed(
+        .save_status(
             &done,
             &[TaskLog::status(item.id, LogAuthor::Human, "done", "")],
         )
@@ -285,7 +285,7 @@ async fn save_task_unless_closed_leaves_closed_tasks_alone() {
     late.set_status(TaskStatus::Blocked);
     late.blocked_on = Some(BlockedOn::Human);
     let seqs = store
-        .save_task_unless_closed(
+        .save_status(
             &late,
             &[TaskLog::status(
                 item.id,
@@ -304,14 +304,15 @@ async fn save_task_unless_closed_leaves_closed_tasks_alone() {
 }
 
 #[tokio::test]
-async fn save_task_writes_the_row_and_the_logs_in_one_transaction() {
+async fn save_status_writes_the_row_and_the_logs_in_one_transaction() {
     let store = store().await;
     let item = insert(&store, task("一起写")).await;
     let mut changed = item.clone();
     changed.set_status(TaskStatus::Done);
 
     let entry = TaskLog::status(item.id, LogAuthor::Human, "done", "改完了");
-    let seqs = store.save_task(&changed, &[entry]).await.unwrap();
+    let seqs = store.save_status(&changed, &[entry]).await.unwrap();
+    let seqs = seqs.expect("未结案时正常写入");
     assert_eq!(seqs, vec![1]);
 
     let loaded = store.get_task(&item.id).await.unwrap().expect("task");
@@ -322,12 +323,42 @@ async fn save_task_writes_the_row_and_the_logs_in_one_transaction() {
 }
 
 #[tokio::test]
-async fn save_task_rejects_writes_that_hit_nothing() {
+async fn save_doc_rejects_writes_that_hit_nothing() {
     let store = store().await;
     // 没插库的任务编号是 0：静默成功会让「改了」变成假话。
     let mut ghost = task("不存在");
     ghost.id = TaskId(4242);
-    assert!(store.save_task(&ghost, &[]).await.is_err());
+    assert!(store.save_doc(&ghost, &[]).await.is_err());
+}
+
+#[tokio::test]
+async fn saving_the_doc_does_not_clobber_a_concurrent_status_change() {
+    let store = store().await;
+    let item = insert(&store, task("并发")).await;
+    let stale = item.clone();
+
+    // 别处把状态改成了「等我定」。
+    let mut blocked = item.clone();
+    blocked.set_status(TaskStatus::Blocked);
+    blocked.blocked_on = Some(BlockedOn::Human);
+    blocked.blocked_reason = Some("等我定".to_string());
+    store.save_status(&blocked, &[]).await.unwrap();
+
+    // 拿着旧快照改标题：只该动标题那几列。
+    let mut edited = stale;
+    edited.title = "并发改标题".to_string();
+    store
+        .save_doc(
+            &edited,
+            &[TaskLog::edit(item.id, LogAuthor::Human, "title")],
+        )
+        .await
+        .unwrap();
+
+    let loaded = store.get_task(&item.id).await.unwrap().expect("task");
+    assert_eq!(loaded.title, "并发改标题");
+    assert_eq!(loaded.status, TaskStatus::Blocked, "改文档不该把状态带回去");
+    assert_eq!(loaded.blocked_on, Some(BlockedOn::Human));
 }
 
 #[tokio::test]
@@ -339,7 +370,7 @@ async fn a_log_for_another_task_aborts_the_whole_write() {
     changed.set_status(TaskStatus::Done);
 
     let stray = TaskLog::comment(other.id, LogAuthor::Human, "串了");
-    assert!(store.save_task(&changed, &[stray]).await.is_err());
+    assert!(store.save_status(&changed, &[stray]).await.is_err());
 
     let loaded = store.get_task(&item.id).await.unwrap().expect("task");
     assert_eq!(loaded.status, TaskStatus::Open, "整次写入都回滚");
@@ -437,16 +468,19 @@ async fn bound_filter_lists_the_open_tasks_of_one_session() {
     let done = insert(&store, task("本会话已结案")).await;
     let elsewhere = insert(&store, task("别的会话")).await;
 
-    for (item, session_id, status) in [
-        (&mine, Some(home.clone()), TaskStatus::Open),
-        (&done, Some(home.clone()), TaskStatus::Done),
-        (&elsewhere, Some(other), TaskStatus::Open),
+    for (item, session_id) in [
+        (&mine, Some(home.clone())),
+        (&done, Some(home.clone())),
+        (&elsewhere, Some(other)),
     ] {
         let mut linked = item.clone();
         linked.session_id = session_id;
-        linked.status = status;
-        store.save_task(&linked, &[]).await.unwrap();
+        store.save_session(&linked, &[]).await.unwrap();
     }
+    // 结案那步单独走：`save_session` 只写绑定，`save_status` 才写状态。
+    let mut closed = done.clone();
+    closed.set_status(TaskStatus::Done);
+    store.save_status(&closed, &[]).await.unwrap();
 
     let listed = store
         .list_tasks(&TaskFilter {

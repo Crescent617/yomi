@@ -248,6 +248,71 @@ async fn done_closes_task_and_stops_running_turn() {
 }
 
 #[tokio::test]
+async fn closing_stops_the_turn_in_the_session_it_runs_in() {
+    let mut h = Harness::new().await;
+    let task = h.new_task("巡检").await;
+    h.service
+        .comment(&task.id, LogAuthor::Human, "开工")
+        .await
+        .unwrap();
+    let (old_session, _) = h.next_input().await.unwrap();
+    h.service
+        .record_turn_started(&task.id, &old_session)
+        .await
+        .unwrap();
+
+    // 换绑到另一个会话：正在跑的那一轮还在旧会话里。
+    let new_session = h.seed_session().await;
+    h.service
+        .assign(
+            &task.id,
+            AssignTarget::Session(new_session),
+            LogAuthor::Human,
+        )
+        .await
+        .unwrap();
+
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Cancelled { note: None },
+            LogAuthor::Human,
+        )
+        .await
+        .unwrap();
+
+    let (stopped, input) = h.next_input().await.expect("停的是旧会话上的那一轮");
+    assert_eq!(
+        stopped, old_session,
+        "按 turn_started 记的会话停，不看当前绑定"
+    );
+    assert!(matches!(input, crate::agent::AgentInput::Cancel));
+}
+
+#[tokio::test]
+async fn a_closed_task_does_not_start_a_new_turn() {
+    let h = Harness::new().await;
+    let task = h.new_task("巡检").await;
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Done { note: None },
+            LogAuthor::Human,
+        )
+        .await
+        .unwrap();
+
+    let session = h.seed_session().await;
+    assert!(
+        h.service
+            .record_turn_started(&task.id, &session)
+            .await
+            .is_err(),
+        "结案的任务不该再记新的一轮"
+    );
+}
+
+#[tokio::test]
 async fn open_only_applies_to_blocked_tasks() {
     let h = Harness::new().await;
     let task = h.new_task("巡检").await;
