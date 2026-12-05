@@ -45,7 +45,8 @@ list_all()  { "$YOMI" task list --limit 200 2>/dev/null; }
 log_of()    { show "$1" | sed -n '/^log /,$p'; }
 turns_line(){ show "$1" | awk -F': *' '/^turns/{print $2}'; }
 turns_of()  { turns_line "$1" | awk '{print $1}'; }
-status_of() { list_all | awk -F'|' -v id="$1" '{gsub(/[ #]/,"",$2); gsub(/ /,"",$3); if($2==id) print $3}'; }
+# 列表是「一行一件、空格分列」：#12  open  3m ago  标题
+status_of() { list_all | awk -v id="#$1" '$1==id {print $2}'; }
 field_of()  { show "$1" | awk -F': *' -v key="$2" '{k=$1; gsub(/ +$/,"",k); if (k==key) print $2}'; }
 show_has()  { local out; out=$(show "$1"); [[ $out == *"$2"* ]]; }
 log_has()   { local out; out=$(log_of "$1"); [[ $out == *"$2"* ]]; }
