@@ -37,18 +37,24 @@ yomi task comment [<编号>] "一句话"              # 长文本用 --file note
 yomi task update <编号> [--title "…"] [--body "…"]      # 改标题/正文，不动状态
 yomi task status done|blocked|cancelled|open [<编号>] [--note/--on/--reason]
                                                  # open 只用于把 blocked 拉回来
-yomi task assign <编号> --session sess_… | --new         # 换绑会话（不投递）
+yomi task assign <编号> --session [sess_…] | --new      # 换绑会话（不投递）
 ```
 
 `-d/--dir` 决定任务会话在哪个目录跑（与 `yomi run` 同一个含义）；不给就用
 agent 的默认工作目录。`--start` 表示建完立刻交给 agent，不等第一条评论。
+`create` 不给 `--session` 就是先建一张没绑会话的卡：谁认领谁 `assign`
+（在会话里跑 `yomi task assign <编号> --session` 不带值，绑的就是自己这个
+会话）。
 
 `--session` 只看一个会话挂着的事：给编号就是那个会话，不给值就是「我这个
 shell 的会话」——agent 的 shell 认 `YOMI_SESSION_ID`，人认当前目录最后用过
-的会话；`--active` 只列还没结案的。
+的会话；`--active` 只列还没结案的。`assign` 的 `--session` 是同一个认定。
 
 `status open` 只对阻塞中的任务有意义：它是「问题解决了，回到 open 继续」，
 不是把结案的任务翻回来。
+
+`list` 按最近动静新 → 旧排（评论、轮次、状态变化都算动静），时刻相同的按编号
+倒序；默认最多 50 条，到量会说明还有更多。
 
 ## 写进去多少字
 
@@ -58,9 +64,6 @@ shell 的会话」——agent 的 shell 认 `YOMI_SESSION_ID`，人认当前目�
 理由是正文每一轮都会整段进信封：账本存的是「要做的事」和指向细节的指针，材料
 放在任务的工作目录里——那个目录就是 agent 跑命令的地方，它读得到。GUI 的建任务
 和改文档框里，标题和正文旁边直接显示字数。
-
-`list` 按最近动静新 → 旧排（评论、轮次、状态变化都算动静），时刻相同的按编号
-倒序；默认最多 50 条，到量会说明还有更多。
 
 ## 轮内与轮外
 
@@ -108,8 +111,7 @@ agent 必须在轮内声明结局，否则任务停在 `open`，日志里只留�
   给 `environment`（缺省 `human`）。`blocked` 不收 `--note`，要说的就写在
   `--reason` 里——它同时进日志，之后重开也翻得到。
 
-note 可以多行：`--note $'第一行\n第二行'`。它整段显示在任务详情里，长材料仍
-然写文件。
+note 可以多行：`--note $'第一行\n第二行'`。它整段显示在任务详情里。
 
 人在终态之前都可以改状态；人把任务改成 `done` / `cancelled` 时会停掉正在跑的
 那一轮（agent 在轮内自己报 `done` 不停：它这一轮本来就要结束）。
@@ -149,16 +151,12 @@ daemon 重启或被杀会把没结束的轮次补一条「一轮结束（shutdow
 轮次 + 状态 + 改绑 + 改文档，最近 200 条），标题旁能改标题和正文，底部输入框
 写评论，按钮改状态（Block / Done / Cancel，阻塞中的还有 Reopen）。
 
-默认这一格（Active）只列还没结案的任务；Open / Blocked / Done / Cancelled 各占
-一格，翻过去才看那一类。格上的数字与标题里的总数来自后端的按状态计数，不受列表条数上限
-影响；一页 200 条，到顶时末尾有「Load more」。`yomi task list` 仍然列全部
-状态。
+默认落在 Active 一格（还没结案的），Open / Blocked / Done / Cancelled 各占一格。
+每格一页 200 条，到顶时末尾有「Load more」；`yomi task list` 仍然列全部状态。
 
-会话和任务之间有两个方向的跳转：
-
-- 宽屏打开会话，右侧「This session」栏第一段就是本会话的任务（最多 5 条，
-  多出来的走「All N tasks →」）；窄屏是标题旁的任务气泡（最多 20 条）。两种都
-  点一行就切到 Tasks 面板并打开它。
-- 抽屉头部的会话按钮（`↗ session sess_…`）点回那个会话。
+会话和任务之间有两个方向的跳转：宽屏会话右侧「This session」栏第一段就是本
+会话的任务（最多 5 条，多出来的走「All N tasks →」），窄屏是标题旁的任务气泡
+（最多 20 条），点一行就切到 Tasks 面板并打开它；抽屉头部的会话按钮点回那个
+会话。
 
 改绑会话只在 CLI（`yomi task assign`）。

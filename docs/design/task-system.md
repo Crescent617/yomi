@@ -29,10 +29,11 @@
 轮次」是读侧的核心定义（在跑 = 有它），四处查询要用，建成视图
 `task_open_turn`，只有一份定义。
 
-改任务行与写日志是**一个事务**（`TaskStore::save_task` 收下这次要写的日志）：
-进程在中间死不会留下「状态改了、日志没写」的半截账。结案类写入带条件——
-`status NOT IN ('done','cancelled')` 才生效，并发下晚到的那次（人结案、agent
-同时报 blocked）不会把 `done` 翻回去。
+改任务行与写日志是**一个事务**，而且每个写入只动自己那几列（`save_doc` /
+`save_status` / `save_session`，各自收下这次要写的日志）：进程在中间死不会留下
+「状态改了、日志没写」的半截账；并发下也不会拿旧快照把别人的列盖回去（`update`
+曾能把 `done` 翻开）。结案类写入带条件——`status NOT IN ('done','cancelled')`
+才生效，并发下晚到的那次（人结案、agent 同时报 blocked）不会把 `done` 翻回去。
 
 `kind` 六种，`author` 三种：
 
@@ -82,6 +83,12 @@ task 四态：`open` / `blocked` / `done` / `cancelled`。`done` / `cancelled`
 这一轮，用 `yomi session send --steer`（那是聊天面板的能力，不在任务面板）。
 任务信封不参与 steer 提升——steer 不带 origin，提升后这一轮结束收不了口。
 
+**先建卡、后绑会话**：`create` 不给 `--session` 时 `tasks.session_id` 是空的，
+谁要认领就 `assign`（在会话里跑 `yomi task assign <编号> --session`，不带值
+绑的是自己那个会话）。`assign` 只改绑定、不投递：绑完之后那个会话里的普通
+对话轮不是任务轮——不记 `turn_started`、`turns` 不涨、面板上也不会显示
+「在跑」。要正规的任务轮，让人写一条评论（人评论会投递，带 `origin`）。
+
 ## 执行身份
 
 `InputOrigin::Task { task_id, turn_seq }` 随 `AgentInput::User` 穿过 bus /
@@ -113,24 +120,16 @@ daemon 不认识该会话。
    锁的那个）做这件事：`yomi tui` 本地模式与 daemon 共用库，它对账会把
    daemon 正在跑的轮次标成中断。
 2. 事件帧被丢弃 / 队列超时 → 那一轮停在 `turn_started`，下次启动由第 1 条
-   收拾。不做运行期超时兜底（P1 再谈）。
+   收拾。不做运行期超时兜底。
 
 mailbox 被清（`/stop`、撤条目）不需要额外记账：输入还没被取走就没有
 `turn_started`，日志里只剩那条评论，本来就如实反映「没跑」。
 
 ## 命令
 
-每个子命令只干一件事：
-
-```bash
-yomi task create "…" [--body "…"] [-d …] [--session …] [--parent …] [--start]
-yomi task list [--status blocked] [--active] [--session [sess_…]] [--limit 50]
-yomi task show <编号>                     # 状态、子任务、最近 200 条日志
-yomi task comment [<编号>] "一句话" [--file note.md]
-yomi task update <编号> [--title "…"] [--body "…"]
-yomi task status done|blocked|cancelled|open [<编号>] [--note/--on/--reason]
-yomi task assign <编号> --session sess_… | --new
-```
+每个子命令只干一件事。命令面（参数、默认值、示例）只有一份，随二进制走：
+`yomi doc task`（源文件 `crates/cli/docs/tasks.md`）；这里只记会影响设计的黑
+线：`assign` 只改绑定、不投递，`status open` 只用于把 `blocked` 拉回来。
 
 **轮内不需要 id。** 内核给 shell 注入 `YOMI_SESSION_ID`（已有），
 `comment` / `status` 缺 task id 时用 `TaskCurrent` 回查「这个会话在说哪件
@@ -151,30 +150,24 @@ yomi task assign <编号> --session sess_… | --new
 
 ## 界面
 
-侧边栏 Tasks 面板与 CLI 读同一份账本：卡片/列表两种视图，右上角能建任务
-（标题、正文、工作目录、是否立刻交给 agent，`source` 记 `gui`），点开是一条
-时间线（评论 + 轮次 + 状态 + 改绑 + 改文档，最近 200 条，抽屉上会注明窗口），底部输入
-框写评论，按钮改状态（Block / Done / Cancel，阻塞中的还有 Reopen），状态副作用
-与 CLI 的 `status` 完全一致（写日志、人结案会停那一轮、评论能重开）。
+面板与 CLI 读同一份账本，看得见的功能面见 `yomi doc task`；这里只记设计约束：
 
-标签页按「还没结案 / 四个状态」分格，默认落在 Active（open + blocked）：
-
-```
-Active    Open    Blocked    Done    Cancelled
-```
-
-每格的任务由后端筛（`TaskFilter::active_only` / `status`），列表
-条数不被结案的任务占掉；格上那个数字来自一次按状态分组的计数
-（`TaskStore::counts`），与列表的条数上限无关。搜索只在当前这一格的结果里找。
-
-一次取 200 条；到顶时列表末尾给「Load more」，把上限加一页重取——顺序在后端
-且稳定，重取等价于翻页，所以没做游标。抽屉展开时这一行不折行：格子横向滚动。
+- 每格的任务由后端筛（`TaskFilter::active_only` / `status`），列表条数不被结案
+  的任务占掉；格上那个数字来自一次按状态分组的计数（`TaskStore::counts`），与
+  列表的条数上限无关。搜索只在当前这一格的结果里找。
+- 一次取 200 条；到顶时列表末尾给「Load more」，把上限加一页重取——顺序在后端
+  且稳定，重取等价于翻页，所以没做游标。抽屉展开时这一行不折行：格子横向滚动。
+- 面板里的状态按钮与 CLI 的 `status` 同一条路径（写日志、人结案会停那一轮、
+  评论能重开）；建任务时 `source` 记 `gui`。
+- 账本变更由中央通知监听器计数（`taskRevision`），面板与会话气泡都看这个计数
+  重拉，不在各自组件里重复 `listen` 同一个事件。
 
 会话与任务互相跳转两处：
 
-- 会话右上角的气泡栏有一个任务气泡，列出绑定在当前会话上、还没结案的任务
-  （`TaskFilter::bound_to` + `active_only`），点一行切到 Tasks 面板并打开它的
-  详情；没有这类任务时气泡不出现。
+- 宽屏会话右侧的「This session」栏第一段列出绑定在当前会话上、还没结案的任务
+  （`TaskFilter::bound_to` + `active_only`，最多 5 条，多出来的折到 Tasks 面板），
+  点一行切到 Tasks 面板并打开它的详情；窄屏是标题旁的任务气泡（最多 20 条，
+  没有这类任务时不出现）。
 - 抽屉头部的会话按钮点回那个会话。
 
 账本变更由中央通知监听器计数（`taskRevision`），面板与会话气泡都看这个计数
