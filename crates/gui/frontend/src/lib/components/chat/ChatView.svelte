@@ -7,6 +7,7 @@
     showNotification,
     streamingMessages,
   } from "../../state.svelte";
+  import { railVisible } from "../../session-rail.svelte";
   import {
     activateSession,
     closeTab,
@@ -22,6 +23,8 @@
   import TabBar from "../layout/TabBar.svelte";
   import MessageList from "./MessageList.svelte";
   import ChatInput from "./ChatInput.svelte";
+  import SessionRail from "./SessionRail.svelte";
+  import SessionRailToggle from "./SessionRailToggle.svelte";
   import QuoteSelectionPopover from "./QuoteSelectionPopover.svelte";
   import BtwCard from "./BtwCard.svelte";
   import BindCard from "./BindCard.svelte";
@@ -1049,6 +1052,7 @@
         </div>
       </div>
       <div class="h-full flex items-center gap-0.5 shrink-0">
+        <SessionRailToggle />
         {#if activeSession.project_path}
           {@const gitInfo = activeSession.git_info}
           <button
@@ -1545,6 +1549,9 @@
             on_quote={(text) => chatInputRef?.addQuote?.(text)}
           />
         </div>
+        {#if railVisible()}
+          <SessionRail />
+        {/if}
       </div>
     {:else if activeSession}
       {@const activeTab = activeSession.tabs.find(

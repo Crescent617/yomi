@@ -20,16 +20,17 @@
     runningSessions,
     showNotification,
     streamingMessages,
-    taskRevision,
   } from "../../state.svelte";
   import * as api from "../../api";
+  import { railVisible } from "../../session-rail.svelte";
   import { clock } from "../../clock.svelte";
   import { elapsedLabel } from "../layout/status-activity";
   import PopoverPanel from "../ui/PopoverPanel.svelte";
   import AttachmentChips from "./AttachmentChips.svelte";
   import RunningSubagents from "./RunningSubagents.svelte";
   import { loadedSkills } from "./loaded-skills";
-  import { relative, statusPill } from "../tasks/format";
+  import TaskLine from "../tasks/TaskLine.svelte";
+  import { sessionTasks as sessionTasksState } from "./session-tasks.svelte";
   import { sessionAttachments } from "./session-attachments";
   import {
     runningSubagents,
@@ -63,50 +64,8 @@
   const sessionAttachmentPaths = $derived([
     ...new Set([...settledAttachmentPaths, ...streamingAttachmentPaths]),
   ]);
-  // 绑定在当前会话上、还没结案的账本任务。
-  let sessionTasks = $state<api.TaskSummary[]>([]);
-  // 一轮任务会连写几条日志（评论、轮次）：合并成一次拉取，别每条都拉一遍。
-  let tasksRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-
-  async function loadSessionTasks(sessionId: string) {
-    try {
-      const rows = await api.listTasks({
-        session_id: sessionId,
-        active_only: true,
-        limit: 20,
-      });
-      // 回包时人可能已经切到别的会话：只认当前这个。
-      if (activeSession?.id !== sessionId) return;
-      sessionTasks = rows;
-    } catch {
-      if (activeSession?.id === sessionId) sessionTasks = [];
-    }
-  }
-
-  $effect(() => {
-    const sessionId = activeSession?.id;
-    // 账本变更也走这条：评论、派发、收口都会让本会话的任务清单变。
-    const revision = taskRevision.value;
-    void revision;
-    if (tasksRefreshTimer) {
-      clearTimeout(tasksRefreshTimer);
-      tasksRefreshTimer = null;
-    }
-    if (!sessionId) {
-      sessionTasks = [];
-      return;
-    }
-    tasksRefreshTimer = setTimeout(() => {
-      tasksRefreshTimer = null;
-      void loadSessionTasks(sessionId);
-    }, 120);
-    return () => {
-      if (tasksRefreshTimer) {
-        clearTimeout(tasksRefreshTimer);
-        tasksRefreshTimer = null;
-      }
-    };
-  });
+  // 绑定在当前会话上、还没结案的账本任务：与右侧栏共用一份（见 session-tasks）。
+  const sessionTasks = $derived(sessionTasksState.list);
 
   const totalCount = $derived(todoItems.length);
   const completedCount = $derived(
@@ -116,11 +75,15 @@
     totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0,
   );
 
+  // 侧栏展开时这四件事在侧栏里，气泡不重复一遍；技能与附件仍留在气泡上。
+  const inRail = $derived(railVisible());
   // One bubble per concern, each visible only while it has something to say.
-  const showTasks = $derived(sessionTasks.length > 0);
-  const showTodos = $derived(totalCount > 0 && completedCount < totalCount);
-  const showAgents = $derived(activeSubagents.length > 0);
-  const showShells = $derived(activeShells.length > 0);
+  const showTasks = $derived(sessionTasks.length > 0 && !inRail);
+  const showTodos = $derived(
+    totalCount > 0 && completedCount < totalCount && !inRail,
+  );
+  const showAgents = $derived(activeSubagents.length > 0 && !inRail);
+  const showShells = $derived(activeShells.length > 0 && !inRail);
   const showSkills = $derived(loadedSkillList.length > 0);
   const showAttachments = $derived(sessionAttachmentPaths.length > 0);
   const showAny = $derived(
@@ -291,34 +254,9 @@
               {/snippet}
               <div class="py-1">
                 {#each sessionTasks as summary (summary.task.id)}
-                  <button
-                    type="button"
-                    class="popover-list-item flex w-full items-start gap-2 px-3 py-2 text-left"
-                    onclick={() => openTask(summary.task.id)}
-                    title="Open in the Tasks panel"
-                  >
-                    <span class="min-w-0 flex-1">
-                      <span class="block truncate text-sm"
-                        >{summary.task.title}</span
-                      >
-                      <span
-                        class="block truncate text-[10px] text-muted-foreground"
-                      >
-                        #{summary.task.id} · {summary.running
-                          ? "running"
-                          : relative(
-                              summary.last?.created_at ??
-                                summary.task.updated_at,
-                              clock.now,
-                            )}
-                      </span>
-                    </span>
-                    <span
-                      class="mt-0.5 shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide {statusPill(
-                        summary.task,
-                      )}">{summary.task.status}</span
-                    >
-                  </button>
+                  <div class="px-2">
+                    <TaskLine {summary} onselect={openTask} dense />
+                  </div>
                 {/each}
               </div>
             </PopoverPanel>
