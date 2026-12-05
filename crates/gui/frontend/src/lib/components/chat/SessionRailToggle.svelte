@@ -50,7 +50,42 @@
 
   function choose(next: SessionRailMode) {
     setRailMode(next);
+    close();
+  }
+
+  function close(returnFocus = false) {
     open = false;
+    if (returnFocus) buttonRef?.focus();
+  }
+
+  /** 菜单的键盘操作：Esc 收起、上下键在可选项之间走。 */
+  function onKeydown(event: KeyboardEvent) {
+    if (!open) return;
+    if (event.key === "Escape") {
+      event.stopPropagation();
+      close(true);
+      return;
+    }
+    const items = [
+      ...(panelRef?.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitemradio"]:not([disabled])',
+      ) ?? []),
+    ];
+    if (items.length === 0) return;
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    const target =
+      event.key === "ArrowDown"
+        ? (current + 1) % items.length
+        : event.key === "ArrowUp"
+          ? (current - 1 + items.length) % items.length
+          : event.key === "Home"
+            ? 0
+            : event.key === "End"
+              ? items.length - 1
+              : -1;
+    if (target < 0) return;
+    event.preventDefault();
+    items[target]?.focus();
   }
 
   // 点别处把菜单收起来（与「Session information」同一套做法）。
@@ -65,6 +100,12 @@
     document.addEventListener("click", onDocClick);
     return () => document.removeEventListener("click", onDocClick);
   });
+
+  // 打开后焦点落到当前那项：键盘用户不用先 Tab 一遍猜选中的是哪个。
+  $effect(() => {
+    if (!open) return;
+    panelRef?.querySelector<HTMLElement>('[aria-checked="true"]')?.focus();
+  });
 </script>
 
 <div class="relative flex h-full items-center">
@@ -72,12 +113,13 @@
     bind:this={buttonRef}
     type="button"
     onclick={() => (open = !open)}
+    onkeydown={onKeydown}
     class="inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors {open ||
     shown
       ? 'bg-secondary text-foreground'
       : 'text-muted-foreground hover:bg-secondary/80 hover:text-foreground'}"
     title="Session panel"
-    aria-label="Session panel: {mode}{shown ? ' (rail shown)' : ''}"
+    aria-label="Session panel: {mode}"
     aria-haspopup="menu"
     aria-expanded={open}
   >
@@ -88,6 +130,8 @@
     <PopoverPanel
       bind:ref={panelRef}
       title="Session panel"
+      role="menu"
+      onkeydown={onKeydown}
       class="absolute right-0 top-full z-50 mt-1.5 w-64"
       bodyClass="py-1"
     >

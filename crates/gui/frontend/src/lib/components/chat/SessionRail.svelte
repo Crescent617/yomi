@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Bot, CheckCircle2, Circle, Terminal } from "lucide-svelte";
+  import { Bot, CheckCircle2, Circle } from "lucide-svelte";
   import {
     getActiveSession,
     requestActivePanel,
@@ -8,6 +8,7 @@
   } from "../../state.svelte";
   import { clock } from "../../clock.svelte";
   import { elapsedLabel } from "../layout/status-activity";
+  import ShellLine from "./ShellLine.svelte";
   import TaskLine from "../tasks/TaskLine.svelte";
   import { runningSubagents, subagentDescription } from "./running-subagents";
   import { sessionTasks } from "./session-tasks.svelte";
@@ -33,8 +34,12 @@
   /** 侧栏只列前几条：绑了十几件事时，剩下的交给 Tasks 面板。 */
   const TASK_LIMIT = 5;
   const TODO_LIMIT = 6;
+  /** 待办没有独立面板，所以「还有几条」得在这儿展开。 */
+  let allTodos = $state(false);
   const shownTasks = $derived(tasks.slice(0, TASK_LIMIT));
-  const shownTodos = $derived(todos.slice(0, TODO_LIMIT));
+  const shownTodos = $derived(
+    todos.slice(0, allTodos ? todos.length : TODO_LIMIT),
+  );
 
   const empty = $derived(
     tasks.length === 0 &&
@@ -44,7 +49,7 @@
   );
 
   function openTask(id: number) {
-    requestActivePanel("tasks");
+    if (!requestActivePanel("tasks")) return;
     requestTaskFocus(id);
   }
 </script>
@@ -54,10 +59,7 @@
   aria-label="This session"
 >
   <header class="flex h-9 shrink-0 items-center border-b border-border/70 px-3">
-    <span
-      class="text-[10px] font-medium uppercase tracking-[0.12em] text-muted-foreground"
-      >This session</span
-    >
+    <span class="micro-label text-muted-foreground">This session</span>
   </header>
 
   <div class="min-h-0 flex-1 overflow-y-auto">
@@ -125,8 +127,13 @@
                 </div>
               {/each}
               {#if todos.length > TODO_LIMIT}
-                <span class="px-1.5 pt-0.5 text-[10px] text-muted-foreground"
-                  >+{todos.length - TODO_LIMIT} more</span
+                <button
+                  type="button"
+                  class="mx-1.5 rounded px-1.5 text-left text-[10px] text-muted-foreground transition-colors hover:bg-secondary/60 hover:text-foreground"
+                  onclick={() => (allTodos = !allTodos)}
+                  >{allTodos
+                    ? "Show less"
+                    : `Show ${todos.length - TODO_LIMIT} more`}</button
                 >
               {/if}
             </div>
@@ -156,12 +163,7 @@
                 </button>
               {/each}
               {#each shells as shell (shell.task_id)}
-                <div class="flex items-center gap-1.5 px-1.5 py-1 text-[11px]">
-                  <Terminal class="size-3 shrink-0 text-muted-foreground" />
-                  <span class="min-w-0 flex-1 truncate font-mono text-[10px]"
-                    >{shell.command}</span
-                  >
-                </div>
+                <ShellLine {shell} dense />
               {/each}
             </div>
           </section>
