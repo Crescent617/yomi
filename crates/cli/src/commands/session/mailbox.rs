@@ -4,7 +4,7 @@
 
 use crate::args::GlobalArgs;
 use anyhow::Result;
-use comfy_table::{ContentArrangement, Table};
+use comfy_table::Table;
 use kernel::client::KernelApi;
 use kernel::comms::{MailboxItemKind, MailboxScope};
 use kernel::types::SessionId;
@@ -22,9 +22,7 @@ pub async fn list(global: &GlobalArgs, session: Option<String>) -> Result<()> {
     }
 
     let mut table = Table::new();
-    table
-        .set_content_arrangement(ContentArrangement::Dynamic)
-        .set_header(vec!["ID", "KIND", "AGE", "PREVIEW"]);
+    table.set_header(vec!["ID", "KIND", "AGE", "PREVIEW"]);
     for item in snap.steer.iter().chain(snap.queue.iter()) {
         let kind = match item.kind {
             MailboxItemKind::Steer => "steer",

@@ -1,6 +1,6 @@
 use crate::args::GlobalArgs;
 use anyhow::{Context, Result};
-use comfy_table::{ContentArrangement, Table};
+use comfy_table::Table;
 
 pub mod cancel;
 pub mod cat;
@@ -80,11 +80,8 @@ pub async fn list(global: &GlobalArgs, all: bool) -> Result<()> {
         return Ok(());
     }
 
-    // Build table (no borders)
     let mut table = Table::new();
-    table
-        .set_content_arrangement(ContentArrangement::Dynamic)
-        .set_header(vec!["SESSION ID", "AGE", "WORKING DIR", "PREVIEW"]);
+    table.set_header(vec!["SESSION ID", "AGE", "WORKING DIR", "PREVIEW"]);
 
     for session in &sessions {
         let age_str = session.format_age();
@@ -111,7 +108,7 @@ pub async fn list(global: &GlobalArgs, all: bool) -> Result<()> {
         ]);
     }
 
-    println!("{table}");
+    crate::output::print_table(&mut table);
 
     Ok(())
 }

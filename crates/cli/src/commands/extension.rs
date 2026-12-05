@@ -5,7 +5,7 @@
 
 use crate::args::GlobalArgs;
 use anyhow::{Context, Result};
-use comfy_table::{ContentArrangement, Table};
+use comfy_table::Table;
 use kernel::client::KernelApi;
 
 async fn connect() -> Result<kernel::client::RemoteKernel> {
@@ -72,16 +72,14 @@ pub async fn list(_global: &GlobalArgs) -> Result<()> {
         return Ok(());
     }
     let mut table = Table::new();
-    table
-        .set_content_arrangement(ContentArrangement::Dynamic)
-        .set_header(vec![
-            "NAME",
-            "VERSION",
-            "HEALTH",
-            "DESC",
-            "SOURCE",
-            "RESOURCES",
-        ]);
+    table.set_header(vec![
+        "NAME",
+        "VERSION",
+        "HEALTH",
+        "DESC",
+        "SOURCE",
+        "RESOURCES",
+    ]);
     for row in &rows {
         let resources = row
             .resources
