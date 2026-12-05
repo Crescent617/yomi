@@ -417,7 +417,7 @@ enum TaskCommands {
         status: String,
         /// Task id (optional inside a task turn)
         id: Option<String>,
-        /// One-line note stored with the change
+        /// The conclusion stored with the change; several lines are fine
         #[arg(long)]
         note: Option<String>,
         /// For `blocked`: what it waits on (human / dependency / environment; default: human)

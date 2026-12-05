@@ -769,7 +769,7 @@ impl TaskService {
         }
         let _ = write!(
             text,
-            "\n此前已跑 {turns} 轮。进展用评论记下来（任务页只看日志，不翻会话）：\n  yomi task comment \"一句话进展\"\n\n这一轮收尾必须声明结局；不声明，任务停在 open，日志里只留「一轮结束」（你自己 todo 清单里的步骤不算数）：\n  yomi task status done --note \"一句话结果\"\n  yomi task status blocked --on human --reason \"卡在什么上\"   （--on 取 human / dependency / environment）\n"
+            "\n此前已跑 {turns} 轮。收尾必须声明结局；不声明，任务停在 open，日志里只留「一轮结束」（你自己 todo 清单里的步骤不算数）：\n  yomi task status done --note \"结论\"\n  yomi task status blocked --on human --reason \"卡在什么上\"   （--on 取 human / dependency / environment）\n\nnote 是人要读的结论，几行都可以；长材料写进文件，note 里给路径。\n"
         );
         Ok(text)
     }

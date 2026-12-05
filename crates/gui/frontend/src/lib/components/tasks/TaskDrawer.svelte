@@ -16,6 +16,8 @@
   import {
     authorLabel,
     blockedOnLabel,
+    bubbleTone,
+    entryDot,
     kindTone,
     reasonLabel,
     relative,
@@ -268,47 +270,52 @@
                   >
                 </div>
                 <div
-                  class="w-fit whitespace-pre-wrap rounded-md px-2.5 py-1.5 text-xs leading-relaxed {entry.author ===
-                  'human'
-                    ? 'bg-primary/10 text-foreground'
-                    : 'bg-secondary/60 text-foreground/90'}"
+                  class="w-fit whitespace-pre-wrap rounded-md px-2.5 py-1.5 text-xs leading-relaxed {bubbleTone(
+                    entry.author,
+                  )}"
                 >
                   {entry.body.trim()}
                 </div>
               </li>
             {:else}
-              <li
-                class="flex items-center gap-1.5 text-[11px] {kindTone(
-                  entry.kind,
-                )}"
-              >
-                <span
-                  class="size-1.5 shrink-0 rounded-full {entry.kind ===
-                  'turn_started'
-                    ? 'bg-info'
-                    : 'bg-border'}"
-                ></span>
-                <span class="truncate">
-                  {#if entry.kind === "turn_started"}
-                    turn {turnNumber(timeline, index)} started
-                  {:else if entry.kind === "turn_ended"}
-                    turn ended · {reasonLabel(entry.reason)}
-                  {:else if entry.kind === "edit"}
-                    edited{entry.reason ? ` ${entry.reason}` : ""}
-                  {:else if entry.kind === "assign"}
-                    assigned → {entry.session_id
-                      ? shortId(entry.session_id)
-                      : "?"}
-                  {:else}
-                    status → {reasonLabel(entry.reason)}{entry.body.trim()
-                      ? ` · ${entry.body.trim()}`
-                      : ""}
-                  {/if}
-                </span>
-                <span
-                  class="ml-auto shrink-0 tabular-nums text-muted-foreground"
-                  >{relative(entry.created_at, now)}</span
-                >
+              {@const note = entry.body.trim()}
+              <li class="text-[11px] {kindTone(entry.kind)}">
+                <div class="flex items-center gap-1.5">
+                  <span
+                    class="size-1.5 shrink-0 rounded-full {entryDot(
+                      entry.kind,
+                      entry.reason,
+                    )}"
+                  ></span>
+                  <span class="truncate">
+                    {#if entry.kind === "turn_started"}
+                      turn {turnNumber(timeline, index)} started
+                    {:else if entry.kind === "turn_ended"}
+                      turn ended · {reasonLabel(entry.reason)}
+                    {:else if entry.kind === "edit"}
+                      edited{entry.reason ? ` ${entry.reason}` : ""}
+                    {:else if entry.kind === "assign"}
+                      assigned → {entry.session_id
+                        ? shortId(entry.session_id)
+                        : "?"}{note ? ` ${note}` : ""}
+                    {:else}
+                      status → {reasonLabel(entry.reason)}
+                    {/if}
+                  </span>
+                  <span
+                    class="ml-auto shrink-0 tabular-nums text-muted-foreground"
+                    >{relative(entry.created_at, now)}</span
+                  >
+                </div>
+                {#if entry.kind === "status" && note}
+                  <div
+                    class="ml-3 mt-1 w-fit max-w-[92%] whitespace-pre-wrap rounded-md px-2.5 py-1.5 text-xs leading-relaxed {bubbleTone(
+                      entry.author,
+                    )}"
+                  >
+                    {note}
+                  </div>
+                {/if}
               </li>
             {/if}
           {/each}
