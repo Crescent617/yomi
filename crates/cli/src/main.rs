@@ -365,6 +365,13 @@ enum TaskCommands {
         /// Filter by status: open / blocked / done / cancelled
         #[arg(long)]
         status: Option<String>,
+        /// Only tasks that are not closed yet (open + blocked)
+        #[arg(long, conflicts_with = "status")]
+        active: bool,
+        /// Only one session: `--session <id>`, or `--session` alone for this
+        /// shell's session ($YOMI_SESSION_ID, else this directory's last session)
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        session: Option<String>,
         /// Max tasks to show
         #[arg(long, default_value = "50")]
         limit: usize,
@@ -712,9 +719,12 @@ async fn run_task(args: TaskArgs) -> Result<()> {
             )
             .await
         }
-        TaskCommands::List { status, limit } => {
-            commands::task::list(&args.global, status, limit).await
-        }
+        TaskCommands::List {
+            status,
+            active,
+            session,
+            limit,
+        } => commands::task::list(&args.global, status, active, session, limit).await,
         TaskCommands::Show { id } => commands::task::show(&args.global, id).await,
         TaskCommands::Comment { args: rest, file } => {
             commands::task::comment(&args.global, rest, file).await

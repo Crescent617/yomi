@@ -30,7 +30,8 @@
 yomi task create "…" [--body "目标、验收、约束"] [-d 工作目录]
                     [--session sess_…] [--parent 编号] [--project id]
                     [--source 标记] [--start]
-yomi task list [--status open|blocked|done|cancelled] [--limit 50]
+yomi task list [--status open|blocked|done|cancelled] [--active]
+               [--session [sess_…]] [--limit 50]
 yomi task show <编号>                           # 状态、子任务、最近 200 条日志
 yomi task comment [<编号>] "一句话"              # 长文本用 --file note.md
 yomi task update <编号> [--title "…"] [--body "…"]      # 改标题/正文，不动状态
@@ -41,6 +42,10 @@ yomi task assign <编号> --session sess_… | --new         # 换绑会话（�
 
 `-d/--dir` 决定任务会话在哪个目录跑（与 `yomi run` 同一个含义）；不给就用
 agent 的默认工作目录。`--start` 表示建完立刻交给 agent，不等第一条评论。
+
+`--session` 只看一个会话挂着的事：给编号就是那个会话，不给值就是「我这个
+shell 的会话」——agent 的 shell 认 `YOMI_SESSION_ID`，人认当前目录最后用过
+的会话；`--active` 只列还没结案的。
 
 `status open` 只对阻塞中的任务有意义：它是「问题解决了，回到 open 继续」，
 不是把结案的任务翻回来。

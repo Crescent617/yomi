@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 宽屏下会话右侧多一栏「This session」：这一轮会话挂着的任务、待办、正在跑的子代理与后台命令摊在这里，不用先点气泡；窄屏仍是标题旁的小气泡。
 - 会话标题右侧的按钮能定侧栏怎么出现：跟随窗口、常开、只用气泡，选过一次就记住。
 - 任务详情里状态变化带的说明整段显示成气泡，多行也照原样排，不再挤在时间线一行里被截断。
+- `yomi task list` 能按会话筛：`--session <编号>` 只看那个会话挂着的事，`--session` 不带值就是当前会话（agent 认自己的会话，人在目录里认这个目录最后用过的会话）；`--active` 只列还没结案的。
 
 ### Changed
 
