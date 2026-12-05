@@ -24,7 +24,7 @@
 | `agent` | `src/agent/` | Agent 生命周期、状态机（`AgentState`）、消息缓冲（`MessageBuffer`）、流收集（`StreamCollector`）、Turn 跟踪、compaction、拦截器、取消逻辑 |
 | `tools` | `src/tools/` | 20+ 工具实现：`shell`、`read`、`write`、`edit`、`grep`、`glob`、`websearch`、`subagent`、`todo`、`reminder`、`sleep` 等（`ask_user` 已下线不注册，实现保留于 `ask_user.rs`；`web_fetch` 已移除，网页抓取走 shell curl，见 `docs/design/webfetch-removal.md`）；含 `ToolRegistry` 注册管理 |
 | `providers` | `src/providers/` | LLM Provider 抽象：`OpenAIProvider`、`AnthropicProvider`；支持 SSE streaming、thinking、fallback、重试（`RetryingProvider`） |
-| `storage` | `src/storage/` | 统一存储层：`StorageSet` 初始化所有后端；SQLite（session/usage/cron/project/channel）+ JSONL（message/todo/checkpoint） |
+| `storage` | `src/storage/` | 统一存储层：`StorageSet` 初始化所有后端；SQLite（session/usage/cron/project/channel/task）+ JSONL（message/todo/checkpoint） |
 | `comms` | `src/comms/` | `PubSub` 事件总线（支持按 key 过滤订阅）、`InputBus`/`Mailbox` 输入通道、`EventSink` 事件接收器 |
 | `event` | `src/event.rs` | 核心事件枚举：`Event`（`User`/`Agent`/`Model`/`Tool`/`System`/`Internal`）及 `ControlCommand` |
 | `wire` | `src/wire.rs` | IPC 序列化协议（JSON），定义 `RequestMethod`/`ResponseBody`/`WireMsg`，当前协议版本 `WIRE_PROTOCOL_VERSION = 33`（版本号以 `crates/kernel/src/wire/mod.rs` 常量为准，本表不随版本维护） |
@@ -33,7 +33,7 @@
 | `app` | `src/app/` | `Kernel`（会话/项目管理的对外 API）和 `Conductor`（Agent 生命周期唯一管理者） |
 | `channels` | `src/channels/` | 外部渠道接入：飞书（Feishu）、Telegram；支持消息收发与会话映射 |
 | `cron` | `src/cron/` | 定时任务系统：`CronScheduler` + `CronWorker`，支持 cron 表达式调度任务 |
-| `task` | `src/task/` | 任务管理子系统：创建、更新、查询、列表工具 |
+| `tasks` | `src/tasks/`、`src/storage/task/` | 任务账本：`TaskService`（唯一写入口）+ 轮次结算器（订阅 `Stopped` 记一轮结束）；一次执行 = 日志里 `turn_started → turn_ended`；见 `docs/design/task-system.md` |
 | `checkpoint` | `src/checkpoint/` | 会话检查点与回滚（`RewindTarget`：对话、文件、或两者） |
 | `permissions` | `src/permissions/` | 工具权限分级（safe / caution / dangerous / ask）及 `Checker` 审批逻辑 |
 | `compactor` | `src/compactor/` | 上下文压缩：当消息量接近上下文窗口阈值时自动 summary 压缩 |
@@ -183,14 +183,13 @@ graph TD
 
     subgraph "Storage Layer"
         StorageSet["storage::StorageSet<br/>统一存储初始化"]
-        SQLite[(SQLite<br/>session / usage / cron / project / channel)]
+        SQLite[(SQLite<br/>session / usage / cron / project / channel / task)]
         JSONL[(JSONL<br/>message / todo / checkpoint)]
     end
 
     subgraph "Extension Layer"
         Channels["channels::ChannelHub<br/>飞书 / Telegram"]
         Cron["cron::CronScheduler + CronWorker<br/>定时任务"]
-        Task["task::TaskStore<br/>任务管理"]
         Checkpoint["checkpoint::CheckpointStore<br/>回滚"]
         Permissions["permissions::Checker<br/>权限审批"]
     end
@@ -228,7 +227,6 @@ graph TD
     Conductor --> EventBus
     Channels --> EventBus
     Cron --> Kernel
-    Task --> StorageSet
     Checkpoint --> StorageSet
     Permissions --> Agent
     StorageSet --> SQLite
@@ -249,6 +247,7 @@ graph TD
 "取消到底取消什么"的现行承诺（改动取消语义时同步更新本节）：
 
 - **run 与旁问属会话**：`AgentInput::Cancel`（Esc / 通道 /stop / RPC 同路径）取消当前 run + abort 在飞旁问 + 清 mailbox。
+- **人给任务结案 = 停掉那一轮**：人写的 `yomi task status done|cancelled` 会向**那一轮所在的会话**（`turn_started` 记着的那个）发同一条 `AgentInput::Cancel`；agent 在轮内自己声明结局则不停（它正要正常结束）。
 - **subagent 树随父取消**：conductor spawn 子 agent 时，其 cancel token 派生自父 agent token（`child_token()`），父取消级联整棵子树；级联覆盖 spawn 时父仍在 active 的子——prepare 竞态窗口内幸存的子由 `subagent_claims` 回收 + conductor 孤儿转运兜底，答案不蒸发。
 - **后台 shell / 异步 subagent 属会话但不属 turn**：后台 = 活得比当前 turn 长，是有意设计；计数与展示走 `BgTaskTracker`。daemon 退出时：普通 shell 由 `kill_on_drop` 兜底，后台 shell 已脱离句柄（独立进程组），靠显式 `terminate_tree` / OS 回收兜底。
 - **sync shell 可以转后台**：前台等待上限 300s（`shell::FRONT_WAIT`），到点命令未死即登记进 `BgTaskTracker` 继续跑、结果以 Steer 送回——所以一次 sync 调用也可能活得比 turn 长。`timeout` 只表示命令寿命（sync 默认 3600s，background 不传则无限）。
