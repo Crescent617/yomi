@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-05
+
 ### Added
 
 - 任务账本：`yomi task` 子命令（create / list / show / comment / update / status / assign），任务编号是自增短编号（`#12`）。
