@@ -260,7 +260,9 @@ fn apply_notification(
         Notification::ConnectionLost { .. } => {
             runtime.set_connection_status(PetConnectionStatus::Disconnected)
         }
-        Notification::BackgroundTasksChanged { .. } | Notification::MailboxChanged { .. } => {
+        Notification::BackgroundTasksChanged { .. }
+        | Notification::MailboxChanged { .. }
+        | Notification::TaskChanged { .. } => {
             // The caller refreshes the authoritative running-session snapshot.
             // Mailbox state doesn't shape pet behavior; the chat view
             // consumes the same notification for its pending rendering.

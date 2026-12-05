@@ -14,6 +14,7 @@
   import DebugPanel from "./DebugPanel.svelte";
   import AgentsPanel from "../agents/AgentsPanel.svelte";
   import AutomationPanel from "../automation/AutomationPanel.svelte";
+  import TasksPanel from "../tasks/TasksPanel.svelte";
   import FavoritesPanel from "./FavoritesPanel.svelte";
   import ConfigPanel from "./ConfigPanel.svelte";
   import StatusBar from "./StatusBar.svelte";
@@ -232,6 +233,8 @@
         <FavoritesPanel onToggleLeftPanel={toggleMobileSidebar} />
       {:else if appState.activePanel === "automation"}
         <AutomationPanel onToggleLeftPanel={toggleMobileSidebar} />
+      {:else if appState.activePanel === "tasks"}
+        <TasksPanel onToggleLeftPanel={toggleMobileSidebar} />
       {:else if appState.activePanel === "agents"}
         <AgentsPanel onToggleLeftPanel={toggleMobileSidebar} />
       {:else if appState.activePanel === "debug"}

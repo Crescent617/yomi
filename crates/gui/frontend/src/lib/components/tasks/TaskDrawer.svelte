@@ -1,0 +1,429 @@
+<script lang="ts">
+  import {
+    ArrowUpRight,
+    Ban,
+    Check,
+    CheckCircle2,
+    CircleSlash,
+    Pencil,
+    RefreshCw,
+    ShieldQuestion,
+    Sparkles,
+    X,
+  } from "lucide-svelte";
+  import type { Task, TaskDetail } from "../../api";
+  import IconButton from "../ui/IconButton.svelte";
+  import {
+    authorLabel,
+    blockedOnLabel,
+    kindTone,
+    reasonLabel,
+    relative,
+    shortId,
+    statusPill,
+    turnNumber,
+    COMMENT_MAX,
+    countChars,
+  } from "./format";
+
+  /** 快捷键提示按平台说，别在 Windows 上印 ⌘。 */
+  const isMac = navigator.userAgent.includes("Mac");
+
+  interface Props {
+    detail: TaskDetail | null;
+    error: string | null;
+    /** 有写操作在跑：按钮置灰。 */
+    busy: boolean;
+    now: number;
+    onclose: () => void;
+    onretry: () => void;
+    onopenchat: (sessionId: string) => void;
+    oncopy: (value: string, label: string) => void;
+    /** 写一条评论；失败时 reject（调用方负责提示）。 */
+    oncomment: (text: string) => Promise<void>;
+    onstatus: (task: Task, status: "open" | "done" | "cancelled") => void;
+    onblock: () => void;
+    /** 改标题 / 正文（弹窗由面板管）。 */
+    onedit: (task: Task) => void;
+  }
+
+  let {
+    detail,
+    error,
+    busy,
+    now,
+    onclose,
+    onretry,
+    onopenchat,
+    oncopy,
+    oncomment,
+    onstatus,
+    onblock,
+    onedit,
+  }: Props = $props();
+
+  let reply = $state("");
+  let sending = $state(false);
+  /** 已经为哪个任务滚到过底部：切任务时滚，后来的新日志不打断阅读。 */
+  let scrolledFor = $state<number | null>(null);
+  let logEl = $state<HTMLElement | null>(null);
+  /** 停在底部就一直跟着新日志走；往上翻过就不打扰。 */
+  let pinnedToBottom = $state(true);
+
+  /** 日志按时间正序（后端给的是新 → 旧）。 */
+  const timeline = $derived([...(detail?.log ?? [])].reverse());
+  const task = $derived(detail?.task ?? null);
+  const closed = $derived(
+    task?.status === "done" || task?.status === "cancelled",
+  );
+
+  // 打开一条任务时落到最新一条：最常看的就是「刚发生了什么」。之后有新日志
+  // （自己刚发的评论、这一轮的进展）也跟到底——除非人已经往上翻了。
+  $effect(() => {
+    const id = detail?.task.id ?? null;
+    // 依赖条数：条数变了才需要决定要不要滚。
+    void detail?.log.length;
+    if (!id || !logEl) return;
+    if (scrolledFor !== id) {
+      scrolledFor = id;
+      pinnedToBottom = true;
+      logEl.scrollTop = logEl.scrollHeight;
+      return;
+    }
+    if (pinnedToBottom) logEl.scrollTop = logEl.scrollHeight;
+  });
+
+  function rememberScroll() {
+    if (!logEl) return;
+    const distance = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight;
+    pinnedToBottom = distance < 40;
+  }
+
+  async function submit() {
+    const text = reply.trim();
+    // 超限时按钮是灰的，但 ⌘↵ 走同一条路：这里也挡一道，免得白跑一次 RPC。
+    if (!text || sending || countChars(text) > COMMENT_MAX) return;
+    sending = true;
+    try {
+      await oncomment(text);
+      reply = "";
+    } catch {
+      // 失败提示由调用方给，草稿留着让人重发。
+    } finally {
+      sending = false;
+    }
+  }
+</script>
+
+<div
+  class="fixed inset-y-0 right-0 z-30 flex w-full max-w-[480px] flex-col border-l border-border bg-background shadow-xl lg:static lg:z-auto lg:w-[480px] lg:shadow-none"
+  role="region"
+  aria-label={task ? `Task #${task.id}: ${task.title}` : "Task detail"}
+>
+  {#if error}
+    <div
+      class="flex flex-1 flex-col items-center justify-center gap-2 p-8 text-center"
+    >
+      <p class="text-sm text-error">{error}</p>
+      <button
+        type="button"
+        class="text-xs text-muted-foreground hover:text-foreground"
+        onclick={onretry}
+      >
+        Retry loading
+      </button>
+      <button
+        type="button"
+        class="text-xs text-muted-foreground hover:text-foreground"
+        onclick={onclose}
+      >
+        Close
+      </button>
+    </div>
+  {:else if !detail || !task}
+    <div
+      class="flex flex-1 items-center justify-center gap-2 text-sm text-muted-foreground"
+    >
+      <RefreshCw class="size-4 animate-spin" />
+      Loading task
+    </div>
+  {:else}
+    <div
+      class="flex shrink-0 items-start gap-2 border-b border-border px-4 py-3"
+    >
+      <div class="min-w-0 flex-1">
+        <div class="flex items-center gap-2">
+          <span
+            class="rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide {statusPill(
+              task,
+            )}">{task.status}</span
+          >
+          {#if detail.running}
+            <span class="inline-flex items-center gap-1 text-[11px] text-info">
+              <span class="size-1.5 animate-pulse rounded-full bg-info"></span>
+              running
+            </span>
+          {:else if detail.turns > 0}
+            <span class="text-[11px] text-muted-foreground"
+              >{detail.turns} turn{detail.turns > 1 ? "s" : ""}</span
+            >
+          {/if}
+          {#if task.session_id}
+            <button
+              type="button"
+              onclick={() => task?.session_id && onopenchat(task.session_id)}
+              class="inline-flex items-center gap-1 rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+              title="Open this task's session"
+            >
+              <ArrowUpRight class="size-3" />
+              session {shortId(task.session_id)}
+            </button>
+          {/if}
+        </div>
+        <div class="mt-1.5 flex items-start gap-1.5">
+          <h2 class="text-sm font-semibold leading-snug">{task.title}</h2>
+          <button
+            type="button"
+            onclick={() => task && onedit(task)}
+            class="mt-0.5 shrink-0 text-muted-foreground transition-colors hover:text-foreground"
+            title="Edit title and body"
+            aria-label="Edit title and body"
+          >
+            <Pencil class="size-3"></Pencil>
+          </button>
+        </div>
+        <button
+          type="button"
+          onclick={() => oncopy(`#${task?.id}`, "Task id")}
+          class="mt-1 font-mono text-[11px] text-muted-foreground hover:text-foreground"
+          title="Copy task id"
+        >
+          #{task.id}
+        </button>
+      </div>
+      <IconButton label="Close detail" icon={X} onclick={onclose} />
+    </div>
+
+    <div
+      bind:this={logEl}
+      onscroll={rememberScroll}
+      class="min-h-0 flex-1 overflow-y-auto px-4 py-3"
+    >
+      {#if task.status === "blocked" && task.blocked_reason}
+        <div
+          class="mb-3 rounded-md bg-warning/10 px-3 py-2 text-xs text-warning"
+        >
+          <p class="font-medium">Waiting on {blockedOnLabel(task)}</p>
+          <p class="mt-0.5 text-foreground/80">{task.blocked_reason}</p>
+        </div>
+      {/if}
+
+      {#if task.body.trim()}
+        <div
+          class="whitespace-pre-wrap rounded-md bg-secondary/30 px-3 py-2 text-xs leading-relaxed text-foreground/90"
+        >
+          {task.body.trim()}
+        </div>
+      {/if}
+
+      {#if detail.children.length > 0}
+        <div class="mt-3 flex flex-col gap-1">
+          <p class="micro-label">Subtasks</p>
+          {#each detail.children as child (child.id)}
+            <div class="flex items-center gap-2 text-xs">
+              <span class="font-mono text-[11px] text-muted-foreground"
+                >#{child.id}</span
+              >
+              <span class="text-muted-foreground">{child.status}</span>
+              <span class="truncate">{child.title}</span>
+            </div>
+          {/each}
+        </div>
+      {/if}
+
+      {#if timeline.length === 0}
+        <p class="mt-4 text-xs text-muted-foreground">
+          Nothing has happened yet. The first comment hands it to the agent.
+        </p>
+      {:else}
+        {#if detail.log_truncated}
+          <p class="mt-3 text-[11px] text-muted-foreground">
+            Showing the most recent {detail.log.length} entries.
+          </p>
+        {/if}
+        <ol class="mt-3 flex flex-col gap-2">
+          {#each timeline as entry, index (entry.seq)}
+            {#if entry.kind === "comment"}
+              <li class="max-w-[92%]">
+                <div
+                  class="mb-0.5 flex items-center gap-1.5 text-[10px] text-muted-foreground"
+                >
+                  <span
+                    class="font-medium {entry.author === 'human'
+                      ? 'text-primary'
+                      : 'text-foreground/70'}">{authorLabel(entry.author)}</span
+                  >
+                  <span class="tabular-nums"
+                    >{relative(entry.created_at, now)}</span
+                  >
+                </div>
+                <div
+                  class="w-fit whitespace-pre-wrap rounded-md px-2.5 py-1.5 text-xs leading-relaxed {entry.author ===
+                  'human'
+                    ? 'bg-primary/10 text-foreground'
+                    : 'bg-secondary/60 text-foreground/90'}"
+                >
+                  {entry.body.trim()}
+                </div>
+              </li>
+            {:else}
+              <li
+                class="flex items-center gap-1.5 text-[11px] {kindTone(
+                  entry.kind,
+                )}"
+              >
+                <span
+                  class="size-1.5 shrink-0 rounded-full {entry.kind ===
+                  'turn_started'
+                    ? 'bg-info'
+                    : 'bg-border'}"
+                ></span>
+                <span class="truncate">
+                  {#if entry.kind === "turn_started"}
+                    turn {turnNumber(timeline, index)} started
+                  {:else if entry.kind === "turn_ended"}
+                    turn ended · {reasonLabel(entry.reason)}
+                  {:else if entry.kind === "edit"}
+                    edited{entry.reason ? ` ${entry.reason}` : ""}
+                  {:else if entry.kind === "assign"}
+                    assigned → {entry.session_id
+                      ? shortId(entry.session_id)
+                      : "?"}
+                  {:else}
+                    status → {reasonLabel(entry.reason)}{entry.body.trim()
+                      ? ` · ${entry.body.trim()}`
+                      : ""}
+                  {/if}
+                </span>
+                <span
+                  class="ml-auto shrink-0 tabular-nums text-muted-foreground"
+                  >{relative(entry.created_at, now)}</span
+                >
+              </li>
+            {/if}
+          {/each}
+        </ol>
+      {/if}
+    </div>
+
+    <div class="shrink-0 border-t border-border px-4 py-2.5">
+      <div
+        class="rounded-md border border-border bg-card/60 p-2 transition-colors focus-within:border-primary/40"
+      >
+        <textarea
+          bind:value={reply}
+          rows="2"
+          placeholder={closed
+            ? "Add a note (closed tasks are not woken)"
+            : "Comment — the agent picks it up…"}
+          class="w-full resize-none bg-transparent px-1 py-0.5 text-xs leading-relaxed outline-none placeholder:text-muted-foreground"
+          onkeydown={(event) => {
+            if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+              event.preventDefault();
+              void submit();
+            }
+          }}
+        ></textarea>
+        <div class="flex items-center justify-between px-1">
+          <span
+            class="text-[10px]"
+            class:text-error={countChars(reply) > COMMENT_MAX}
+            class:text-muted-foreground={countChars(reply) <= COMMENT_MAX}
+          >
+            {#if countChars(reply) > COMMENT_MAX}
+              {countChars(reply)}/{COMMENT_MAX} — put long material in a file
+            {:else if detail.running}
+              queued for the next turn
+            {:else if task.status === "blocked"}
+              answering also reopens the task
+            {:else}
+              {isMac ? "⌘" : "Ctrl"}↵ to send
+            {/if}
+          </span>
+          <button
+            type="button"
+            disabled={sending ||
+              !reply.trim() ||
+              countChars(reply.trim()) > COMMENT_MAX}
+            onclick={() => void submit()}
+            class="inline-flex h-6 items-center gap-1 rounded bg-primary/10 px-2 text-[11px] font-medium text-primary transition-colors hover:bg-primary/15 disabled:opacity-40"
+          >
+            <Sparkles class="size-3" />
+            Comment
+          </button>
+        </div>
+      </div>
+
+      <div class="mt-2 flex flex-wrap items-center gap-1.5">
+        {#if task.status === "blocked"}
+          <button
+            type="button"
+            disabled={busy}
+            onclick={() => onstatus(task, "open")}
+            class="inline-flex h-7 items-center gap-1.5 rounded-md border border-success/30 bg-success/10 px-2.5 text-xs font-medium text-success transition-colors hover:bg-success/15 disabled:opacity-50"
+          >
+            <CheckCircle2 class="size-3.5" />
+            Reopen
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onclick={() => onstatus(task, "done")}
+            class="inline-flex h-7 items-center gap-1.5 rounded-md border border-success/30 bg-success/10 px-2.5 text-xs font-medium text-success transition-colors hover:bg-success/15 disabled:opacity-50"
+          >
+            <Check class="size-3.5" />
+            Done
+          </button>
+        {:else if !closed}
+          <button
+            type="button"
+            disabled={busy}
+            onclick={onblock}
+            class="inline-flex h-7 items-center gap-1.5 rounded-md border border-warning/30 bg-warning/10 px-2.5 text-xs font-medium text-warning transition-colors hover:bg-warning/15 disabled:opacity-50"
+          >
+            <ShieldQuestion class="size-3.5" />
+            Block
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onclick={() => onstatus(task, "done")}
+            class="inline-flex h-7 items-center gap-1.5 rounded-md border border-success/30 bg-success/10 px-2.5 text-xs font-medium text-success transition-colors hover:bg-success/15 disabled:opacity-50"
+          >
+            <Check class="size-3.5" />
+            Done
+          </button>
+        {/if}
+        {#if !task.closed_at}
+          <button
+            type="button"
+            disabled={busy}
+            onclick={() => onstatus(task, "cancelled")}
+            class="ml-auto inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:text-error disabled:opacity-50"
+          >
+            <Ban class="size-3.5" />
+            Cancel
+          </button>
+        {:else}
+          <span
+            class="ml-auto inline-flex items-center gap-1 text-[11px] text-muted-foreground"
+          >
+            <CircleSlash class="size-3" />
+            {task.status}
+            {relative(task.closed_at, now)}
+          </span>
+        {/if}
+      </div>
+    </div>
+  {/if}
+</div>
