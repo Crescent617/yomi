@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-05
+
 ### Added
 
 - 宽屏下会话右侧多一栏「This session」：这一轮会话挂着的任务、待办、正在跑的子代理与后台命令摊在这里，不用先点气泡；窄屏仍是标题旁的小气泡。
