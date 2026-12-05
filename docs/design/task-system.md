@@ -128,7 +128,7 @@ mailbox 被清（`/stop`、撤条目）不需要额外记账：输入还没被�
 ## 命令
 
 每个子命令只干一件事。命令面（参数、默认值、示例）只有一份，随二进制走：
-`yomi doc task`（源文件 `crates/cli/docs/tasks.md`）；这里只记会影响设计的黑
+`yomi doc tasks`（源文件 `crates/cli/docs/tasks.md`）；这里只记会影响设计的黑
 线：`assign` 只改绑定、不投递，`status open` 只用于把 `blocked` 拉回来。
 
 **轮内不需要 id。** 内核给 shell 注入 `YOMI_SESSION_ID`（已有），
