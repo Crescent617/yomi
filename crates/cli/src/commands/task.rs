@@ -87,6 +87,27 @@ async fn agent_session(kernel: &RemoteKernel) -> Result<Option<SessionTasks>> {
         .context("Failed to resolve the current task from $YOMI_SESSION_ID")
 }
 
+/// `--session` 不给值时认定的「当前会话」：agent 的 shell 带着内核注入的
+/// `YOMI_SESSION_ID`；人直接在终端敲命令时没有这个变量，退到这个目录最后用过
+/// 的会话（与 `sessions cat` 等命令同一套认定）。
+async fn current_session(global: &GlobalArgs) -> Result<SessionId> {
+    if let Ok(raw) = std::env::var(kernel::utils::env::YOMI_SESSION_ID) {
+        let raw = raw.trim();
+        if !raw.is_empty() {
+            return Ok(SessionId::from(raw));
+        }
+    }
+    let id = super::session::resolve_session_id(global, None)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "this shell has no session of its own; pass `yomi task list --session <id>`, \
+                 or drop `--session` to list every task"
+            )
+        })?;
+    Ok(SessionId::from(id.as_str()))
+}
+
 /// 谁在写、写的是哪件事。
 ///
 /// 身份看**调用方是谁**：内核给 agent 的 shell 注入 `YOMI_SESSION_ID`，人
@@ -189,7 +210,13 @@ pub async fn create(global: &GlobalArgs, args: CreateArgs) -> Result<()> {
     Ok(())
 }
 
-pub async fn list(_global: &GlobalArgs, status: Option<String>, limit: usize) -> Result<()> {
+pub async fn list(
+    global: &GlobalArgs,
+    status: Option<String>,
+    active: bool,
+    session: Option<String>,
+    limit: usize,
+) -> Result<()> {
     if limit == 0 {
         anyhow::bail!("--limit must be at least 1");
     }
@@ -200,21 +227,27 @@ pub async fn list(_global: &GlobalArgs, status: Option<String>, limit: usize) ->
         })?),
         None => None,
     };
+    let bound_to = match session {
+        None => None,
+        Some(id) if id.trim().is_empty() => Some(current_session(global).await?),
+        Some(id) => Some(SessionId::from(id.trim())),
+    };
     let rows = kernel
         .task_list(TaskFilter {
             status,
             parent_id: None,
-            bound_to: None,
-            active_only: false,
+            bound_to: bound_to.clone(),
+            active_only: active,
             // 多取一条：刚好填满一页时不该说「还有更多」。
             limit: limit.saturating_add(1),
         })
         .await
         .context("Failed to list tasks")?;
     if rows.is_empty() {
-        match status {
-            Some(status) => println!("No {} tasks.", status.as_str()),
-            None => println!("No tasks."),
+        match (&bound_to, status) {
+            (Some(session), _) => println!("No tasks on {}.", session.as_str()),
+            (None, Some(status)) => println!("No {} tasks.", status.as_str()),
+            (None, None) => println!("No tasks."),
         }
         return Ok(());
     }

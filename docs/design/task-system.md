@@ -124,7 +124,7 @@ mailbox 被清（`/stop`、撤条目）不需要额外记账：输入还没被�
 
 ```bash
 yomi task create "…" [--body "…"] [-d …] [--session …] [--parent …] [--start]
-yomi task list [--status blocked] [--limit 50]
+yomi task list [--status blocked] [--active] [--session [sess_…]] [--limit 50]
 yomi task show <编号>                     # 状态、子任务、最近 200 条日志
 yomi task comment [<编号>] "一句话" [--file note.md]
 yomi task update <编号> [--title "…"] [--body "…"]
