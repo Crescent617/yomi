@@ -113,10 +113,14 @@ pub struct Agent {
     /// 本 turn 触发输入的来源标记（`AgentInput::User` 的 `origin`），
     /// 发射 `Stopped` 时原样带回（消费时 take）。交互输入为 `None`。
     turn_origin: Option<crate::types::InputOrigin>,
+    /// 任务轮次的上报口：取走任务输入时记一条 `turn_started` 并拿回它的
+    /// 序号（`None` = 没有任务系统）。记不成不阻塞本 turn。
+    turn_tracker: Option<Arc<dyn crate::tasks::TurnTracker>>,
 }
 
 impl Agent {
     pub async fn new(shared: &Arc<AgentShared>, args: AgentSpawnArgs) -> Self {
+        let turn_tracker = shared.turn_tracker.clone();
         let mailbox = args.mailbox;
         let cancel_token = args.cancel_token.clone().unwrap_or_default();
 
@@ -214,6 +218,7 @@ impl Agent {
             auto_continue_used: false,
             last_stop_reason: None,
             turn_origin: None,
+            turn_tracker,
         }
     }
 
@@ -968,6 +973,34 @@ impl Agent {
             AgentInput::User { content, origin } => {
                 self.auto_continue_used = false;
                 // 来源标记随本 turn 走：终态事件带回给异步发起方对账。
+                // 任务输入同时在「取走输入」这一刻记一条 `turn_started`（不是
+                // spawn 时——会话已有活跃 agent 时不会 spawn），并把这一轮的
+                // 序号写回来源标记：收尾事件带回它，`turn_ended` 才认得出
+                // 关的是哪一轮。
+                let mut origin = origin;
+                let task_id = match &origin {
+                    Some(crate::types::InputOrigin::Task { task_id, .. }) => Some(*task_id),
+                    _ => None,
+                };
+                if let (Some(task_id), Some(tracker)) = (task_id, &self.turn_tracker) {
+                    // 记账失败不该把这一轮拖住：没有序号就不认领轮次，结算器
+                    // 宁可跳过也不猜，悬空的那一轮由启动对账收拾。
+                    let seq = tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        tracker.turn_started(&task_id, &self.session_id),
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                    if seq.is_none() {
+                        tracing::warn!(task = %task_id, "turn start was not recorded");
+                    }
+                    if let (Some(seq), Some(crate::types::InputOrigin::Task { turn_seq, .. })) =
+                        (seq, origin.as_mut())
+                    {
+                        *turn_seq = Some(seq);
+                    }
+                }
                 self.turn_origin = origin;
                 self.inject_user_message(content, false).await
             }

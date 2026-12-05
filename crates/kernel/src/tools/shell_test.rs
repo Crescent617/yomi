@@ -697,10 +697,21 @@ fn detach_notice_includes_tail_within_budget() {
     let blank = super::detach_notice("sh-1", 42, path, Some("  \n"), 4000);
     assert!(!blank.contains("last output"), "{blank}");
 
-    // 预算不够时尾部被截断，整体仍受控。
+    // 预算连正文都放不下时不塞尾部：回给模型的是完整正文（含去处与提示），
+    // 而不是半截输出。
     let tail = "x".repeat((super::DETACH_TAIL_BYTES).min(1000));
     let squeezed = super::detach_notice("sh-1", 42, path, Some(&tail), 300);
-    assert!(squeezed.len() <= 320, "got {} bytes", squeezed.len());
+    assert!(
+        !squeezed.contains("last output"),
+        "got {} bytes",
+        squeezed.len()
+    );
+    assert!(squeezed.contains("Output file:"), "{squeezed}");
+
+    // 预算够时整条 notice 受上限约束（正文 + 分隔行 + 尾部）。
+    let roomy = super::detach_notice("sh-1", 42, path, Some(&tail), 2000);
+    assert!(roomy.len() <= 2000, "got {} bytes", roomy.len());
+    assert!(roomy.contains("last output"), "{roomy}");
 }
 
 /// 日志读不出来（被外部删、temp 不可写）时如实说明，不当成「没有输出」。

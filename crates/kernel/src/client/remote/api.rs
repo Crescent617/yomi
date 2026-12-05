@@ -964,4 +964,127 @@ impl KernelApi for RemoteKernel {
         })
         .await
     }
+
+    // ── Tasks ────────────────────────────────────────────────────────────
+
+    async fn task_create(&self, input: crate::tasks::NewTask) -> Result<crate::storage::Task> {
+        self.call_json(ReqMethod::TaskCreate {
+            title: input.title,
+            body: Some(input.body),
+            parent_id: input.parent_id.map(|id| id.0),
+            project_id: input.project_id.map(|id| id.0.to_string()),
+            working_dir: input.working_dir,
+            session_id: input.session_id.map(|id| id.0.to_string()),
+            source: input.source,
+            start: Some(input.start),
+        })
+        .await
+    }
+
+    async fn task_list(
+        &self,
+        filter: crate::storage::TaskFilter,
+    ) -> Result<Vec<crate::tasks::TaskSummary>> {
+        self.call_json(ReqMethod::TaskList {
+            status: filter.status.map(|s| s.as_str().to_string()),
+            parent_id: filter.parent_id.map(|id| id.0),
+            session_id: filter.bound_to.as_ref().map(|id| id.0.to_string()),
+            active_only: Some(filter.active_only),
+            limit: Some(filter.limit),
+        })
+        .await
+    }
+
+    async fn task_show(&self, id: &crate::types::TaskId) -> Result<crate::tasks::TaskDetail> {
+        self.call_json(ReqMethod::TaskShow { id: id.0 }).await
+    }
+
+    async fn task_counts(&self) -> Result<crate::storage::TaskCounts> {
+        self.call_json(ReqMethod::TaskCounts).await
+    }
+
+    async fn task_comment(
+        &self,
+        id: &crate::types::TaskId,
+        author: crate::storage::LogAuthor,
+        content: String,
+    ) -> Result<crate::storage::Task> {
+        self.call_json(ReqMethod::TaskComment {
+            id: id.0,
+            content,
+            author: Some(author.as_str().to_string()),
+        })
+        .await
+    }
+
+    async fn task_status(
+        &self,
+        id: &crate::types::TaskId,
+        change: crate::tasks::StatusChange,
+        by: crate::storage::LogAuthor,
+    ) -> Result<crate::storage::Task> {
+        let (status, note, on, reason) = match change {
+            crate::tasks::StatusChange::Done { note } => ("done", note, None, None),
+            crate::tasks::StatusChange::Cancelled { note } => ("cancelled", note, None, None),
+            crate::tasks::StatusChange::Open { note } => ("open", note, None, None),
+            crate::tasks::StatusChange::Blocked { on, reason } => {
+                ("blocked", None, Some(on.as_str().to_string()), reason)
+            }
+        };
+        self.call_json(ReqMethod::TaskStatus {
+            id: id.0,
+            status: status.to_string(),
+            note,
+            on,
+            reason,
+            by: Some(by.as_str().to_string()),
+        })
+        .await
+    }
+
+    async fn task_update(
+        &self,
+        id: &crate::types::TaskId,
+        edit: crate::tasks::TaskEdit,
+        by: crate::storage::LogAuthor,
+    ) -> Result<crate::storage::Task> {
+        self.call_json(ReqMethod::TaskUpdate {
+            id: id.0,
+            title: edit.title,
+            body: edit.body,
+            by: Some(by.as_str().to_string()),
+        })
+        .await
+    }
+
+    async fn task_assign(
+        &self,
+        id: &crate::types::TaskId,
+        target: crate::tasks::AssignTarget,
+        by: crate::storage::LogAuthor,
+    ) -> Result<crate::storage::Task> {
+        let (session_id, new_session) = match target {
+            crate::tasks::AssignTarget::Session(session_id) => {
+                (Some(session_id.0.to_string()), None)
+            }
+            crate::tasks::AssignTarget::New => (None, Some(true)),
+        };
+        self.call_json(ReqMethod::TaskAssign {
+            id: id.0,
+            session_id,
+            new_session,
+            by: Some(by.as_str().to_string()),
+        })
+        .await
+    }
+
+    async fn tasks_of_session(
+        &self,
+        session_id: &crate::types::SessionId,
+    ) -> Result<Option<crate::client::SessionTasks>> {
+        self.call_json(ReqMethod::TaskCurrent {
+            session_id: session_id.0.to_string(),
+        })
+        .await
+    }
 }

@@ -36,6 +36,8 @@ pub struct StorageSet {
     pinned_session_store: Arc<dyn super::PinnedSessionStore>,
     /// Favorite answer store
     favorite_store: Arc<dyn super::FavoriteStore>,
+    /// Task ledger
+    task_store: Arc<dyn super::TaskStore>,
     /// Cron job store
     cron_store: Arc<dyn crate::cron::CronStore>,
     /// Channel session mapping store
@@ -58,6 +60,7 @@ impl std::fmt::Debug for StorageSet {
             .field("project_store", &"<dyn ProjectStore>")
             .field("pinned_session_store", &"<dyn PinnedSessionStore>")
             .field("favorite_store", &"<dyn FavoriteStore>")
+            .field("task_store", &"<dyn TaskStore>")
             .field("cron_store", &"<dyn CronStore>")
             .field("channel_store", &"<dyn ChannelStore>")
             .field("kv_cache", &self.kv_cache.is_some())
@@ -148,6 +151,8 @@ impl StorageSet {
             Arc::new(super::SqlitePinnedSessionStore::new(pool.clone()));
         let favorite_store: Arc<dyn super::FavoriteStore> =
             Arc::new(super::SqliteFavoriteStore::new(pool.clone()));
+        let task_store: Arc<dyn super::TaskStore> =
+            Arc::new(super::SqliteTaskStore::new(pool.clone()));
         let cron_store: Arc<dyn crate::cron::CronStore> =
             Arc::new(SqliteCronStore::new(pool.clone()));
         let channel_store: Arc<dyn crate::channels::ChannelStore> = Arc::new(
@@ -197,6 +202,7 @@ impl StorageSet {
             project_store,
             pinned_session_store,
             favorite_store,
+            task_store,
             cron_store,
             channel_store,
             kv_cache,
@@ -237,6 +243,11 @@ impl StorageSet {
     /// Get the usage store
     pub fn usage_store(&self) -> Arc<dyn super::UsageStore> {
         self.usage_store.clone()
+    }
+
+    /// Get the task ledger store
+    pub fn task_store(&self) -> Arc<dyn super::TaskStore> {
+        self.task_store.clone()
     }
 
     /// Get the todo store

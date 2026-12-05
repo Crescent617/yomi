@@ -603,4 +603,69 @@ impl KernelApi for Kernel {
     ) -> Result<()> {
         Self::delete_agent_template(self, session_id, scope, name).await
     }
+
+    // ── Tasks ────────────────────────────────────────────────────────────
+
+    async fn task_create(&self, input: crate::tasks::NewTask) -> Result<crate::storage::Task> {
+        // 固有方法优先，直接转发。
+        Kernel::task_create(self, input).await
+    }
+
+    async fn task_list(
+        &self,
+        filter: crate::storage::TaskFilter,
+    ) -> Result<Vec<crate::tasks::TaskSummary>> {
+        Kernel::task_list(self, filter).await
+    }
+
+    async fn task_show(&self, id: &crate::types::TaskId) -> Result<crate::tasks::TaskDetail> {
+        Kernel::task_show(self, id).await
+    }
+
+    async fn task_counts(&self) -> Result<crate::storage::TaskCounts> {
+        Kernel::task_counts(self).await
+    }
+
+    async fn task_comment(
+        &self,
+        id: &crate::types::TaskId,
+        author: crate::storage::LogAuthor,
+        content: String,
+    ) -> Result<crate::storage::Task> {
+        Kernel::task_comment(self, id, author, content).await
+    }
+
+    async fn task_status(
+        &self,
+        id: &crate::types::TaskId,
+        change: crate::tasks::StatusChange,
+        by: crate::storage::LogAuthor,
+    ) -> Result<crate::storage::Task> {
+        Kernel::task_status(self, id, change, by).await
+    }
+
+    async fn task_update(
+        &self,
+        id: &crate::types::TaskId,
+        edit: crate::tasks::TaskEdit,
+        by: crate::storage::LogAuthor,
+    ) -> Result<crate::storage::Task> {
+        Kernel::task_update(self, id, edit, by).await
+    }
+
+    async fn task_assign(
+        &self,
+        id: &crate::types::TaskId,
+        target: crate::tasks::AssignTarget,
+        by: crate::storage::LogAuthor,
+    ) -> Result<crate::storage::Task> {
+        Kernel::task_assign(self, id, target, by).await
+    }
+
+    async fn tasks_of_session(
+        &self,
+        session_id: &crate::types::SessionId,
+    ) -> Result<Option<crate::client::SessionTasks>> {
+        self.tasks().current(session_id).await
+    }
 }

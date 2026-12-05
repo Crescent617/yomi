@@ -325,7 +325,7 @@ impl Tool for GrepTool {
             search(&search_path, mode, &params)
         })
         .await
-        .map_err(|e| KernelError::tool(format!("search task failed: {e}")))?
+        .map_err(|e| KernelError::tool(format!("search thread failed: {e}")))?
         .map_err(|e| KernelError::tool(e.to_string()))?;
 
         let limit = limit.unwrap_or(DEFAULT_HEAD_LIMIT);

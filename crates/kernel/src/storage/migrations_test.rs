@@ -392,3 +392,66 @@ async fn migration_19_dedupes_cron_job_names() {
     let version = get_current_version(&pool).await.unwrap();
     assert_eq!(version, CURRENT_SCHEMA_VERSION);
 }
+
+#[tokio::test]
+async fn migration_30_adds_the_task_ledger_without_touching_other_tables() {
+    let pool = create_test_pool().await;
+
+    // 模拟「停在 v29、已经有别的表和数据」的生产库：v30 只加两张表和一个
+    // 视图，存量行必须原样还在。
+    sqlx::query(
+        r"CREATE TABLE _schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO _schema_migrations (version, name) VALUES (29, 'channel_watch')")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        r"CREATE TABLE sessions (
+            id TEXT PRIMARY KEY,
+            title TEXT,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO sessions (id, title) VALUES ('sess_before', '迁移前')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    run_migrations(&pool).await.unwrap();
+
+    let title: String = sqlx::query_scalar("SELECT title FROM sessions WHERE id = 'sess_before'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(title, "迁移前", "v30 不该动别的表里的行");
+
+    // 两张表 + 视图都在，且视图的定义能真的跑起来（空库上查一遍）。
+    let views: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'view' AND name = 'task_open_turn'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(views, 1, "缺 task_open_turn 视图");
+
+    let open_turns: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_open_turn")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(open_turns, 0);
+
+    // 重跑一次不炸（视图是 DROP IF EXISTS 后重建的）。
+    run_migrations(&pool).await.unwrap();
+}

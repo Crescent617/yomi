@@ -88,7 +88,7 @@ impl GlobTool {
             files
         })
         .await
-        .map_err(|e| KernelError::tool(format!("Task join error: {e}")))?;
+        .map_err(|e| KernelError::tool(format!("search thread join error: {e}")))?;
 
         // Get modification times concurrently with limited concurrency
         // to avoid file descriptor exhaustion on large directories

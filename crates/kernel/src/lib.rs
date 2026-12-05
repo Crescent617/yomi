@@ -38,6 +38,7 @@ pub mod provider;
 pub mod server;
 pub mod skill;
 pub mod storage;
+pub mod tasks;
 pub mod tools;
 pub mod transport;
 pub mod types;
@@ -69,13 +70,6 @@ pub use storage::{
     },
     usage::{SqliteUsageStore, UsageRecord, UsageStore, UsageSummary, UsageType},
     StorageSet,
-};
-pub use tools::task::{
-    CreateTaskInput, CreateTaskOutput, GetTaskOutput, ListTasksOutput, SharedTaskStore,
-    SqliteTaskStorage, StatusChange, Task, TaskCreateTool, TaskEvent, TaskGetTool, TaskListItem,
-    TaskListTool, TaskStatus, TaskStore, TaskSummary, TaskUpdateTool, TaskUpdates,
-    UpdateTaskOutput, TASK_CREATE_TOOL_NAME, TASK_GET_TOOL_NAME, TASK_LIST_TOOL_NAME,
-    TASK_UPDATE_TOOL_NAME,
 };
 pub use tools::{
     EditTool, GlobTool, GrepTool, PostMessageTool, ReadTool, ShellTool, SkillTool, SubagentTool,
@@ -209,11 +203,6 @@ pub async fn build_kernel(
     let storage = StorageSet::open_with_config(&config.data_dir, config)
         .await
         .map_err(|e| KernelError::storage(format!("Failed to open storage: {e}")))?;
-    let task_store = Arc::new(
-        TaskStore::new(&config.data_dir)
-            .await
-            .map_err(|e| KernelError::storage(format!("Failed to create task store: {e}")))?,
-    );
     let skill_folders = config
         .skill_folders()
         .iter()
@@ -236,7 +225,6 @@ pub async fn build_kernel(
     let kernel = Kernel::new(
         &storage,
         config_store,
-        Some(task_store),
         skill_folders,
         config.skill_scan_depth,
         enable_cron,

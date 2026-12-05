@@ -522,7 +522,7 @@ impl Tool for CronTool {
     }
 
     fn desc(&self) -> &'static str {
-        r"Manage cron jobs: scheduled tasks that send a message to a session (waking its agent) or run a shell command.
+        r"Manage cron jobs: scheduled jobs that send a message to a session (waking its agent) or run a shell command.
 Actions: list (summaries, page via limit/offset until a page comes back short), get (full detail by id or name), create, update, delete, trigger (run once now).
 Schedule: cron expression in LOCAL timezone, 5 fields ('0 9 * * 1-5') or 6 with leading seconds; day-of-week 0/7=Sun … 6=Sat, mon/tue/... accepted.
 Job names are unique: create with an existing name returns that job unchanged (created=false); use update to modify it.

@@ -384,8 +384,6 @@ impl AgentExecutionContext {
 /// Shared resources across agents
 #[derive(Clone)]
 pub struct AgentShared {
-    /// Task store for task tools (legacy)
-    pub task_store: Option<Arc<crate::tools::task::TaskStore>>,
     /// Todo storage for todo list persistence
     pub todo_storage: Option<Arc<dyn crate::storage::TodoStore>>,
     /// Context compactor for managing long conversations
@@ -439,6 +437,9 @@ pub struct AgentShared {
     /// 所以 `yomi daemon reload` 之后新建的会话立刻用上新值。构造时注入一次，
     /// 之后只被 reload 换掉——没有第二份副本可漂移。
     pub config: crate::config::ConfigStore,
+    /// 任务轮次的上报口：取走任务输入时记一条 `turn_started` 并拿回它的
+    /// 序号（`None` = 没有任务系统，测试/裁剪构建）。
+    pub turn_tracker: Option<Arc<dyn crate::tasks::TurnTracker>>,
 }
 
 impl AgentShared {
@@ -449,7 +450,6 @@ impl AgentShared {
     pub fn new(
         models: Arc<BTreeMap<String, ModelConfig>>,
         default_model: String,
-        task_store: Option<Arc<crate::tools::task::TaskStore>>,
         todo_storage: Option<Arc<dyn crate::storage::TodoStore>>,
         compactor: Option<crate::compactor::Compactor>,
         session_store: Option<Arc<dyn crate::storage::SessionStore>>,
@@ -461,7 +461,6 @@ impl AgentShared {
     ) -> Self {
         Self::with_data_dir(
             crate::config::test_store(models, &default_model),
-            task_store,
             todo_storage,
             compactor,
             session_store,
@@ -477,7 +476,6 @@ impl AgentShared {
     #[allow(clippy::too_many_arguments)]
     pub fn with_data_dir(
         config: crate::config::ConfigStore,
-        task_store: Option<Arc<crate::tools::task::TaskStore>>,
         todo_storage: Option<Arc<dyn crate::storage::TodoStore>>,
         compactor: Option<crate::compactor::Compactor>,
         session_store: Option<Arc<dyn crate::storage::SessionStore>>,
@@ -490,7 +488,6 @@ impl AgentShared {
     ) -> Self {
         Self {
             config,
-            task_store,
             todo_storage,
             compactor,
             session_store,
@@ -509,6 +506,7 @@ impl AgentShared {
             persist_pool: None,
             cron_store: None,
             cron_scheduler: Arc::new(std::sync::Mutex::new(None)),
+            turn_tracker: None,
         }
     }
 
@@ -601,6 +599,13 @@ impl AgentShared {
     #[must_use]
     pub fn with_event_bus(mut self, event_bus: Arc<crate::comms::EventBus>) -> Self {
         self.event_bus = Some(event_bus);
+        self
+    }
+
+    /// 注入任务 run 的上报口（agent 取走任务信封时置 running）。
+    #[must_use]
+    pub(crate) fn with_turn_tracker(mut self, tracker: Arc<dyn crate::tasks::TurnTracker>) -> Self {
+        self.turn_tracker = Some(tracker);
         self
     }
 

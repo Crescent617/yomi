@@ -8,7 +8,7 @@ use sqlx::sqlite::SqlitePool;
 use tracing::{info, warn};
 
 /// Current schema version - bump this when adding new migrations
-pub const CURRENT_SCHEMA_VERSION: i64 = 28;
+pub const CURRENT_SCHEMA_VERSION: i64 = 30;
 
 /// A single database migration (can contain multiple SQL statements)
 struct Migration {
@@ -373,6 +373,74 @@ const MIGRATIONS: &[Migration] = &[
         sqls: &[
             r"ALTER TABLE sessions ADD COLUMN origin TEXT NOT NULL DEFAULT 'user';",
             r"CREATE INDEX IF NOT EXISTS idx_sessions_origin ON sessions(origin);",
+        ],
+    },
+    Migration {
+        // 任务账本：task = 一件事，task_log = 它的日志（评论与轮次记账，
+        // 只追加）。一次执行就是 turn_started → turn_ended 的一段，收尾那条
+        // 用 ref_seq 指回它关的那一轮——按引用配对，不靠「最后一条轮次事件」
+        // 推断。详见 docs/design/task-system.md。
+        //
+        // 账本没发过版，所以这一版直接建最终形态；早先开发库里的 `runs`
+        // 表（砍掉的 design）与旧形状的账本表一并清掉，不做 ALTER 补丁。
+        version: 30,
+        name: "task_ledger",
+        sqls: &[
+            r"DROP TABLE IF EXISTS runs;",
+            r"DROP TABLE IF EXISTS task_log;",
+            r"DROP TABLE IF EXISTS tasks;",
+            r"CREATE TABLE tasks (
+                id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL,
+                blocked_on TEXT,
+                blocked_reason TEXT,
+                blocked_at TEXT,
+                parent_id INTEGER,
+                depth INTEGER NOT NULL DEFAULT 0,
+                session_id TEXT,
+                template TEXT,
+                project_id TEXT,
+                working_dir TEXT,
+                source TEXT NOT NULL DEFAULT 'cli',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                closed_at TEXT
+            );",
+            r"CREATE INDEX idx_tasks_status ON tasks(status);",
+            r"CREATE INDEX idx_tasks_parent ON tasks(parent_id);",
+            r"CREATE INDEX idx_tasks_session ON tasks(session_id);",
+            r"CREATE TABLE task_log (
+                task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                seq INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                author TEXT NOT NULL,
+                body TEXT NOT NULL DEFAULT '',
+                session_id TEXT,
+                reason TEXT,
+                ref_seq INTEGER,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (task_id, seq)
+            );",
+            // 列表排序按「最近动静」，走 `(task_id, created_at)`；收口的
+            // `NOT EXISTS` 按 `(task_id, kind, ref_seq)` 找，同一棵索引够用。
+            r"CREATE INDEX idx_task_log_task_time ON task_log(task_id, created_at);",
+            r"CREATE INDEX idx_task_log_turn ON task_log(task_id, kind, ref_seq);",
+            // 「还没收口的轮次」= 有开始、没有指回它的结束。读侧四处要用，
+            // 建成视图，只有一份定义。
+            // 开发库上跑过早期版本的工作树时这个视图可能已经存在，重建。
+            r"DROP VIEW IF EXISTS task_open_turn;",
+            r"CREATE VIEW task_open_turn AS
+                SELECT l.task_id, l.seq, l.session_id, l.created_at
+                FROM task_log l
+                WHERE l.kind = 'turn_started'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM task_log e
+                      WHERE e.task_id = l.task_id
+                        AND e.kind = 'turn_ended'
+                        AND e.ref_seq = l.seq
+                  );",
         ],
     },
 ];

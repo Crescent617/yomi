@@ -52,7 +52,7 @@ impl Tool for SleepTool {
     }
 
     fn desc(&self) -> &'static str {
-        "Sleep for a specified number of seconds. Use when an external process needs time to settle or requires waiting. Wakes up early if a steer message (e.g. background task result) arrives for the current session."
+        "Sleep for a specified number of seconds. Use when an external process needs time to settle or requires waiting. Wakes up early if a steer message (e.g. a background shell's result) arrives for the current session."
     }
 
     fn schema(&self) -> Value {

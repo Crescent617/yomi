@@ -20,7 +20,6 @@ async fn schema_does_not_accept_agent_id() {
             None,
             None,
             None,
-            None,
             Vec::new(),
             None,
         )),
@@ -77,7 +76,6 @@ async fn subagent_inherits_current_runtime_auto_approve_level() {
         AgentShared::new(
             Default::default(),
             String::new(),
-            None,
             None,
             None,
             Some(Arc::clone(&session_store)),
@@ -195,7 +193,6 @@ async fn template_fixture(parent_working_dir: Option<&str>) -> (TemplateFixture,
         AgentShared::new(
             Default::default(),
             String::new(),
-            None,
             None,
             None,
             Some(Arc::clone(&session_store)),
@@ -382,7 +379,6 @@ async fn sync_result_comes_from_event_stream_not_store() {
             String::new(),
             None,
             None,
-            None,
             Some(Arc::clone(&session_store)),
             None, // message_store 缺省：答案只能来自事件流
             None,
@@ -486,7 +482,6 @@ async fn run_sync_until_stop(partial: Option<&str>, reason: crate::event::StopRe
         AgentShared::new(
             Default::default(),
             String::new(),
-            None,
             None,
             None,
             Some(Arc::clone(&session_store)),
@@ -611,7 +606,6 @@ async fn async_cancel_reclaims_subagent_claim() {
             String::new(),
             None,
             None,
-            None,
             Some(Arc::clone(&session_store)),
             None,
             None,
@@ -699,7 +693,6 @@ async fn async_direct_cancel_keeps_partial_output_and_hint() {
         AgentShared::new(
             Default::default(),
             String::new(),
-            None,
             None,
             None,
             Some(Arc::clone(&session_store)),

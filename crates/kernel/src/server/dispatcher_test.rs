@@ -474,9 +474,15 @@ async fn test_consecutive_undecodable_frames_drop_the_connection() {
     for _ in 0..=crate::wire::MAX_CONSECUTIVE_UNDECODABLE_FRAMES {
         send_raw(&mut w, garbage).await;
     }
-    let err = crate::transport::recv_frame(&mut r)
-        .await
-        .expect_err("connection should be closed after the garbage streak");
+    // 服务端关闭有延迟：先到的可能是 keepalive 的 Ping，跳过它再等关闭
+    // （满载时 ping 与关闭的先后本就不定，断言不该依赖这个顺序）。
+    let err = loop {
+        match crate::transport::recv_frame(&mut r).await {
+            Err(err) => break err,
+            Ok(crate::wire::WireMsg::Ping) => continue,
+            Ok(other) => panic!("expected the connection to close, got {other:?}"),
+        }
+    };
     assert!(
         matches!(
             err.kind(),
@@ -783,6 +789,75 @@ async fn test_reload_uses_its_own_rpc_timeout() {
     // 超时只影响那一次调用：锁释放后 reload 正常完成。
     let resp = client.reload().await.unwrap();
     assert_eq!(resp["changed"], false);
+
+    shutdown.cancel();
+}
+
+/// 账本的六个方法各自往返一次：类型、编号、错误路径都是 wire 上真正跑的
+/// 那份（dispatcher ↔ client），不是各自拼的匿名结构体。
+#[tokio::test]
+async fn test_task_wire_round_trip() {
+    use crate::storage::{LogAuthor, TaskFilter};
+    use crate::tasks::{NewTask, StatusChange};
+
+    let (client, _tmp, shutdown) = setup().await;
+
+    let task = client
+        .task_create(NewTask {
+            title: "巡检".into(),
+            body: "正文".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(task.id.0 > 0, "编号由库分配");
+
+    let listed = client
+        .task_list(TaskFilter {
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].task.id, task.id);
+    assert!(!listed[0].running);
+    assert_eq!(listed[0].last_turn, None);
+
+    let detail = client.task_show(&task.id).await.unwrap();
+    assert_eq!(detail.task.title, "巡检");
+    assert!(detail.children.is_empty());
+    assert_eq!(detail.turns, 0);
+
+    // agent 写的评论只记账。
+    let commented = client
+        .task_comment(&task.id, LogAuthor::Agent, "跑完一半".into())
+        .await
+        .unwrap();
+    assert_eq!(commented.status, crate::storage::TaskStatus::Open);
+
+    let done = client
+        .task_status(
+            &task.id,
+            StatusChange::Done {
+                note: Some("好了".into()),
+            },
+            LogAuthor::Human,
+        )
+        .await
+        .unwrap();
+    assert_eq!(done.status, crate::storage::TaskStatus::Done);
+
+    let detail = client.task_show(&task.id).await.unwrap();
+    assert_eq!(detail.log[0].reason.as_deref(), Some("done"));
+    assert_eq!(detail.log[0].body, "好了");
+    assert!(!detail.running);
+
+    // 会话不存在回 `null`，不能回一份空清单让人以为「没在跑任务」。
+    assert_eq!(
+        client.tasks_of_session(&SessionId::new()).await.unwrap(),
+        None
+    );
 
     shutdown.cancel();
 }

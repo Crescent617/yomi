@@ -1,0 +1,426 @@
+//! 任务账本：一件事（task）加上它的日志（log）。
+//!
+//! 没有 run 表。一次执行就是日志里 `turn_started → turn_ended` 的一段区间：
+//! 轮次、耗时、结局都从日志里数得出来，不需要第二个状态机。
+//!
+//! 设计要点（`docs/design/task-system.md`）：
+//! - task 状态只有 `open` / `blocked` / `done` / `cancelled`；「正在做」=
+//!   有一轮开了还没收口（`turn_started` 存在、且没有指回它的 `turn_ended`）。
+//!   轮次按引用配对，不靠「最后一条日志」猜：轮内还有评论与状态日志。
+//! - 状态只由人和 agent 显式改；日志只追加，永不改写。
+//! - `blocked` 是唯一带附加信息的状态：`blocked_on` 说卡在谁身上。
+
+use crate::types::{ProjectId, Result, SessionId, TaskId};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use std::collections::HashMap;
+
+/// 子任务嵌套上限（防 agent 递归派活）。
+pub const MAX_SUBTASK_DEPTH: usize = 2;
+
+/// 任务状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Open,
+    Blocked,
+    Done,
+    Cancelled,
+}
+
+impl TaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Blocked => "blocked",
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "open" => Some(Self::Open),
+            "blocked" => Some(Self::Blocked),
+            "done" => Some(Self::Done),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Done | Self::Cancelled)
+    }
+}
+
+/// `blocked` 时卡在什么上：人 / 别的任务 / 环境。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockedOn {
+    Human,
+    Dependency,
+    Environment,
+}
+
+impl BlockedOn {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Dependency => "dependency",
+            Self::Environment => "environment",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "human" => Some(Self::Human),
+            "dependency" => Some(Self::Dependency),
+            "environment" => Some(Self::Environment),
+            _ => None,
+        }
+    }
+}
+
+/// 日志由谁写。`System` 是内核自己落的（轮次与状态的记账）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogAuthor {
+    Human,
+    Agent,
+    System,
+}
+
+impl LogAuthor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Agent => "agent",
+            Self::System => "system",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "human" => Some(Self::Human),
+            "agent" => Some(Self::Agent),
+            "system" => Some(Self::System),
+            _ => None,
+        }
+    }
+}
+
+/// 一条日志的种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogKind {
+    /// 人或有 agent 写的一句话。
+    Comment,
+    /// 内核记的：这一轮开始了（`session_id` 是它跑在哪个会话）。
+    TurnStarted,
+    /// 内核记的：这一轮结束了，`reason` 说明怎么结束的。
+    TurnEnded,
+    /// 状态变化，`reason` 是新状态（blocked 带 `:human` 这样的后缀）。
+    Status,
+    /// 任务改绑会话：`session_id` 是新绑的那个，`body` 说明是新建还是换过来的。
+    Assign,
+    /// 改了标题或正文：`reason` 说明改了哪几项（`title` / `body`）。
+    Edit,
+}
+
+impl LogKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Comment => "comment",
+            Self::TurnStarted => "turn_started",
+            Self::TurnEnded => "turn_ended",
+            Self::Status => "status",
+            Self::Assign => "assign",
+            Self::Edit => "edit",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "comment" => Some(Self::Comment),
+            "turn_started" => Some(Self::TurnStarted),
+            "turn_ended" => Some(Self::TurnEnded),
+            "status" => Some(Self::Status),
+            "assign" => Some(Self::Assign),
+            "edit" => Some(Self::Edit),
+            _ => None,
+        }
+    }
+}
+
+/// 一条日志。身份是 `(task_id, seq)`，`seq` 在任务内单调递增。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct TaskLog {
+    pub task_id: TaskId,
+    pub seq: i64,
+    pub kind: LogKind,
+    pub author: LogAuthor,
+    #[serde(default)]
+    pub body: String,
+    /// `turn_started` 用的会话。
+    #[serde(default)]
+    pub session_id: Option<SessionId>,
+    /// `turn_ended` 的结局（`done` / `cancelled` / `failed` / `max_iterations` …）
+    /// 或 `status` 的新状态（`open` / `blocked:human` / `done` …）。
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// `turn_ended` 指回它关的那一轮（`turn_started` 的 `seq`）。按引用配对，
+    /// 不靠「最后一条轮次事件」猜：同一会话连跑两轮时，前一轮的收尾事件可能
+    /// 在后一轮开始之后才到。
+    #[serde(default)]
+    pub ref_seq: Option<i64>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl TaskLog {
+    pub fn new(task_id: TaskId, kind: LogKind, author: LogAuthor, body: impl Into<String>) -> Self {
+        Self {
+            task_id,
+            seq: 0,
+            kind,
+            author,
+            body: body.into(),
+            session_id: None,
+            reason: None,
+            ref_seq: None,
+            created_at: Utc::now(),
+        }
+    }
+
+    pub fn comment(task_id: TaskId, author: LogAuthor, body: impl Into<String>) -> Self {
+        Self::new(task_id, LogKind::Comment, author, body)
+    }
+
+    pub fn status(
+        task_id: TaskId,
+        author: LogAuthor,
+        status: impl Into<String>,
+        note: impl Into<String>,
+    ) -> Self {
+        let mut entry = Self::new(task_id, LogKind::Status, author, note);
+        entry.reason = Some(status.into());
+        entry
+    }
+
+    pub fn turn_started(task_id: TaskId, session_id: SessionId) -> Self {
+        let mut entry = Self::new(task_id, LogKind::TurnStarted, LogAuthor::System, "");
+        entry.session_id = Some(session_id);
+        entry
+    }
+
+    /// 改绑会话：`session_id` 是新绑的那个，`body` 说明是新建还是换到已有。
+    pub fn assign(
+        task_id: TaskId,
+        author: LogAuthor,
+        session_id: SessionId,
+        note: impl Into<String>,
+    ) -> Self {
+        let mut entry = Self::new(task_id, LogKind::Assign, author, note);
+        entry.session_id = Some(session_id);
+        entry
+    }
+
+    /// 改了标题或正文：`what` 说明改了哪几项（`title` / `body`）。
+    pub fn edit(task_id: TaskId, author: LogAuthor, what: impl Into<String>) -> Self {
+        let mut entry = Self::new(task_id, LogKind::Edit, author, "");
+        entry.reason = Some(what.into());
+        entry
+    }
+}
+
+/// 派发到新会话时的模板。字段与 cron 的 `CronSessionTemplate` 对齐，
+/// 多一个 `model_key`（任务常需要指定便宜/fast 模型）。审批级别同样的
+/// 规则：不信调用方给的值，按创建时配置快照重算且下限 `caution`。
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct TaskTemplate {
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub auto_approve_level: Option<String>,
+    #[serde(default)]
+    pub model_key: Option<String>,
+}
+
+/// 一件任务。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct Task {
+    pub id: TaskId,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    pub status: TaskStatus,
+    #[serde(default)]
+    pub blocked_on: Option<BlockedOn>,
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub blocked_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub parent_id: Option<TaskId>,
+    pub depth: usize,
+    /// 这件事跑在哪个会话。首条消息投递时创建，之后一直用它。
+    #[serde(default)]
+    pub session_id: Option<SessionId>,
+    /// 需要新会话时的配置（会话还没建之前有效）。
+    #[serde(default)]
+    pub template: Option<TaskTemplate>,
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    /// `cli` / `cron:<job_id>` / `channel:<name>` / `agent:<session_id>`
+    pub source: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub closed_at: Option<DateTime<Utc>>,
+}
+
+impl Task {
+    pub fn new(title: impl Into<String>, body: impl Into<String>) -> Self {
+        let now = Utc::now();
+        Self {
+            id: TaskId::UNSAVED, // 插库时由自增主键分配
+            title: title.into(),
+            body: body.into(),
+            status: TaskStatus::Open,
+            blocked_on: None,
+            blocked_reason: None,
+            blocked_at: None,
+            parent_id: None,
+            depth: 0,
+            session_id: None,
+            template: None,
+            project_id: None,
+            working_dir: None,
+            source: "cli".to_string(),
+            created_at: now,
+            updated_at: now,
+            closed_at: None,
+        }
+    }
+
+    /// 改状态并维护 `blocked_*` / `closed_at` 的成组一致性。
+    pub fn set_status(&mut self, status: TaskStatus) {
+        let now = Utc::now();
+        self.status = status;
+        self.updated_at = now;
+        if status == TaskStatus::Blocked {
+            self.blocked_at = Some(now);
+        } else {
+            self.blocked_on = None;
+            self.blocked_reason = None;
+            self.blocked_at = None;
+        }
+        self.closed_at = status.is_terminal().then_some(now);
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        self.status.is_terminal()
+    }
+}
+
+/// 列表页需要的一件事的「最近状态」：最后一条日志 + 这一轮是否还在跑。
+///
+/// 「在跑」看的是**最近一条轮次日志**是不是 `turn_started`——中间插进来的
+/// 评论、状态变化不影响判断。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct TaskActivity {
+    pub last: TaskLog,
+    /// 最近的事件是不是轮次收尾：界面用「跑过但没结案」判断。`Some(TurnStarted)`
+    /// 表示还在跑；`Some(TurnEnded)` 表示跑过且没有开着的轮次；`None` 表示从没跑过。
+    #[serde(default)]
+    pub last_turn: Option<LogKind>,
+    pub running: bool,
+    /// 这一轮的开始时间（`running` 为 true 时才有）：界面上「跑了多久」
+    /// 要用它，用最后一条日志的时间会被轮内评论反复归零。
+    pub running_since: Option<DateTime<Utc>>,
+}
+
+/// 各状态的条数：面板的 tab 计数与标题用，不随列表的条数上限变化。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct TaskCounts {
+    pub open: usize,
+    pub blocked: usize,
+    pub done: usize,
+    pub cancelled: usize,
+}
+
+/// 列表过滤条件。
+#[derive(Debug, Clone, Default)]
+pub struct TaskFilter {
+    pub status: Option<TaskStatus>,
+    pub parent_id: Option<TaskId>,
+    /// 只看绑定在这个会话上的任务。未结案与否另由 `active_only` 决定。
+    pub bound_to: Option<SessionId>,
+    /// 只看没结案的（`open` / `blocked`）。
+    pub active_only: bool,
+    pub limit: usize,
+}
+
+/// 任务账本存储。
+#[async_trait]
+pub trait TaskStore: Send + Sync {
+    /// 插入任务，返回库分配的编号（自增主键）。
+    async fn insert_task(&self, task: &Task) -> Result<TaskId>;
+    async fn get_task(&self, id: &TaskId) -> Result<Option<Task>>;
+    /// `filter.limit` 为 0 时取 100 条。
+    async fn list_tasks(&self, filter: &TaskFilter) -> Result<Vec<Task>>;
+    /// 各状态的条数（面板的 tab 计数）。
+    async fn counts(&self) -> Result<TaskCounts>;
+
+    /// 改任务行；`logs` 非空时在同一事务里追加它们（行与日志同生共死），
+    /// 返回日志分配到的 `seq`（与入参同序）。行不存在时报错，不静默成功。
+    async fn save_task(&self, task: &Task, logs: &[TaskLog]) -> Result<Vec<i64>>;
+
+    /// 同上，但只在这条任务还没结案时生效：返回 `None` 表示它已经是
+    /// `done` / `cancelled`，什么都没写（终态不可改写，并发下的晚到写入
+    /// 不会把结案翻回去）。
+    async fn save_task_unless_closed(
+        &self,
+        task: &Task,
+        logs: &[TaskLog],
+    ) -> Result<Option<Vec<i64>>>;
+
+    /// 只追加一条日志，返回分配到的 `seq`。
+    async fn append_log(&self, entry: &TaskLog) -> Result<i64>;
+    /// 一个任务的日志，新 → 旧。`limit` 为 0 时取 100 条。
+    async fn list_log(&self, task_id: &TaskId, limit: usize) -> Result<Vec<TaskLog>>;
+    /// 跑过多少轮（`turn_started` 的条数），不受 `list_log` 条数上限影响。
+    async fn turn_count(&self, task_id: &TaskId) -> Result<usize>;
+    /// 这条任务还没收口的那一轮（`turn_started` 存在、且没有指着它的
+    /// `turn_ended`）；按开始序号取最新的一条。
+    async fn open_turn(&self, task_id: &TaskId) -> Result<Option<TaskLog>>;
+    /// 关掉 `turn_seq` 那一轮：写一条 `turn_ended` 指回它，返回是否写入。
+    /// 那一轮已经收过口（事件重放、重复上报）或根本不存在时返回 `false`。
+    async fn close_turn(&self, task_id: &TaskId, turn_seq: i64, reason: &str) -> Result<bool>;
+    /// 这些任务的最近状态（只查传进来的，不扫全库）。
+    async fn activity(&self, task_ids: &[TaskId]) -> Result<HashMap<TaskId, TaskActivity>>;
+    /// 还没收口、且开始时间早于 `before` 的轮次——daemon 启动前就悬空的那
+    /// 些（一行一轮，同一任务可能有多行）。
+    async fn dangling_turns(&self, before: DateTime<Utc>) -> Result<Vec<TaskLog>>;
+    /// 这个会话里正挂着未收口轮次的任务（`YOMI_SESSION_ID` → 任务的解析，
+    /// agent 轮内不必带 id）。
+    async fn running_tasks_of_session(&self, session_id: &SessionId) -> Result<Vec<TaskId>>;
+    /// 绑定在这个会话上、尚未结案的任务（`tasks.session_id`）——轮次收口之后
+    /// agent 还要接着说话时，用它在不带编号的情况下认出是哪个任务。
+    async fn tasks_bound_to_session(&self, session_id: &SessionId) -> Result<Vec<TaskId>>;
+}
+
+mod sqlite;
+pub use sqlite::SqliteTaskStore;
+
+#[cfg(test)]
+#[path = "sqlite_test.rs"]
+mod tests;

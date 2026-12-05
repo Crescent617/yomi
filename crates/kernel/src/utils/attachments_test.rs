@@ -177,6 +177,28 @@ async fn resolves_absolute_path_without_base() {
 }
 
 #[tokio::test]
+async fn tilde_prefix_expands_to_home() {
+    let home = crate::utils::path::expand_tilde("~");
+    let name = format!(".yomi-attachment-test-{}", std::process::id());
+    let file = home.join(&name);
+    std::fs::write(&file, b"x").unwrap();
+
+    // 给了 base 也走 home：`~/` 是绝对路径的前缀写法。
+    let resolved = resolve_attachment(Some(std::path::Path::new("/tmp")), &format!("~/{name}"))
+        .await
+        .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    std::fs::remove_file(&file).ok();
+    assert_eq!(resolved, Some(Some(name)));
+
+    // `~user` 不展开：仍是相对路径，落在 base 外就拿不到。
+    assert!(
+        resolve_attachment(Some(std::path::Path::new("/tmp")), "~nobody/x.txt")
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn rejects_traversal_and_missing() {
     let dir = tempfile::tempdir().unwrap();
     assert!(resolve_attachment(Some(dir.path()), "../outside.txt")

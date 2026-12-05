@@ -83,10 +83,10 @@ async fn remove_retracts_pending_and_fails_safely() {
     mailbox.push(user_input("q")).await;
     let snap = mailbox.snapshot().await;
 
-    assert!(mailbox.remove(&snap.steer[0].id).await);
-    assert!(mailbox.remove(&snap.queue[0].id).await);
+    assert!(mailbox.remove(&snap.steer[0].id).await.is_some());
+    assert!(mailbox.remove(&snap.queue[0].id).await.is_some());
     // 已移除/已消费的 id 安全失败；clear 后旧 id 也不会误中
-    assert!(!mailbox.remove(&snap.steer[0].id).await);
+    assert!(mailbox.remove(&snap.steer[0].id).await.is_none());
     assert!(mailbox.is_empty());
 }
 
@@ -97,10 +97,10 @@ async fn clear_scope_drains_selected_queues() {
     mailbox.push_steer(vec![text("s2")]).await;
     mailbox.push(user_input("q1")).await;
 
-    assert_eq!(mailbox.clear_scope(MailboxScope::Steer).await, 2);
+    assert_eq!(mailbox.clear_scope(MailboxScope::Steer).await.len(), 2);
     assert!(mailbox.is_steer_empty());
     assert!(!mailbox.is_empty());
-    assert_eq!(mailbox.clear_scope(MailboxScope::All).await, 1);
+    assert_eq!(mailbox.clear_scope(MailboxScope::All).await.len(), 1);
     assert!(mailbox.is_empty());
 }
 

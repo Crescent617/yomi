@@ -1,5 +1,4 @@
 use super::level::Level;
-use crate::tools::task::{TASK_GET_TOOL_NAME, TASK_LIST_TOOL_NAME};
 use crate::tools::{
     GLOB_TOOL_NAME, GREP_TOOL_NAME, READ_TOOL_NAME, REMINDER_TOOL_NAME, SHELL_TOOL_NAME,
     SKILL_TOOL_NAME, TODO_TOOL_NAME, WEBSEARCH_TOOL_NAME,
@@ -15,9 +14,8 @@ pub fn resolve_level(declared: Option<Level>, tool_name: &str, args: &Value) -> 
     }
     match tool_name {
         // 只读工具 - Safe
-        READ_TOOL_NAME | GLOB_TOOL_NAME | GREP_TOOL_NAME | TASK_LIST_TOOL_NAME
-        | TASK_GET_TOOL_NAME | TODO_TOOL_NAME | REMINDER_TOOL_NAME | WEBSEARCH_TOOL_NAME
-        | SKILL_TOOL_NAME => Level::Safe,
+        READ_TOOL_NAME | GLOB_TOOL_NAME | GREP_TOOL_NAME | TODO_TOOL_NAME | REMINDER_TOOL_NAME
+        | WEBSEARCH_TOOL_NAME | SKILL_TOOL_NAME => Level::Safe,
         SHELL_TOOL_NAME => ToolLevelResolver::resolve_bash_level(args),
         _ => Level::Caution,
     }
