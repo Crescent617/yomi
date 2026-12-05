@@ -23,7 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 会话标题右侧的按钮能定侧栏怎么出现：跟随窗口、常开、只用气泡，选过一次就记住。
 - 任务详情里状态变化带的说明整段显示成气泡，多行也照原样排，不再挤在时间线一行里被截断。
 - `yomi task list` 能按会话筛：`--session <编号>` 只看那个会话挂着的事，`--session` 不带值就是当前会话（agent 认自己的会话，人在目录里认这个目录最后用过的会话）；`--active` 只列还没结案的。
-- 列表类命令在终端里带表头与框线，输出接到管道（agent 读的那条路）时只留对齐的列，省 token。
+- 列表类命令（`task list`、`cron list`、`session list`、`usage`、扩展列表、信箱）在终端里照旧是表格；输出接到管道（agent 读的那条路）时去掉框线与行尾空格，只留对齐的列，省 token。
 - 阻塞的理由现在也进日志：重开或再次阻塞之后，时间线上仍看得到当时卡在什么上。
 
 ### Changed

@@ -181,10 +181,6 @@ pub async fn list(_global: &GlobalArgs, status: Option<String>, limit: usize) ->
             "LAST ERROR",
             "ACTION",
         ]);
-    table.load_preset(comfy_table::presets::NOTHING);
-    if let Some(col) = table.column_mut(0) {
-        col.set_padding((0, 1));
-    }
 
     for job in &jobs {
         let next_run = job

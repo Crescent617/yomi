@@ -85,11 +85,6 @@ pub async fn list(global: &GlobalArgs, all: bool) -> Result<()> {
     table
         .set_content_arrangement(ContentArrangement::Dynamic)
         .set_header(vec!["SESSION ID", "AGE", "WORKING DIR", "PREVIEW"]);
-    table.load_preset(comfy_table::presets::NOTHING);
-    // Remove left padding from first column only
-    if let Some(col) = table.column_mut(0) {
-        col.set_padding((0, 1));
-    }
 
     for session in &sessions {
         let age_str = session.format_age();

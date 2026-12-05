@@ -25,10 +25,6 @@ pub async fn list(global: &GlobalArgs, session: Option<String>) -> Result<()> {
     table
         .set_content_arrangement(ContentArrangement::Dynamic)
         .set_header(vec!["ID", "KIND", "AGE", "PREVIEW"]);
-    table.load_preset(comfy_table::presets::NOTHING);
-    if let Some(col) = table.column_mut(0) {
-        col.set_padding((0, 1));
-    }
     for item in snap.steer.iter().chain(snap.queue.iter()) {
         let kind = match item.kind {
             MailboxItemKind::Steer => "steer",
