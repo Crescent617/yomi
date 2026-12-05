@@ -191,6 +191,8 @@ export async function startNotificationListener(options?: {
           steer: number;
           queued: number;
         };
+        /** 账本里某条任务变了（评论、派发、轮次、状态）。 */
+        task_changed?: { task_id: string };
       };
     }) => {
       const payload = e.payload;
@@ -219,6 +221,9 @@ export async function startNotificationListener(options?: {
         }
         if (session_id.startsWith("sub_")) refreshSubagentParent(session_id);
         void refreshRunningSessions();
+      }
+      if (payload.task_changed) {
+        taskRevision.value += 1;
       }
       if (payload.mailbox_changed) {
         const { session_id, steer, queued } = payload.mailbox_changed;
@@ -589,6 +594,7 @@ export type ActivePanel =
   | "debug"
   | "config"
   | "automation"
+  | "tasks"
   | "favorites"
   | "agents";
 
@@ -700,6 +706,32 @@ export function requestScrollToMessage(messageId: string): void {
 
 export function clearScrollToMessageRequest(): void {
   scrollToMessageRequest.messageId = null;
+}
+
+// ── 任务账本 ────────────────────────────────────────────────────────────
+
+/**
+ * 账本变更的计数器：需要任务数据的界面（任务面板、会话里的任务气泡）看它
+ * 决定何时重拉。放在这里是因为通知由中央监听器消费，各处再各自 `listen`
+ * 同一个事件会重复拉取。
+ */
+export const taskRevision = $state({ value: 0 });
+
+/** 请求任务面板打开某条任务的详情。`at` 让同一个编号也能重复触发。 */
+export const taskFocusRequest = $state<{ taskId: number | null; at: number }>({
+  taskId: null,
+  at: 0,
+});
+
+export function requestTaskFocus(taskId: number): void {
+  taskFocusRequest.taskId = taskId;
+  taskFocusRequest.at = Date.now();
+}
+
+/** 处理完就把请求清掉：面板重挂载时不该把上一次的跳转再弹一遍。 */
+export function clearTaskFocus(): void {
+  taskFocusRequest.taskId = null;
+  taskFocusRequest.at = 0;
 }
 
 // ── Notification helper ──────────────────────────────────────────────────

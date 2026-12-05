@@ -1497,3 +1497,149 @@ export async function installExtension(source: string): Promise<InstallReport> {
 export async function removeExtension(name: string): Promise<RemoveReport> {
   return invokeCmd("remove_extension", { name });
 }
+
+// ── Tasks（任务账本；与 `yomi task` 同一份数据）──────────────────────────
+
+export type TaskStatus = "open" | "blocked" | "done" | "cancelled";
+export type BlockedOn = "human" | "dependency" | "environment";
+export type LogKind =
+  | "comment"
+  | "turn_started"
+  | "turn_ended"
+  | "status"
+  | "assign"
+  /** 改了标题或正文（`reason` 是改了哪几项）。 */
+  | "edit";
+export type LogAuthor = "human" | "agent" | "system";
+
+export interface TaskTemplate {
+  working_dir: string | null;
+  project_id: string | null;
+  auto_approve_level: string | null;
+  model_key: string | null;
+}
+
+export interface Task {
+  /** 自增主键：账本里的编号，界面上写 #12。 */
+  id: number;
+  title: string;
+  body: string;
+  status: TaskStatus;
+  blocked_on: BlockedOn | null;
+  blocked_reason: string | null;
+  blocked_at: string | null;
+  parent_id: number | null;
+  depth: number;
+  session_id: string | null;
+  template: TaskTemplate | null;
+  project_id: string | null;
+  working_dir: string | null;
+  source: string;
+  created_at: string;
+  updated_at: string;
+  closed_at: string | null;
+}
+
+/** 一条日志：评论、轮次开始/结束、状态变化。只追加。 */
+export interface TaskLog {
+  task_id: number;
+  seq: number;
+  kind: LogKind;
+  author: LogAuthor;
+  body: string;
+  session_id: string | null;
+  reason: string | null;
+  created_at: string;
+}
+
+export interface TaskSummary {
+  task: Task;
+  /** 最后一条日志（任何种类）。 */
+  last: TaskLog | null;
+  /** 最近一条**轮次**事件：判断「跑过但没结案」要它，不能用 `last`。 */
+  last_turn: LogKind | null;
+  running: boolean;
+  /** 这一轮的开始时间；running 为真时才有。 */
+  running_since: string | null;
+}
+
+export interface TaskDetail {
+  task: Task;
+  log: TaskLog[];
+  /** 挂在它下面的子任务。 */
+  children: Task[];
+  running: boolean;
+  turns: number;
+  /** 日志还有更早的没带回来（后端窗口之外的）。 */
+  log_truncated: boolean;
+}
+
+/** 各状态的条数：面板的 tab 计数与标题用。 */
+export interface TaskCounts {
+  open: number;
+  blocked: number;
+  done: number;
+  cancelled: number;
+}
+
+/** `limit` 不设默认值：取多少条由调用方决定（面板一页 200、会话气泡 20）。 */
+export async function listTasks(params: {
+  status?: TaskStatus;
+  /** 只看绑定在这个会话上的任务（会话里的任务气泡用它）。 */
+  session_id?: string;
+  /** 只看没结案的（open / blocked）。 */
+  active_only?: boolean;
+  limit: number;
+}): Promise<TaskSummary[]> {
+  return invokeCmd("list_tasks", {
+    status: params.status,
+    session_id: params.session_id,
+    active_only: params.active_only,
+    limit: params.limit,
+  });
+}
+
+export async function taskCounts(): Promise<TaskCounts> {
+  return invokeCmd("task_counts");
+}
+
+export async function taskDetail(id: number): Promise<TaskDetail> {
+  return invokeCmd("task_detail", { id });
+}
+
+export async function createTask(input: {
+  title: string;
+  body?: string;
+  working_dir?: string;
+  session_id?: string;
+  start?: boolean;
+}): Promise<Task> {
+  return invokeCmd("create_task", input);
+}
+
+/** 改标题 / 正文（不动状态、不投递）。 */
+export async function updateTask(
+  id: number,
+  edit: { title?: string; body?: string },
+): Promise<Task> {
+  return invokeCmd("update_task", { id, title: edit.title, body: edit.body });
+}
+
+/** 写一条评论（人写的会唤醒 agent）。 */
+export async function commentTask(id: number, content: string): Promise<Task> {
+  return invokeCmd("comment_task", { id, content });
+}
+
+export async function setTaskStatus(
+  id: number,
+  status: TaskStatus,
+  extra: { note?: string; on?: BlockedOn; reason?: string } = {},
+): Promise<Task> {
+  return invokeCmd("set_task_status", {
+    id,
+    status,
+    note: extra.note,
+    on: extra.on,
+    reason: extra.reason,
+  });
+}

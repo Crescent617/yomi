@@ -13,6 +13,7 @@ import {
   CalendarClock,
   Eraser,
   GitFork,
+  ListChecks,
   MessageSquare,
   Plus,
   RotateCw,
@@ -320,6 +321,16 @@ export function paletteCommands(): PaletteCommand[] {
       icon: CalendarClock,
       run: () => {
         requestActivePanel("automation");
+      },
+    },
+    {
+      id: "tasks",
+      group: "应用",
+      title: "任务面板",
+      keywords: "tasks 任务 账本",
+      icon: ListChecks,
+      run: () => {
+        requestActivePanel("tasks");
       },
     },
     {
