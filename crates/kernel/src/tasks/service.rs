@@ -27,6 +27,9 @@ const ENVELOPE_COMMENTS: usize = 6;
 /// `show` 回带的日志条数上限；`log_truncated` 说明还有更早的没带。
 const DETAIL_LOG_WINDOW: usize = 200;
 
+/// `show` 一次列多少子任务。子任务深度上限是 2，一层放得下这些。
+const SUBTASK_LIST_LIMIT: usize = 100;
+
 /// 标题、正文、评论的字数上限。账本里放指针、材料放文件：正文每一轮都会整段
 /// 进信封，长文本该躺在工作目录的文件里，正文只留路径。
 pub const TITLE_MAX_CHARS: usize = 60;
@@ -92,6 +95,43 @@ pub enum StatusChange {
 }
 
 impl StatusChange {
+    /// 从调用方给的几个字符串拼出「要改成什么」。
+    ///
+    /// CLI、RPC、GUI 三个面共用这一份：`blocked` 的理由走 `reason`，其余状态
+    /// 带了 `on`/`reason` 一律报错——静默吞掉只会让人以为自己改成功了。
+    pub fn parse(
+        status: &str,
+        note: Option<String>,
+        on: Option<String>,
+        reason: Option<String>,
+    ) -> std::result::Result<Self, String> {
+        match status {
+            "blocked" => {
+                if note.is_some() {
+                    return Err("`blocked` takes its explanation in reason, not note".into());
+                }
+                let raw = on.unwrap_or_else(|| BlockedOn::Human.as_str().to_string());
+                let on = BlockedOn::parse(&raw).ok_or_else(|| {
+                    format!("unknown blocked_on: {raw} (human / dependency / environment)")
+                })?;
+                Ok(Self::Blocked { on, reason })
+            }
+            other @ ("done" | "cancelled" | "open") => {
+                if on.is_some() || reason.is_some() {
+                    return Err(format!("`{other}` takes no on/reason"));
+                }
+                Ok(match other {
+                    "done" => Self::Done { note },
+                    "cancelled" => Self::Cancelled { note },
+                    _ => Self::Open { note },
+                })
+            }
+            other => Err(format!(
+                "unknown status: {other} (open / blocked / done / cancelled)"
+            )),
+        }
+    }
+
     fn label(&self) -> String {
         match self {
             Self::Done { .. } => "done".to_string(),
@@ -271,7 +311,8 @@ impl TaskService {
             .store
             .list_tasks(&TaskFilter {
                 parent_id: Some(*id),
-                limit: 100,
+                // 深度上限是 2，一层最多就这么些；超出不再往下翻。
+                limit: SUBTASK_LIST_LIMIT,
                 ..TaskFilter::default()
             })
             .await?;
@@ -358,7 +399,7 @@ impl TaskService {
                 TaskLog::comment(task.id, author, body),
                 TaskLog::status(task.id, LogAuthor::System, TaskStatus::Open.as_str(), ""),
             ];
-            match self.store.save_task_unless_closed(&task, &logs).await? {
+            match self.store.save_status(&task, &logs).await? {
                 Some(seqs) => seqs[0],
                 None => {
                     let closed = self.require_task(id).await?;
@@ -407,7 +448,17 @@ impl TaskService {
             _ => {}
         }
 
-        let note = change.note().map(str::to_string).unwrap_or_default();
+        // 阻塞的理由也写进这条日志：`blocked_reason` 只是当前值，重开时会清掉，
+        // 时间线上要留下「当时卡在什么上」。note 与评论同一个上限——账本只放
+        // 结论，材料进文件。
+        let (what, note) = match &change {
+            StatusChange::Blocked { reason, .. } => (
+                "reason",
+                reason.as_deref().unwrap_or_default().trim().to_string(),
+            ),
+            other => ("note", other.note().map(str::to_string).unwrap_or_default()),
+        };
+        check_chars(what, &note, COMMENT_MAX_CHARS)?;
         let label = change.label();
         task.set_status(match change {
             StatusChange::Done { .. } => TaskStatus::Done,
@@ -419,12 +470,7 @@ impl TaskService {
         // （人结案、agent 同时报 blocked）不会把 `done` 翻回去。
         let stopping = by == LogAuthor::Human && task.is_terminal();
         let entry = TaskLog::status(task.id, by, label, note);
-        if self
-            .store
-            .save_task_unless_closed(&task, &[entry])
-            .await?
-            .is_none()
-        {
+        if self.store.save_status(&task, &[entry]).await?.is_none() {
             // 写入没落地有两种原因：它刚被结案（并发），或者行根本不存在。
             // 后一种是调用方拿了个错的编号，别报成「刚被结案」。
             return match self.store.get_task(id).await? {
@@ -476,9 +522,10 @@ impl TaskService {
         }
         task.updated_at = Utc::now();
         let entry = TaskLog::edit(task.id, by, changed.join(", "));
-        self.store.save_task(&task, &[entry]).await?;
+        self.store.save_doc(&task, &[entry]).await?;
         self.notify_changed(task.id);
-        Ok(task)
+        // 只写了文档那几列：状态与绑定可能在这一瞬间被别处改过，回读一遍。
+        self.require_task(id).await
     }
 
     /// 把任务改绑到另一个会话（或按模板新建一个）。
@@ -515,12 +562,7 @@ impl TaskService {
             None => format!("{note}（此前没有会话）"),
         };
         let entry = TaskLog::assign(task.id, by, session_id, note);
-        if self
-            .store
-            .save_task_unless_closed(&task, &[entry])
-            .await?
-            .is_none()
-        {
+        if self.store.save_session(&task, &[entry]).await?.is_none() {
             // 写入没落地有两种原因：它刚被结案（并发），或者行根本不存在。
             // 后一种是调用方拿了个错的编号，别报成「刚被结案」。
             return match self.store.get_task(id).await? {
@@ -531,7 +573,7 @@ impl TaskService {
             };
         }
         self.notify_changed(task.id);
-        Ok(task)
+        self.require_task(id).await
     }
 
     // ── 轮次记账（内核钩子）─────────────────────────────────────────────
@@ -542,6 +584,15 @@ impl TaskService {
         task_id: &TaskId,
         session_id: &SessionId,
     ) -> Result<i64> {
+        // 结案那一刻排队的第二条输入仍可能被 agent 取走：别在 done 的任务上
+        // 记新的一轮，否则它会一直显示「在跑」。
+        let task = self.require_task(task_id).await?;
+        if task.is_terminal() {
+            return Err(KernelError::Task(format!(
+                "task {task_id} is already {}",
+                task.status.as_str()
+            )));
+        }
         let seq = self
             .store
             .append_log(&TaskLog::turn_started(*task_id, session_id.clone()))
@@ -605,10 +656,14 @@ impl TaskService {
                     }),
                 },
             )
-            .map_err(|_| {
-                KernelError::Task(
-                    "the note is saved, but the agent did not get it (input bus is full)".into(),
-                )
+            .map_err(|e| match e {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => KernelError::Task(
+                    "the note is saved, but the agent did not get it (its input queue is full)"
+                        .into(),
+                ),
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                    KernelError::Task("the note is saved, but the session is shutting down".into())
+                }
             })?;
         self.notify_changed(task.id);
         self.require_task(&task.id).await
@@ -642,12 +697,7 @@ impl TaskService {
             .collect();
         // 会话被回收和「任务刚被人结案」可能撞在一起：写入带条件，别用一个
         // 过时的整行把 done 覆盖回 open。
-        if self
-            .store
-            .save_task_unless_closed(&updated, &logs)
-            .await?
-            .is_none()
-        {
+        if self.store.save_session(&updated, &logs).await?.is_none() {
             let _ = self.sessions.delete(&session_id).await;
             return Err(KernelError::Task(format!(
                 "task {} was closed meanwhile; the note is saved but not delivered",
@@ -760,12 +810,14 @@ impl TaskService {
                 );
             }
         }
-        if let Some(reason) = log
-            .iter()
-            .find(|entry| entry.kind == LogKind::TurnEnded)
-            .and_then(|entry| entry.reason.as_deref())
-        {
-            let _ = write!(text, "\n上一轮结束于：{reason}（轮次结局，不是任务结案）\n");
+        // 单独查最近一次收口：日志窗口有限，一轮里写了五十条评论时
+        // 在窗口里找会指到更早那一轮，agent 就照着错的结局说话。
+        if let Some(reason) = self.store.last_turn_end(&task.id).await? {
+            let _ = write!(
+                text,
+                "\n上一轮结束于：{}（轮次结局，不是任务结案）\n",
+                reason.as_deref().unwrap_or("unknown")
+            );
         }
         let _ = write!(
             text,

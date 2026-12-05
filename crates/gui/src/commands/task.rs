@@ -4,7 +4,7 @@
 //! 账本、同一套语义。GUI 能建任务、看列表与详情、写评论、改状态；改绑会话
 //! （`yomi task assign`）只在 CLI，面板里把绑定当成只读信息。
 
-use kernel::storage::{BlockedOn, LogAuthor, Task, TaskCounts, TaskFilter, TaskStatus};
+use kernel::storage::{LogAuthor, Task, TaskCounts, TaskFilter, TaskStatus};
 use kernel::tasks::{NewTask, StatusChange, TaskDetail, TaskEdit, TaskSummary};
 use kernel::types::{SessionId, TaskId};
 use tauri::State;
@@ -126,37 +126,7 @@ pub async fn set_task_status(
     on: Option<String>,
     reason: Option<String>,
 ) -> Result<Task, GuiError> {
-    let change = match status.as_str() {
-        // 用不上的入参一律报错，不静默吞掉（调用方打错了要能看见）。
-        "blocked" => {
-            if note.is_some() {
-                return Err(GuiError::unknown(
-                    "`blocked` takes its explanation in reason, not note",
-                ));
-            }
-            let raw = on.unwrap_or_else(|| BlockedOn::Human.as_str().to_string());
-            let on = BlockedOn::parse(&raw)
-                .ok_or_else(|| GuiError::unknown(format!("unknown blocked_on: {raw}")))?;
-            StatusChange::Blocked { on, reason }
-        }
-        other @ ("done" | "cancelled" | "open") => {
-            if on.is_some() || reason.is_some() {
-                return Err(GuiError::unknown(format!(
-                    "`{other}` takes no `on`/`reason`"
-                )));
-            }
-            match other {
-                "done" => StatusChange::Done { note },
-                "cancelled" => StatusChange::Cancelled { note },
-                _ => StatusChange::Open { note },
-            }
-        }
-        other => {
-            return Err(GuiError::unknown(format!(
-                "unknown status: {other} (open / blocked / done / cancelled)"
-            )))
-        }
-    };
+    let change = StatusChange::parse(&status, note, on, reason).map_err(GuiError::unknown)?;
     state
         .kernel_snapshot()
         .task_status(&TaskId(id), change, LogAuthor::Human)

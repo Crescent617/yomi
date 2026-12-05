@@ -107,7 +107,7 @@ pub async fn list(_global: &GlobalArgs) -> Result<()> {
             &resources,
         ]);
     }
-    println!("{table}");
+    crate::output::print_table(&mut table);
     Ok(())
 }
 

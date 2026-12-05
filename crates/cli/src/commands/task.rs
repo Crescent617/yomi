@@ -13,9 +13,9 @@
 use crate::args::GlobalArgs;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, Local, Utc};
-use comfy_table::{ContentArrangement, Table};
+use comfy_table::Table;
 use kernel::client::{KernelApi, RemoteKernel, SessionTasks};
-use kernel::storage::{BlockedOn, LogAuthor, LogKind, TaskFilter, TaskStatus};
+use kernel::storage::{LogAuthor, LogKind, TaskFilter, TaskStatus};
 use kernel::tasks::{AssignTarget, NewTask, StatusChange, TaskDetail, TaskEdit, TaskSummary};
 use kernel::types::{ProjectId, SessionId, TaskId};
 
@@ -202,7 +202,9 @@ pub async fn create(global: &GlobalArgs, args: CreateArgs) -> Result<()> {
             None => "  (handed to a new session)".to_string(),
         }
     } else if task.session_id.is_none() {
-        "  (open — comment on it to hand it to the agent)".to_string()
+        // agent 自己看到的也是这一行：它的评论只记账、不投递，所以写清是
+        // 「人」的评论才会把任务交出去。
+        "  (open — a comment from a human hands it to the agent)".to_string()
     } else {
         String::new()
     };
@@ -253,78 +255,68 @@ pub async fn list(
     }
     let truncated = rows.len() > limit;
     let rows: Vec<TaskSummary> = rows.into_iter().take(limit).collect();
-    let mut table = Table::new();
-    table
-        .set_content_arrangement(ContentArrangement::Dynamic)
-        .set_header(["ID", "STATUS", "LAST", "TITLE", "LAST ACTIVITY"]);
-    for summary in &rows {
-        table.add_row(summary_row(summary));
-    }
-    println!("{table}");
+    print_rows(&rows);
     if truncated {
         println!("(showing the {limit} most recent — raise --limit for more)");
     }
     Ok(())
 }
 
-fn summary_row(summary: &TaskSummary) -> Vec<String> {
-    let task = &summary.task;
-    let status = match (task.status, task.blocked_on) {
-        (TaskStatus::Blocked, Some(on)) => format!("blocked:{}", on.as_str()),
-        (status, _) => status.as_str().to_string(),
-    };
-    vec![
-        format!("#{}", task.id),
-        status,
-        last_cell(summary),
-        task.title.clone(),
-        // 排序按「最近动静」，这一列也照同一个口径，别让人以为顺序乱了。
-        fmt_local(
-            &summary
-                .last
-                .as_ref()
-                .map_or(task.updated_at, |entry| entry.created_at),
-        ),
-    ]
+/// 一行一件的四个格子：两种排版共用这一份取数，只在「怎么摆」上分叉。
+struct ListRow {
+    id: String,
+    status: String,
+    when: String,
+    title: String,
 }
 
-/// LAST 列：一眼看出「上一条是什么」，评论带一句正文。
-fn last_cell(summary: &TaskSummary) -> String {
-    if summary.running {
-        return "running".to_string();
-    }
-    let Some(entry) = &summary.last else {
-        return "-".to_string();
-    };
-    let text = match entry.kind {
-        LogKind::Comment => {
-            let who = match entry.author {
-                LogAuthor::Human => "you",
-                LogAuthor::Agent => "agent",
-                LogAuthor::System => "system",
-            };
-            format!("{who}: {}", entry.body.trim().replace('\n', " "))
+impl ListRow {
+    fn of(summary: &TaskSummary) -> Self {
+        let task = &summary.task;
+        Self {
+            id: format!("#{}", task.id),
+            status: match (task.status, task.blocked_on) {
+                (TaskStatus::Blocked, Some(on)) => format!("blocked:{}", on.as_str()),
+                (status, _) => status.as_str().to_string(),
+            },
+            when: when_cell(summary),
+            title: task.title.clone(),
         }
-        LogKind::TurnStarted => "turn started".to_string(),
-        LogKind::TurnEnded => format!(
-            "turn ended ({})",
-            entry.reason.as_deref().unwrap_or("unknown")
-        ),
-        LogKind::Status => format!("status → {}", entry.reason.as_deref().unwrap_or("")),
-        LogKind::Assign => format!(
-            "assigned → {}",
-            entry
-                .session_id
-                .as_ref()
-                .map_or("-".to_string(), ToString::to_string)
-        ),
-        LogKind::Edit => format!("edited {}", entry.reason.as_deref().unwrap_or("fields")),
-    };
-    let mut cell: String = text.chars().take(40).collect();
-    if cell.chars().count() < text.chars().count() {
-        cell.push('…');
     }
-    cell
+}
+
+fn print_rows(rows: &[TaskSummary]) {
+    let mut table = Table::new();
+    table.set_header(["ID", "STATUS", "LAST ACTIVITY", "TITLE"]);
+    for summary in rows {
+        let row = ListRow::of(summary);
+        table.add_row([row.id, row.status, row.when, row.title]);
+    }
+    crate::output::print_table(&mut table);
+}
+
+/// 最近动静：在跑就写跑了多久，否则写离现在多久。排序与这一列同一个口径。
+fn when_cell(summary: &TaskSummary) -> String {
+    if let Some(since) = &summary.running_since {
+        return format!("running {}", ago(since));
+    }
+    let at = summary
+        .last
+        .as_ref()
+        .map_or(&summary.task.updated_at, |entry| &entry.created_at);
+    ago(at)
+}
+
+/// 相对时间：比 `12-05 18:44` 短，也比它一眼看出来新不新。要精确时刻用 `show`。
+fn ago(at: &DateTime<Utc>) -> String {
+    let seconds = (Utc::now() - *at).num_seconds().max(0);
+    match seconds {
+        s if s < 60 => "now".to_string(),
+        s if s < 3_600 => format!("{}m ago", s / 60),
+        s if s < 86_400 => format!("{}h ago", s / 3_600),
+        s if s < 86_400 * 30 => format!("{}d ago", s / 86_400),
+        _ => at.with_timezone(&Local).format("%m-%d").to_string(),
+    }
 }
 
 pub async fn show(_global: &GlobalArgs, id: String) -> Result<()> {
@@ -409,7 +401,7 @@ fn log_line(entry: &kernel::storage::TaskLog) -> String {
     };
     let head = format!("{}  {who:>5}", fmt_local(&entry.created_at));
     match entry.kind {
-        LogKind::Comment => format!("{head}  {}", entry.body.trim()),
+        LogKind::Comment => format!("{head}  {}", indent_after_first_line(entry.body.trim())),
         LogKind::TurnStarted => format!("{head}  turn started"),
         LogKind::TurnEnded => format!(
             "{head}  turn ended ({})",
@@ -418,10 +410,17 @@ fn log_line(entry: &kernel::storage::TaskLog) -> String {
         LogKind::Status => {
             let reason = entry.reason.as_deref().unwrap_or("");
             let note = entry.body.trim();
-            if note.is_empty() {
-                format!("{head}  status → {reason}")
-            } else {
-                format!("{head}  status → {reason}  {note}")
+            match note {
+                "" => format!("{head}  status → {reason}"),
+                // 多行 note 另起一块缩进排：接在状态后面会把后面每条日志的
+                // 起始位置顶掉，日志就不好扫了。
+                note if note.contains('\n') => {
+                    format!(
+                        "{head}  status → {reason}\n             {}",
+                        indent_after_first_line(note)
+                    )
+                }
+                note => format!("{head}  status → {reason}  {note}"),
             }
         }
         LogKind::Assign => {
@@ -429,13 +428,21 @@ fn log_line(entry: &kernel::storage::TaskLog) -> String {
                 .session_id
                 .as_ref()
                 .map_or("-".to_string(), ToString::to_string);
-            format!("{head}  assigned → {session}  {}", entry.body.trim())
+            format!(
+                "{head}  assigned → {session}  {}",
+                indent_after_first_line(entry.body.trim())
+            )
         }
         LogKind::Edit => {
             let what = entry.reason.as_deref().unwrap_or("fields");
             format!("{head}  edited {what}")
         }
     }
+}
+
+/// 多行正文的续行缩进：不缩的话，后面每条日志的起始位置都被顶掉，扫不动。
+fn indent_after_first_line(text: &str) -> String {
+    text.replace('\n', "\n             ")
 }
 
 pub async fn comment(_global: &GlobalArgs, rest: Vec<String>, file: Option<String>) -> Result<()> {
@@ -513,7 +520,7 @@ pub async fn assign(
             .as_ref()
             .map_or("-".to_string(), ToString::to_string)
     );
-    println!("(moved — comment on it to hand it to the agent)");
+    println!("(moved — a comment from a human hands it to the agent)");
     Ok(())
 }
 
@@ -526,34 +533,18 @@ pub async fn status(
     reason: Option<String>,
 ) -> Result<()> {
     let kernel = connect().await?;
-    // `--note` 与 `--on/--reason` 各有归属：前者是「说一句」，后者是
-    // 「卡在什么上」。给错地方就报错，不静默丢掉人打的字。
-    if (on.is_some() || reason.is_some()) && status != "blocked" {
-        anyhow::bail!("--on/--reason only apply to `blocked`; put the note in --note");
-    }
-    let change = match status.as_str() {
-        "done" => StatusChange::Done { note },
-        "cancelled" => StatusChange::Cancelled { note },
-        "open" => StatusChange::Open { note },
-        "failed" => anyhow::bail!(
+    // 两条只有 CLI 才说得出的提示；其余校验与 RPC、GUI 共用 `StatusChange::parse`。
+    if status == "failed" {
+        anyhow::bail!(
             "a task has no 'failed' status — the turn's outcome is already in the log; \
              use `done`, `blocked`, or leave it open"
-        ),
-        "blocked" => {
-            if note.is_some() {
-                anyhow::bail!("`blocked` takes its explanation in --reason, not --note");
-            }
-            let raw = on.unwrap_or_else(|| BlockedOn::Human.as_str().to_string());
-            let Some(on) = BlockedOn::parse(&raw) else {
-                anyhow::bail!("unknown --on value: {raw} (human / dependency / environment)");
-            };
-            StatusChange::Blocked { on, reason }
-        }
-        other if TaskId::parse(other).is_some() => {
-            anyhow::bail!("the status comes first: `yomi task status done {other}`")
-        }
-        other => anyhow::bail!("unknown status: {other} (open / blocked / done / cancelled)"),
-    };
+        );
+    }
+    if TaskId::parse(&status).is_some() {
+        anyhow::bail!("the status comes first: `yomi task status done {status}`");
+    }
+    let change =
+        StatusChange::parse(&status, note, on, reason).map_err(|e| anyhow::anyhow!("{e}"))?;
     let (task_id, author) = caller(&kernel, id.as_deref()).await?;
     let task = kernel
         .task_status(&task_id, change, author)
