@@ -1,9 +1,7 @@
 use crate::args::GlobalArgs;
 use anyhow::Result;
 use chrono::{Duration, Local, TimeZone};
-use comfy_table::{
-    modifiers::UTF8_ROUND_CORNERS, Attribute, Cell, Color, ContentArrangement, Table,
-};
+use comfy_table::{modifiers::UTF8_ROUND_CORNERS, Attribute, Cell, Color, Table};
 use kernel::storage::usage::UsageFilter;
 
 /// Format a number with compact notation (K, M, B)
@@ -135,20 +133,17 @@ pub async fn show(global: GlobalArgs, days: i64, filter: Option<UsageFilter>) ->
 
     // Build table
     let mut table = Table::new();
-    table
-        .apply_modifier(UTF8_ROUND_CORNERS)
-        .set_content_arrangement(ContentArrangement::Dynamic)
-        .set_header(vec![
-            "Date",
-            "Day",
-            "Prompt",
-            "Completion",
-            "Cached",
-            "Cache%",
-            "Total",
-            "Req",
-            "Models",
-        ]);
+    table.apply_modifier(UTF8_ROUND_CORNERS).set_header(vec![
+        "Date",
+        "Day",
+        "Prompt",
+        "Completion",
+        "Cached",
+        "Cache%",
+        "Total",
+        "Req",
+        "Models",
+    ]);
 
     for day in &daily {
         let cache_rate = fmt_cache_rate(day.cached_tokens, day.prompt_tokens);

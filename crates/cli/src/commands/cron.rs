@@ -6,7 +6,7 @@
 use crate::args::GlobalArgs;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use comfy_table::{ContentArrangement, Table};
+use comfy_table::Table;
 use kernel::client::{KernelApi, RemoteKernel};
 use kernel::cron::{
     CreateCronJobInput, CronAction, CronJob, CronJobId, CronJobStatus, CronSessionTemplate,
@@ -168,19 +168,17 @@ pub async fn list(_global: &GlobalArgs, status: Option<String>, limit: usize) ->
     }
 
     let mut table = Table::new();
-    table
-        .set_content_arrangement(ContentArrangement::Dynamic)
-        .set_header(vec![
-            "ID",
-            "NAME",
-            "SCHEDULE",
-            "STATUS",
-            "NEXT RUN",
-            "LAST RUN",
-            "RUNS",
-            "LAST ERROR",
-            "ACTION",
-        ]);
+    table.set_header(vec![
+        "ID",
+        "NAME",
+        "SCHEDULE",
+        "STATUS",
+        "NEXT RUN",
+        "LAST RUN",
+        "RUNS",
+        "LAST ERROR",
+        "ACTION",
+    ]);
 
     for job in &jobs {
         let next_run = job
