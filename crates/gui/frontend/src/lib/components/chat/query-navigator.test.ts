@@ -1,6 +1,10 @@
 import type { Message, UserMessage } from "../../state.svelte";
 import { describe, expect, test } from "vitest";
-import { summarizeUserQuery, userQueryMarkers } from "./query-navigator";
+import {
+  pickActiveQuery,
+  summarizeUserQuery,
+  userQueryMarkers,
+} from "./query-navigator";
 
 const created_at = "2026-01-01T00:00:00.000Z";
 
@@ -62,5 +66,49 @@ describe("query minimap", () => {
     expect(userQueryMarkers(messages)).toEqual([
       { id: "u1", label: "Image attachment" },
     ]);
+  });
+});
+
+describe("pickActiveQuery", () => {
+  const queries = [
+    { id: "u1", label: "first" },
+    { id: "u2", label: "second" },
+    { id: "u3", label: "third" },
+  ];
+
+  test("takes the last query above the reading line", () => {
+    const tops = new Map([
+      ["u1", -400],
+      ["u2", -100],
+      ["u3", 240],
+    ]);
+    // reading line at 20% of an 800px viewport = 160px
+    expect(pickActiveQuery(queries, tops, 160, 900)).toBe("u2");
+  });
+
+  test("keeps the first query while it is still below the reading line", () => {
+    const tops = new Map([
+      ["u1", 300],
+      ["u2", 700],
+    ]);
+    expect(pickActiveQuery(queries, tops, 160, 900)).toBe("u1");
+  });
+
+  test("at the bottom the last query wins even if it is above the line", () => {
+    const tops = new Map([
+      ["u1", -900],
+      ["u2", -500],
+      ["u3", -120],
+    ]);
+    expect(pickActiveQuery(queries, tops, 160, 0)).toBe("u3");
+  });
+
+  test("skips queries without a mounted anchor", () => {
+    const tops = new Map([
+      ["u1", -400],
+      ["u3", 90],
+    ]);
+    expect(pickActiveQuery(queries, tops, 160, 900)).toBe("u3");
+    expect(pickActiveQuery(queries, new Map(), 160, 900)).toBeNull();
   });
 });
