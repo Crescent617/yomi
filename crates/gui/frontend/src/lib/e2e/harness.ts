@@ -26,6 +26,7 @@ import * as ChatInput from "../components/chat/ChatInput.svelte";
 import * as CompanionInput from "../components/chat/CompanionInput.svelte";
 import * as HeaderBreadcrumb from "../components/chat/HeaderBreadcrumb.svelte";
 import * as MessageList from "../components/chat/MessageList.svelte";
+import * as SessionRail from "../components/chat/SessionRail.svelte";
 import * as CompanionPanel from "../components/chat/CompanionPanel.svelte";
 import * as CodexPetSprite from "../components/CodexPetSprite.svelte";
 import * as companion from "../companion.svelte";
@@ -55,6 +56,7 @@ export const api = {
   CompanionInput,
   HeaderBreadcrumb,
   MessageList,
+  SessionRail,
   CompanionPanel,
   CodexPetSprite,
   companion,

@@ -16,17 +16,15 @@
     requestActivePanel,
     requestTaskFocus,
     runningSessions,
-    streamingMessages,
   } from "../../state.svelte";
-  import { railVisible } from "../../session-rail.svelte";
   import PopoverPanel from "../ui/PopoverPanel.svelte";
   import AttachmentChips from "./AttachmentChips.svelte";
   import RunningSubagents from "./RunningSubagents.svelte";
-  import { loadedSkills } from "./loaded-skills";
   import ShellLine from "./ShellLine.svelte";
   import TaskLine from "../tasks/TaskLine.svelte";
   import { sessionTasks as sessionTasksState } from "./session-tasks.svelte";
-  import { sessionAttachments } from "./session-attachments";
+  import { sessionPins } from "./session-pins.svelte";
+  import { previewSkill } from "./skill-preview";
   import {
     runningSubagents,
     runningSubagentsSummary,
@@ -41,24 +39,9 @@
     runningSessions.find((s) => s.id === activeSession?.id)
       ?.background_shells ?? [],
   );
-  const loadedSkillList = $derived(
-    loadedSkills([
-      ...(activeSession?.messages ?? []),
-      ...(streamingMessages[activeSession?.id ?? ""] ?? []),
-    ]),
-  );
-  // Split so only the streaming buffer is re-parsed per chunk: the settled
-  // history is re-scanned only when the message list itself changes
-  // (DESIGN "streaming costs O(delta)").
-  const settledAttachmentPaths = $derived(
-    sessionAttachments(activeSession?.messages ?? []),
-  );
-  const streamingAttachmentPaths = $derived(
-    sessionAttachments(streamingMessages[activeSession?.id ?? ""] ?? []),
-  );
-  const sessionAttachmentPaths = $derived([
-    ...new Set([...settledAttachmentPaths, ...streamingAttachmentPaths]),
-  ]);
+  // 技能与附件这两份名单与右侧栏共用（见 session-pins）。
+  const loadedSkillList = $derived(sessionPins.skills);
+  const sessionAttachmentPaths = $derived(sessionPins.attachments);
   // 绑定在当前会话上、还没结案的账本任务：与右侧栏共用一份（见 session-tasks）。
   const sessionTasks = $derived(sessionTasksState.list);
 
@@ -70,15 +53,12 @@
     totalCount > 0 ? Math.round((completedCount / totalCount) * 100) : 0,
   );
 
-  // 侧栏展开时这四件事在侧栏里，气泡不重复一遍；技能与附件仍留在气泡上。
-  const inRail = $derived(railVisible());
+  // 这一排只在气泡模式下挂载：侧栏展开时整排让位，内容归 SessionRail。
   // One bubble per concern, each visible only while it has something to say.
-  const showTasks = $derived(sessionTasks.length > 0 && !inRail);
-  const showTodos = $derived(
-    totalCount > 0 && completedCount < totalCount && !inRail,
-  );
-  const showAgents = $derived(activeSubagents.length > 0 && !inRail);
-  const showShells = $derived(activeShells.length > 0 && !inRail);
+  const showTasks = $derived(sessionTasks.length > 0);
+  const showTodos = $derived(totalCount > 0 && completedCount < totalCount);
+  const showAgents = $derived(activeSubagents.length > 0);
+  const showShells = $derived(activeShells.length > 0);
   const showSkills = $derived(loadedSkillList.length > 0);
   const showAttachments = $derived(sessionAttachmentPaths.length > 0);
   const showAny = $derived(
@@ -429,8 +409,10 @@
               {/snippet}
               <div class="py-1">
                 {#each loadedSkillList as skill (skill.name)}
-                  <div
-                    class="flex items-start gap-2 px-3 py-2"
+                  <button
+                    type="button"
+                    class="flex w-full items-start gap-2 px-3 py-2 text-left transition-colors hover:bg-secondary/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    onclick={() => previewSkill(skill)}
                     title={skill.path}
                   >
                     <BookOpen class="mt-0.5 h-3.5 w-3.5 shrink-0 text-info" />
@@ -446,7 +428,7 @@
                         {skill.path}
                       </span>
                     </span>
-                  </div>
+                  </button>
                 {/each}
               </div>
             </PopoverPanel>

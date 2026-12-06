@@ -13,6 +13,8 @@
   import { DisplayItemProjection } from "./display-items";
   import { guiPreferences } from "../../settings.svelte";
   import QueryNavigator from "./QueryNavigator.svelte";
+  import { attachQueryNav, setQueryNavQueries } from "./query-nav.svelte";
+  import { railVisible } from "../../session-rail.svelte";
   import MessageListSkeleton from "./MessageListSkeleton.svelte";
   import SearchBar from "./SearchBar.svelte";
   import { userQueryMarkers } from "./query-navigator";
@@ -66,6 +68,22 @@
   let scrollContainer = $state<HTMLDivElement | null>(null);
   let messageContent = $state<HTMLDivElement | null>(null);
   let isNearBottom = $state(true);
+
+  // 查询导航的标记与位置跟踪交给 `query-nav`：滑轨与右侧栏读同一份。
+  $effect(() => {
+    setQueryNavQueries(queryMarkers);
+  });
+
+  $effect(() => {
+    const container = scrollContainer;
+    const content = messageContent;
+    if (!container || !content) return;
+    return attachQueryNav({
+      scrollContainer: container,
+      messageContent: content,
+      onJump: handleQueryJump,
+    });
+  });
 
   // ── Bottom pinning ──────────────────────────────────────────────────
   // `pinned` is a geometric contract: while set, the ResizeObserver glues
@@ -798,13 +816,10 @@
           {/if}
         </div>
       </div>
-      <QueryNavigator
-        {scrollContainer}
-        {messageContent}
-        queries={queryMarkers}
-        onJump={handleQueryJump}
-      />
-      <ActivityBubbles />
+      {#if !railVisible()}
+        <QueryNavigator />
+        <ActivityBubbles />
+      {/if}
       {#if !isNearBottom}
         <button
           type="button"

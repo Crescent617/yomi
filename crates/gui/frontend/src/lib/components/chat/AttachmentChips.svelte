@@ -22,9 +22,15 @@
   let {
     paths,
     session_id,
+    compact = false,
   }: {
     paths: string[];
     session_id: string;
+    /**
+     * 紧凑版：只列文件名，图片也按 chip 画，不取字节。右侧栏这类常驻的窄列表
+     * 用——画廊留给点开弹出层的地方，否则一挂载就逐张走 wire 读图。
+     */
+    compact?: boolean;
   } = $props();
 
   const IMAGE_EXTENSIONS = new Set([
@@ -60,13 +66,20 @@
   >({});
 
   const imagePaths = $derived(
-    uniquePaths.filter((p) => isImagePath(p) && !images[p]?.failed),
+    compact
+      ? []
+      : uniquePaths.filter((p) => isImagePath(p) && !images[p]?.failed),
   );
   const filePaths = $derived(
-    uniquePaths.filter((p) => !isImagePath(p) || images[p]?.failed === true),
+    compact
+      ? uniquePaths
+      : uniquePaths.filter(
+          (p) => !isImagePath(p) || images[p]?.failed === true,
+        ),
   );
 
   $effect(() => {
+    if (compact) return;
     void baseDir;
     for (const path of uniquePaths.filter(isImagePath)) {
       const state = images[path];

@@ -1,96 +1,19 @@
 <script lang="ts">
-  import type { UserQueryMarker } from "./query-navigator";
+  /**
+   * 消息区右缘的查询滑轨：只画，不量。
+   *
+   * 标记、当前条、跳转都在 `query-nav.svelte.ts` 里；右侧栏的查询列表读同一份
+   * 状态。这里只管「收起是一列刻度、展开是一张列表」这套外观与指针交互。
+   */
+  import { queryNav, jumpToQuery } from "./query-nav.svelte";
+  import { MIN_QUERY_MARKERS } from "./query-navigator";
 
-  let {
-    scrollContainer,
-    messageContent,
-    queries,
-    onJump,
-  }: {
-    scrollContainer: HTMLDivElement | null;
-    messageContent: HTMLDivElement | null;
-    queries: UserQueryMarker[];
-    onJump: () => void;
-  } = $props();
-
-  let activeId = $state<string | null>(null);
   let expanded = $state(false);
-  let anchors = new Map<string, HTMLElement>();
-  let measureFrame: number | null = null;
-
-  function collectAnchors() {
-    measureFrame = null;
-    if (!messageContent) {
-      anchors = new Map();
-      activeId = null;
-      return;
-    }
-
-    const next = new Map<string, HTMLElement>();
-    for (const anchor of messageContent.querySelectorAll<HTMLElement>(
-      "[data-user-query-id]",
-    )) {
-      const id = anchor.dataset.userQueryId;
-      if (id && !next.has(id)) next.set(id, anchor);
-    }
-    anchors = next;
-    updateActiveQuery();
-  }
-
-  function scheduleCollectAnchors() {
-    if (measureFrame !== null) return;
-    measureFrame = requestAnimationFrame(collectAnchors);
-  }
-
-  function updateActiveQuery() {
-    if (!scrollContainer || anchors.size === 0) {
-      activeId = null;
-      return;
-    }
-
-    const containerTop = scrollContainer.getBoundingClientRect().top;
-    const readingLine = containerTop + scrollContainer.clientHeight * 0.2;
-    const distanceFromBottom = Math.max(
-      0,
-      scrollContainer.scrollHeight -
-        scrollContainer.scrollTop -
-        scrollContainer.clientHeight,
-    );
-    let active = queries.find((query) => anchors.has(query.id));
-    if (distanceFromBottom <= 1) {
-      active = [...queries].reverse().find((query) => anchors.has(query.id));
-    } else {
-      for (const query of queries) {
-        const anchor = anchors.get(query.id);
-        if (!anchor || anchor.getBoundingClientRect().top > readingLine) break;
-        active = query;
-      }
-    }
-    activeId = active?.id ?? null;
-  }
-
-  function jumpTo(query: UserQueryMarker) {
-    const anchor = anchors.get(query.id);
-    if (!scrollContainer || !anchor) return;
-
-    const containerTop = scrollContainer.getBoundingClientRect().top;
-    const offset =
-      anchor.getBoundingClientRect().top -
-      containerTop +
-      scrollContainer.scrollTop;
-    const reduceMotion = window.matchMedia(
-      "(prefers-reduced-motion: reduce)",
-    ).matches;
-    onJump();
-    scrollContainer.scrollTo({
-      top: Math.max(0, offset - 16),
-      behavior: reduceMotion ? "auto" : "smooth",
-    });
-    activeId = query.id;
-  }
-
   let stripEl = $state<HTMLDivElement | null>(null);
   let listEl = $state<HTMLOListElement | null>(null);
+
+  const queries = $derived(queryNav.queries);
+  const activeId = $derived(queryNav.activeId);
 
   function scrollActiveIntoView(container: HTMLElement | null) {
     if (!container || !activeId) return;
@@ -127,28 +50,9 @@
     scrollActiveIntoView(stripEl);
     if (isExpanded) scrollActiveIntoView(listEl);
   });
-
-  $effect(() => {
-    const container = scrollContainer;
-    const content = messageContent;
-    queries.map((query) => query.id).join("|");
-    if (!container || !content) return;
-
-    const resizeObserver = new ResizeObserver(scheduleCollectAnchors);
-    resizeObserver.observe(content);
-    container.addEventListener("scroll", updateActiveQuery, { passive: true });
-    scheduleCollectAnchors();
-
-    return () => {
-      resizeObserver.disconnect();
-      container.removeEventListener("scroll", updateActiveQuery);
-      if (measureFrame !== null) cancelAnimationFrame(measureFrame);
-      measureFrame = null;
-    };
-  });
 </script>
 
-{#if queries.length >= 2}
+{#if queries.length >= MIN_QUERY_MARKERS}
   <nav
     class="group/query-nav absolute right-2 top-1/2 z-20 hidden -translate-y-1/2 md:block"
     class:pointer-events-none={expanded}
@@ -182,7 +86,7 @@
                 : ''}"
               aria-current={query.id === activeId ? "location" : undefined}
               tabindex={expanded ? 0 : -1}
-              onclick={() => jumpTo(query)}
+              onclick={() => jumpToQuery(query.id)}
             >
               <span
                 class="absolute left-2 top-1/2 h-0.5 -translate-y-1/2 rounded-full transition-[width,background-color,opacity] duration-200 ease-out group-hover/query:w-2.5 group-hover/query:bg-primary group-hover/query:opacity-100 group-focus-visible/query:w-2.5 group-focus-visible/query:bg-primary group-focus-visible/query:opacity-100 motion-reduce:transition-none {query.id ===
@@ -217,7 +121,7 @@
           tabindex={expanded ? -1 : 0}
           onclick={(event) => {
             event.stopPropagation();
-            jumpTo(query);
+            jumpToQuery(query.id);
           }}
         >
           <span
