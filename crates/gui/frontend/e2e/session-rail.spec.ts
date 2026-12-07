@@ -137,20 +137,27 @@ async function mountChat(
   );
 }
 
-test("rail mode takes the bubbles and the query navigator off the message column", async ({
+test("rail mode takes the bubbles off the message column, the query navigator stays", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1600, height: 900 });
   await mountChat(page);
 
-  // 侧栏在（1600 ≥ auto 的 1440）：消息区右缘只剩消息本身。
+  // 侧栏在（1600 ≥ auto 的 1440）：气泡让位，但查询滑轨不属于这两种显示
+  // 方式——它照旧贴在消息区右缘。
   await expect(page.locator("aside[aria-label='This session']")).toBeVisible();
   await expect(page.locator("[data-bubble]")).toHaveCount(0);
-  await expect(
-    page.getByRole("navigation", { name: "User query navigator" }),
-  ).toHaveCount(0);
+  const navigator = page.getByRole("navigation", {
+    name: "User query navigator",
+  });
+  await expect(navigator).toBeVisible();
+  // 收起的展开面板会滑到滑轨右侧——侧栏在的时候那儿就是侧栏，不该露出来。
+  const panel = navigator.locator(":scope > div").first();
+  await expect(panel).toHaveCSS("visibility", "hidden");
+  await navigator.hover();
+  await expect(panel).toHaveCSS("visibility", "visible");
 
-  // 收窄到气泡档：整排回来，技能与附件也在其中。
+  // 收窄到气泡档：整排回来，滑轨原地不动。
   await page.setViewportSize({ width: 1200, height: 900 });
   await expect(page.locator("[data-bubble='skills']")).toBeVisible();
   await expect(page.locator("[data-bubble='attachments']")).toBeVisible();
@@ -159,105 +166,20 @@ test("rail mode takes the bubbles and the query navigator off the message column
   ).toBeVisible();
 });
 
-test("the rail lists queries, todo, skills and delivered files, and jumps to a query", async ({
+test("the rail lists todo, skills and delivered files without a query list", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1600, height: 900 });
   await mountChat(page);
 
   const rail = page.locator("aside[aria-label='This session']");
-  await expect(rail.getByText("Queries", { exact: true })).toBeVisible();
   await expect(rail.getByText("Todo", { exact: true })).toBeVisible();
   await expect(rail.getByText("Skills", { exact: true })).toBeVisible();
   await expect(rail.getByText("Delivered", { exact: true })).toBeVisible();
   await expect(rail.getByText("lit-search", { exact: true })).toBeVisible();
   await expect(rail.getByText("report.md", { exact: true })).toBeVisible();
-
-  // 滑轨不在了，但「当前这条」仍然跟着滚动走：点了第三条就换成它，
-  // 再把消息区滚回顶部，第一条接手。
-  const thirdQuery = rail.getByRole("button", {
-    name: /Query 3: inspect this/,
-  });
-  await thirdQuery.click();
-  await expect(thirdQuery).toHaveAttribute("aria-current", "location");
-  await expect
-    .poll(() =>
-      page
-        .locator('[data-user-query-id="query-3"]')
-        .evaluate((element) => Math.round(element.getBoundingClientRect().top)),
-    )
-    .toBe(16);
-
-  const firstQuery = rail.getByRole("button", {
-    name: /Query 1: inspect this/,
-  });
-  await page.evaluate(() => {
-    const scroller = document.querySelector("#rail-chat div.overflow-y-auto");
-    if (scroller) scroller.scrollTop = 0;
-  });
-  await expect(firstQuery).toHaveAttribute("aria-current", "location");
-});
-
-test("the current query follows scrolling with the rail open", async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 1600, height: 900 });
-  await mountChat(page);
-
-  const rail = page.locator("aside[aria-label='This session']");
-  const queryRow = (index: number) =>
-    rail.getByRole("button", {
-      name: new RegExp(`Query ${index}: inspect this`),
-    });
-
-  // 滚动位置会自己弹回底部：先在页面 body 上按 PageUp 释放「钉住」这个
-  // 输入意图，之后再程序性滚动才留得住（与 scroll-follow.spec 同一手法）。
-  await page.evaluate(() => {
-    document.body.dispatchEvent(
-      new KeyboardEvent("keydown", { key: "PageUp", bubbles: true }),
-    );
-  });
-
-  const parkAboveReadingLine = async (index: number) => {
-    await page.evaluate((index) => {
-      const scroller = document.querySelector<HTMLElement>(
-        "#rail-chat div.overflow-y-auto",
-      );
-      const anchor = document.querySelector<HTMLElement>(
-        `[data-user-query-id="query-${index}"]`,
-      );
-      if (!scroller || !anchor) throw new Error("missing scroll target");
-      const top = anchor.getBoundingClientRect().top;
-      // 阅读线在视口高度的 20% 处；停在 10% 就是「刚读到这里」。
-      const line =
-        scroller.getBoundingClientRect().top + scroller.clientHeight * 0.1;
-      scroller.scrollTop += top - line;
-    }, index);
-  };
-
-  for (const index of [2, 4]) {
-    await parkAboveReadingLine(index);
-    await expect(queryRow(index)).toHaveAttribute("aria-current", "location");
-    await expect(queryRow(index === 2 ? 4 : 2)).not.toHaveAttribute(
-      "aria-current",
-      "location",
-    );
-  }
-});
-
-test("the current query keeps its row even when it sits past the fold", async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 1600, height: 900 });
-  await mountChat(page);
-
-  const rail = page.locator("aside[aria-label='This session']");
-  // 进来时钉在底部 → 当前是第 6 条，超出前 5 条的条数上限。
-  await expect(
-    rail.getByRole("button", { name: /Query 6: inspect this/ }),
-  ).toHaveAttribute("aria-current", "location");
-  // 折叠还在，其余行不被顶开。
-  await expect(rail.getByRole("button", { name: /Show 1 more/ })).toBeVisible();
+  // 查询归滑轨管，栏里不再重复一份。
+  await expect(rail.getByText("Queries", { exact: true })).toHaveCount(0);
 });
 
 test("a running subagent in the rail opens its own session", async ({

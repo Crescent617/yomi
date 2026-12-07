@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- 查询导航回到消息区右缘常驻：宽屏右侧栏开着时也照旧显示，收起时那列刻度不再被侧栏挡住，悬停展开的列表也不再压到侧栏上。
+- 右侧栏里不再有「Queries」一节——查询归消息区那条滑轨管，不跟着两种显示方式走。
+
 ## [0.13.3] - 2026-12-06
 
 ### Added

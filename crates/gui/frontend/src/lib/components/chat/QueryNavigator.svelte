@@ -1,19 +1,108 @@
 <script lang="ts">
   /**
-   * 消息区右缘的查询滑轨：只画，不量。
+   * 消息区右缘的查询滑轨：收起是一列刻度，悬停展开成一张列表。
    *
-   * 标记、当前条、跳转都在 `query-nav.svelte.ts` 里；右侧栏的查询列表读同一份
-   * 状态。这里只管「收起是一列刻度、展开是一张列表」这套外观与指针交互。
+   * 它与右侧栏、与气泡那一排都是独立的——宽屏窄屏、侧栏开或不开都在
+   * （`md` 以下、只有一条用户消息时不出场）。位置与当前条自己量。
    */
-  import { queryNav, jumpToQuery } from "./query-nav.svelte";
-  import { MIN_QUERY_MARKERS } from "./query-navigator";
+  import type { UserQueryMarker } from "./query-navigator";
+  import { MIN_QUERY_MARKERS, pickActiveQuery } from "./query-navigator";
 
+  let {
+    scrollContainer,
+    messageContent,
+    queries,
+    onJump,
+  }: {
+    scrollContainer: HTMLDivElement | null;
+    messageContent: HTMLDivElement | null;
+    queries: UserQueryMarker[];
+    onJump: () => void;
+  } = $props();
+
+  let activeId = $state<string | null>(null);
   let expanded = $state(false);
   let stripEl = $state<HTMLDivElement | null>(null);
   let listEl = $state<HTMLOListElement | null>(null);
 
-  const queries = $derived(queryNav.queries);
-  const activeId = $derived(queryNav.activeId);
+  let anchors = new Map<string, HTMLElement>();
+  let measureFrame: number | null = null;
+  let updateFrame: number | null = null;
+
+  function collectAnchors() {
+    measureFrame = null;
+    if (!messageContent) {
+      anchors = new Map();
+      activeId = null;
+      return;
+    }
+
+    const next = new Map<string, HTMLElement>();
+    for (const anchor of messageContent.querySelectorAll<HTMLElement>(
+      "[data-user-query-id]",
+    )) {
+      const id = anchor.dataset.userQueryId;
+      if (id && !next.has(id)) next.set(id, anchor);
+    }
+    anchors = next;
+    updateActiveQuery();
+  }
+
+  function scheduleCollectAnchors() {
+    if (measureFrame !== null) return;
+    measureFrame = requestAnimationFrame(collectAnchors);
+  }
+
+  function updateActiveQuery() {
+    updateFrame = null;
+    if (!scrollContainer || anchors.size === 0) {
+      activeId = null;
+      return;
+    }
+
+    const containerTop = scrollContainer.getBoundingClientRect().top;
+    const tops = new Map<string, number>();
+    for (const [id, element] of anchors) {
+      tops.set(id, element.getBoundingClientRect().top - containerTop);
+    }
+    activeId = pickActiveQuery(
+      queries,
+      tops,
+      scrollContainer.clientHeight * 0.2,
+      Math.max(
+        0,
+        scrollContainer.scrollHeight -
+          scrollContainer.scrollTop -
+          scrollContainer.clientHeight,
+      ),
+    );
+  }
+
+  /** 滚动事件比帧多：一帧最多量一次。 */
+  function scheduleUpdateActiveQuery() {
+    if (updateFrame !== null) return;
+    updateFrame = requestAnimationFrame(updateActiveQuery);
+  }
+
+  function jumpToQuery(id: string) {
+    const anchor = anchors.get(id);
+    if (!scrollContainer || !anchor) return;
+
+    const containerTop = scrollContainer.getBoundingClientRect().top;
+    const offset =
+      anchor.getBoundingClientRect().top -
+      containerTop +
+      scrollContainer.scrollTop;
+    const reduceMotion = window.matchMedia(
+      "(prefers-reduced-motion: reduce)",
+    ).matches;
+    onJump();
+    scrollContainer.scrollTo({
+      top: Math.max(0, offset - 16),
+      behavior: reduceMotion ? "auto" : "smooth",
+    });
+    activeId = id;
+  }
 
   function scrollActiveIntoView(container: HTMLElement | null) {
     if (!container || !activeId) return;
@@ -50,6 +139,36 @@
     scrollActiveIntoView(stripEl);
     if (isExpanded) scrollActiveIntoView(listEl);
   });
+
+  $effect(() => {
+    const container = scrollContainer;
+    const content = messageContent;
+    if (!container || !content) return;
+
+    const resizeObserver = new ResizeObserver(scheduleCollectAnchors);
+    resizeObserver.observe(content);
+    container.addEventListener("scroll", scheduleUpdateActiveQuery, {
+      passive: true,
+    });
+    scheduleCollectAnchors();
+
+    return () => {
+      resizeObserver.disconnect();
+      container.removeEventListener("scroll", scheduleUpdateActiveQuery);
+      if (measureFrame !== null) cancelAnimationFrame(measureFrame);
+      if (updateFrame !== null) cancelAnimationFrame(updateFrame);
+      measureFrame = null;
+      updateFrame = null;
+      anchors = new Map();
+      activeId = null;
+    };
+  });
+
+  // 换会话或消息变多时重新量：标记本身变了，锚点也得跟着换。
+  $effect(() => {
+    queries.map((query) => query.id).join("|");
+    scheduleCollectAnchors();
+  });
 </script>
 
 {#if queries.length >= MIN_QUERY_MARKERS}
@@ -69,6 +188,7 @@
         : 'translate-x-[calc(100%+0.5rem)]'}"
       class:pointer-events-auto={expanded}
       class:pointer-events-none={!expanded}
+      class:invisible={!expanded}
       aria-hidden={!expanded}
     >
       <ol
