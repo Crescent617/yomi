@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.4] - 2026-12-07
+
 ### Changed
 
 - 查询导航在消息区右缘常驻：宽屏右侧栏开着时也照常显示，跳转与高亮跟以前一样。
