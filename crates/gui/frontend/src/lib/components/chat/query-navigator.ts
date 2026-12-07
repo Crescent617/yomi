@@ -9,7 +9,7 @@ export interface UserQueryMarker {
 
 const MAX_LABEL_LENGTH = 72;
 
-/** 一条用户消息谈不上导航：滑轨与侧栏的 Queries 一节都按这个门槛出场。 */
+/** 一条用户消息谈不上导航：查询滑轨按这个门槛出场。 */
 export const MIN_QUERY_MARKERS = 2;
 
 export function summarizeUserQuery(text: string): string {
