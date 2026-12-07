@@ -130,11 +130,14 @@
     }
   }
 
+  /** 标记本身的指纹：换会话或消息变多时它变，量锚点与滚动定位都跟着重来。 */
+  const queryKey = $derived(queries.map((query) => query.id).join("|"));
+
   $effect(() => {
     const id = activeId;
     const isExpanded = expanded;
     // Re-anchor when the query set itself shifts under a stable activeId.
-    queries.map((query) => query.id).join("|");
+    void queryKey;
     if (!id) return;
     scrollActiveIntoView(stripEl);
     if (isExpanded) scrollActiveIntoView(listEl);
@@ -166,7 +169,7 @@
 
   // 换会话或消息变多时重新量：标记本身变了，锚点也得跟着换。
   $effect(() => {
-    queries.map((query) => query.id).join("|");
+    void queryKey;
     scheduleCollectAnchors();
   });
 </script>
@@ -183,12 +186,11 @@
     onfocusout={closeWhenFocusLeaves}
   >
     <div
-      class="pointer-events-auto absolute right-0 top-1/2 flex w-80 max-h-[min(28rem,calc(100vh-6rem))] -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-border/40 bg-background p-1.5 shadow-sm transition-transform duration-200 ease-out will-change-transform motion-reduce:transition-none {expanded
-        ? 'translate-x-0'
-        : 'translate-x-[calc(100%+0.5rem)]'}"
+      class="pointer-events-auto absolute right-0 top-1/2 flex w-80 max-h-[min(28rem,calc(100vh-6rem))] -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-border/40 bg-background p-1.5 shadow-sm transition-[transform,opacity] duration-200 ease-out will-change-transform motion-reduce:transition-none {expanded
+        ? 'translate-x-0 opacity-100'
+        : 'translate-x-[calc(100%+0.5rem)] opacity-0'}"
       class:pointer-events-auto={expanded}
       class:pointer-events-none={!expanded}
-      class:invisible={!expanded}
       aria-hidden={!expanded}
     >
       <ol

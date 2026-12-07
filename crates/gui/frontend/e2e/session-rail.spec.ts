@@ -2,8 +2,8 @@ import type { Page } from "@playwright/test";
 import { expect, test } from "@playwright/test";
 
 /**
- * 两种显示方式互斥：侧栏展开时消息区右缘那排气泡与查询滑轨都不挂载，
- * 它们的内容出现在侧栏里。
+ * 两种显示方式互斥：侧栏展开时消息区右缘那排气泡不挂载，内容搬进侧栏；
+ * 查询滑轨不参与这套切换，两种方式下都在。
  */
 
 const created_at = new Date().toISOString();
@@ -153,9 +153,22 @@ test("rail mode takes the bubbles off the message column, the query navigator st
   await expect(navigator).toBeVisible();
   // 收起的展开面板会滑到滑轨右侧——侧栏在的时候那儿就是侧栏，不该露出来。
   const panel = navigator.locator(":scope > div").first();
-  await expect(panel).toHaveCSS("visibility", "hidden");
+  await expect(panel).toHaveCSS("opacity", "0");
   await navigator.hover();
-  await expect(panel).toHaveCSS("visibility", "visible");
+  await expect(panel).toHaveCSS("opacity", "1");
+
+  // 侧栏开着时滑轨的跳转照旧生效：展开的列表里点第 3 条，消息被顶到顶部。
+  // （悬停展开的面板盖住刻度本身，点列表项才是人真实的路径。）
+  await navigator
+    .getByRole("button", { name: "Query 3: inspect this", exact: true })
+    .click();
+  await expect
+    .poll(() =>
+      page
+        .locator('[data-user-query-id="query-3"]')
+        .evaluate((element) => Math.round(element.getBoundingClientRect().top)),
+    )
+    .toBe(16);
 
   // 收窄到气泡档：整排回来，滑轨原地不动。
   await page.setViewportSize({ width: 1200, height: 900 });
