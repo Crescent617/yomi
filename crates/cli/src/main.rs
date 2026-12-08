@@ -53,7 +53,7 @@ enum Commands {
     Cron(CronArgs),
     /// Manage tasks (see `yomi doc tasks`)
     Task(TaskArgs),
-    /// Install, list and remove extension packages (see `yomi doc extension`)
+    /// Install, list and remove extension packages (see `yomi doc ext-pkg`)
     Extension(ExtensionArgs),
     /// Drive platform channels (open a thread with a fresh session)
     Channel(commands::channel::ChannelArgs),

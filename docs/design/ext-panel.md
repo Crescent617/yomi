@@ -199,9 +199,9 @@ serde 不做二次映射），CLI 的 `row["name"]` 改成 `row.name`、`health`
 2. **安装对话框内联帮助**——输入框下方常驻三行示例（缩略版），随输入
    变化不高亮、只作说明；以及一句 "install copies the package into
    <dir>; reinstall = update"。
-3. **规范来源不重复**：完整契约在 `yomi doc extension`（终端）与
+3. **规范来源不重复**：完整契约在 `yomi doc ext-pkg`（终端）与
    `docs/design/ext-packages.md`。对话框角上一个 "Docs" 链接用
-   `opener` 打开仓库文档，或提示在终端跑 `yomi doc extension`。
+   `opener` 打开仓库文档，或提示在终端跑 `yomi doc ext-pkg`。
    **单一真相仍在那两处**，面板只放"够用就好"的摘要；摘要与文档若
    漂移，以文档为准（并记一条维护注意）。
 
@@ -209,7 +209,7 @@ serde 不做二次映射），CLI 的 `row["name"]` 改成 `row.name`、`health`
 
 "教 AI 写插件"在 yomi 里的正解是 **skill**：skill 把知识送进 prompt，
 教 agent 怎么做事（见 AGENTS.md 分工）。现状是**没有**这样的 skill——
-`yomi doc extension` 是给人读的契约，不是给 agent 的触发式工艺指南。
+`yomi doc ext-pkg` 是给人读的契约，不是给 agent 的触发式工艺指南。
 建议补上：
 
 1. **新增 authoring skill**（建议名 `write-extension`，落
@@ -224,7 +224,7 @@ serde 不做二次映射），CLI 的 `row["name"]` 改成 `row.name`、`health`
      `yomi extension remove` 清理。
    - 参考实现：`examples/extensions/demo`（最小全类型样例）与
      `ext/memory-system`（真实包）。
-   - 完整契约指路 `yomi doc extension`。
+   - 完整契约指路 `yomi doc ext-pkg`。
 2. **界面联动**：空态/对话框里的 "Ask the agent to write one" 一键
    把预填 prompt 发进当前会话（例如 "帮我写一个 yomi 扩展包：<用途>"），
    agent 命中 skill 即进入编写流程。用户不必知道 skill 存在。
@@ -313,7 +313,7 @@ serde 不做二次映射），CLI 的 `row["name"]` 改成 `row.name`、`health`
   资产仓（单一真相），并 symlink 进 `~/.agents/skills/`（本机即刻可用，
   与其余资产仓 skill 同法）。
 - ⑥ Docs 指路：不做硬编码 URL 外链，面板内联帮助自足 + 提示终端
-  `yomi doc extension`（也免去离线/开发环境下链接失效）。
+  `yomi doc ext-pkg`（也免去离线/开发环境下链接失效）。
 - ⑦（2026-11-01）列表行直接显示 Reinstall/Remove 为安静 ghost 图标
   （默认灰、hover 转色），不藏进展开；展开详情回归纯信息。本地来源不用
   `file://`，保持纯路径（Folder… 选择器产出绝对路径）。
