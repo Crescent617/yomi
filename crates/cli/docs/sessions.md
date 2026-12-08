@@ -1,5 +1,7 @@
 # 会话
 
+相关：`yomi doc channels`（哪个通道对应哪个会话）、`yomi doc tasks`（任务投递到会话）。
+
 检索、查看、驱动会话；运行态查询；等待跑完。
 
 - `yomi session list`：全部会话（`-d/--dir` 按工作目录过滤）。

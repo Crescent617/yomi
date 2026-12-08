@@ -1,5 +1,7 @@
 # deployment 契约
 
+相关：`yomi doc daemon`（进程生命周期）。
+
 ## readiness 探针
 
 K8s readiness 探针：`exec: ["yomi", "rpc", "hello"]`——与 daemon

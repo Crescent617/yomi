@@ -247,6 +247,8 @@ enum ConfigCommands {
 struct DocArgs {
     /// Topic name (omit to list all topics)
     topic: Option<String>,
+    /// Only this section of the topic (substring of a heading, e.g. `退出码`)
+    section: Option<String>,
 }
 
 #[derive(Parser)]
@@ -597,7 +599,9 @@ async fn main() -> Result<()> {
         Some(Commands::Extension(args)) => run_extension(args).await,
         Some(Commands::Channel(args)) => commands::channel::run(args).await,
         Some(Commands::Doctor(global)) => commands::doctor::run(&global).await,
-        Some(Commands::Doc(args)) => commands::doc::run(args.topic.as_deref()),
+        Some(Commands::Doc(args)) => {
+            commands::doc::run(args.topic.as_deref(), args.section.as_deref())
+        }
         Some(Commands::Version) => {
             println!("v{}", env!("CARGO_PKG_VERSION"));
             Ok(())

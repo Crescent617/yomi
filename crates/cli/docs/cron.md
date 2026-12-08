@@ -1,5 +1,7 @@
 # cron
 
+相关：`yomi doc tasks`（任务账本）、`yomi doc sessions`（一次性班开在哪个会话）。
+
 定时任务（cron job）：到点给会话发消息（agent 响应）或执行 shell 命令。
 
 - `yomi cron list|get|create|update|pause|resume|delete`；`yomi cron trigger <id>` 立即手动触发一次（调试用）。

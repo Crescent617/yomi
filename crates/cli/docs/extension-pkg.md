@@ -1,4 +1,6 @@
-# extension 契约（扩展包）
+# 扩展包契约（extension-pkg）
+
+相关：`yomi doc extensions`（扩展点总览）、`yomi doc cron`（包里常带 cron 任务）。
 
 扩展包 = 一个目录 + 一个 `ext.toml`，把多种扩展资源（cron/hooks/bin/
 snippets）作为**一个东西**安装与卸载。设计全文见

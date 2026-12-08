@@ -1,5 +1,7 @@
 # 飞书卡片触发器契约
 
+相关：`yomi doc channels`（飞书通道）、`yomi doc extensions`（总览）。
+
 `$YOMI_DATA_DIR/channels/feishu_card_triggers/<名>` 一个带执行位的文件
 就是一只触发器，按名路由。执行位开关与符号链接跟随同 hook 约定；名字
 字母开头、仅 `[a-zA-Z0-9_-]`、≤128（拼进文件路径，此校验挡穿越）；点击

@@ -1,5 +1,7 @@
 # 配置
 
+相关：`yomi doc channels`（通道字段、门禁与 connect）、`yomi doc debug`（日志与 rpc）。
+
 ## 命令
 
 | 命令 | 作用 |

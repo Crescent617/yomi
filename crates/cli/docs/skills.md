@@ -1,5 +1,7 @@
 # skills
 
+相关：`yomi doc extension-pkg`（把 skill 与 hook 一起打包安装）、`yomi doc extensions`（其它扩展点）。
+
 skill = 一个目录 + 其中的 `SKILL.md`：frontmatter 声明用途，正文写操作约定。agent 的 system prompt 里带 skill 索引（name + description + path），任务命中 description 时用 `read` 加载正文。
 
 ## 安装

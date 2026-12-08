@@ -1,5 +1,7 @@
 # web_search 工具
 
+相关：`yomi doc config`（`[env]` 注入 KEY）。
+
 内建 `web_search`（feature `websearch` 默认开；`WEBSEARCH_TOOL_NAME` 不门控，权限解析对扩展提供的同名工具仍生效）。引擎按优先级**串行 fallback**，第一个返回非空结果的胜出；全失败时报错拼接各引擎原因（首要诊断入口）。
 
 ## 引擎与启用
