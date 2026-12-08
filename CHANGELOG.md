@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 内置手册新增 `yomi doc channels`：通道的接入命令、各平台能力对照（群聊/主动推送/卡片/媒体）、门禁与白名单字段、改配置后的生效方式，以及微信通道的三条限制。
+
 ## [0.13.6] - 2026-12-08
 
 ### Changed

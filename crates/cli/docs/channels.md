@@ -1,0 +1,66 @@
+# 通道（channels）
+
+## 命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `yomi channel connect <feishu\|weixin>` | 扫码换凭据并写进配置（进程内跑完，不需要 daemon 在跑）。`feishu` 可加 `--domain lark`；`weixin` 支持 `--qr-png <路径>`、`--verify-code <数字>`、`--timeout <秒>` |
+| `yomi channel new-thread --chat <oc_> --text <任务>` | 在飞书群起一个新话题，并在绑定该话题的新会话里执行任务；返回 `session_id` / `thread_url` |
+| `yomi doctor` | 自检里有一节 channels：在线实例、凭据错误、探活结果 |
+
+IM 内的命令（通道会话里发）：`/bind <session_id>` 把本对话改绑到已有会话（admin）；`/thread <文本>` 一次性开话题，`/threads on\|off\|reset` 按群覆盖话题回复；`/settings` 改本通道的模型、审批级别、观察项；`/cron` 只看发往本会话的定时任务，`--all` 看全部。
+
+`/channel connect <platform>` 是 GUI 与 TUI 里的同一个入口。注意区分：`/bind` 是「把这段聊天绑到某个会话」，`/channel connect` 是「接入一个新的平台通道」。
+
+## 平台能力对照
+
+| 能力 | feishu | telegram | weixin（个人号，腾讯 iLink） |
+| --- | --- | --- | --- |
+| 群聊 | 有，需 @ 触发 | 有 | 没有，只能单聊 |
+| 主动推送（cron 投递） | 可以 | 可以 | **不行**：只能在你最后一条消息后 24 小时内回 |
+| 状态卡片 / 表情回应 | 有 | 无 | 无（进度只用「正在输入」） |
+| 话题（thread） | 有 | 引用回复 | 无 |
+| 图片 / 文件 | 双向 | 双向 | 双向，单条上限 25 MiB；语音只取微信自带转写 |
+| 云文档评论触发 | 有 | 无 | 无 |
+| 运行轨迹 | 默认附折叠面板 | 默认不附 | 默认不附（`tool_trace = true` 可开） |
+
+## 配置结构
+
+```toml
+[[channels]]
+name = "weixin"          # 通道实例名，唯一
+enabled = true
+allowed_users = ["o9cq…@im.wechat"]   # 空 = 不限制
+
+  [channels.platform]
+  type = "weixin"        # feishu | telegram | weixin
+  bot_token = "…"        # 扫码得到
+```
+
+`feishu` 要 `app_id` + `app_secret`，`telegram` 要 `token`，`weixin` 要 `bot_token`（可选 `base_url` / `account_id`）。门禁与观察项都是通道级字段，不写就是默认值：
+
+- 名单：`allowed_users` / `allowed_chats`（空 = 全放行）、`blocked_users` / `blocked_chats`（最高优先）、`chat_users`（按群追加 `chat_id → [用户]`，`"*"` = 该群全放）、`admin_users`（`/restart`、`/permits`、审批按钮的鉴权）。
+- 观察项：`observability`（状态卡与运行回执）、`tool_trace`、`history_context`（触发时注入最近几条）、`reply_in_thread`、`mid_run_split`、`auto_approve_level`。
+
+字段全量见 `yomi doc config` 与仓库 `docs/CONFIG.md`。
+
+## 生效方式
+
+`yomi daemon reload` 对通道是实例级收敛：门禁参数（名单、`require_mention` 等）就地换；**增删通道、启停、换凭据**走蓝绿重建（先探活再切换，凭据改错会保留旧连接）。值类之外的资源类字段（`data_dir`、`[env]` 等）仍需 `yomi daemon restart`。
+
+`yomi channel connect` 写配置是**整块替换**同名通道块：手写的名单、`observability`、`enabled = false` 都会被覆盖，写前原文件留在 `config.toml.bind-bak`。
+
+## 微信通道要记住的三件事
+
+1. **只能被动回**：用户最后一条消息之后 24 小时内、条数有限。超窗口服务端拒绝，客户端无解——别用它做定时任务的主动投递。
+2. **一条消息一个 item**：文本与媒体分两条发，说明文字先单独发一条。
+3. **token 会失效**：服务端回 `ret -14` 时只能重新扫码 `yomi channel connect weixin`；`ret -2` 是超出 24 小时窗口或越权发送。
+
+媒体：入站图片下载后进上下文，文件与视频下载到工作区附件目录；出站按扩展名自动选图片/视频/文件气泡。语音只取微信自带的转写文字，没有转写就留一行说明。
+
+## 排查
+
+- 日志里通道起没起：`starting channel channel=<name>`；微信另有 `starting WeChat (iLink) long-poll receiver`。
+- 凭据坏：飞书看 `doctor` 的 channels 行与 `await_ready` 探活结果；微信看 `ret -14`。
+- 消息进不来：先看 `allowed_users` / `blocked_users` / `require_mention` 三道门（名单外收到 🙏 或无回复，屏蔽名单完全静默），再看通道是否在线。
+- 回复发不出去：微信多为 24 小时窗口；飞书多为应用缺权限（`doctor` 与错误信息里都点得出缺哪项）。
