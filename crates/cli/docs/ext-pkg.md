@@ -13,10 +13,11 @@ snippet 快照拼装）。
 用于开发。install 一律实体复制进 `extensions/<名>`——源仓之后怎么
 变都不影响已装内容，重装才是更新。
 
-**快速体验**（仓库自带示例包）：
+**快速体验**（clone 本仓库后，用自带的示例包）：
 
 ```bash
-yomi extension install ~/repos/yomi/examples/extensions/demo
+git clone --depth 1 https://github.com/Crescent617/yomi
+yomi extension install yomi/examples/extensions/demo
 yomi extension list
 yomi extension remove demo
 ```

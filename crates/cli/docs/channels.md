@@ -18,7 +18,7 @@ IM 内的命令（通道会话里发）：`/bind <session_id>` 把本对话改�
 
 | 能力 | feishu | telegram | weixin（个人号，腾讯 iLink） |
 | --- | --- | --- | --- |
-| 群聊 | 有，需 @ 触发 | 有 | 没有，只能单聊 |
+| 群聊 | 有，默认需 @ 触发 | 有，默认需 @ 触发 | 没有，只能单聊 |
 | 主动推送（cron 投递） | 可以 | 可以 | **不行**：只能在你最后一条消息后 24 小时内回 |
 | 状态卡片 / 表情回应 | 有 | 无 | 无（进度只用「正在输入」） |
 | 话题（thread） | 有 | 引用回复 | 无 |
@@ -44,11 +44,11 @@ allowed_users = ["o9cq…@im.wechat"]   # 空 = 不限制
 - 名单：`allowed_users` / `allowed_chats`（空 = 全放行）、`blocked_users` / `blocked_chats`（最高优先）、`chat_users`（按群追加 `chat_id → [用户]`，`"*"` = 该群全放）、`admin_users`（`/restart`、`/permits`、审批按钮的鉴权）。
 - 观察项：`observability`（状态卡与运行回执）、`tool_trace`、`history_context`（触发时注入最近几条）、`reply_in_thread`、`mid_run_split`、`auto_approve_level`。
 
-字段全量见 `yomi doc config` 与仓库 `docs/CONFIG.md`。
+字段全量用 `yomi config schema` 查（由代码生成）。
 
 ## 生效方式
 
-`yomi daemon reload` 对通道是实例级收敛：门禁参数就地换，**增删通道、启停、换凭据**走蓝绿重建（先探活再切换，凭据改错保留旧连接）。完整的分段规则见 `yomi doc config`。
+门禁参数改完 `reload` 就地生效，**增删通道、启停、换凭据**会走蓝绿重建（凭据改错保留旧连接）。完整的分段规则见 `yomi doc config`。
 
 `yomi channel connect` 写配置是**整块替换**同名通道块：手写的名单、`observability`、`enabled = false` 都会被覆盖，写前原文件留在 `config.toml.bak`（含凭据明文，权限 0600；只有一份，再连一次会覆盖它）。
 

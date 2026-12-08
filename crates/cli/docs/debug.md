@@ -8,7 +8,7 @@
 - `yomi rpc <method> [params-json]`：wire 协议逃生舱口；`--help` 列全部方法、`<method> --help` 显示参数 schema（无需 daemon）。流式方法（subscribe）只回 ack，事件流用 `events`。
 - `yomi usage`：token 用量统计（`-n` 天数，`--model`/`--provider` 过滤）。
 - `yomi gc`：清理过期会话、无属主文件、cache.db。默认 dry-run，`--yes` 才真删；`--vacuum` 压缩。`[gc] auto` 配置可每天自动清。
-- `yomi doctor`：daemon/channels/cron/存储/配置整体自检，任一 ❌ 即 exit 1（重启后自检、发版门禁）。
+- `yomi doctor`：daemon、channels、cron、存储、配置整体自检，任一 ❌ 即 exit 1——重启后自检、发版门禁都用它。
 - 日志：`~/.yomi/logs/daemon.<date>.log`（`tui.`/`run.` 前缀同理）。
 - 与生产并行的隔离测试 daemon（随便折腾）：
 
