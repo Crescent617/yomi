@@ -629,10 +629,10 @@ impl Model {
                     // 重入：取消上一轮轮询，并通知 daemon 丢弃旧会话
                     if let Some(old) = self.bind_flow.take() {
                         old.cancel.cancel();
-                        if let Some(old_id) = old.bind_id {
+                        if let Some(old_id) = old.connect_id {
                             let coord = Arc::clone(&self.kernel);
                             tokio::spawn(async move {
-                                if let Err(e) = coord.channel_bind_cancel(old_id).await {
+                                if let Err(e) = coord.channel_connect_cancel(old_id).await {
                                     tracing::debug!("bind cancel notify failed: {e}");
                                 }
                             });
@@ -641,10 +641,10 @@ impl Model {
                     let cancel = tokio_util::sync::CancellationToken::new();
                     self.bind_generation += 1;
                     let generation = self.bind_generation;
-                    self.bind_flow = Some(super::types::BindFlow {
+                    self.bind_flow = Some(super::types::ConnectFlow {
                         generation,
                         cancel: cancel.clone(),
-                        bind_id: None,
+                        connect_id: None,
                         dialog_open: false,
                     });
                     spawn_bind_flow(
@@ -656,50 +656,50 @@ impl Model {
                     );
                     None
                 }
-                Msg::BindUpdate(view) => {
+                Msg::ConnectUpdate(view) => {
                     // 无进行中的流程（弹窗已关/已取消）——丢弃迟到的轮询更新，
                     // 否则已关闭的弹窗会被重新弹出。
                     let flow = self.bind_flow.as_mut()?;
-                    // 代际过滤：begin 视图会无条件覆盖 bind_id，重入 /channel connect
+                    // 代际过滤：begin 视图会无条件覆盖 connect_id，重入 /channel connect
                     // 前旧流程迟到的视图不得落到新流程上。旧会话可能从未
-                    // 收到取消通知（重入时旧流程 bind_id 尚未回填），丢弃
+                    // 收到取消通知（重入时旧流程 connect_id 尚未回填），丢弃
                     // 视图时顺手回收——cancel 幂等，已取消的会话是 no-op。
                     if view.generation != flow.generation {
-                        if !view.bind_id.is_empty() {
+                        if !view.connect_id.is_empty() {
                             let coord = Arc::clone(&self.kernel);
-                            let bind_id = view.bind_id.clone();
+                            let connect_id = view.connect_id.clone();
                             tokio::spawn(async move {
-                                if let Err(e) = coord.channel_bind_cancel(bind_id).await {
+                                if let Err(e) = coord.channel_connect_cancel(connect_id).await {
                                     tracing::debug!("stale bind view cancel failed: {e}");
                                 }
                             });
                         }
                         return None;
                     }
-                    if view.bind_id.is_empty() || !view.url.is_empty() {
+                    if view.connect_id.is_empty() || !view.url.is_empty() {
                         // begin 结果视图（失败带错误 / 成功带链接）：弹出弹窗
-                        if !view.bind_id.is_empty() {
-                            flow.bind_id = Some(view.bind_id.clone());
+                        if !view.connect_id.is_empty() {
+                            flow.connect_id = Some(view.connect_id.clone());
                         }
                         flow.dialog_open = true;
                         if let Err(e) = self.app.attr(
-                            &Id::BindDialog,
+                            &Id::ConnectDialog,
                             Attribute::Custom(attr::DIALOG_SHOW),
                             AttrValue::Payload(tuirealm::props::PropPayload::Any(Box::new(view))),
                         ) {
                             tracing::warn!("Failed to show bind dialog: {e}");
                         }
-                        self.set_focus(&Id::BindDialog);
+                        self.set_focus(&Id::ConnectDialog);
                     } else {
                         // 轮询状态更新：仅当属于当前会话且弹窗可见时原地刷新；
-                        // 不动焦点——绑定期间可能有权限审批等其他弹窗在工作。
-                        if flow.bind_id.as_deref() != Some(view.bind_id.as_str())
+                        // 不动焦点——连接期间可能有权限审批等其他弹窗在工作。
+                        if flow.connect_id.as_deref() != Some(view.connect_id.as_str())
                             || !flow.dialog_open
                         {
                             return None;
                         }
                         if let Err(e) = self.app.attr(
-                            &Id::BindDialog,
+                            &Id::ConnectDialog,
                             Attribute::Custom(attr::DIALOG_SHOW),
                             AttrValue::Payload(tuirealm::props::PropPayload::Any(Box::new(view))),
                         ) {
@@ -1139,13 +1139,13 @@ impl Model {
                 }
                 Msg::CloseBindDialog => {
                     // 停掉后台轮询任务、通知 daemon 丢弃会话，
-                    // 之后迟到的 BindUpdate 因流程回收被丢弃
+                    // 之后迟到的 ConnectUpdate 因流程回收被丢弃
                     if let Some(flow) = self.bind_flow.take() {
                         flow.cancel.cancel();
-                        if let Some(bind_id) = flow.bind_id {
+                        if let Some(connect_id) = flow.connect_id {
                             let coord = Arc::clone(&self.kernel);
                             tokio::spawn(async move {
-                                if let Err(e) = coord.channel_bind_cancel(bind_id).await {
+                                if let Err(e) = coord.channel_connect_cancel(connect_id).await {
                                     tracing::debug!("bind cancel notify failed: {e}");
                                 }
                             });
@@ -1153,7 +1153,7 @@ impl Model {
                     }
                     // Hide bind dialog and return focus to input box
                     if let Err(e) = self.app.attr(
-                        &Id::BindDialog,
+                        &Id::ConnectDialog,
                         Attribute::Custom(attr::DIALOG_HIDE),
                         AttrValue::Flag(true),
                     ) {
@@ -1182,24 +1182,24 @@ fn spawn_bind_flow(
     generation: u64,
 ) {
     tokio::spawn(async move {
-        let view = match coord.channel_bind_begin(platform.clone(), None).await {
+        let view = match coord.channel_connect_begin(platform.clone(), None).await {
             Ok(begun) => {
                 if cancel.is_cancelled() {
-                    let _ = coord.channel_bind_cancel(begun.bind_id).await;
+                    let _ = coord.channel_connect_cancel(begun.connect_id).await;
                     return;
                 }
                 let interval = std::time::Duration::from_millis(begun.poll_interval_ms.max(1000));
-                tokio::spawn(bind_poll_loop(
+                tokio::spawn(connect_poll_loop(
                     Arc::clone(&coord),
                     tx.clone(),
                     cancel.clone(),
-                    begun.bind_id.clone(),
+                    begun.connect_id.clone(),
                     begun.platform.clone(),
                     interval,
                     generation,
                 ));
-                crate::msg::BindView {
-                    bind_id: begun.bind_id,
+                crate::msg::ConnectView {
+                    connect_id: begun.connect_id,
                     generation,
                     platform: begun.platform,
                     url: begun.url,
@@ -1211,8 +1211,8 @@ fn spawn_bind_flow(
                 if cancel.is_cancelled() {
                     return;
                 }
-                crate::msg::BindView {
-                    bind_id: String::new(),
+                crate::msg::ConnectView {
+                    connect_id: String::new(),
                     generation,
                     platform,
                     url: String::new(),
@@ -1221,20 +1221,20 @@ fn spawn_bind_flow(
                 }
             }
         };
-        if let Err(e) = tx.send(Msg::BindUpdate(view)) {
+        if let Err(e) = tx.send(Msg::ConnectUpdate(view)) {
             tracing::debug!("cmd channel closed, dropping bind view: {e}");
         }
     });
 }
 
-/// 绑定轮询循环：串行 poll 直到终态（success/expired/failed）、daemon
+/// 连接轮询循环：串行 poll 直到终态（success/expired/failed）、daemon
 /// 重启（连接中断）或流程取消。瞬时错误（网络抖动等）不终止轮询，
 /// 把错误亮给弹窗，不留在假 waiting。
-async fn bind_poll_loop(
+async fn connect_poll_loop(
     coord: Arc<dyn KernelApi>,
     tx: tokio::sync::mpsc::UnboundedSender<Msg>,
     cancel: tokio_util::sync::CancellationToken,
-    bind_id: String,
+    connect_id: String,
     platform: String,
     interval: std::time::Duration,
     generation: u64,
@@ -1247,7 +1247,7 @@ async fn bind_poll_loop(
         if cancel.is_cancelled() {
             break;
         }
-        match coord.channel_bind_poll(bind_id.clone(), None).await {
+        match coord.channel_connect_poll(connect_id.clone(), None).await {
             Ok(p) => {
                 // need_verify_code 在 TUI 里做不了输入（弹窗没有输入框）：
                 // 当成终态停下，把「去 CLI 带上 --verify-code」说清楚。
@@ -1255,7 +1255,7 @@ async fn bind_poll_loop(
                 // 用户按指引去 CLI 重扫时两边会撞。
                 let needs_code = p.status == "need_verify_code";
                 if needs_code {
-                    let _ = coord.channel_bind_cancel(bind_id.clone()).await;
+                    let _ = coord.channel_connect_cancel(connect_id.clone()).await;
                 }
                 let done =
                     needs_code || matches!(p.status.as_str(), "success" | "expired" | "failed");
@@ -1273,8 +1273,8 @@ async fn bind_poll_loop(
                     p.status
                 };
                 if tx
-                    .send(Msg::BindUpdate(crate::msg::BindView {
-                        bind_id: bind_id.clone(),
+                    .send(Msg::ConnectUpdate(crate::msg::ConnectView {
+                        connect_id: connect_id.clone(),
                         generation,
                         platform: platform.clone(),
                         // 换码时 daemon 会带回新链接；空串表示沿用弹窗里已有那张。
@@ -1294,8 +1294,8 @@ async fn bind_poll_loop(
                 let msg = e.to_string();
                 // daemon 重启后旧会话不存在——终态，重试无意义。
                 if msg.contains("unknown bind session") {
-                    let _ = tx.send(Msg::BindUpdate(crate::msg::BindView {
-                        bind_id: bind_id.clone(),
+                    let _ = tx.send(Msg::ConnectUpdate(crate::msg::ConnectView {
+                        connect_id: connect_id.clone(),
                         generation,
                         platform: platform.clone(),
                         url: String::new(),
@@ -1307,13 +1307,13 @@ async fn bind_poll_loop(
                     }));
                     break;
                 }
-                // daemon 重启（绑定成功触发）会掐断连接——这不是失败，
+                // daemon 重启（连接成功触发）会掐断连接——这不是失败，
                 // 是「正在重启」。
                 let restarting = msg.contains("connection_closed")
                     || msg.contains("Connection to kernel daemon");
                 if restarting {
-                    let _ = tx.send(Msg::BindUpdate(crate::msg::BindView {
-                        bind_id: bind_id.clone(),
+                    let _ = tx.send(Msg::ConnectUpdate(crate::msg::ConnectView {
+                        connect_id: connect_id.clone(),
                         generation,
                         platform: platform.clone(),
                         url: String::new(),
@@ -1322,8 +1322,8 @@ async fn bind_poll_loop(
                     }));
                 } else {
                     tracing::warn!("bind poll failed: {e}");
-                    let _ = tx.send(Msg::BindUpdate(crate::msg::BindView {
-                        bind_id: bind_id.clone(),
+                    let _ = tx.send(Msg::ConnectUpdate(crate::msg::ConnectView {
+                        connect_id: connect_id.clone(),
                         generation,
                         platform: platform.clone(),
                         url: String::new(),

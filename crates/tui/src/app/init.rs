@@ -364,8 +364,8 @@ impl Model {
 
         // Mount bind dialog component (hidden by default)
         app.mount(
-            Id::BindDialog,
-            Box::new(crate::components::BindDialog::new()),
+            Id::ConnectDialog,
+            Box::new(crate::components::ConnectDialog::new()),
             vec![Sub::new(EventClause::Any, SubClause::Always)],
         )?;
 

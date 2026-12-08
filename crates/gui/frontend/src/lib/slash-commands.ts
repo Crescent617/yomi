@@ -9,7 +9,7 @@ import * as api from "./api";
 import { showNotification } from "./state.svelte";
 import { forkSession } from "./session";
 import { askBtw } from "./btw.svelte";
-import { startBind } from "./bind.svelte";
+import { startConnect } from "./connect.svelte";
 import { SLASH_COMMANDS } from "./commands";
 import { buildContentBlocks, type TaggedContentBlock } from "./types";
 
@@ -188,7 +188,7 @@ export async function runSessionCommand(
         // 平台名交给内核判（它认 feishu / lark / weixin，含 wechat 别名，
         // 未知平台会给出可用列表），前端不另立一份白名单。
         const platform = parts[2]?.toLowerCase() ?? "feishu";
-        await startBind(platform);
+        await startConnect(platform);
         return "handled";
       }
       default:

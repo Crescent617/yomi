@@ -486,26 +486,26 @@ impl KernelApi for Kernel {
         Self::preview_system_prompt(self, working_dir, session_id).await
     }
 
-    async fn channel_bind_begin(
+    async fn channel_connect_begin(
         &self,
         platform: String,
         domain: Option<String>,
-    ) -> Result<crate::channels::bind::BindBegin> {
+    ) -> Result<crate::channels::connect::ConnectBegin> {
         self.bind_sessions.begin(&platform, domain.as_deref()).await
     }
 
-    async fn channel_bind_poll(
+    async fn channel_connect_poll(
         &self,
-        bind_id: String,
+        connect_id: String,
         verify_code: Option<String>,
-    ) -> Result<crate::channels::bind::BindPoll> {
+    ) -> Result<crate::channels::connect::ConnectPoll> {
         self.bind_sessions
-            .poll(&bind_id, verify_code.as_deref())
+            .poll(&connect_id, verify_code.as_deref())
             .await
     }
 
-    async fn channel_bind_cancel(&self, bind_id: String) -> Result<()> {
-        self.bind_sessions.cancel(&bind_id).await;
+    async fn channel_connect_cancel(&self, connect_id: String) -> Result<()> {
+        self.bind_sessions.cancel(&connect_id).await;
         Ok(())
     }
 

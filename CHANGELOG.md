@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `yomi channel connect` 写配置前的备份改名为 `config.toml.bak`（原来是 `config.toml.bind-bak`，名字里的 bind 已被 `channel connect` 取代）。
+
 ### Added
 
 - 内置手册新增 `yomi doc channels`：通道的接入命令、各平台能力对照（群聊/主动推送/卡片/媒体）、门禁与白名单字段、改配置后的生效方式，以及微信通道的三条限制。

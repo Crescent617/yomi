@@ -8,12 +8,12 @@ use kernel::types::ContentBlock;
 
 /// 通道连接弹窗的视图状态（`/channel connect`）
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BindView {
-    /// 所属绑定会话 id；begin 失败的视图为空串。
+pub struct ConnectView {
+    /// 所属连接会话 id；begin 失败的视图为空串。
     /// 轮询更新凭它过滤跨会话的迟到消息（关闭后立刻重绑的场景）。
-    pub bind_id: String,
+    pub connect_id: String,
     /// 产生该视图的连接流程代际——重入之后，旧流程迟到的
-    /// begin 视图不得落到新流程上（begin 视图会无条件覆盖 `bind_id`）。
+    /// begin 视图不得落到新流程上（begin 视图会无条件覆盖 `connect_id`）。
     pub generation: u64,
     /// `feishu` / `weixin`——弹窗按它选标题与提示。
     pub platform: String,
@@ -151,7 +151,7 @@ pub enum Msg {
     // 连接通道 (/channel connect)
     CommandConnect(Option<String>), // /channel connect [platform] - 申请二维码并弹窗
     ChannelUsage,                   // /channel 单独出现：给用法提示
-    BindUpdate(BindView),           // 连接状态更新（链接/轮询状态）
+    ConnectUpdate(ConnectView),     // 连接状态更新（链接/轮询状态）
 
     // Context window (/ctx)
     CommandCtx(Option<String>), // /ctx [value|reset] - query or set the session override

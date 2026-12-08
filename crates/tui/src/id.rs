@@ -14,6 +14,6 @@ pub enum Id {
     ModelPicker,      // Fuzzy finder for model switching (/models)
     CheckpointPicker, // Fuzzy finder for checkpoint rewind (/rewind)
     HelpDialog,       // Help dialog for keyboard shortcuts
-    BindDialog,       // 连接通道弹窗 (/channel connect)
+    ConnectDialog,    // 连接通道弹窗 (/channel connect)
     TodoList,         // Floating todo list panel
 }

@@ -138,14 +138,14 @@ impl KernelServer {
                             .map_err(|e| crate::types::KernelError::Serde(e.to_string()))
                     }),
             ),
-            ReqMethod::ChannelBindPoll {
-                bind_id,
+            ReqMethod::ChannelConnectPoll {
+                connect_id,
                 verify_code,
             } => {
                 match self
                     .kernel
                     .bind_sessions
-                    .poll(&bind_id, verify_code.as_deref())
+                    .poll(&connect_id, verify_code.as_deref())
                     .await
                 {
                     Err(e) => rpc_error("channel_bind_poll_failed", e.to_string()),
@@ -156,7 +156,7 @@ impl KernelServer {
                             && self
                                 .kernel
                                 .bind_sessions
-                                .mark_restart_signalled(&bind_id)
+                                .mark_restart_signalled(&connect_id)
                                 .await
                         {
                             match &self.restart_tx {
@@ -184,8 +184,8 @@ impl KernelServer {
                     }
                 }
             }
-            ReqMethod::ChannelBindCancel { bind_id } => {
-                self.kernel.bind_sessions.cancel(&bind_id).await;
+            ReqMethod::ChannelBindCancel { connect_id } => {
+                self.kernel.bind_sessions.cancel(&connect_id).await;
                 RespBody::Ok {
                     result: serde_json::Value::Null,
                 }

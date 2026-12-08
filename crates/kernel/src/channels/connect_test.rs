@@ -5,8 +5,8 @@ use super::*;
 
 const BLOCK: &str = "[[channels]]\nname = \"feishu-bot\"\nenabled = true\nadmin_users = [\"ou_x\"]\n\n[channels.platform]\ntype = \"feishu\"\napp_id = \"cli_a\"\napp_secret = \"sec_a\"\n";
 
-fn test_sessions() -> BindSessions {
-    BindSessions::new(crate::config::test_store(
+fn test_sessions() -> ConnectSessions {
+    ConnectSessions::new(crate::config::test_store(
         std::sync::Arc::new(std::collections::BTreeMap::new()),
         "test",
     ))
@@ -21,8 +21,12 @@ fn creds() -> Credentials {
     }
 }
 
-fn session(platform: BindPlatform, state: FlowState, outcome: Option<BindOutcome>) -> BindSession {
-    BindSession {
+fn session(
+    platform: ConnectPlatform,
+    state: FlowState,
+    outcome: Option<ConnectOutcome>,
+) -> ConnectSession {
+    ConnectSession {
         platform,
         channel_name: platform.default_channel_name(),
         state,
@@ -106,55 +110,58 @@ fn find_channel_blocks_edge_cases() {
 #[test]
 fn platform_parse_accepts_both_platforms() {
     assert!(matches!(
-        BindPlatform::parse("feishu"),
-        Ok(BindPlatform::Feishu)
+        ConnectPlatform::parse("feishu"),
+        Ok(ConnectPlatform::Feishu)
     ));
     assert!(matches!(
-        BindPlatform::parse("Feishu"),
-        Ok(BindPlatform::Feishu)
+        ConnectPlatform::parse("Feishu"),
+        Ok(ConnectPlatform::Feishu)
     ));
     // weixin 只在编进该 feature 的构建里能扫码连接（没编进来要明确报错，
     // 不能静默降级成别的平台）。
     if cfg!(feature = "weixin") {
         assert!(matches!(
-            BindPlatform::parse("weixin"),
-            Ok(BindPlatform::Weixin)
+            ConnectPlatform::parse("weixin"),
+            Ok(ConnectPlatform::Weixin)
         ));
         // wechat 是同一个东西的常用叫法。
         assert!(matches!(
-            BindPlatform::parse("WeChat"),
-            Ok(BindPlatform::Weixin)
+            ConnectPlatform::parse("WeChat"),
+            Ok(ConnectPlatform::Weixin)
         ));
     } else {
-        let err = BindPlatform::parse("weixin").unwrap_err();
+        let err = ConnectPlatform::parse("weixin").unwrap_err();
         assert!(err.to_string().contains("weixin"), "unexpected: {err}");
     }
 
     // 能扫码连接的只有这两个；别的平台要说清支持什么。
-    let err = BindPlatform::parse("telegram").unwrap_err();
+    let err = ConnectPlatform::parse("telegram").unwrap_err();
     assert!(err.to_string().contains("telegram"), "unexpected: {err}");
     assert!(err.to_string().contains("weixin"), "unexpected: {err}");
 
-    assert_eq!(BindPlatform::Feishu.default_channel_name(), "feishu-bot");
-    assert_eq!(BindPlatform::Weixin.default_channel_name(), "weixin-bot");
-    assert_eq!(BindPlatform::Weixin.platform_type(), "weixin");
+    assert_eq!(ConnectPlatform::Feishu.default_channel_name(), "feishu-bot");
+    assert_eq!(ConnectPlatform::Weixin.default_channel_name(), "weixin-bot");
+    assert_eq!(ConnectPlatform::Weixin.platform_type(), "weixin");
 }
 
 #[test]
 fn domain_parse() {
     assert!(matches!(
-        BindDomain::parse("feishu"),
-        Ok(BindDomain::Feishu)
+        ConnectDomain::parse("feishu"),
+        Ok(ConnectDomain::Feishu)
     ));
-    assert!(matches!(BindDomain::parse("lark"), Ok(BindDomain::Lark)));
-    assert!(BindDomain::parse("telegram").is_err());
+    assert!(matches!(
+        ConnectDomain::parse("lark"),
+        Ok(ConnectDomain::Lark)
+    ));
+    assert!(ConnectDomain::parse("telegram").is_err());
 }
 
 // ── 结果状态映射 ───────────────────────────────────────────────────
 
 #[test]
 fn pending_apply_maps_to_retryable_status() {
-    let outcome = BindOutcome::PendingApply {
+    let outcome = ConnectOutcome::PendingApply {
         creds: creds(),
         error: "disk full".into(),
     };
@@ -172,7 +179,10 @@ fn pending_apply_maps_to_retryable_status() {
 #[test]
 fn granted_maps_to_retryable_status() {
     // Granted（凭据到手、落盘进行中）按可重试状态呈现，客户端继续轮询
-    let poll = outcome_to_poll(Some(&BindOutcome::Granted(creds())), Duration::from_secs(5));
+    let poll = outcome_to_poll(
+        Some(&ConnectOutcome::Granted(creds())),
+        Duration::from_secs(5),
+    );
     assert_eq!(poll.status, "pending_apply");
     assert!(poll.error.is_none());
     let json = serde_json::to_string(&poll).unwrap();
@@ -191,20 +201,20 @@ fn no_outcome_is_waiting() {
 #[tokio::test]
 async fn a_finished_session_replays_without_touching_the_platform() {
     let sessions = test_sessions();
-    let bind_id = "bind_test".to_string();
+    let connect_id = "connect_test".to_string();
     sessions.sessions.lock().await.insert(
-        bind_id.clone(),
+        connect_id.clone(),
         session(
-            BindPlatform::Feishu,
+            ConnectPlatform::Feishu,
             feishu_state(),
-            Some(BindOutcome::Success {
+            Some(ConnectOutcome::Success {
                 account: "cli_a".into(),
                 owner: None,
             }),
         ),
     );
     // 真会去打网络的话这里会失败（假域名）——重放路径必须在平台调用之前返回。
-    let poll = sessions.poll(&bind_id, None).await.unwrap();
+    let poll = sessions.poll(&connect_id, None).await.unwrap();
     assert_eq!(poll.status, "success");
     assert_eq!(poll.account_id.as_deref(), Some("cli_a"));
 }
@@ -212,12 +222,12 @@ async fn a_finished_session_replays_without_touching_the_platform() {
 #[tokio::test]
 async fn an_expired_session_reports_expired() {
     let sessions = test_sessions();
-    let bind_id = "bind_expired".to_string();
-    let mut s = session(BindPlatform::Feishu, feishu_state(), None);
+    let connect_id = "bind_expired".to_string();
+    let mut s = session(ConnectPlatform::Feishu, feishu_state(), None);
     s.expires_at = Instant::now() - Duration::from_secs(1);
-    sessions.sessions.lock().await.insert(bind_id.clone(), s);
+    sessions.sessions.lock().await.insert(connect_id.clone(), s);
 
-    let poll = sessions.poll(&bind_id, None).await.unwrap();
+    let poll = sessions.poll(&connect_id, None).await.unwrap();
     assert_eq!(poll.status, "expired");
     assert!(poll.error.is_some());
 }
@@ -232,21 +242,21 @@ async fn unknown_session_is_an_error() {
 #[tokio::test]
 async fn restart_signalled_is_one_shot() {
     let sessions = test_sessions();
-    let bind_id = "bind_test".to_string();
+    let connect_id = "connect_test".to_string();
     sessions.sessions.lock().await.insert(
-        bind_id.clone(),
+        connect_id.clone(),
         session(
-            BindPlatform::Feishu,
+            ConnectPlatform::Feishu,
             feishu_state(),
-            Some(BindOutcome::Success {
+            Some(ConnectOutcome::Success {
                 account: "cli_a".into(),
                 owner: None,
             }),
         ),
     );
     // 仅第一次置位成功（触发重启），重复 poll 到 success 不再触发
-    assert!(sessions.mark_restart_signalled(&bind_id).await);
-    assert!(!sessions.mark_restart_signalled(&bind_id).await);
+    assert!(sessions.mark_restart_signalled(&connect_id).await);
+    assert!(!sessions.mark_restart_signalled(&connect_id).await);
     // 未知会话不触发
     assert!(!sessions.mark_restart_signalled("bind_nonexistent").await);
 }
@@ -254,13 +264,13 @@ async fn restart_signalled_is_one_shot() {
 #[tokio::test]
 async fn cancel_drops_the_session() {
     let sessions = test_sessions();
-    let bind_id = "bind_test".to_string();
+    let connect_id = "connect_test".to_string();
     sessions.sessions.lock().await.insert(
-        bind_id.clone(),
-        session(BindPlatform::Feishu, feishu_state(), None),
+        connect_id.clone(),
+        session(ConnectPlatform::Feishu, feishu_state(), None),
     );
-    sessions.cancel(&bind_id).await;
-    assert!(sessions.sessions.lock().await.get(&bind_id).is_none());
+    sessions.cancel(&connect_id).await;
+    assert!(sessions.sessions.lock().await.get(&connect_id).is_none());
 }
 
 // ── 落盘 ───────────────────────────────────────────────────────────
@@ -336,7 +346,7 @@ fn apply_credentials_backs_up_existing_config() {
     std::fs::write(&path, "[agent]\ndefault_model = \"m\"\n").unwrap();
 
     apply_credentials(&path, "feishu-bot", "feishu", "cli_x", "sec_x", None).unwrap();
-    let backup = std::fs::read_to_string(dir.join("config.toml.bind-bak")).unwrap();
+    let backup = std::fs::read_to_string(dir.join("config.toml.bak")).unwrap();
     assert_eq!(backup, "[agent]\ndefault_model = \"m\"\n");
 
     std::fs::remove_dir_all(&dir).ok();
@@ -352,7 +362,7 @@ fn backup_file_is_private() {
     std::fs::write(&path, "[agent]\ndefault_model = \"m\"\n").unwrap();
 
     apply_credentials(&path, "feishu-bot", "feishu", "cli_x", "sec_x", None).unwrap();
-    let mode = std::fs::metadata(dir.join("config.toml.bind-bak"))
+    let mode = std::fs::metadata(dir.join("config.toml.bak"))
         .unwrap()
         .permissions()
         .mode()
@@ -398,11 +408,11 @@ fn apply_credentials_read_failure_does_not_clobber() {
 fn backup_path_appends_suffix_preserving_extension() {
     assert_eq!(
         backup_path(std::path::Path::new("/x/config.toml")),
-        std::path::PathBuf::from("/x/config.toml.bind-bak")
+        std::path::PathBuf::from("/x/config.toml.bak")
     );
     assert_eq!(
         backup_path(std::path::Path::new("/x/custom.conf")),
-        std::path::PathBuf::from("/x/custom.conf.bind-bak")
+        std::path::PathBuf::from("/x/custom.conf.bak")
     );
 }
 
@@ -412,7 +422,7 @@ fn an_in_flight_apply_reports_waiting_not_failure() {
     // 已被取走 = None）：必须回「继续轮」，不能回 failed——否则同一件事在
     // GUI 与 TUI 两张卡上一成一败，用户看到的是自相矛盾的结果。
     let interval = Duration::from_secs(2);
-    let applying = outcome_to_poll(Some(&BindOutcome::Applying), interval);
+    let applying = outcome_to_poll(Some(&ConnectOutcome::Applying), interval);
     assert_eq!(applying.status, "waiting");
     assert!(applying.error.is_none());
     assert_eq!(outcome_to_poll(None, interval).status, "waiting");

@@ -1,9 +1,9 @@
 //! TUI Components using tuirealm
 
 pub mod banner;
-pub mod bind_dialog;
 pub mod chat_view;
 pub mod completion_list;
+pub mod connect_dialog;
 pub mod dialog;
 pub mod file_completion;
 pub mod fuzzy_picker;
@@ -18,9 +18,9 @@ pub mod wrap_info;
 pub mod wrap_paragraph;
 
 pub use banner::{BannerComponent, BannerData};
-pub use bind_dialog::BindDialog;
 pub use chat_view::ChatViewComponent;
 pub use completion_list::CompletionList;
+pub use connect_dialog::ConnectDialog;
 pub use dialog::{SelectDialog, SelectDialogComponent};
 pub use file_completion::FileCompletion;
 pub use fuzzy_picker::{FuzzyPickerComponent, PickerConfig, PickerItem};
