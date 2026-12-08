@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.7] - 2026-12-08
+
 ### Changed
 
 - `yomi channel connect` 写配置前的备份改名为 `config.toml.bak`（原来是 `config.toml.bind-bak`，名字里的 bind 已被 `channel connect` 取代）。
