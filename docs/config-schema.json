@@ -157,7 +157,7 @@
           "type": "boolean"
         },
         "tool_trace": {
-          "description": "Attach the run trace (tool calls + intermediate texts) to the final\nreply bubble. `None` = the platform default, see\n[`PlatformConfig::default_tool_trace`]: a collapsible panel on\ncard-capable platforms (Feishu, requires client V7.9+), nothing on\nplain-text platforms — a wall of tool lines pasted into a chat\nthread is unreadable there (2026-12-08, WeChat).",
+          "description": "Attach the run trace (tool calls + intermediate texts) to the final\nreply bubble. `None` = the platform default, see\n[`PlatformConfig::default_tool_trace`]: a collapsible panel on\ncard-capable platforms (Feishu, requires client V7.9+), nothing on\nplain-text platforms — a wall of tool lines pasted into a chat\nthread is unreadable there (2026-12-08, `WeChat`).",
           "type": [
             "boolean",
             "null"
@@ -413,7 +413,7 @@
           "type": "object"
         },
         {
-          "description": "微信个人号：腾讯官方 ClawBot / iLink 机器人通道。只单聊，只能在用户\n最后一条消息后 24 小时内回复；扫码登录 `yomi channel connect weixin`。",
+          "description": "微信个人号：腾讯官方 `ClawBot` / `iLink` 机器人通道。只单聊，只能在用户\n最后一条消息后 24 小时内回复；扫码登录 `yomi channel connect weixin`。",
           "properties": {
             "account_id": {
               "description": "bot 自身身份（`…@im.bot`），仅日志与署名用",
