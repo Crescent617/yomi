@@ -26,6 +26,11 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../../docs/config.md"),
     },
     Topic {
+        name: "channels",
+        summary: "通道：connect 扫码接入、平台能力对照、门禁与白名单、生效方式、微信 24 小时窗口",
+        content: include_str!("../../docs/channels.md"),
+    },
+    Topic {
         name: "sessions",
         summary: "会话：检索/查看/驱动（cat/search/send/wait/mailbox/cancel）、运行态、规则文件、route_session 外部路由",
         content: include_str!("../../docs/sessions.md"),
