@@ -11579,6 +11579,26 @@ fn bg_command_parse() {
     ));
 }
 
+#[test]
+fn cron_command_parse() {
+    assert!(matches!(
+        parse_channel_command(Some("/cron")),
+        ChannelCommand::Cron { all: false }
+    ));
+    assert!(matches!(
+        parse_channel_command(Some("/cron --all")),
+        ChannelCommand::Cron { all: true }
+    ));
+    assert!(matches!(
+        parse_channel_command(Some("/cron -a")),
+        ChannelCommand::Cron { all: true }
+    ));
+    assert!(matches!(
+        parse_channel_command(Some("/cron tomorrow")),
+        ChannelCommand::InvalidCronCommand
+    ));
+}
+
 /// 卡片回调/RPC 路径与 dispatch 循环并发同 key：`get_or_create_session` 的
 /// 键锁保证只有一个创建者（reviewer 实锤：`cfg_model/ChannelNewThread`
 /// 在循环外并发可达）。

@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- 渠道里的 `/cron` 默认只列发往当前会话的定时任务，`/cron --all` 才看全部（与 `/bg` 同一套写法）。卡片标题与空态会写明这是本会话还是全部；旧卡片没有这个字段，读出来是全量，行为不变。
+
+### Fixed
+
+- 右侧栏开着时，鼠标移开查询滑轨的那一下不再从侧栏上闪一下：收起的面板改成原地淡出，不再先滑到侧栏那一侧再消失。
+
 ## [0.13.4] - 2026-12-07
 
 ### Changed

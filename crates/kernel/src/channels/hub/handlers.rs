@@ -91,10 +91,35 @@ fn doc_comment_chat_scope_refusal(cmd: &ChannelCommand) -> Option<&'static str> 
         | ChannelCommand::Threads(_)
         | ChannelCommand::Watch(_)
         | ChannelCommand::Settings
-        | ChannelCommand::Cron => {
+        | ChannelCommand::Cron { .. } => {
             Some("This command applies to a chat and is not available for doc comment sessions.")
         }
         _ => None,
+    }
+}
+
+/// 命令该落到哪个会话：chat 级消息取 chat 的映射，thread 里取 thread 的。
+/// 没有映射时把回给用户的那句人话一起带回来——`/bg`、`/mailbox`、`/cron`
+/// 三处共用同一套落点判定，别各写一份。
+async fn command_session_or_reply(
+    store: &Arc<dyn ChannelStore>,
+    channel_name: &str,
+    msg: &ChannelMessage,
+    rit: bool,
+    chat_id: &str,
+    mapping_key: &str,
+) -> Result<std::result::Result<crate::types::SessionId, String>> {
+    let key = command_session_key(msg, rit, chat_id, mapping_key);
+    match store.find_mapping(channel_name, key).await? {
+        Some(sid) => Ok(Ok(sid)),
+        None => Ok(Err(format!(
+            "No session yet in this {}.",
+            if is_chat_level_message(msg, rit) {
+                "chat"
+            } else {
+                "thread"
+            },
+        ))),
     }
 }
 
@@ -483,13 +508,18 @@ pub(crate) async fn handle_incoming_message(
             }
             // Same scope resolution as `/info`: chat-level messages show
             // the chat session, in-thread ones the thread's.
-            let chat_level = is_chat_level_message(&msg, rit);
-            let key = command_session_key(&msg, rit, &chat_id, &mapping_key);
-            let Some(sid) = store.find_mapping(channel_name, key).await? else {
-                return Ok(Some(format!(
-                    "No session yet in this {}.",
-                    if chat_level { "chat" } else { "thread" },
-                )));
+            let sid = match command_session_or_reply(
+                store,
+                channel_name,
+                &msg,
+                rit,
+                &chat_id,
+                &mapping_key,
+            )
+            .await?
+            {
+                Ok(sid) => sid,
+                Err(reply) => return Ok(Some(reply)),
             };
             crate::channels::mailbox::handle_mailbox_command(&kernel, adapter, &msg, reply_msg_id, &sid, sub)
                 .await
@@ -513,28 +543,63 @@ pub(crate) async fn handle_incoming_message(
             )
             .await
         }
-        ChannelCommand::Cron => {
+        ChannelCommand::Cron { all } => {
             if let Some(deny) = crate::channels::approval::check_admin(config, &msg.external_user_id) {
                 return Ok(Some(deny));
             }
-            crate::channels::cron_card::handle_cron_command(&kernel, adapter, &msg, reply_msg_id).await
+            // 不分作用域就是「我这一摊」：默认只列发往当前会话的 job，
+            // `--all` 才跨会话（与 `/bg` 同一个口径）。
+            let session_id = if all {
+                None
+            } else {
+                match command_session_or_reply(
+                    store,
+                    channel_name,
+                    &msg,
+                    rit,
+                    &chat_id,
+                    &mapping_key,
+                )
+                .await?
+                {
+                    Ok(sid) => Some(sid),
+                    Err(reply) => return Ok(Some(reply)),
+                }
+            };
+            crate::channels::cron_card::handle_cron_command(
+                &kernel,
+                adapter,
+                &msg,
+                reply_msg_id,
+                session_id.as_deref(),
+            )
+            .await
         }
+        ChannelCommand::InvalidCronCommand => Ok(Some(
+            "Usage: `/cron` lists this session's scheduled jobs; `/cron --all` lists every chat's (admin)."
+                .to_string(),
+        )),
         ChannelCommand::BackgroundTasks { all } => {
             if let Some(deny) = crate::channels::approval::check_admin(config, &msg.external_user_id) {
                 return Ok(Some(deny));
             }
-            let chat_level = is_chat_level_message(&msg, rit);
-            let key = command_session_key(&msg, rit, &chat_id, &mapping_key);
             let (sid, shells, subagents) = if all {
                 let shells = kernel.list_all_background_shells();
                 let subagents = kernel.list_all_running_subagents().await?;
                 (None, shells, subagents)
             } else {
-                let Some(sid) = store.find_mapping(channel_name, key).await? else {
-                    return Ok(Some(format!(
-                        "No session yet in this {}.",
-                        if chat_level { "chat" } else { "thread" },
-                    )));
+                let sid = match command_session_or_reply(
+                    store,
+                    channel_name,
+                    &msg,
+                    rit,
+                    &chat_id,
+                    &mapping_key,
+                )
+                .await?
+                {
+                    Ok(sid) => sid,
+                    Err(reply) => return Ok(Some(reply)),
                 };
                 let shells = kernel.list_background_shells(&sid);
                 let subagents = running_subagents(&kernel, &sid).await;

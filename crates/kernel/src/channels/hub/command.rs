@@ -132,7 +132,7 @@ pub(crate) const HELP_TEXT: &str = "\
 `/bind` — show this conversation's session id; `/bind <session_id>` to retarget it (admin)
 
 **Automation**
-`/cron` — cron panel card: pause / resume / delete scheduled jobs (admin; **all** jobs, any chat)
+`/cron` — cron panel card: pause / resume / delete this session's scheduled jobs; `/cron --all` spans all chats (admin)
 
 **Stats & daemon**
 `/sessions` — recent 10 sessions of this channel with jump links; `/sessions <offset>` for the next page (admin)
@@ -265,10 +265,15 @@ pub(crate) enum ChannelCommand {
     /// Chat-scope settings panel card (`/settings`, admin): mention /
     /// reply-in-thread / model overrides as select dropdowns.
     Settings,
-    /// Chat-scope cron panel card (`/cron`, admin): pause / resume /
-    /// delete scheduled jobs — **global** list (any chat's jobs can be
-    /// deleted from here).
-    Cron,
+    /// Cron panel card (`/cron [--all]`, admin): pause / resume / delete
+    /// scheduled jobs. Bare `/cron` shows only jobs that deliver into the
+    /// current session; `--all` spans every chat.
+    Cron {
+        /// Show every job, not just this session's (`--all` / `-a`).
+        all: bool,
+    },
+    /// A malformed `/cron` command.
+    InvalidCronCommand,
     /// List this channel's recent sessions (admin), with the page offset.
     Sessions(usize),
     /// A malformed `/sessions` command.
@@ -466,7 +471,11 @@ pub(crate) fn parse_channel_command(raw_text: Option<&str>) -> ChannelCommand {
             _ => ChannelCommand::InvalidWatchCommand,
         },
         CMD_SETTINGS => ChannelCommand::Settings,
-        CMD_CRON => ChannelCommand::Cron,
+        CMD_CRON => match (parts.next(), parts.next()) {
+            (None, None) => ChannelCommand::Cron { all: false },
+            (Some("--all" | "-a"), None) => ChannelCommand::Cron { all: true },
+            _ => ChannelCommand::InvalidCronCommand,
+        },
         CMD_MAILBOX => match (parts.next(), parts.next(), parts.next()) {
             (None, None, None) => {
                 ChannelCommand::Mailbox(crate::channels::mailbox::MailboxSub::Show)
