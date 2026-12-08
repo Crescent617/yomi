@@ -2,8 +2,8 @@
 //   npx playwright test e2e/bind-card-screenshots.spec.ts
 // 输出 /tmp/bind-shots/*.png
 //
-// 首页与连接流程都靠 IPC 驱动：channel_bind_begin 返回假绑定链接，
-// channel_bind_poll 按场景返回 waiting / need_verify_code；
+// 首页与连接流程都靠 IPC 驱动：channel_connect_begin 返回假绑定链接，
+// channel_connect_poll 按场景返回 waiting / need_verify_code；
 // 其余命令返回空数据让首页正常渲染。
 import { test } from "@playwright/test";
 import { mkdirSync } from "node:fs";
@@ -25,19 +25,19 @@ async function boot(
       const w = window as unknown as { __TAURI_INTERNALS__?: unknown };
       w.__TAURI_INTERNALS__ = {
         invoke: async (cmd: string) => {
-          if (cmd === "channel_bind_begin") {
+          if (cmd === "channel_connect_begin") {
             return {
-              bind_id: "bind_demo",
+              connect_id: "bind_demo",
               platform,
               url,
               expires_in_secs: 300,
               poll_interval_ms: 5000,
             };
           }
-          if (cmd === "channel_bind_poll") {
+          if (cmd === "channel_connect_poll") {
             return poll;
           }
-          if (cmd === "channel_bind_cancel") return null;
+          if (cmd === "channel_connect_cancel") return null;
           if (cmd === "list_projects") return [];
           if (cmd === "list_sessions") {
             return { sessions: [], has_more: false };

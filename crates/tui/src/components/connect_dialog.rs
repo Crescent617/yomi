@@ -14,18 +14,18 @@ use tuirealm::{
     state::{State, StateValue},
 };
 
-use crate::{attr, msg::BindView, msg::Msg, theme::colors};
+use crate::{attr, msg::ConnectView, msg::Msg, theme::colors};
 
 use super::dialog::{dialog_block, dialog_inner_area};
 
 #[derive(Debug)]
-pub struct BindDialog {
+pub struct ConnectDialog {
     props: Props,
-    view: Option<BindView>,
+    view: Option<ConnectView>,
     active: bool,
 }
 
-impl BindDialog {
+impl ConnectDialog {
     pub fn new() -> Self {
         Self {
             props: Props::default(),
@@ -34,13 +34,13 @@ impl BindDialog {
         }
     }
 
-    pub fn show(&mut self, view: BindView) {
+    pub fn show(&mut self, view: ConnectView) {
         self.view = Some(view);
         self.active = true;
     }
 
     /// 状态更新：url 为空时保留已有链接，只刷新 status/detail
-    pub fn update(&mut self, view: BindView) {
+    pub fn update(&mut self, view: ConnectView) {
         if view.url.is_empty() {
             if let Some(v) = &mut self.view {
                 v.status = view.status;
@@ -87,7 +87,10 @@ impl BindDialog {
                 "⏳ Authorized; writing credentials failed (retrying): {}",
                 view.detail.as_deref().unwrap_or("")
             ),
-            "failed" => format!("❌ Bind failed: {}", view.detail.as_deref().unwrap_or("")),
+            "failed" => format!(
+                "❌ Connect failed: {}",
+                view.detail.as_deref().unwrap_or("")
+            ),
             _ => view.status.clone(),
         };
         let hint = match view.platform.as_str() {
@@ -134,13 +137,13 @@ impl BindDialog {
     }
 }
 
-impl Default for BindDialog {
+impl Default for ConnectDialog {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl Component for BindDialog {
+impl Component for ConnectDialog {
     fn view(&mut self, frame: &mut Frame, area: Rect) {
         if self.active {
             self.render_dialog(frame, area);
@@ -156,7 +159,7 @@ impl Component for BindDialog {
             Attribute::Custom(attr::DIALOG_SHOW) => {
                 if let AttrValue::Payload(payload) = value {
                     if let Some(any_ref) = payload.as_any() {
-                        if let Some(view) = any_ref.downcast_ref::<BindView>() {
+                        if let Some(view) = any_ref.downcast_ref::<ConnectView>() {
                             if self.active {
                                 self.update(view.clone());
                             } else {
@@ -193,7 +196,7 @@ impl Component for BindDialog {
     }
 }
 
-impl AppComponent<Msg, crate::msg::UserEvent> for BindDialog {
+impl AppComponent<Msg, crate::msg::UserEvent> for ConnectDialog {
     fn on(&mut self, ev: &Event<crate::msg::UserEvent>) -> Option<Msg> {
         use tuirealm::event::{Key, KeyEvent, KeyModifiers};
         if !self.active {

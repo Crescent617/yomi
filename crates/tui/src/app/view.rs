@@ -24,7 +24,7 @@ pub(crate) const OVERLAY_COMPONENTS: &[Id] = &[
     Id::ModelPicker,
     Id::CheckpointPicker,
     Id::HelpDialog,
-    Id::BindDialog,
+    Id::ConnectDialog,
     Id::TodoList,
 ];
 

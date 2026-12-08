@@ -391,22 +391,22 @@ pub trait KernelApi: Send + Sync {
         session_id: Option<String>,
     ) -> Result<String>;
 
-    // ── 扫码绑定（/bind feishu）────────────────────────────────────
-    /// 申请绑定链接，返回 `(bind_id, url, expires_in_secs, poll_interval_ms)`。
-    async fn channel_bind_begin(
+    // ── 扫码连接通道（/channel connect）────────────────────────────────
+    /// 申请二维码链接，返回 `(connect_id, url, expires_in_secs, poll_interval_ms)`。
+    async fn channel_connect_begin(
         &self,
         platform: String,
         domain: Option<String>,
-    ) -> Result<crate::channels::bind::BindBegin>;
-    /// 轮询绑定状态；success 时凭据已写配置并触发 daemon 重启。
+    ) -> Result<crate::channels::connect::ConnectBegin>;
+    /// 轮询连接状态；success 时凭据已写配置并触发 daemon 重启。
     /// `verify_code` 只在平台要求验证码时带上。
-    async fn channel_bind_poll(
+    async fn channel_connect_poll(
         &self,
-        bind_id: String,
+        connect_id: String,
         verify_code: Option<String>,
-    ) -> Result<crate::channels::bind::BindPoll>;
-    /// 取消绑定会话。
-    async fn channel_bind_cancel(&self, bind_id: String) -> Result<()>;
+    ) -> Result<crate::channels::connect::ConnectPoll>;
+    /// 取消连接会话。
+    async fn channel_connect_cancel(&self, connect_id: String) -> Result<()>;
 
     // ── Channels ───────────────────────────────────────────────────────
     /// Open a platform thread in `chat_id` and run `text` in a fresh

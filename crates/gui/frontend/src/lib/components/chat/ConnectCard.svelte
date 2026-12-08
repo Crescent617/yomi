@@ -5,16 +5,16 @@
   import { showNotification } from "../../state.svelte";
   import { hasOpenModal } from "../../modal-stack";
   import {
-    bindState,
-    closeBindCard,
-    submitBindVerifyCode,
-  } from "../../bind.svelte";
+    connectState,
+    closeConnectCard,
+    submitConnectVerifyCode,
+  } from "../../connect.svelte";
 
   /**
    * `/channel connect` 浮卡：展示二维码、链接与轮询状态，关闭即取消连接。
    * 非模态、锚定对话区右上，与 BtwCard 同一定位与关闭约定。
    */
-  let card = $derived(bindState.card);
+  let card = $derived(connectState.card);
   let copied = $state(false);
   /** 手机端要求验证码时的输入（微信风控偶发） */
   let verifyCode = $state("");
@@ -28,7 +28,7 @@
     if (!verifyCode.trim() || submitting) return;
     submitting = true;
     try {
-      await submitBindVerifyCode(verifyCode);
+      await submitConnectVerifyCode(verifyCode);
       verifyCode = "";
     } finally {
       submitting = false;
@@ -78,7 +78,7 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape" && card && !hasOpenModal()) closeBindCard();
+    if (e.key === "Escape" && card && !hasOpenModal()) closeConnectCard();
   }
 
   // 用 $effect 注册/清理监听：SSR 不执行 user effect，而 onDestroy 回调
@@ -104,7 +104,7 @@
         type="button"
         class="shrink-0 rounded-md p-1 text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
         onmousedown={(e) => e.preventDefault()}
-        onclick={closeBindCard}
+        onclick={closeConnectCard}
         aria-label="关闭"
       >
         <X size={14} />

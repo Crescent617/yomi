@@ -22,13 +22,13 @@ use crate::channels::platform::weixin::login::{self as weixin_login, QrStatus};
 use crate::types::{KernelError, Result};
 
 #[cfg(test)]
-#[path = "bind_test.rs"]
+#[path = "connect_test.rs"]
 mod tests;
 
 const ACCOUNTS_FEISHU: &str = "https://accounts.feishu.cn";
 const ACCOUNTS_LARK: &str = "https://accounts.larksuite.com";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
-/// 绑定会话整体保留时长（略长于二维码有效期，过期清理）。
+/// 连接会话整体保留时长（略长于二维码有效期，过期清理）。
 const SESSION_TTL: Duration = Duration::from_secs(3700);
 /// 微信扫码每次轮询的等待上限。服务端会挂 30–35 秒，但 GUI 每两秒来一次，
 /// 让 RPC 等 35 秒等于把界面按住；短超时按「还没变化」处理，状态不丢。
@@ -41,12 +41,12 @@ const WEIXIN_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// 通道名与 platform type 都从它派生——新增平台时不会出现「begin 收了参数、
 /// 落盘写死 feishu」的脱节。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BindPlatform {
+pub enum ConnectPlatform {
     Feishu,
     Weixin,
 }
 
-impl BindPlatform {
+impl ConnectPlatform {
     pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "feishu" => Ok(Self::Feishu),
@@ -91,7 +91,7 @@ impl BindPlatform {
     }
 }
 
-impl std::fmt::Display for BindPlatform {
+impl std::fmt::Display for ConnectPlatform {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.platform_type())
     }
@@ -99,12 +99,12 @@ impl std::fmt::Display for BindPlatform {
 
 /// 飞书的账户域名（国际版是 lark）。只对 feishu 有意义，weixin 忽略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BindDomain {
+pub enum ConnectDomain {
     Feishu,
     Lark,
 }
 
-impl BindDomain {
+impl ConnectDomain {
     /// 该域名下的账户服务基址（设备授权接口就在这上面）。
     pub fn accounts_base(self) -> &'static str {
         match self {
@@ -128,9 +128,9 @@ impl BindDomain {
 
 /// begin 的返回。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BindBegin {
-    pub bind_id: String,
-    /// 实际开始绑定的平台（`feishu` / `weixin`），界面据它选文案。
+pub struct ConnectBegin {
+    pub connect_id: String,
+    /// 实际要连接的平台（`feishu` / `weixin`），界面据它选文案。
     #[serde(default)]
     pub platform: String,
     /// 渲染成二维码给人扫的内容（飞书授权链接 / 微信 liteapp 链接）。
@@ -143,12 +143,12 @@ pub struct BindBegin {
 /// `expired` / `failed` / `pending_apply`（凭据已到手但写配置失败，重试中，
 /// 客户端继续轮询）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BindPoll {
+pub struct ConnectPoll {
     pub status: String,
     /// 账号身份（飞书 `app_id` / 微信 bot id）。
     #[serde(default, alias = "app_id", skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
-    /// 绑定者身份（飞书 `open_id` / 微信 `ilink_user_id`）。
+    /// 连接者身份（飞书 `open_id` / 微信 `ilink_user_id`）。
     #[serde(
         default,
         alias = "owner_open_id",
@@ -163,7 +163,7 @@ pub struct BindPoll {
     pub poll_interval_ms: u64,
 }
 
-impl BindPoll {
+impl ConnectPoll {
     fn waiting(interval: Duration) -> Self {
         Self {
             status: "waiting".into(),
@@ -208,12 +208,12 @@ impl BindPoll {
     }
 }
 
-// ── 飞书设备授权（CLI 与绑定会话共用）────────────────────────────────
+// ── 飞书设备授权（CLI 与连接会话共用）────────────────────────────────
 
 pub struct FeishuTicket {
     pub device_code: String,
     pub url: String,
-    pub domain: BindDomain,
+    pub domain: ConnectDomain,
     pub expires_in: Duration,
     pub interval: Duration,
 }
@@ -235,7 +235,7 @@ pub enum FeishuStatus {
 }
 
 /// 申请一条设备授权链接。
-pub async fn feishu_begin(domain: BindDomain) -> Result<FeishuTicket> {
+pub async fn feishu_begin(domain: ConnectDomain) -> Result<FeishuTicket> {
     let base = domain.accounts_base();
     http_call(base, "init", &[]).await?;
     let r = http_call(
@@ -332,7 +332,7 @@ pub async fn feishu_poll(base_url: &str, device_code: &str) -> Result<(FeishuSta
     Ok((status, next_base))
 }
 
-// ── 绑定会话 ────────────────────────────────────────────────────────
+// ── 连接会话 ────────────────────────────────────────────────────────
 
 /// 凭据与它对应的落盘块。`block` 含 secret，只在本结构里流转，不进日志、
 /// 不出 wire。
@@ -343,7 +343,7 @@ struct Credentials {
     owner: Option<String>,
 }
 
-enum BindOutcome {
+enum ConnectOutcome {
     /// 凭据已拿到、尚未落盘——瞬态，紧随其后的 apply 会转成下面三种之一。
     Granted(Credentials),
     /// 正在写配置。写盘在锁外做，所以这个状态必须显式存在：后到的 poll
@@ -376,31 +376,31 @@ enum FlowState {
     },
 }
 
-struct BindSession {
-    platform: BindPlatform,
+struct ConnectSession {
+    platform: ConnectPlatform,
     channel_name: String,
     state: FlowState,
     expires_at: Instant,
     poll_interval: Duration,
-    outcome: Option<BindOutcome>,
+    outcome: Option<ConnectOutcome>,
     /// daemon 重启只触发一次（dispatcher 据 `mark_restart_signalled` 判定）
     restart_signalled: bool,
     created: Instant,
 }
 
-/// 绑定会话表。daemon 级单例（Kernel 持有），进程内存即可——绑定是分钟级
+/// 连接会话表。daemon 级单例（Kernel 持有），进程内存即可——连接是分钟级
 /// 一次性流程，daemon 重启丢弃可接受（重新 connect 即可）。
 ///
 /// 用异步互斥锁：微信那条要发 3 秒的 HTTP 轮询，请求在锁内 await；同一时刻
-/// 只可能有一个绑定在进行，串行化没有代价。
-pub struct BindSessions {
-    sessions: Mutex<HashMap<String, BindSession>>,
+/// 只可能有一个连接在进行，串行化没有代价。
+pub struct ConnectSessions {
+    sessions: Mutex<HashMap<String, ConnectSession>>,
     /// 配置路径与 reload 锁的唯一来源：凭据落盘写的就是 `path()`，
     /// 且与 reload 的读盘→换快照串行。
     config_store: crate::config::ConfigStore,
 }
 
-impl BindSessions {
+impl ConnectSessions {
     pub fn new(config_store: crate::config::ConfigStore) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
@@ -410,14 +410,14 @@ impl BindSessions {
 
     /// 申请二维码。`platform` = feishu | weixin；`domain` 只对 feishu 有意义
     /// （feishu | lark，缺省 feishu）。
-    pub async fn begin(&self, platform: &str, domain: Option<&str>) -> Result<BindBegin> {
-        let platform = BindPlatform::parse(platform)?;
+    pub async fn begin(&self, platform: &str, domain: Option<&str>) -> Result<ConnectBegin> {
+        let platform = ConnectPlatform::parse(platform)?;
         self.purge_expired().await;
         let channel_name = platform.default_channel_name();
 
         let (state, url, ttl, interval) = match platform {
-            BindPlatform::Feishu => {
-                let domain = BindDomain::parse(domain.unwrap_or("feishu"))?;
+            ConnectPlatform::Feishu => {
+                let domain = ConnectDomain::parse(domain.unwrap_or("feishu"))?;
                 let ticket = feishu_begin(domain).await?;
                 (
                     FlowState::Feishu {
@@ -429,7 +429,7 @@ impl BindSessions {
                     ticket.interval,
                 )
             }
-            BindPlatform::Weixin => {
+            ConnectPlatform::Weixin => {
                 let known = self.known_weixin_tokens();
                 let flow =
                     weixin_login::LoginFlow::start_with_timeout(None, known, WEIXIN_POLL_TIMEOUT)
@@ -444,8 +444,8 @@ impl BindSessions {
             }
         };
 
-        let bind_id = format!("bind_{}", ulid::Ulid::new());
-        let session = BindSession {
+        let connect_id = format!("bind_{}", ulid::Ulid::new());
+        let session = ConnectSession {
             platform,
             channel_name,
             state,
@@ -455,9 +455,12 @@ impl BindSessions {
             restart_signalled: false,
             created: Instant::now(),
         };
-        self.sessions.lock().await.insert(bind_id.clone(), session);
-        Ok(BindBegin {
-            bind_id,
+        self.sessions
+            .lock()
+            .await
+            .insert(connect_id.clone(), session);
+        Ok(ConnectBegin {
+            connect_id,
             platform: platform.platform_type().to_string(),
             url,
             expires_in_secs: ttl.as_secs(),
@@ -469,23 +472,23 @@ impl BindSessions {
     /// 额外触发，仅一次）；重复 poll 返回同一终态，幂等。
     ///
     /// 锁在整个轮询期间持有（含 3 秒的微信 HTTP 等待）：同一时刻只会有一个
-    /// 绑定在进行，串行化没有代价，反而省掉一堆「取出来再放回去」的状态。
-    pub async fn poll(&self, bind_id: &str, verify_code: Option<&str>) -> Result<BindPoll> {
+    /// 连接在进行，串行化没有代价，反而省掉一堆「取出来再放回去」的状态。
+    pub async fn poll(&self, connect_id: &str, verify_code: Option<&str>) -> Result<ConnectPoll> {
         let mut guard = self.sessions.lock().await;
 
         // 快照关键字段，避免后面的可变借用和它打架。
         let (platform, channel_name, interval, expired, replay) = {
-            let Some(session) = guard.get(bind_id) else {
+            let Some(session) = guard.get(connect_id) else {
                 return Err(KernelError::Config(format!(
-                    "unknown bind session '{bind_id}'"
+                    "unknown bind session '{connect_id}'"
                 )));
             };
             let replay = match &session.outcome {
-                Some(o @ (BindOutcome::Success { .. } | BindOutcome::Failed(_))) => {
+                Some(o @ (ConnectOutcome::Success { .. } | ConnectOutcome::Failed(_))) => {
                     Some(outcome_to_poll(Some(o), session.poll_interval))
                 }
                 // 正在写盘：别去打平台接口，也别报错，让客户端再轮一次。
-                Some(BindOutcome::Applying) => Some(BindPoll::waiting(session.poll_interval)),
+                Some(ConnectOutcome::Applying) => Some(ConnectPoll::waiting(session.poll_interval)),
                 _ => None,
             };
             (
@@ -500,25 +503,25 @@ impl BindSessions {
             return Ok(poll);
         }
         let awaiting_apply = matches!(
-            guard.get(bind_id).map(|s| &s.outcome),
+            guard.get(connect_id).map(|s| &s.outcome),
             Some(Some(
-                BindOutcome::Granted(_) | BindOutcome::PendingApply { .. }
+                ConnectOutcome::Granted(_) | ConnectOutcome::PendingApply { .. }
             ))
         );
         if awaiting_apply {
             drop(guard);
-            return Ok(self.apply_outcome(bind_id, interval).await);
+            return Ok(self.apply_outcome(connect_id, interval).await);
         }
         if expired {
-            return Ok(BindPoll::expired(interval));
+            return Ok(ConnectPoll::expired(interval));
         }
 
         match platform {
-            BindPlatform::Feishu => {
+            ConnectPlatform::Feishu => {
                 let (device_code, base_url) = {
-                    let Some(session) = guard.get(bind_id) else {
+                    let Some(session) = guard.get(connect_id) else {
                         return Err(KernelError::Config(format!(
-                            "unknown bind session '{bind_id}'"
+                            "unknown bind session '{connect_id}'"
                         )));
                     };
                     let FlowState::Feishu {
@@ -531,27 +534,27 @@ impl BindSessions {
                     (device_code.clone(), base_url.clone())
                 };
                 let (status, next_base) = feishu_poll(&base_url, &device_code).await?;
-                if let Some(s) = guard.get_mut(bind_id) {
+                if let Some(s) = guard.get_mut(connect_id) {
                     if let FlowState::Feishu { base_url, .. } = &mut s.state {
                         *base_url = next_base;
                     }
                 }
                 match status {
-                    FeishuStatus::Pending => Ok(BindPoll::waiting(interval)),
-                    FeishuStatus::SlowDown => Ok(BindPoll::waiting(Duration::from_secs(10))),
-                    FeishuStatus::Expired => Ok(BindPoll::expired(interval)),
+                    FeishuStatus::Pending => Ok(ConnectPoll::waiting(interval)),
+                    FeishuStatus::SlowDown => Ok(ConnectPoll::waiting(Duration::from_secs(10))),
+                    FeishuStatus::Expired => Ok(ConnectPoll::expired(interval)),
                     FeishuStatus::Denied => {
-                        let outcome = BindOutcome::Failed("用户拒绝授权".into());
+                        let outcome = ConnectOutcome::Failed("用户拒绝授权".into());
                         let poll = outcome_to_poll(Some(&outcome), interval);
-                        if let Some(s) = guard.get_mut(bind_id) {
+                        if let Some(s) = guard.get_mut(connect_id) {
                             s.outcome = Some(outcome);
                         }
                         Ok(poll)
                     }
                     FeishuStatus::Failed(e) => {
-                        let outcome = BindOutcome::Failed(e);
+                        let outcome = ConnectOutcome::Failed(e);
                         let poll = outcome_to_poll(Some(&outcome), interval);
-                        if let Some(s) = guard.get_mut(bind_id) {
+                        if let Some(s) = guard.get_mut(connect_id) {
                             s.outcome = Some(outcome);
                         }
                         Ok(poll)
@@ -573,20 +576,20 @@ impl BindSessions {
                             account: app_id,
                             owner: owner_open_id,
                         };
-                        if let Some(s) = guard.get_mut(bind_id) {
-                            s.outcome = Some(BindOutcome::Granted(creds));
+                        if let Some(s) = guard.get_mut(connect_id) {
+                            s.outcome = Some(ConnectOutcome::Granted(creds));
                         }
                         drop(guard);
-                        Ok(self.apply_outcome(bind_id, interval).await)
+                        Ok(self.apply_outcome(connect_id, interval).await)
                     }
                 }
             }
 
-            BindPlatform::Weixin => {
+            ConnectPlatform::Weixin => {
                 let (status, new_url) = {
-                    let Some(session) = guard.get_mut(bind_id) else {
+                    let Some(session) = guard.get_mut(connect_id) else {
                         return Err(KernelError::Config(format!(
-                            "unknown bind session '{bind_id}'"
+                            "unknown bind session '{connect_id}'"
                         )));
                     };
                     let FlowState::Weixin { flow, refreshes } = &mut session.state else {
@@ -609,14 +612,14 @@ impl BindSessions {
 
                 match status {
                     QrStatus::Wait | QrStatus::Scanned | QrStatus::Redirect(_) => {
-                        Ok(BindPoll::waiting(interval))
+                        Ok(ConnectPoll::waiting(interval))
                     }
-                    QrStatus::NeedVerifyCode => Ok(BindPoll::need_verify_code(interval)),
+                    QrStatus::NeedVerifyCode => Ok(ConnectPoll::need_verify_code(interval)),
                     QrStatus::Expired | QrStatus::Blocked => match new_url {
-                        Some(url) => Ok(BindPoll::refreshed(url, interval)),
-                        None => Ok(BindPoll::expired(interval)),
+                        Some(url) => Ok(ConnectPoll::refreshed(url, interval)),
+                        None => Ok(ConnectPoll::expired(interval)),
                     },
-                    QrStatus::AlreadyBound => Ok(BindPoll::failed(
+                    QrStatus::AlreadyBound => Ok(ConnectPoll::failed(
                         "这个微信 bot 已经绑过本机：配置里的 bot_token 仍然有效",
                         interval,
                     )),
@@ -629,11 +632,11 @@ impl BindSessions {
                             account: creds.bot_id,
                             owner,
                         };
-                        if let Some(s) = guard.get_mut(bind_id) {
-                            s.outcome = Some(BindOutcome::Granted(creds));
+                        if let Some(s) = guard.get_mut(connect_id) {
+                            s.outcome = Some(ConnectOutcome::Granted(creds));
                         }
                         drop(guard);
-                        Ok(self.apply_outcome(bind_id, interval).await)
+                        Ok(self.apply_outcome(connect_id, interval).await)
                     }
                 }
             }
@@ -646,16 +649,21 @@ impl BindSessions {
     /// 落盘路径与 reload 读盘同源（`store.path()` 是配置路径的单点事实源），
     /// 并与 reload 的「读盘 → 换快照」串行：落盘要么先于本次读盘（被读到），
     /// 要么后于换快照（留给下次）——不会被静默架空。
-    async fn apply_outcome(&self, bind_id: &str, interval: Duration) -> BindPoll {
+    async fn apply_outcome(&self, connect_id: &str, interval: Duration) -> ConnectPoll {
         let pending = {
             let mut guard = self.sessions.lock().await;
-            let Some(session) = guard.get_mut(bind_id) else {
-                return BindPoll::failed(format!("unknown bind session '{bind_id}'"), interval);
+            let Some(session) = guard.get_mut(connect_id) else {
+                return ConnectPoll::failed(
+                    format!("unknown bind session '{connect_id}'"),
+                    interval,
+                );
             };
             match session.outcome.take() {
-                Some(BindOutcome::Granted(creds) | BindOutcome::PendingApply { creds, .. }) => {
+                Some(
+                    ConnectOutcome::Granted(creds) | ConnectOutcome::PendingApply { creds, .. },
+                ) => {
                     // 占位：写盘在锁外进行，期间的 poll 看到 Applying 就等。
-                    session.outcome = Some(BindOutcome::Applying);
+                    session.outcome = Some(ConnectOutcome::Applying);
                     Some(creds)
                 }
                 Some(other) => {
@@ -670,7 +678,7 @@ impl BindSessions {
         let Some(creds) = pending else {
             // 另一个 poll 刚把凭据取走（或本会话没有待落盘的凭据）：按「还在
             // 进行」处理，客户端下一次轮询会读到写盘结果。
-            return BindPoll::waiting(interval);
+            return ConnectPoll::waiting(interval);
         };
 
         let path = self.config_store.path().to_path_buf();
@@ -682,15 +690,15 @@ impl BindSessions {
                 .await;
 
         let outcome = match write {
-            Ok(Ok(_)) => BindOutcome::Success {
+            Ok(Ok(_)) => ConnectOutcome::Success {
                 account: creds.account,
                 owner: creds.owner,
             },
-            Ok(Err(e)) => BindOutcome::PendingApply {
+            Ok(Err(e)) => ConnectOutcome::PendingApply {
                 error: format!("凭据写配置失败: {e}"),
                 creds,
             },
-            Err(e) => BindOutcome::PendingApply {
+            Err(e) => ConnectOutcome::PendingApply {
                 error: format!("apply task join failed: {e}"),
                 creds,
             },
@@ -698,22 +706,22 @@ impl BindSessions {
         let poll = outcome_to_poll(Some(&outcome), interval);
         // 落盘期间会话可能已被 cancel 丢弃——结果照常返回给本次调用者，
         // 只是不再留存。
-        if let Some(s) = self.sessions.lock().await.get_mut(bind_id) {
+        if let Some(s) = self.sessions.lock().await.get_mut(connect_id) {
             s.outcome = Some(outcome);
         }
         poll
     }
 
-    /// 取消并丢弃绑定会话。
-    pub async fn cancel(&self, bind_id: &str) {
-        self.sessions.lock().await.remove(bind_id);
+    /// 取消并丢弃连接会话。
+    pub async fn cancel(&self, connect_id: &str) {
+        self.sessions.lock().await.remove(connect_id);
     }
 
     /// 置位「已触发 daemon 重启」标记，仅第一次调用返回 true——
     /// dispatcher 据此保证重启只触发一次（重复 poll 到 success 不再重启）。
-    pub async fn mark_restart_signalled(&self, bind_id: &str) -> bool {
+    pub async fn mark_restart_signalled(&self, connect_id: &str) -> bool {
         let mut guard = self.sessions.lock().await;
-        match guard.get_mut(bind_id) {
+        match guard.get_mut(connect_id) {
             Some(s) if !s.restart_signalled => {
                 s.restart_signalled = true;
                 true
@@ -753,40 +761,40 @@ impl BindSessions {
     }
 }
 
-fn outcome_to_poll(outcome: Option<&BindOutcome>, interval: Duration) -> BindPoll {
+fn outcome_to_poll(outcome: Option<&ConnectOutcome>, interval: Duration) -> ConnectPoll {
     let Some(outcome) = outcome else {
-        return BindPoll::waiting(interval);
+        return ConnectPoll::waiting(interval);
     };
     match outcome {
-        BindOutcome::Success { account, owner } => BindPoll {
+        ConnectOutcome::Success { account, owner } => ConnectPoll {
             status: "success".into(),
             account_id: Some(account.clone()),
             owner_id: owner.clone(),
-            ..BindPoll::waiting(interval)
+            ..ConnectPoll::waiting(interval)
         },
-        BindOutcome::Failed(e) => BindPoll::failed(e.clone(), interval),
-        BindOutcome::PendingApply { creds, error } => BindPoll {
+        ConnectOutcome::Failed(e) => ConnectPoll::failed(e.clone(), interval),
+        ConnectOutcome::PendingApply { creds, error } => ConnectPoll {
             // pending_apply 而非 failed：凭据已拿到、落盘失败会重试，
             // 客户端应继续轮询而不是终止。
             status: "pending_apply".into(),
             account_id: Some(creds.account.clone()),
             owner_id: creds.owner.clone(),
             error: Some(error.clone()),
-            ..BindPoll::waiting(interval)
+            ..ConnectPoll::waiting(interval)
         },
-        BindOutcome::Granted(creds) => BindPoll {
+        ConnectOutcome::Granted(creds) => ConnectPoll {
             // Granted 是落盘进行中的瞬态——按可重试状态处理，客户端继续轮询。
             status: "pending_apply".into(),
             account_id: Some(creds.account.clone()),
             owner_id: creds.owner.clone(),
-            ..BindPoll::waiting(interval)
+            ..ConnectPoll::waiting(interval)
         },
         // 另一个 poll 正在写盘：让它写完，这一个是「还在跑」。
-        BindOutcome::Applying => BindPoll::waiting(interval),
+        ConnectOutcome::Applying => ConnectPoll::waiting(interval),
     }
 }
 
-/// 飞书的 `[[channels]]` 块。CLI 的 `channel connect feishu` 与绑定会话共用
+/// 飞书的 `[[channels]]` 块。CLI 的 `channel connect feishu` 与连接会话共用
 /// 同一个渲染，避免两边写出不一样的字段集。
 pub fn feishu_channel_block(
     channel_name: &str,
@@ -796,15 +804,15 @@ pub fn feishu_channel_block(
 ) -> String {
     render_channel_block(
         channel_name,
-        BindPlatform::Feishu.platform_type(),
+        ConnectPlatform::Feishu.platform_type(),
         app_id,
         app_secret,
         owner_open_id,
     )
 }
 
-/// 把绑定凭据写入 config.toml 的 `[[channels]]` 块（同名原位替换，其余
-/// 内容与注释逐字节保留，写前留 `config.toml.bind-bak` 备份）。**注意它替
+/// 把连接拿到的凭据写入 config.toml 的 `[[channels]]` 块（同名原位替换，其余
+/// 内容与注释逐字节保留，写前留 `config.toml.bak` 备份）。**注意它替
 /// 换的是整块**：用户在该通道下手写的字段（名单、`observability` 等）不会
 /// 保留——重扫是覆盖语义，不是合并。返回替换/追加动作。
 pub fn apply_credentials(
@@ -826,7 +834,7 @@ pub fn apply_credentials(
 }
 
 /// 把一段已渲染好的 `[[channels]]` 块写进配置（同名原位替换），其余内容
-/// 与注释逐字节保留，写前留 `.bind-bak` 备份。凭据字段每个平台不一样，
+/// 与注释逐字节保留，写前留 `<配置文件名>.bak` 备份。凭据字段每个平台不一样，
 /// 渲染交给调用方，落盘这一段共用。
 pub fn apply_platform_block(
     config_path: &std::path::Path,
@@ -858,14 +866,15 @@ pub fn apply_platform_block(
     Ok(action)
 }
 
-/// 备份路径：配置文件名后追加 `.bind-bak`（`config.toml` →
-/// `config.toml.bind-bak`），对任意扩展名的配置路径都成立。
+/// 备份路径：配置文件名后追加 `.bak`（`config.toml` → `config.toml.bak`），
+/// 对任意扩展名的配置路径都成立。不带命令名：备份就是备份，将来别的写配置
+/// 路径要用同一个名字。
 fn backup_path(config_path: &std::path::Path) -> std::path::PathBuf {
     let mut name = config_path
         .file_name()
         .map(std::ffi::OsString::from)
         .unwrap_or_default();
-    name.push(".bind-bak");
+    name.push(".bak");
     config_path.with_file_name(name)
 }
 

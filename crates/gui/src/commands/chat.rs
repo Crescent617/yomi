@@ -385,41 +385,41 @@ pub async fn btw(
 
 /// `/channel connect` 扫码连接：申请二维码链接。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn channel_bind_begin(
+pub async fn channel_connect_begin(
     state: State<'_, AppState>,
     platform: String,
     domain: Option<String>,
-) -> Result<kernel::channels::bind::BindBegin, GuiError> {
+) -> Result<kernel::channels::connect::ConnectBegin, GuiError> {
     let coord = state.kernel_snapshot();
     coord
-        .channel_bind_begin(platform, domain)
+        .channel_connect_begin(platform, domain)
         .await
         .map_err(GuiError::kernel)
 }
 
 /// `/channel connect` 扫码连接：轮询状态；success 时凭据已写配置并触发重启。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn channel_bind_poll(
+pub async fn channel_connect_poll(
     state: State<'_, AppState>,
-    bind_id: String,
+    connect_id: String,
     verify_code: Option<String>,
-) -> Result<kernel::channels::bind::BindPoll, GuiError> {
+) -> Result<kernel::channels::connect::ConnectPoll, GuiError> {
     let coord = state.kernel_snapshot();
     coord
-        .channel_bind_poll(bind_id, verify_code)
+        .channel_connect_poll(connect_id, verify_code)
         .await
         .map_err(GuiError::kernel)
 }
 
 /// `/channel connect` 连接通道：取消。
 #[tauri::command(rename_all = "snake_case")]
-pub async fn channel_bind_cancel(
+pub async fn channel_connect_cancel(
     state: State<'_, AppState>,
-    bind_id: String,
+    connect_id: String,
 ) -> Result<(), GuiError> {
     let coord = state.kernel_snapshot();
     coord
-        .channel_bind_cancel(bind_id)
+        .channel_connect_cancel(connect_id)
         .await
         .map_err(GuiError::kernel)
 }

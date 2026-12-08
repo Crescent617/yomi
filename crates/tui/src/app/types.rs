@@ -160,24 +160,24 @@ pub struct Model {
     /// Background shell processes currently running for this session.
     pub(crate) background_shell_count: usize,
     /// 进行中的 `/channel connect` 流程（弹窗 + 后台轮询）。None 表示无连接流程，
-    /// 迟到的 `Msg::BindUpdate` 一律丢弃（已关闭的弹窗不得被重新弹出）。
-    pub(crate) bind_flow: Option<BindFlow>,
-    /// 连接流程代际计数器——每次 `CommandConnect` 递增，快照进 `BindFlow`、
-    /// 盖戳到 `BindView`，用于丢弃重入前旧流程迟到的视图。
+    /// 迟到的 `Msg::ConnectUpdate` 一律丢弃（已关闭的弹窗不得被重新弹出）。
+    pub(crate) bind_flow: Option<ConnectFlow>,
+    /// 连接流程代际计数器——每次 `CommandConnect` 递增，快照进 `ConnectFlow`、
+    /// 盖戳到 `ConnectView`，用于丢弃重入前旧流程迟到的视图。
     pub(crate) bind_generation: u64,
 }
 
 /// `/channel connect` 流程的会话状态
-pub(crate) struct BindFlow {
-    /// 流程代际（`Model.bind_generation` 的快照）——`BindUpdate` 凭它丢弃
+pub(crate) struct ConnectFlow {
+    /// 流程代际（`Model.bind_generation` 的快照）——`ConnectUpdate` 凭它丢弃
     /// 重入前旧流程迟到的视图。
     pub generation: u64,
     /// 取消后台轮询任务；弹窗关闭或重入时取消
     pub cancel: tokio_util::sync::CancellationToken,
-    /// begin 成功后的绑定会话 id——跨会话的迟到轮询更新凭它过滤；
+    /// begin 成功后的连接会话 id——跨会话的迟到轮询更新凭它过滤；
     /// begin 完成前为 None
-    pub bind_id: Option<String>,
-    /// 弹窗当前是否可见。不能用 `query(DIALOG_SHOW)` 判——`BindDialog` 的
+    pub connect_id: Option<String>,
+    /// 弹窗当前是否可见。不能用 `query(DIALOG_SHOW)` 判——`ConnectDialog` 的
     /// `attr()` 拦截该属性不落 props，query 恒为 None
     pub dialog_open: bool,
 }

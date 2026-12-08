@@ -27,7 +27,7 @@
   import SessionRailToggle from "./SessionRailToggle.svelte";
   import QuoteSelectionPopover from "./QuoteSelectionPopover.svelte";
   import BtwCard from "./BtwCard.svelte";
-  import BindCard from "./BindCard.svelte";
+  import ConnectCard from "./ConnectCard.svelte";
   import LoadingPlaceholder from "../ui/LoadingPlaceholder.svelte";
   import PopoverPanel from "../ui/PopoverPanel.svelte";
   import FilePreview from "../editor/FilePreview.svelte";
@@ -74,7 +74,7 @@
   import { createSlashCompletion } from "../../slash-completion.svelte";
   import { SLASH_COMMANDS } from "../../commands";
   import SlashCommandMenu from "./SlashCommandMenu.svelte";
-  import { startBind } from "../../bind.svelte";
+  import { startConnect } from "../../connect.svelte";
   import {
     guiPreferences,
     scheduleGuiPreferencesSave,
@@ -362,9 +362,9 @@
           }
           // 平台名不在这里白名单：内核的绑定入口认 feishu / lark / weixin
           // （含 wechat 别名）并给得出清楚报错，前端再挡一遍只会把别名挡掉。
-          // 失败必须有人说话：startBind 进来先撤卡片，静默失败就是「点了没反应」。
+          // 失败必须有人说话：startConnect 进来先撤卡片，静默失败就是「点了没反应」。
           try {
-            await startBind(platform);
+            await startConnect(platform);
           } catch (e) {
             showNotification(api.errorMessage(e), "error");
           }
@@ -1179,7 +1179,7 @@
       <div
         class="relative flex flex-col items-center justify-center h-full px-6"
       >
-        <BindCard />
+        <ConnectCard />
         {#if onToggleLeftPanel}
           <!-- Sidebar toggle — aligned with the session header position -->
           <div class="absolute left-2 top-2 z-10">
@@ -1542,7 +1542,7 @@
           >
             <MessageList />
             <BtwCard sessionId={activeSession.id} />
-            <BindCard />
+            <ConnectCard />
           </div>
           <div class="shrink-0 w-full">
             <div class="mx-auto w-full max-w-4xl px-4 lg:px-6">

@@ -88,9 +88,9 @@ pub async fn run(args: ChannelArgs) -> Result<()> {
 /// 全程在 CLI 进程里跑，不依赖 daemon（daemon 没起也能先把凭据落到配置里）；
 /// 写完之后如果 daemon 在跑，顺手 reload 一次，省掉手动重启。
 async fn connect(a: ConnectArgs, global: &GlobalArgs) -> Result<()> {
-    use kernel::channels::bind::{BindDomain, BindPlatform};
+    use kernel::channels::connect::{ConnectDomain, ConnectPlatform};
 
-    let platform = BindPlatform::parse(&a.platform)?;
+    let platform = ConnectPlatform::parse(&a.platform)?;
     let channel_name = a
         .name
         .clone()
@@ -104,11 +104,13 @@ async fn connect(a: ConnectArgs, global: &GlobalArgs) -> Result<()> {
     println!("连接 {}（通道名 {channel_name}）…", platform.display_name());
 
     let written = match platform {
-        BindPlatform::Feishu => {
-            let domain = BindDomain::parse(a.domain.as_deref().unwrap_or("feishu"))?;
+        ConnectPlatform::Feishu => {
+            let domain = ConnectDomain::parse(a.domain.as_deref().unwrap_or("feishu"))?;
             connect_feishu(&a, domain, &channel_name, &config_path, deadline).await?
         }
-        BindPlatform::Weixin => connect_weixin(&a, &channel_name, &config_path, deadline).await?,
+        ConnectPlatform::Weixin => {
+            connect_weixin(&a, &channel_name, &config_path, deadline).await?
+        }
     };
 
     println!(
@@ -156,13 +158,15 @@ fn print_ticket(url: &str, qr_png: Option<&std::path::Path>) -> Result<()> {
 
 async fn connect_feishu(
     a: &ConnectArgs,
-    domain: kernel::channels::bind::BindDomain,
+    domain: kernel::channels::connect::ConnectDomain,
     channel_name: &str,
     config_path: &std::path::Path,
     deadline: std::time::Instant,
 ) -> Result<Written> {
     use anyhow::bail;
-    use kernel::channels::bind::{feishu_begin, feishu_channel_block, feishu_poll, FeishuStatus};
+    use kernel::channels::connect::{
+        feishu_begin, feishu_channel_block, feishu_poll, FeishuStatus,
+    };
 
     // 二维码过期就重取一张（有限次）——飞书给的链接通常 5 分钟。
     for attempt in 0..MAX_QR_REFRESH {
@@ -208,7 +212,7 @@ async fn connect_feishu(
                         &app_secret,
                         owner_open_id.as_deref(),
                     );
-                    let action = kernel::channels::bind::apply_platform_block(
+                    let action = kernel::channels::connect::apply_platform_block(
                         config_path,
                         channel_name,
                         &block,
@@ -285,7 +289,7 @@ async fn connect_weixin(
             ),
             QrStatus::Confirmed(creds) => {
                 let block = kernel::channels::weixin::login::render_channel_block(channel_name, &creds);
-                let action = kernel::channels::bind::apply_platform_block(
+                let action = kernel::channels::connect::apply_platform_block(
                     config_path,
                     channel_name,
                     &block,

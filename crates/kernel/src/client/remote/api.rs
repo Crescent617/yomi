@@ -832,29 +832,29 @@ impl KernelApi for RemoteKernel {
         .await
     }
 
-    async fn channel_bind_begin(
+    async fn channel_connect_begin(
         &self,
         platform: String,
         domain: Option<String>,
-    ) -> Result<crate::channels::bind::BindBegin> {
+    ) -> Result<crate::channels::connect::ConnectBegin> {
         self.call_json(ReqMethod::ChannelBindBegin { platform, domain })
             .await
     }
 
-    async fn channel_bind_poll(
+    async fn channel_connect_poll(
         &self,
-        bind_id: String,
+        connect_id: String,
         verify_code: Option<String>,
-    ) -> Result<crate::channels::bind::BindPoll> {
-        self.call_json(ReqMethod::ChannelBindPoll {
-            bind_id,
+    ) -> Result<crate::channels::connect::ConnectPoll> {
+        self.call_json(ReqMethod::ChannelConnectPoll {
+            connect_id,
             verify_code,
         })
         .await
     }
 
-    async fn channel_bind_cancel(&self, bind_id: String) -> Result<()> {
-        self.call_unit(ReqMethod::ChannelBindCancel { bind_id })
+    async fn channel_connect_cancel(&self, connect_id: String) -> Result<()> {
+        self.call_unit(ReqMethod::ChannelBindCancel { connect_id })
             .await
     }
 
