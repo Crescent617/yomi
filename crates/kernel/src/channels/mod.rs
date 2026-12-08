@@ -36,6 +36,7 @@ pub mod hub;
 pub(crate) use cards::{approval, ask, cron_card, mailbox, settings};
 #[cfg(feature = "telegram")]
 pub(crate) use platform::telegram;
+pub use platform::weixin;
 #[cfg(feature = "feishu")]
 pub(crate) use platform::{feishu, feishu_events, feishu_text};
 pub(crate) use render::{obs, reply};
@@ -167,10 +168,13 @@ pub struct ChannelConfig {
     #[serde(default = "default_observability")]
     pub observability: bool,
     /// Attach the run trace (tool calls + intermediate texts) to the final
-    /// reply bubble — a collapsible panel on card-capable platforms
-    /// (Feishu, requires client V7.9+), plain-text lines elsewhere.
-    #[serde(default = "default_tool_trace")]
-    pub tool_trace: bool,
+    /// reply bubble. `None` = the platform default, see
+    /// [`PlatformConfig::default_tool_trace`]: a collapsible panel on
+    /// card-capable platforms (Feishu, requires client V7.9+), nothing on
+    /// plain-text platforms — a wall of tool lines pasted into a chat
+    /// thread is unreadable there (2026-12-08, `WeChat`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_trace: Option<bool>,
     /// Mid-run split: when the user posts messages while a run is in
     /// flight, freeze the status card in place as a terminal receipt and
     /// deliver the final reply as a NEW message below them (carrying the
@@ -217,10 +221,6 @@ fn default_history_context() -> usize {
     20
 }
 
-fn default_tool_trace() -> bool {
-    true
-}
-
 fn default_mid_run_split() -> bool {
     true
 }
@@ -250,7 +250,7 @@ impl Default for ChannelConfig {
             reply_in_thread: false,
             auto_approve_level: Level::Safe,
             observability: true,
-            tool_trace: true,
+            tool_trace: None,
             mid_run_split: true,
             history_context: default_history_context(),
             approval_chat_id: None,
@@ -274,6 +274,18 @@ pub enum PlatformConfig {
         /// Feishu app secret
         app_secret: String,
     },
+    /// 微信个人号：腾讯官方 `ClawBot` / `iLink` 机器人通道。只单聊，只能在用户
+    /// 最后一条消息后 24 小时内回复；扫码登录 `yomi channel connect weixin`。
+    Weixin {
+        /// 扫码换来的 bot token
+        bot_token: String,
+        /// iLink 服务基址；扫码成功时服务端会下发自己的那台，留空用默认
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_url: Option<String>,
+        /// bot 自身身份（`…@im.bot`），仅日志与署名用
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account_id: Option<String>,
+    },
 }
 
 /// Default platform for CLI channel selection (currently the only
@@ -295,6 +307,8 @@ impl PlatformConfig {
         match self {
             Self::Feishu { .. } => "OneSecond",
             Self::Telegram { .. } => "👀",
+            // 微信没有表情回应，返回值不会被发送。
+            Self::Weixin { .. } => "👀",
         }
     }
 
@@ -305,6 +319,7 @@ impl PlatformConfig {
         match self {
             Self::Feishu { .. } => "feishu",
             Self::Telegram { .. } => "telegram",
+            Self::Weixin { .. } => "weixin",
         }
     }
 
@@ -323,6 +338,7 @@ impl PlatformConfig {
         match self {
             Self::Feishu { .. } => "Get",
             Self::Telegram { .. } => "👌",
+            Self::Weixin { .. } => "👌",
         }
     }
 
@@ -332,6 +348,7 @@ impl PlatformConfig {
         match self {
             Self::Feishu { .. } => "THANKS",
             Self::Telegram { .. } => "🙏",
+            Self::Weixin { .. } => "🙏",
         }
     }
 
@@ -343,6 +360,7 @@ impl PlatformConfig {
         match self {
             Self::Feishu { .. } => "lark_image",
             Self::Telegram { .. } => "telegram_image",
+            Self::Weixin { .. } => "weixin_image",
         }
     }
 
@@ -356,7 +374,15 @@ impl PlatformConfig {
                 "`[马上]` accepted · `[收到]` queued · ✅ run done · 😭 run failed · 🙏 no access"
             }
             Self::Telegram { .. } => "👀 accepted · 👌 queued · 🙏 no access",
+            Self::Weixin { .. } => "本通道不发回执表情（只单聊、只被动回复）",
         }
+    }
+
+    /// 该平台是否默认在最终回复里附运行轨迹：只有能把轨迹折叠起来的平台
+    /// （飞书卡片面板）才默认附。纯文本平台（telegram / weixin）一整段工具
+    /// 行直接贴在聊天里，默认不附——配置里显式写 `tool_trace = true` 仍可用。
+    pub(crate) fn default_tool_trace(&self) -> bool {
+        matches!(self, Self::Feishu { .. })
     }
 
     /// Event feature names this platform understands — the valid
@@ -365,7 +391,8 @@ impl PlatformConfig {
     pub(crate) fn known_event_names(&self) -> &'static [&'static str] {
         match self {
             Self::Feishu { .. } => &[EVENT_DOC_COMMENT, EVENT_WELCOME, EVENT_REACTION],
-            Self::Telegram { .. } => &[],
+            // 微信通道没有任何平台事件（无卡片回调、无评论、无表情回应）。
+            Self::Telegram { .. } | Self::Weixin { .. } => &[],
         }
     }
 }

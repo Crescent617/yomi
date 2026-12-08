@@ -1,4 +1,4 @@
-// `/bind` 扫码绑定浮卡状态：单例（daemon 同时只跑一个绑定），关闭即取消。
+// `/channel connect` 的浮卡状态：单例（daemon 同时只跑一个连接流程），关闭即取消。
 
 import {
   channelBindBegin,
@@ -9,14 +9,21 @@ import {
 
 export interface BindCardState {
   bindId: string;
+  /** feishu | weixin——卡片按它选标题与扫码提示 */
+  platform: string;
   url: string;
-  status: string; // waiting | success | expired | failed
+  /** waiting | need_verify_code | success | expired | failed | pending_apply | restarting */
+  status: string;
   detail?: string;
+  /** 成功后的账号身份（飞书 app_id / 微信 bot id） */
+  account?: string;
 }
 
 export const bindState = $state<{ card: BindCardState | null }>({ card: null });
 
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
+// 一次只能有一个 poll 在途：两条链并行时一条带验证码一条不带，结果会打架。
+let pollInFlight = false;
 // startBind 代际：begin 在途期间流程被重入取代时，迟到的 begin 结果
 // 不得覆盖新卡片，其 daemon 会话要回收（与 TUI 的取消令牌同义）。
 let bindGeneration = 0;
@@ -38,55 +45,92 @@ export async function startBind(platform: string): Promise<void> {
   if (prev) void channelBindCancel(prev.bindId).catch(() => {});
   const begun = await channelBindBegin(platform);
   if (generation !== bindGeneration) {
-    // begin 在途期间已被新一轮 /bind 取代——回收本轮会话后退出
+    // begin 在途期间已被新一轮取代——回收本轮会话后退出
     void channelBindCancel(begun.bind_id).catch(() => {});
     return;
   }
   bindState.card = {
     bindId: begun.bind_id,
+    platform: begun.platform || platform,
     url: begun.url,
     status: "waiting",
   };
-  const interval = Math.max(begun.poll_interval_ms, 1000);
+  scheduleTick(begun.bind_id, Math.max(begun.poll_interval_ms, 1000));
+}
+
+/** 用户填了手机上的四位验证码：带着它继续轮询。 */
+export async function submitBindVerifyCode(code: string): Promise<void> {
+  const card = bindState.card;
+  const trimmed = code.trim();
+  if (!card || !trimmed) return;
+  // 先掐掉在排的那一次：验证码是提交那一趟才带上的，留着旧链会让两条
+  // 轮询并行（一条带码一条不带），结果互相覆盖。
+  stopPoll();
+  await pollOnce(card.bindId, trimmed);
+}
+
+function scheduleTick(bindId: string, interval: number): void {
   // setTimeout 链而非 setInterval：拿到结果再排下一次，
   // 慢网络下不产生并发 poll（与 TUI 的串行轮询循环一致）。
-  const tick = async (): Promise<void> => {
-    const card = bindState.card;
-    if (!card || card.bindId !== begun.bind_id) return;
-    try {
-      const p = await channelBindPoll(card.bindId);
-      card.status = p.status;
-      card.detail = p.error ?? p.app_id;
-      // pending_apply（凭据落盘失败重试中）也继续轮询
-      if (p.status !== "waiting" && p.status !== "pending_apply") return;
-    } catch (e) {
-      // Tauri IPC 拒绝值是 GuiError 对象而非 Error，消息提取统一走
-      // errorMessage。三类错误：daemon 重启后旧会话不存在（终态，重试
-      // 无意义）；连接中断（绑定成功触发的重启——视为「正在重启」）；
-      // 其他瞬时错误（网络抖动）不终止轮询，把错误亮在卡片上。
-      const msg = errorMessage(e);
-      if (msg.includes("unknown bind session")) {
-        card.status = "failed";
-        card.detail = "bind session lost (daemon restarted) — run /bind again";
-        return;
-      }
-      // 只匹配 daemon 连接中断（绑定成功触发的重启）——平台侧网络抖动
-      // 的 reqwest 错误（"Connection refused/reset"）不得误判，落入下方
-      // 瞬时分支继续轮询。
-      if (
-        msg.includes("connection_closed") ||
-        msg.includes("Connection to kernel daemon")
-      ) {
-        card.status = "restarting";
-        return;
-      }
-      card.detail = `poll error (retrying): ${msg}`;
+  pollTimer = setTimeout(() => void pollOnce(bindId, undefined), interval);
+}
+
+async function pollOnce(
+  bindId: string,
+  verifyCode: string | undefined,
+): Promise<void> {
+  const card = bindState.card;
+  if (!card || card.bindId !== bindId) return;
+  // 一次只跑一条：提交验证码会掐掉在排的那次并立刻补一次，两条并行时
+  // 一条带码一条不带，结果互相覆盖。
+  if (pollInFlight) return;
+  pollInFlight = true;
+  let interval = Math.max(
+    card.status === "need_verify_code" ? 1000 : 2000,
+    1000,
+  );
+  try {
+    const p = await channelBindPoll(bindId, verifyCode);
+    // await 期间流程可能已被取代/关闭——不得覆盖新流程的卡片。
+    const current = bindState.card;
+    if (!current || current.bindId !== bindId) return;
+    current.status = p.status;
+    current.detail = p.error ?? undefined;
+    current.account = p.account_id ?? current.account;
+    // 换码：服务端给了新链接就重画二维码。
+    if (p.url) current.url = p.url;
+    interval = Math.max(p.poll_interval_ms, 1000);
+    // 需要验证码时停下等用户输入（再轮也不会变），其余终态停轮询；
+    // pending_apply（凭据落盘失败重试中）继续轮。
+    if (p.status === "need_verify_code") return;
+    if (p.status !== "waiting" && p.status !== "pending_apply") return;
+  } catch (e) {
+    // Tauri IPC 拒绝值是 GuiError 对象而非 Error，消息提取统一走 errorMessage。
+    // 三类错误：daemon 重启后旧会话不存在（终态，重试无意义）；连接中断
+    // （连接成功触发的重启——视为「正在重启」）；其他瞬时错误（网络抖动）
+    // 不终止轮询，把错误亮在卡片上。
+    const msg = errorMessage(e);
+    const current = bindState.card;
+    if (!current || current.bindId !== bindId) return;
+    if (msg.includes("unknown bind session")) {
+      current.status = "failed";
+      current.detail =
+        "connect session lost (daemon restarted) — run /channel connect again";
+      return;
     }
-    // await 期间流程可能已被取代/关闭——不得覆盖新流程的定时器句柄
-    if (bindState.card?.bindId !== begun.bind_id) return;
-    pollTimer = setTimeout(() => void tick(), interval);
-  };
-  pollTimer = setTimeout(() => void tick(), interval);
+    if (
+      msg.includes("connection_closed") ||
+      msg.includes("Connection to kernel daemon")
+    ) {
+      current.status = "restarting";
+      return;
+    }
+    current.detail = `poll error (retrying): ${msg}`;
+  } finally {
+    pollInFlight = false;
+  }
+  if (bindState.card?.bindId !== bindId) return;
+  scheduleTick(bindId, interval);
 }
 
 export function closeBindCard(): void {

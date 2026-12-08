@@ -383,7 +383,7 @@ pub async fn btw(
     Ok(id.0.to_string())
 }
 
-/// `/bind` 扫码绑定：申请绑定链接。
+/// `/channel connect` 扫码连接：申请二维码链接。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn channel_bind_begin(
     state: State<'_, AppState>,
@@ -397,20 +397,21 @@ pub async fn channel_bind_begin(
         .map_err(GuiError::kernel)
 }
 
-/// `/bind` 扫码绑定：轮询状态；success 时凭据已写配置并触发重启。
+/// `/channel connect` 扫码连接：轮询状态；success 时凭据已写配置并触发重启。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn channel_bind_poll(
     state: State<'_, AppState>,
     bind_id: String,
+    verify_code: Option<String>,
 ) -> Result<kernel::channels::bind::BindPoll, GuiError> {
     let coord = state.kernel_snapshot();
     coord
-        .channel_bind_poll(bind_id)
+        .channel_bind_poll(bind_id, verify_code)
         .await
         .map_err(GuiError::kernel)
 }
 
-/// `/bind` 扫码绑定：取消。
+/// `/channel connect` 连接通道：取消。
 #[tauri::command(rename_all = "snake_case")]
 pub async fn channel_bind_cancel(
     state: State<'_, AppState>,

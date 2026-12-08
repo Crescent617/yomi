@@ -1,4 +1,4 @@
-//! 扫码绑定弹窗（/bind）：展示绑定链接与轮询状态，q/Esc 关闭。
+//! 连接通道弹窗（`/channel connect`）：展示二维码链接与轮询状态，q/Esc 关闭。
 
 use tuirealm::{
     command::{Cmd, CmdResult},
@@ -62,28 +62,27 @@ impl BindDialog {
     fn render_dialog(&self, frame: &mut Frame, area: Rect) {
         let Some(view) = &self.view else { return };
         let dialog_width = area.width.min(72);
-        // 链接按 ~68 列折行预留两行，状态行（含错误详情）也可能折行
-        let dialog_height = 11.min(area.height.saturating_sub(2));
-        let dialog_area = Rect {
-            x: area.x + (area.width.saturating_sub(dialog_width)) / 2,
-            y: area.y + (area.height.saturating_sub(dialog_height)) / 2,
-            width: dialog_width,
-            height: dialog_height,
+        let platform = match view.platform.as_str() {
+            "weixin" => "WeChat",
+            _ => "Feishu",
         };
-        frame.render_widget(Clear, dialog_area);
-        let block = dialog_block("Bind Feishu Channel");
-        let inner = dialog_inner_area(dialog_area);
-
+        let title = format!("Connect {platform} Channel");
         let status_line = match view.status.as_str() {
             "waiting" => match &view.detail {
                 Some(d) => format!("Waiting for QR scan authorization… ({d})"),
                 None => "Waiting for QR scan authorization…".to_string(),
             },
-            "success" => "✅ Bound. daemon restarting to apply config…".to_string(),
+            "success" => "✅ Connected. daemon restarting to apply config…".to_string(),
             "restarting" => {
-                "🔄 daemon restarting (bind likely succeeded) — reconnect to verify".to_string()
+                "🔄 daemon restarting (connect likely succeeded) — reconnect to verify".to_string()
             }
-            "expired" => "❌ Link expired — run /bind again".to_string(),
+            "need_verify_code" => format!(
+                "🔐 {}",
+                view.detail
+                    .as_deref()
+                    .unwrap_or("verification code required")
+            ),
+            "expired" => "❌ QR expired — run /channel connect again".to_string(),
             "pending_apply" => format!(
                 "⏳ Authorized; writing credentials failed (retrying): {}",
                 view.detail.as_deref().unwrap_or("")
@@ -91,10 +90,42 @@ impl BindDialog {
             "failed" => format!("❌ Bind failed: {}", view.detail.as_deref().unwrap_or("")),
             _ => view.status.clone(),
         };
+        let hint = match view.platform.as_str() {
+            "weixin" => {
+                "Scan this link as a QR code with WeChat (TUI can't draw it — \
+                 `yomi channel connect weixin --qr-png /tmp/qr.png` gives you a PNG):"
+            }
+            _ => "Open this link in the Feishu mobile app to connect (bot auto-created):",
+        };
         let content = format!(
-            "Open this link in the Feishu mobile app to bind (bot auto-created):\n\n  {}\n\n{}\n\nPress q to close",
+            "{hint}\n\n  {}\n\n{}\n\nPress q to close",
             view.url, status_line
         );
+        // 高度按内容折行算：微信的提示与 liteapp 链接都长，固定 11 行会把
+        // 「该怎么做」那几行截掉。
+        let inner_width = usize::from(dialog_width.saturating_sub(2)).max(1);
+        let lines: usize = content
+            .lines()
+            .map(|line| {
+                let width = line.chars().count();
+                if width == 0 {
+                    1
+                } else {
+                    width.div_ceil(inner_width)
+                }
+            })
+            .sum();
+        let wanted = u16::try_from(lines).unwrap_or(u16::MAX).saturating_add(2);
+        let dialog_height = wanted.max(11).min(area.height.saturating_sub(2));
+        let dialog_area = Rect {
+            x: area.x + (area.width.saturating_sub(dialog_width)) / 2,
+            y: area.y + (area.height.saturating_sub(dialog_height)) / 2,
+            width: dialog_width,
+            height: dialog_height,
+        };
+        frame.render_widget(Clear, dialog_area);
+        let block = dialog_block(&title);
+        let inner = dialog_inner_area(dialog_area);
         let para = Paragraph::new(content)
             .style(Style::default().fg(colors::text_primary()))
             .wrap(Wrap { trim: false });

@@ -15,6 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- 纯文本通道（微信、Telegram）默认不再把运行轨迹——那一串工具调用行——贴在回复里；飞书仍照旧附可折叠面板。通道配置里写 `tool_trace = true` 可以打开。
+
+### Added
+
+- 新增微信通道（`type = "weixin"`，个人号，走腾讯官方 iLink / ClawBot）：扫码把 bot token 写进配置，之后在微信里私聊即可对话。这条通道只能单聊，且只能在你有消息之后的 24 小时内回复，不能用于定时任务的主动推送。
+- 微信通道支持图片与文件的收发：入站图片会下载后交进上下文，文件与视频下载到本地；出站按扩展名自动选图片、视频或文件气泡，单个上限 25 MiB。语音只取微信自带的转写文字，没有转写就留一行说明。
+- 新增 `yomi channel connect <feishu|weixin>`，通道连接统一到 `channel` 这一层；GUI/TUI 里是 `/channel connect`。"连接通道"原来在 GUI 与 TUI 里叫 `/bind`，与渠道内把聊天绑到会话的 `/bind <session_id>` 撞名，现在分开了。
+
 ## [0.13.5] - 2026-12-08
 
 ### Changed

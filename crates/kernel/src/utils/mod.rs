@@ -21,6 +21,8 @@ pub mod logging;
 pub mod markdown;
 pub mod path;
 pub mod process;
+#[cfg(feature = "weixin")]
+pub mod qrcode;
 #[cfg(feature = "websearch")]
 pub mod search;
 pub mod shell;

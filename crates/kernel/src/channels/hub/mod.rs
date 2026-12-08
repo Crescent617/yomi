@@ -661,6 +661,15 @@ fn build_adapter(
         crate::channels::PlatformConfig::Feishu { app_id, app_secret } => Ok(Arc::new(
             crate::channels::feishu::FeishuAdapter::new(app_id.clone(), app_secret.clone()),
         )),
+        #[cfg(feature = "weixin")]
+        crate::channels::PlatformConfig::Weixin {
+            bot_token,
+            base_url,
+            ..
+        } => Ok(Arc::new(crate::channels::weixin::WeixinAdapter::new(
+            bot_token.clone(),
+            base_url.as_deref(),
+        )?)),
         // Config may name a platform this binary was built without — the
         // feature and the platform share one name, so `{0}` serves both.
         #[allow(unreachable_patterns)]

@@ -175,15 +175,19 @@ export async function runSessionCommand(
         await askBtw(session_id, question);
         return "handled";
       }
-      case "/bind": {
-        const platform = parts[1]?.toLowerCase() ?? "feishu";
-        if (platform !== "feishu") {
+      case "/channel": {
+        // 通道的事都在这个域下：目前只有 connect 一个子命令。
+        const sub = parts[1]?.toLowerCase();
+        if (sub !== "connect") {
           showNotification(
-            `暂不支持绑定 ${platform}（当前仅 feishu）`,
+            "用法：/channel connect <feishu|weixin>（CLI 里同名命令是 `yomi channel connect`）",
             "warning",
           );
           return "failed";
         }
+        // 平台名交给内核判（它认 feishu / lark / weixin，含 wechat 别名，
+        // 未知平台会给出可用列表），前端不另立一份白名单。
+        const platform = parts[2]?.toLowerCase() ?? "feishu";
         await startBind(platform);
         return "handled";
       }

@@ -20,7 +20,7 @@
 
 ## 一次 reload 的生命周期
 
-1. 取 reload 锁（`/bind` 落凭据、wire `SetConfig` 写盘共用这把锁，写盘与
+1. 取 reload 锁（`/channel connect` 落凭据、wire `SetConfig` 写盘共用这把锁，写盘与
    「读盘算 diff + 换快照」不会交错）。
 2. 读盘 → `parse_effective_config`（env overrides + finalize + validate）。
    文件缺失直接报错保持现状：按默认配置收敛会停掉全部 channel。

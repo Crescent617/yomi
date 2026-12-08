@@ -1,9 +1,47 @@
-//! `channel_bind` 的 `[[channels]]` upsert 与域名解析单测。
-//! HTTP 交互路径（begin/poll）需真机，此处只覆盖纯文本逻辑。
+//! `channel_bind` 的单测：`[[channels]]` 文本 upsert、平台解析、结果状态映射。
+//! HTTP 交互（真取码/真轮询）要人扫码，这里只覆盖纯逻辑。
 
 use super::*;
 
 const BLOCK: &str = "[[channels]]\nname = \"feishu-bot\"\nenabled = true\nadmin_users = [\"ou_x\"]\n\n[channels.platform]\ntype = \"feishu\"\napp_id = \"cli_a\"\napp_secret = \"sec_a\"\n";
+
+fn test_sessions() -> BindSessions {
+    BindSessions::new(crate::config::test_store(
+        std::sync::Arc::new(std::collections::BTreeMap::new()),
+        "test",
+    ))
+}
+
+fn creds() -> Credentials {
+    Credentials {
+        channel_name: "feishu-bot".into(),
+        block: BLOCK.to_string(),
+        account: "cli_a".into(),
+        owner: Some("ou_owner".into()),
+    }
+}
+
+fn session(platform: BindPlatform, state: FlowState, outcome: Option<BindOutcome>) -> BindSession {
+    BindSession {
+        platform,
+        channel_name: platform.default_channel_name(),
+        state,
+        expires_at: Instant::now() + Duration::from_mins(1),
+        poll_interval: Duration::from_secs(5),
+        outcome,
+        restart_signalled: false,
+        created: Instant::now(),
+    }
+}
+
+fn feishu_state() -> FlowState {
+    FlowState::Feishu {
+        device_code: "dc".into(),
+        base_url: ACCOUNTS_FEISHU.to_string(),
+    }
+}
+
+// ── 文本 upsert ────────────────────────────────────────────────────
 
 #[test]
 fn upsert_appends_to_empty() {
@@ -43,7 +81,30 @@ fn upsert_different_name_appends() {
 }
 
 #[test]
-fn platform_parse() {
+fn find_channel_blocks_edge_cases() {
+    // 块在文件首、无尾换行
+    let text = "[[channels]]\nname = \"a\"\nenabled = true";
+    let blocks = find_channel_blocks(text);
+    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks[0].2.as_deref(), Some("a"));
+
+    // 无尾换行时替换不吞内容
+    let (out, act) = upsert_channel(text, "a", "[[channels]]\nname = \"a\"\nenabled = false\n");
+    assert_eq!(act, "replaced");
+    assert!(out.contains("enabled = false") && !out.contains("enabled = true"));
+
+    // 前置无 name 的块 + 命名块，替换只动命名块
+    let text = "[[channels]]\nenabled = true\n\n[[channels]]\nname = \"b\"\nenabled = true\n";
+    let blocks = find_channel_blocks(text);
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].2, None);
+    assert_eq!(blocks[1].2.as_deref(), Some("b"));
+}
+
+// ── 平台与域名 ─────────────────────────────────────────────────────
+
+#[test]
+fn platform_parse_accepts_both_platforms() {
     assert!(matches!(
         BindPlatform::parse("feishu"),
         Ok(BindPlatform::Feishu)
@@ -52,9 +113,31 @@ fn platform_parse() {
         BindPlatform::parse("Feishu"),
         Ok(BindPlatform::Feishu)
     ));
+    // weixin 只在编进该 feature 的构建里能扫码连接（没编进来要明确报错，
+    // 不能静默降级成别的平台）。
+    if cfg!(feature = "weixin") {
+        assert!(matches!(
+            BindPlatform::parse("weixin"),
+            Ok(BindPlatform::Weixin)
+        ));
+        // wechat 是同一个东西的常用叫法。
+        assert!(matches!(
+            BindPlatform::parse("WeChat"),
+            Ok(BindPlatform::Weixin)
+        ));
+    } else {
+        let err = BindPlatform::parse("weixin").unwrap_err();
+        assert!(err.to_string().contains("weixin"), "unexpected: {err}");
+    }
+
+    // 能扫码连接的只有这两个；别的平台要说清支持什么。
     let err = BindPlatform::parse("telegram").unwrap_err();
     assert!(err.to_string().contains("telegram"), "unexpected: {err}");
+    assert!(err.to_string().contains("weixin"), "unexpected: {err}");
+
     assert_eq!(BindPlatform::Feishu.default_channel_name(), "feishu-bot");
+    assert_eq!(BindPlatform::Weixin.default_channel_name(), "weixin-bot");
+    assert_eq!(BindPlatform::Weixin.platform_type(), "weixin");
 }
 
 #[test]
@@ -65,6 +148,184 @@ fn domain_parse() {
     ));
     assert!(matches!(BindDomain::parse("lark"), Ok(BindDomain::Lark)));
     assert!(BindDomain::parse("telegram").is_err());
+}
+
+// ── 结果状态映射 ───────────────────────────────────────────────────
+
+#[test]
+fn pending_apply_maps_to_retryable_status() {
+    let outcome = BindOutcome::PendingApply {
+        creds: creds(),
+        error: "disk full".into(),
+    };
+    let poll = outcome_to_poll(Some(&outcome), Duration::from_secs(5));
+    // 落盘失败必须与终态 failed 区分，客户端据此继续轮询重试
+    assert_eq!(poll.status, "pending_apply");
+    assert_eq!(poll.account_id.as_deref(), Some("cli_a"));
+    assert_eq!(poll.owner_id.as_deref(), Some("ou_owner"));
+    assert_eq!(poll.error.as_deref(), Some("disk full"));
+    // secret 不出 wire
+    let json = serde_json::to_string(&poll).unwrap();
+    assert!(!json.contains("sec_a"), "{json}");
+}
+
+#[test]
+fn granted_maps_to_retryable_status() {
+    // Granted（凭据到手、落盘进行中）按可重试状态呈现，客户端继续轮询
+    let poll = outcome_to_poll(Some(&BindOutcome::Granted(creds())), Duration::from_secs(5));
+    assert_eq!(poll.status, "pending_apply");
+    assert!(poll.error.is_none());
+    let json = serde_json::to_string(&poll).unwrap();
+    assert!(!json.contains("sec_a"), "{json}");
+}
+
+#[test]
+fn no_outcome_is_waiting() {
+    let poll = outcome_to_poll(None, Duration::from_secs(2));
+    assert_eq!(poll.status, "waiting");
+    assert!(poll.account_id.is_none() && poll.error.is_none());
+}
+
+// ── 会话行为（不碰网络）─────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_finished_session_replays_without_touching_the_platform() {
+    let sessions = test_sessions();
+    let bind_id = "bind_test".to_string();
+    sessions.sessions.lock().await.insert(
+        bind_id.clone(),
+        session(
+            BindPlatform::Feishu,
+            feishu_state(),
+            Some(BindOutcome::Success {
+                account: "cli_a".into(),
+                owner: None,
+            }),
+        ),
+    );
+    // 真会去打网络的话这里会失败（假域名）——重放路径必须在平台调用之前返回。
+    let poll = sessions.poll(&bind_id, None).await.unwrap();
+    assert_eq!(poll.status, "success");
+    assert_eq!(poll.account_id.as_deref(), Some("cli_a"));
+}
+
+#[tokio::test]
+async fn an_expired_session_reports_expired() {
+    let sessions = test_sessions();
+    let bind_id = "bind_expired".to_string();
+    let mut s = session(BindPlatform::Feishu, feishu_state(), None);
+    s.expires_at = Instant::now() - Duration::from_secs(1);
+    sessions.sessions.lock().await.insert(bind_id.clone(), s);
+
+    let poll = sessions.poll(&bind_id, None).await.unwrap();
+    assert_eq!(poll.status, "expired");
+    assert!(poll.error.is_some());
+}
+
+#[tokio::test]
+async fn unknown_session_is_an_error() {
+    let sessions = test_sessions();
+    let err = sessions.poll("bind_nope", None).await.unwrap_err();
+    assert!(err.to_string().contains("unknown bind session"), "{err}");
+}
+
+#[tokio::test]
+async fn restart_signalled_is_one_shot() {
+    let sessions = test_sessions();
+    let bind_id = "bind_test".to_string();
+    sessions.sessions.lock().await.insert(
+        bind_id.clone(),
+        session(
+            BindPlatform::Feishu,
+            feishu_state(),
+            Some(BindOutcome::Success {
+                account: "cli_a".into(),
+                owner: None,
+            }),
+        ),
+    );
+    // 仅第一次置位成功（触发重启），重复 poll 到 success 不再触发
+    assert!(sessions.mark_restart_signalled(&bind_id).await);
+    assert!(!sessions.mark_restart_signalled(&bind_id).await);
+    // 未知会话不触发
+    assert!(!sessions.mark_restart_signalled("bind_nonexistent").await);
+}
+
+#[tokio::test]
+async fn cancel_drops_the_session() {
+    let sessions = test_sessions();
+    let bind_id = "bind_test".to_string();
+    sessions.sessions.lock().await.insert(
+        bind_id.clone(),
+        session(BindPlatform::Feishu, feishu_state(), None),
+    );
+    sessions.cancel(&bind_id).await;
+    assert!(sessions.sessions.lock().await.get(&bind_id).is_none());
+}
+
+// ── 落盘 ───────────────────────────────────────────────────────────
+
+#[test]
+fn apply_credentials_writes_and_replaces() {
+    let dir = std::env::temp_dir().join(format!("bind-test-{}", ulid::Ulid::new()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(&path, "[agent]\ndefault_model = \"m\"\n").unwrap();
+
+    let act = apply_credentials(
+        &path,
+        "feishu-bot",
+        "feishu",
+        "cli_x",
+        "sec_x",
+        Some("ou_owner"),
+    )
+    .unwrap();
+    assert_eq!(act, "appended");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("app_id = \"cli_x\""));
+    assert!(text.contains("type = \"feishu\""));
+    assert!(text.contains("admin_users = [\"ou_owner\"]"));
+    assert!(text.contains("default_model = \"m\""));
+
+    let act = apply_credentials(&path, "feishu-bot", "feishu", "cli_y", "sec_y", None).unwrap();
+    assert_eq!(act, "replaced");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("cli_y") && !text.contains("cli_x"));
+    assert!(!text.contains("admin_users"));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn weixin_credentials_land_as_a_weixin_channel() {
+    let dir = std::env::temp_dir().join(format!("bind-test-{}", ulid::Ulid::new()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.toml");
+    std::fs::write(&path, "[agent]\ndefault_model = \"m\"\n").unwrap();
+
+    let creds = weixin_login::Credentials {
+        bot_token: "bot:token".into(),
+        bot_id: "789b@im.bot".into(),
+        base_url: "https://ilinkai.weixin.qq.com".into(),
+        user_id: "me@im.wechat".into(),
+    };
+    let block = weixin_login::render_channel_block("weixin-bot", &creds);
+    apply_platform_block(&path, "weixin-bot", &block).unwrap();
+
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("name = \"weixin-bot\""));
+    assert!(text.contains("type = \"weixin\""));
+    assert!(text.contains("bot_token = \"bot:token\""));
+    // 写出来的配置必须能被正常解析成通道。
+    let config: crate::config::Config = toml::from_str(&text).unwrap();
+    assert_eq!(config.channels.len(), 1);
+    assert!(matches!(
+        config.channels[0].platform,
+        crate::channels::PlatformConfig::Weixin { .. }
+    ));
+
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -79,21 +340,6 @@ fn apply_credentials_backs_up_existing_config() {
     assert_eq!(backup, "[agent]\ndefault_model = \"m\"\n");
 
     std::fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
-fn pending_apply_maps_to_retryable_status() {
-    let outcome = BindOutcome::PendingApply {
-        app_id: "cli_a".into(),
-        app_secret: "sec_a".into(),
-        owner_open_id: None,
-        error: "disk full".into(),
-    };
-    let poll = outcome_to_poll(&outcome, Duration::from_secs(5));
-    // 落盘失败必须可与终态 failed 区分，客户端据此继续轮询重试
-    assert_eq!(poll.status, "pending_apply");
-    assert_eq!(poll.app_id.as_deref(), Some("cli_a"));
-    assert_eq!(poll.error.as_deref(), Some("disk full"));
 }
 
 #[cfg(unix)]
@@ -117,122 +363,6 @@ fn backup_file_is_private() {
     );
 
     std::fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
-fn find_channel_blocks_edge_cases() {
-    // 块在文件首、无尾换行
-    let text = "[[channels]]\nname = \"a\"\nenabled = true";
-    let blocks = find_channel_blocks(text);
-    assert_eq!(blocks.len(), 1);
-    assert_eq!(blocks[0].2.as_deref(), Some("a"));
-
-    // 无尾换行时替换不吞内容
-    let (out, act) = upsert_channel(text, "a", "[[channels]]\nname = \"a\"\nenabled = false\n");
-    assert_eq!(act, "replaced");
-    assert!(out.contains("enabled = false") && !out.contains("enabled = true"));
-
-    // 前置无 name 的块 + 命名块，替换只动命名块
-    let text = "[[channels]]\nenabled = true\n\n[[channels]]\nname = \"b\"\nenabled = true\n";
-    let blocks = find_channel_blocks(text);
-    assert_eq!(blocks.len(), 2);
-    assert_eq!(blocks[0].2, None);
-    assert_eq!(blocks[1].2.as_deref(), Some("b"));
-}
-
-#[test]
-fn restart_signalled_is_one_shot() {
-    let sessions = BindSessions::new(crate::config::test_store(
-        std::sync::Arc::new(std::collections::BTreeMap::new()),
-        "test",
-    ));
-    let bind_id = "bind_test".to_string();
-    sessions.sessions.lock().unwrap().insert(
-        bind_id.clone(),
-        BindSession {
-            platform: BindPlatform::Feishu,
-            device_code: String::new(),
-            base_url: String::new(),
-            expires_at: Instant::now() + Duration::from_mins(1),
-            poll_interval: Duration::from_secs(5),
-            outcome: Some(BindOutcome::Success {
-                app_id: "cli_a".into(),
-                owner_open_id: None,
-            }),
-            restart_signalled: false,
-            created: Instant::now(),
-        },
-    );
-    // 仅第一次置位成功（触发重启），重复 poll 到 success 不再触发
-    assert!(sessions.mark_restart_signalled(&bind_id));
-    assert!(!sessions.mark_restart_signalled(&bind_id));
-    // 未知会话不触发
-    assert!(!sessions.mark_restart_signalled("bind_nonexistent"));
-}
-
-#[test]
-fn store_outcome_first_writer_wins() {
-    let sessions = BindSessions::new(crate::config::test_store(
-        std::sync::Arc::new(std::collections::BTreeMap::new()),
-        "test",
-    ));
-    let bind_id = "bind_test".to_string();
-    sessions.sessions.lock().unwrap().insert(
-        bind_id.clone(),
-        BindSession {
-            platform: BindPlatform::Feishu,
-            device_code: String::new(),
-            base_url: String::new(),
-            expires_at: Instant::now() + Duration::from_mins(1),
-            poll_interval: Duration::from_secs(5),
-            outcome: None,
-            restart_signalled: false,
-            created: Instant::now(),
-        },
-    );
-    sessions.store_outcome(
-        &bind_id,
-        "base".into(),
-        BindOutcome::Success {
-            app_id: "cli_a".into(),
-            owner_open_id: None,
-        },
-    );
-    // 并发首次 poll 的迟到平台错误不得覆盖已推进的状态
-    sessions.store_outcome(&bind_id, "base".into(), BindOutcome::Failed("late".into()));
-    let guard = sessions.sessions.lock().unwrap();
-    match guard.get(&bind_id).unwrap().outcome.as_ref().unwrap() {
-        BindOutcome::Success { app_id, .. } => assert_eq!(app_id, "cli_a"),
-        _ => panic!("terminal outcome was overwritten"),
-    }
-}
-
-#[test]
-fn backup_path_appends_suffix_preserving_extension() {
-    assert_eq!(
-        backup_path(std::path::Path::new("/x/config.toml")),
-        std::path::PathBuf::from("/x/config.toml.bind-bak")
-    );
-    assert_eq!(
-        backup_path(std::path::Path::new("/x/custom.conf")),
-        std::path::PathBuf::from("/x/custom.conf.bind-bak")
-    );
-}
-
-#[test]
-fn granted_maps_to_retryable_status() {
-    // Granted（凭据到手、落盘进行中）按可重试状态呈现，客户端继续轮询
-    let outcome = BindOutcome::Granted {
-        app_id: "cli_a".into(),
-        app_secret: "sec_a".into(),
-        owner_open_id: None,
-    };
-    let poll = outcome_to_poll(&outcome, Duration::from_secs(5));
-    assert_eq!(poll.status, "pending_apply");
-    assert!(poll.error.is_none());
-    // secret 不出内存
-    let json = serde_json::to_string(&poll).unwrap();
-    assert!(!json.contains("sec_a"));
 }
 
 #[cfg(unix)]
@@ -265,33 +395,25 @@ fn apply_credentials_read_failure_does_not_clobber() {
 }
 
 #[test]
-fn apply_credentials_writes_and_replaces() {
-    let dir = std::env::temp_dir().join(format!("bind-test-{}", ulid::Ulid::new()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("config.toml");
-    std::fs::write(&path, "[agent]\ndefault_model = \"m\"\n").unwrap();
+fn backup_path_appends_suffix_preserving_extension() {
+    assert_eq!(
+        backup_path(std::path::Path::new("/x/config.toml")),
+        std::path::PathBuf::from("/x/config.toml.bind-bak")
+    );
+    assert_eq!(
+        backup_path(std::path::Path::new("/x/custom.conf")),
+        std::path::PathBuf::from("/x/custom.conf.bind-bak")
+    );
+}
 
-    let act = apply_credentials(
-        &path,
-        "feishu-bot",
-        "feishu",
-        "cli_x",
-        "sec_x",
-        Some("ou_owner"),
-    )
-    .unwrap();
-    assert_eq!(act, "appended");
-    let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("app_id = \"cli_x\""));
-    assert!(text.contains("type = \"feishu\""));
-    assert!(text.contains("admin_users = [\"ou_owner\"]"));
-    assert!(text.contains("default_model = \"m\""));
-
-    let act = apply_credentials(&path, "feishu-bot", "feishu", "cli_y", "sec_y", None).unwrap();
-    assert_eq!(act, "replaced");
-    let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("cli_y") && !text.contains("cli_x"));
-    assert!(!text.contains("admin_users"));
-
-    std::fs::remove_dir_all(&dir).ok();
+#[test]
+fn an_in_flight_apply_reports_waiting_not_failure() {
+    // 凭据落盘在锁外进行。写盘期间后到的 poll 看到的是 Applying（或凭据
+    // 已被取走 = None）：必须回「继续轮」，不能回 failed——否则同一件事在
+    // GUI 与 TUI 两张卡上一成一败，用户看到的是自相矛盾的结果。
+    let interval = Duration::from_secs(2);
+    let applying = outcome_to_poll(Some(&BindOutcome::Applying), interval);
+    assert_eq!(applying.status, "waiting");
+    assert!(applying.error.is_none());
+    assert_eq!(outcome_to_poll(None, interval).status, "waiting");
 }

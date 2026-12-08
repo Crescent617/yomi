@@ -4,14 +4,36 @@
   import { renderSVG } from "uqr";
   import { showNotification } from "../../state.svelte";
   import { hasOpenModal } from "../../modal-stack";
-  import { bindState, closeBindCard } from "../../bind.svelte";
+  import {
+    bindState,
+    closeBindCard,
+    submitBindVerifyCode,
+  } from "../../bind.svelte";
 
   /**
-   * `/bind` 扫码绑定浮卡：展示绑定二维码、链接与轮询状态，关闭即取消绑定。
+   * `/channel connect` 浮卡：展示二维码、链接与轮询状态，关闭即取消连接。
    * 非模态、锚定对话区右上，与 BtwCard 同一定位与关闭约定。
    */
   let card = $derived(bindState.card);
   let copied = $state(false);
+  /** 手机端要求验证码时的输入（微信风控偶发） */
+  let verifyCode = $state("");
+  let submitting = $state(false);
+
+  const isWeixin = $derived(card?.platform === "weixin");
+  const platformName = $derived(isWeixin ? "WeChat" : "Feishu");
+
+  async function submitCode(e: SubmitEvent) {
+    e.preventDefault();
+    if (!verifyCode.trim() || submitting) return;
+    submitting = true;
+    try {
+      await submitBindVerifyCode(verifyCode);
+      verifyCode = "";
+    } finally {
+      submitting = false;
+    }
+  }
 
   // 二维码只在等待扫码时展示：授权后（pending_apply/success）链接已用完，
   // 过期后扫码无意义。uqr 输出的 SVG 自带白色底与纯黑模块，深色主题下
@@ -23,13 +45,14 @@
   );
 
   const statusText: Record<string, string> = {
-    waiting: "Waiting for QR scan authorization…",
-    success: "✅ Bound. daemon restarting to apply config…",
+    waiting: "Waiting for the QR code to be scanned…",
+    need_verify_code: "🔐 Enter the 4-digit code shown in the app",
+    success: "✅ Connected. daemon restarting to apply config…",
     restarting:
-      "🔄 daemon restarting (bind likely succeeded) — reconnect to verify",
-    expired: "❌ Link expired — run /bind again",
+      "🔄 daemon restarting (connect likely succeeded) — reconnect to verify",
+    expired: "❌ QR code expired — run /channel connect again",
     pending_apply: "⏳ Authorized; writing credentials failed (retrying)",
-    failed: "❌ Bind failed",
+    failed: "❌ Connect failed",
   };
 
   // waiting/pending_apply 状态下 detail 是补充信息（轮询错误等），其余状态
@@ -70,12 +93,12 @@
   <div
     class="absolute right-4 top-4 z-40 flex w-[400px] max-w-[calc(100%-2rem)] flex-col overflow-hidden rounded-lg border border-border bg-popover shadow-lg"
     transition:fly={{ y: -8, duration: 150 }}
-    aria-label="绑定飞书通道"
+    aria-label="连接通道"
   >
     <div class="flex items-center gap-2 px-3 pt-2.5">
-      <span class="micro-label shrink-0 text-primary">BIND</span>
+      <span class="micro-label shrink-0 text-primary">CONNECT</span>
       <span class="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-        Bind Feishu Channel
+        Connect {platformName} Channel
       </span>
       <button
         type="button"
@@ -90,7 +113,12 @@
 
     <div class="px-3 pb-3 pt-2 text-sm">
       <p class="mb-2 text-muted-foreground">
-        Scan the QR code with the Feishu app to bind (bot auto-created):
+        {#if isWeixin}
+          Scan with WeChat on your phone (official iLink bot; direct messages
+          only):
+        {:else}
+          Scan the QR code with the Feishu app to connect (bot auto-created):
+        {/if}
       </p>
       {#if qrDataUrl}
         <div class="mb-2 flex justify-center rounded-md bg-white p-2">
@@ -120,8 +148,28 @@
           {#if copied}<Check size={14} />{:else}<Copy size={14} />{/if}
         </button>
       </div>
+      {#if card.status === "need_verify_code"}
+        <form class="mb-2 flex items-center gap-2" onsubmit={submitCode}>
+          <input
+            class="w-24 rounded-md border border-subtle bg-background px-2 py-1 font-mono text-sm tracking-widest"
+            bind:value={verifyCode}
+            inputmode="numeric"
+            maxlength="6"
+            placeholder="0000"
+            aria-label="手机上显示的四位验证码"
+          />
+          <button
+            type="submit"
+            class="rounded-md bg-primary px-2 py-1 text-xs text-primary-foreground disabled:opacity-50"
+            disabled={submitting || !verifyCode.trim()}>Submit</button
+          >
+        </form>
+      {/if}
       <p class="text-xs text-muted-foreground">
         {statusText[card.status] ?? card.status}
+        {#if card.account}
+          <span class="ml-1 font-mono">{card.account}</span>
+        {/if}
         {#if detailText}
           <span class={card.status === "failed" ? "text-destructive" : ""}
             >{detailText}</span

@@ -846,19 +846,26 @@ export async function btw(
   });
 }
 
-// ── 扫码绑定（/bind） ──
+// ── 扫码连接通道（/channel connect） ──
 
 export interface BindBegin {
   bind_id: string;
+  /** feishu | weixin——卡片按它选标题与提示 */
+  platform: string;
   url: string;
   expires_in_secs: number;
   poll_interval_ms: number;
 }
 
 export interface BindPoll {
-  status: string; // waiting | success | expired | failed
-  app_id?: string;
-  owner_open_id?: string;
+  /** waiting | need_verify_code | success | expired | failed | pending_apply */
+  status: string;
+  /** 账号身份（飞书 app_id / 微信 bot id） */
+  account_id?: string;
+  /** 绑定者身份（飞书 open_id / 微信 user id） */
+  owner_id?: string;
+  /** 换码时带回的新链接 */
+  url?: string;
   error?: string;
   poll_interval_ms: number;
 }
@@ -870,8 +877,14 @@ export async function channelBindBegin(
   return invokeCmd("channel_bind_begin", { platform, domain: domain ?? null });
 }
 
-export async function channelBindPoll(bind_id: string): Promise<BindPoll> {
-  return invokeCmd("channel_bind_poll", { bind_id });
+export async function channelBindPoll(
+  bind_id: string,
+  verify_code?: string,
+): Promise<BindPoll> {
+  return invokeCmd("channel_bind_poll", {
+    bind_id,
+    verify_code: verify_code ?? null,
+  });
 }
 
 export async function channelBindCancel(bind_id: string): Promise<void> {
