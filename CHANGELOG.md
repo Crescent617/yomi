@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - 内置手册新增 `yomi doc channels`：通道的接入命令、各平台能力对照（群聊/主动推送/卡片/媒体）、门禁与白名单字段、改配置后的生效方式，以及微信通道的三条限制。
+- 内置手册可以只读一节：`yomi doc <topic> <节名>`（节名按标题匹配，例如 `yomi doc hooks 退出码`），长主题不必整篇读进来。
+- 扩展包那一篇改名 `yomi doc extension-pkg`（原名 `extension` 与总览 `extensions` 只差一个字母，容易读错）；旧名仍然可用。
 
 ## [0.13.6] - 2026-12-08
 

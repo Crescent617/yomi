@@ -1,5 +1,7 @@
 # 任务（task）
 
+相关：`yomi doc cron`（按时间触发）、`yomi doc sessions`。
+
 一件事（task）加上它上面发生过的所有事（日志）。agent 和人用的是同一套命令，
 人也可以直接在 GUI 的 Tasks 面板里操作。
 

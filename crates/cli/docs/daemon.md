@@ -1,5 +1,7 @@
 # daemon
 
+相关：`yomi doc config`（reload 的分段规则）、`yomi doc debug`（headless 与日志内容）。
+
 - `yomi daemon status` / `restart` / `stop`（`start` 仅供内部调用）。
 - `yomi daemon reload`：重读 `config.toml` 并应用到运行中的 daemon，不重启、不断会话。值类字段立即生效；命中资源类字段（`data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、技能目录与扫描深度、`max_checkpoints`）则整份拒绝并点名，改完走 `yomi daemon restart`。分段规则见 `yomi doc config`。
 - `yomi daemon config`：盘上配置与运行中的差异——哪些段 reload 即可生效、哪些要重启、盘上那份解析不了的原因、上次 reload 失败原因。

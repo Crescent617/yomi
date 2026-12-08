@@ -1,5 +1,7 @@
 # hook 契约
 
+相关：`yomi doc extensions`（总览）、`yomi doc tools`（外挂 tool 共用同一套 stdin 约定）。
+
 目录即注册表：执行位即开关，无 reload（每次事件 readdir）。
 
 ## 目录布局
