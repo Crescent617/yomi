@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.5] - 2026-12-08
+
 ### Changed
 
 - 渠道里的 `/cron` 默认只列发往当前会话的定时任务，`/cron --all` 才看全部（与 `/bg` 同一套写法）。卡片标题与空态会写明这是本会话还是全部；旧卡片没有这个字段，读出来是全量，行为不变。
