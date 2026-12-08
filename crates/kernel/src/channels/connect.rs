@@ -859,7 +859,7 @@ pub fn apply_platform_block(
     let backup = backup_path(config_path);
     if !text.is_empty() {
         if let Err(e) = write_private_file(&backup, &text) {
-            tracing::warn!("bind: backup config to {} failed: {e}", backup.display());
+            tracing::warn!("connect: 备份配置到 {} 失败：{e}", backup.display());
         }
     }
     crate::config::Config::set_kernel_config_at(config_path, &new_text)?;
@@ -887,12 +887,16 @@ fn backup_path(config_path: &std::path::Path) -> std::path::PathBuf {
 pub(crate) fn write_private_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
         .mode(0o600)
         .open(path)?;
+    // `mode` 只在创建时生效：覆盖一份已存在的 0644 文件（比如用户自己 cp 的
+    // 同名备份）后权限不会跟着收，而里面是凭据明文，所以显式再设一次。
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     f.write_all(content.as_bytes())
 }
 

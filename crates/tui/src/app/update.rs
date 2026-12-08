@@ -627,7 +627,7 @@ impl Model {
                 Msg::CommandConnect(platform) => {
                     let platform = platform.unwrap_or_else(|| "feishu".to_string());
                     // 重入：取消上一轮轮询，并通知 daemon 丢弃旧会话
-                    if let Some(old) = self.bind_flow.take() {
+                    if let Some(old) = self.connect_flow.take() {
                         old.cancel.cancel();
                         if let Some(old_id) = old.connect_id {
                             let coord = Arc::clone(&self.kernel);
@@ -639,15 +639,15 @@ impl Model {
                         }
                     }
                     let cancel = tokio_util::sync::CancellationToken::new();
-                    self.bind_generation += 1;
-                    let generation = self.bind_generation;
-                    self.bind_flow = Some(super::types::ConnectFlow {
+                    self.connect_generation += 1;
+                    let generation = self.connect_generation;
+                    self.connect_flow = Some(super::types::ConnectFlow {
                         generation,
                         cancel: cancel.clone(),
                         connect_id: None,
                         dialog_open: false,
                     });
-                    spawn_bind_flow(
+                    spawn_connect_flow(
                         Arc::clone(&self.kernel),
                         self.cmd_tx.clone(),
                         cancel,
@@ -659,7 +659,7 @@ impl Model {
                 Msg::ConnectUpdate(view) => {
                     // 无进行中的流程（弹窗已关/已取消）——丢弃迟到的轮询更新，
                     // 否则已关闭的弹窗会被重新弹出。
-                    let flow = self.bind_flow.as_mut()?;
+                    let flow = self.connect_flow.as_mut()?;
                     // 代际过滤：begin 视图会无条件覆盖 connect_id，重入 /channel connect
                     // 前旧流程迟到的视图不得落到新流程上。旧会话可能从未
                     // 收到取消通知（重入时旧流程 connect_id 尚未回填），丢弃
@@ -1137,10 +1137,10 @@ impl Model {
                     self.state.should_redraw = true;
                     None
                 }
-                Msg::CloseBindDialog => {
+                Msg::CloseConnectDialog => {
                     // 停掉后台轮询任务、通知 daemon 丢弃会话，
                     // 之后迟到的 ConnectUpdate 因流程回收被丢弃
-                    if let Some(flow) = self.bind_flow.take() {
+                    if let Some(flow) = self.connect_flow.take() {
                         flow.cancel.cancel();
                         if let Some(connect_id) = flow.connect_id {
                             let coord = Arc::clone(&self.kernel);
@@ -1174,7 +1174,7 @@ impl Model {
 /// `/channel connect` 流程的后台任务：向 daemon 申请二维码并弹出初始视图，
 /// 随后转入后台轮询。begin 在途期间流程被取代/关闭时回收 daemon 会话，
 /// 不得让旧会话的初始视图覆盖新弹窗。
-fn spawn_bind_flow(
+fn spawn_connect_flow(
     coord: Arc<dyn KernelApi>,
     tx: tokio::sync::mpsc::UnboundedSender<Msg>,
     cancel: tokio_util::sync::CancellationToken,

@@ -127,10 +127,10 @@ impl KernelServer {
             ReqMethod::ConfigStatus => {
                 rpc_body("config_status_failed", Ok(self.kernel.config_status()))
             }
-            ReqMethod::ChannelBindBegin { platform, domain } => rpc_body(
+            ReqMethod::ChannelConnectBegin { platform, domain } => rpc_body(
                 "channel_bind_begin_failed",
                 self.kernel
-                    .bind_sessions
+                    .connect_sessions
                     .begin(&platform, domain.as_deref())
                     .await
                     .and_then(|b| {
@@ -144,7 +144,7 @@ impl KernelServer {
             } => {
                 match self
                     .kernel
-                    .bind_sessions
+                    .connect_sessions
                     .poll(&connect_id, verify_code.as_deref())
                     .await
                 {
@@ -155,7 +155,7 @@ impl KernelServer {
                         if poll.status == "success"
                             && self
                                 .kernel
-                                .bind_sessions
+                                .connect_sessions
                                 .mark_restart_signalled(&connect_id)
                                 .await
                         {
@@ -184,8 +184,8 @@ impl KernelServer {
                     }
                 }
             }
-            ReqMethod::ChannelBindCancel { connect_id } => {
-                self.kernel.bind_sessions.cancel(&connect_id).await;
+            ReqMethod::ChannelConnectCancel { connect_id } => {
+                self.kernel.connect_sessions.cancel(&connect_id).await;
                 RespBody::Ok {
                     result: serde_json::Value::Null,
                 }

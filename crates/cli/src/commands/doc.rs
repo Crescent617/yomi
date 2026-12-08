@@ -189,24 +189,24 @@ fn section_names(topic: &Topic) -> Vec<String> {
 }
 
 /// 取匹配到的那一节：从标题行到下一个同级或更高级标题之前。三级标题
-/// 顺带把所属二级标题带上，单独看才知道这节属于哪块。
+/// 前面补一行所属二级标题作定位——只补那一行，不把父节里前面的兄弟节
+/// 一起带出来（否则问一个三级小节会连带半篇）。
 fn section_excerpt(topic: &Topic, matched: &Heading, all: &[Heading]) -> String {
     let lines: Vec<&str> = topic.content.lines().collect();
     let end = all
         .iter()
         .find(|h| h.line > matched.line && h.level <= matched.level)
         .map_or(lines.len(), |h| h.line);
-    let mut start = matched.line;
-    if matched.level > 2 {
-        if let Some(parent) = all
-            .iter()
-            .rev()
-            .find(|h| h.level == 2 && h.line < matched.line)
-        {
-            start = parent.line;
-        }
+    let body = lines[matched.line..end].join("\n").trim_end().to_string();
+    match all
+        .iter()
+        .rev()
+        .find(|h| h.level == 2 && h.line < matched.line)
+        .filter(|_| matched.level > 2)
+    {
+        Some(parent) => format!("{}\n\n{body}\n", lines[parent.line].trim_end()),
+        None => body + "\n",
     }
-    lines[start..end].join("\n").trim_end().to_string() + "\n"
 }
 
 /// 按节名检索（标题子串匹配，大小写不敏感）。没命中返回空。
@@ -357,6 +357,32 @@ mod tests {
     }
 
     #[test]
+    fn a_third_level_section_does_not_drag_in_earlier_siblings() {
+        // ext-pkg 的 `## 包格式` 下有 `### ext.toml` 与 `### init 安装钩子`：
+        // 问 init 只该拿到它自己（加上父标题一行），不该带出 ext.toml 的正文。
+        let hits = render_section(lookup("ext-pkg").unwrap(), "init 安装钩子");
+        assert_eq!(hits.len(), 1, "{}", hits.len());
+        let hit = &hits[0];
+        assert!(hit.contains("## 包格式"), "缺父标题定位：{hit:.80}");
+        assert!(hit.contains("### init 安装钩子"), "{hit:.80}");
+        assert!(!hit.contains("### ext.toml"), "把前面的兄弟节带出来了");
+    }
+
+    #[test]
+    fn a_topic_without_sections_says_to_read_the_whole_page() {
+        // cron 只有 11 行、不分节：让人去整篇读，别显得像打错了节名。
+        let err = run(Some("cron"), Some("任意")).unwrap_err();
+        assert!(err.to_string().contains("read the whole page"), "{err}");
+    }
+
+    #[test]
+    fn a_blank_section_means_the_whole_page() {
+        // 脚本里 `yomi doc "$t" "$s"` 传了空变量不该报错。
+        assert!(run(Some("hooks"), Some("   ")).is_ok());
+        assert!(run(Some("hooks"), Some("")).is_ok());
+    }
+
+    #[test]
     fn an_unknown_section_lists_the_available_ones() {
         let err = run(Some("hooks"), Some("不存在的一节")).unwrap_err();
         let msg = err.to_string();
@@ -396,10 +422,11 @@ mod tests {
             .build()
             .await;
         let listed = prompt
-            .split("about ")
-            .nth(1)
+            .lines()
+            .find(|line| line.contains("yomi doc [topic]"))
+            .and_then(|line| line.split(" — about ").nth(1))
             .and_then(|rest| rest.split(')').next())
-            .expect("system prompt 里应有话题名单");
+            .expect("system prompt 里应有一行手册指针");
         let mut seen = 0;
         for name in listed.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             assert!(

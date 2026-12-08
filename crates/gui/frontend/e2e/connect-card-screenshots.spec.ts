@@ -1,6 +1,6 @@
 // /channel connect 卡片与首页斜杠补全的截图（一次性产物，非 CI 门禁）：
-//   npx playwright test e2e/bind-card-screenshots.spec.ts
-// 输出 /tmp/bind-shots/*.png
+//   npx playwright test e2e/connect-card-screenshots.spec.ts
+// 输出 /tmp/connect-shots/*.png
 //
 // 首页与连接流程都靠 IPC 驱动：channel_connect_begin 返回假绑定链接，
 // channel_connect_poll 按场景返回 waiting / need_verify_code；
@@ -8,7 +8,7 @@
 import { test } from "@playwright/test";
 import { mkdirSync } from "node:fs";
 
-const OUT_DIR = "/tmp/bind-shots";
+const OUT_DIR = "/tmp/connect-shots";
 mkdirSync(OUT_DIR, { recursive: true });
 
 test.use({ deviceScaleFactor: 2, viewport: { width: 1100, height: 780 } });

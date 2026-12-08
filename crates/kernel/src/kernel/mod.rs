@@ -104,7 +104,7 @@ pub struct Kernel {
     /// → session。纯内存，daemon 重启后首个 emit 重建映射。
     ext_routes: dashmap::DashMap<(String, String), SessionId>,
     /// `/bind` 扫码绑定会话表（daemon 级，纯内存，重启丢弃）。
-    pub(crate) bind_sessions: crate::channels::connect::ConnectSessions,
+    pub(crate) connect_sessions: crate::channels::connect::ConnectSessions,
     /// Global notification bus for state changes and other broadcasts.
     notification_bus: Arc<crate::notification::NotificationBus>,
     /// 任务账本服务（唯一写入口；RPC / CLI / GUI 都经它）。
@@ -600,7 +600,7 @@ impl Kernel {
             kv_cache: storage.kv_cache(),
             channel_manager,
             ext_routes: dashmap::DashMap::new(),
-            bind_sessions: crate::channels::connect::ConnectSessions::new(config_store.clone()),
+            connect_sessions: crate::channels::connect::ConnectSessions::new(config_store.clone()),
             notification_bus,
             tasks,
             shutdown,
