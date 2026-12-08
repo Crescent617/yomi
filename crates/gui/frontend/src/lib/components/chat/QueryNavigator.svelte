@@ -4,6 +4,9 @@
    *
    * 它与右侧栏、与气泡那一排都是独立的——宽屏窄屏、侧栏开或不开都在
    * （`md` 以下、只有一条用户消息时不出场）。位置与当前条自己量。
+   *
+   * 收起的面板只在原地淡出（挪 4px），不往右滑：右边是会话侧栏，滑出去
+   * 的那点位移会让淡出从侧栏上扫过一眼（2026-12-08 他报的现象）。
    */
   import type { UserQueryMarker } from "./query-navigator";
   import { MIN_QUERY_MARKERS, pickActiveQuery } from "./query-navigator";
@@ -188,7 +191,7 @@
     <div
       class="pointer-events-auto absolute right-0 top-1/2 flex w-80 max-h-[min(28rem,calc(100vh-6rem))] -translate-y-1/2 flex-col overflow-hidden rounded-xl border border-border/40 bg-background p-1.5 shadow-sm transition-[transform,opacity] duration-200 ease-out will-change-transform motion-reduce:transition-none {expanded
         ? 'translate-x-0 opacity-100'
-        : 'translate-x-[calc(100%+0.5rem)] opacity-0'}"
+        : 'translate-x-1 opacity-0'}"
       class:pointer-events-auto={expanded}
       class:pointer-events-none={!expanded}
       aria-hidden={!expanded}

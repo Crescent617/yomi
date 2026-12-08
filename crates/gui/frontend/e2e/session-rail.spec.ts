@@ -154,8 +154,32 @@ test("rail mode takes the bubbles off the message column, the query navigator st
   // 收起的展开面板会滑到滑轨右侧——侧栏在的时候那儿就是侧栏，不该露出来。
   const panel = navigator.locator(":scope > div").first();
   await expect(panel).toHaveCSS("opacity", "0");
+  // 收起的面板不许越出消息列：越出去就是扫到侧栏上（以前它往右滑一整块，
+  // 淡出的那 200ms 正好盖在侧栏上）。这条断言对「滑出去」和「裁边」都有效。
+  const column = await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>(
+      "#rail-chat div.overflow-y-auto",
+    );
+    const wrapper = scroller?.parentElement;
+    if (!wrapper) return null;
+    const box = wrapper.getBoundingClientRect();
+    return { left: Math.round(box.left), right: Math.round(box.right) };
+  });
+  expect(column).toBeTruthy();
+  const closedBox = await panel.boundingBox();
+  expect(closedBox).toBeTruthy();
+  expect(Math.round(closedBox!.x + closedBox!.width)).toBeLessThanOrEqual(
+    column!.right + 1,
+  );
+
   await navigator.hover();
   await expect(panel).toHaveCSS("opacity", "1");
+  // 展开的面板整块落在消息列里（左右都不越界）。
+  const openBox = await panel.boundingBox();
+  expect(openBox!.x).toBeGreaterThanOrEqual(column!.left);
+  expect(Math.round(openBox!.x + openBox!.width)).toBeLessThanOrEqual(
+    column!.right + 1,
+  );
 
   // 侧栏开着时滑轨的跳转照旧生效：展开的列表里点第 3 条，消息被顶到顶部。
   // （悬停展开的面板盖住刻度本身，点列表项才是人真实的路径。）
