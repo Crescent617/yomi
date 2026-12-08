@@ -494,12 +494,18 @@ impl KernelApi for Kernel {
         self.bind_sessions.begin(&platform, domain.as_deref()).await
     }
 
-    async fn channel_bind_poll(&self, bind_id: String) -> Result<crate::channels::bind::BindPoll> {
-        self.bind_sessions.poll(&bind_id).await
+    async fn channel_bind_poll(
+        &self,
+        bind_id: String,
+        verify_code: Option<String>,
+    ) -> Result<crate::channels::bind::BindPoll> {
+        self.bind_sessions
+            .poll(&bind_id, verify_code.as_deref())
+            .await
     }
 
     async fn channel_bind_cancel(&self, bind_id: String) -> Result<()> {
-        self.bind_sessions.cancel(&bind_id);
+        self.bind_sessions.cancel(&bind_id).await;
         Ok(())
     }
 

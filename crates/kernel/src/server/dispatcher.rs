@@ -138,14 +138,26 @@ impl KernelServer {
                             .map_err(|e| crate::types::KernelError::Serde(e.to_string()))
                     }),
             ),
-            ReqMethod::ChannelBindPoll { bind_id } => {
-                match self.kernel.bind_sessions.poll(&bind_id).await {
+            ReqMethod::ChannelBindPoll {
+                bind_id,
+                verify_code,
+            } => {
+                match self
+                    .kernel
+                    .bind_sessions
+                    .poll(&bind_id, verify_code.as_deref())
+                    .await
+                {
                     Err(e) => rpc_error("channel_bind_poll_failed", e.to_string()),
                     Ok(poll) => {
                         // 凭据写配置已在 poll 内完成；daemon 侧额外触发重启
                         // 使新通道生效，mark_restart_signalled 保证只触发一次。
                         if poll.status == "success"
-                            && self.kernel.bind_sessions.mark_restart_signalled(&bind_id)
+                            && self
+                                .kernel
+                                .bind_sessions
+                                .mark_restart_signalled(&bind_id)
+                                .await
                         {
                             match &self.restart_tx {
                                 Some(restart_tx) => {
@@ -173,7 +185,7 @@ impl KernelServer {
                 }
             }
             ReqMethod::ChannelBindCancel { bind_id } => {
-                self.kernel.bind_sessions.cancel(&bind_id);
+                self.kernel.bind_sessions.cancel(&bind_id).await;
                 RespBody::Ok {
                     result: serde_json::Value::Null,
                 }

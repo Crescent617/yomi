@@ -85,6 +85,10 @@ croner = "3"
 duckduckgo = { version = "0.3", default-features = false }
 mime_guess = "2"
 teloxide-core = "0.10"
+qrcode = { version = "0.15", default-features = false, features = ["std"] }
+# 微信媒体链路：AES-128-ECB + PKCS#7（服务端约定的加密方式）
+aes = "0.9"
+ecb = { version = "0.2", features = ["alloc"] }
 notify-rust = "4.11"
 # Pin time to 0.3.47 to avoid E0119 conflict with mac-notification-sys blanket `From` impl.
 # time 0.3.48 added `From<HourBase>` which conflicts with `impl<I: ToString> From<I> for Sound`.

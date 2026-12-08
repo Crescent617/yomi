@@ -95,7 +95,17 @@ impl InputComponent {
                 Some(Msg::CommandCtx(arg))
             }
             "/compact" => Some(Msg::CommandCompact),
-            "/bind" => Some(Msg::CommandBind(parts.get(1).map(|s| (*s).to_string()))),
+            "/channel" => {
+                // 只有 connect 一个子命令；其余（含裸 /channel）给用法提示。
+                if parts
+                    .get(1)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("connect"))
+                {
+                    Some(Msg::CommandConnect(parts.get(2).map(|s| (*s).to_string())))
+                } else {
+                    Some(Msg::ChannelUsage)
+                }
+            }
             "/rewind" => Some(Msg::CommandRewind),
             "/undo" => Some(Msg::CommandUndo),
             "/help" => Some(Msg::CommandHelp),

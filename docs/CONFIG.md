@@ -180,11 +180,38 @@ app_id = "..."
 app_secret = "..."
 ```
 
+微信通道（个人号，走腾讯官方 iLink / ClawBot）没有后台可申请凭据，**凭据
+就是扫码那一刻下发的 bot token**，用 `yomi channel connect weixin` 扫码写入：
+
+```toml
+[[channels]]
+name = "weixin"
+enabled = true
+
+[channels.platform]
+type = "weixin"
+bot_token = "..."        # 扫码得到
+base_url = "..."         # 扫码时服务端下发，可省（默认官方地址）
+account_id = "..."       # bot 自身身份 `…@im.bot`，仅日志用
+```
+
+这条通道自带三条限制，不是配置项：只能单聊（bot API 没有群聊）；只能在用户
+最后一条消息后 **24 小时内**回复（超时服务端拒绝，客户端无解，所以别拿它做
+cron 主动投递）；没有卡片与表情回应，运行进度只用「正在输入」提示。
+媒体可以收发：入站图片会下载并交进上下文，文件与视频下载到本地后按文件占位
+处理；出站可发图片、视频与文件（按扩展名决定气泡），单条上限 25 MiB，说明
+文字会先单独发一条。语音只取微信自带的转写文字，没有转写就留一行说明——
+语音本体不下载，也不出站语音。
+
+`yomi channel connect` 写配置是**整块替换**：同名通道块里手写的字段
+（`allowed_users`、`observability`、`enabled = false` 等）会被覆盖掉，写前的
+原文件留在 `config.toml.bind-bak`，需要的话从那里找回。
+
 | 字段 | 说明 | 默认值 |
 |---|---|---|
 | `name` | 通道名称 | 必填 |
 | `enabled` | 是否启用 | 必填 |
-| `platform` | 平台配置：`telegram` 需 `token`；`feishu` 需 `app_id` + `app_secret` | 必填 |
+| `platform` | 平台配置：`telegram` 需 `token`；`feishu` 需 `app_id` + `app_secret`；`weixin` 需 `bot_token`（可选 `base_url` / `account_id`） | 必填 |
 | `allowed_chats` / `allowed_users` | 允许名单；名单外 @ 机器人收到 🙏 婉拒，无回复 | `[]` |
 | `blocked_chats` / `blocked_users` | 屏蔽名单；完全静默 | `[]` |
 | `chat_users` | 按群追加允许名单（`chat_id → 用户列表`，`"*"` = 该群对所有人开放）：名单内用户仅在这些群（含群内 thread）可用，其余群与私聊仍按全局名单判定；屏蔽名单优先 | `{}` |
@@ -193,7 +220,7 @@ app_secret = "..."
 | `context_window`（`[[models]]` 内） | 模型上下文窗口（压缩触发点等）；session 级覆盖：GUI ctx 仪表 / TUI `/ctx` / `yomi session ctx` / channel `/settings` 卡 | 必填 |
 | `auto_approve_level` | 通道级自动批准：`safe`/`caution`/`dangerous` | `safe` |
 | `observability` | 状态卡片 + 运行回执 | `true` |
-| `tool_trace` | 最终回复附运行轨迹（飞书可折叠面板，其他平台纯文本行） | `true` |
+| `tool_trace` | 最终回复附运行轨迹：飞书是折叠面板，纯文本平台（telegram / weixin）默认不附（一整段工具行贴进聊天没法看），可显式设 `true` 打开 | 飞书 `true`，其余 `false` |
 | `history_context` | 触发时注入的最近聊天记录条数（0 关闭） | `20` |
 | `admin_users` | 管理员 `open_id` 列表（`/restart`、`/permits` 等命令与审批按钮鉴权） | `[]` |
 | `approval_chat_id` | 飞书云文档权限申请的通知群；未配置则私聊 `admin_users` | — |

@@ -399,7 +399,12 @@ pub trait KernelApi: Send + Sync {
         domain: Option<String>,
     ) -> Result<crate::channels::bind::BindBegin>;
     /// 轮询绑定状态；success 时凭据已写配置并触发 daemon 重启。
-    async fn channel_bind_poll(&self, bind_id: String) -> Result<crate::channels::bind::BindPoll>;
+    /// `verify_code` 只在平台要求验证码时带上。
+    async fn channel_bind_poll(
+        &self,
+        bind_id: String,
+        verify_code: Option<String>,
+    ) -> Result<crate::channels::bind::BindPoll>;
     /// 取消绑定会话。
     async fn channel_bind_cancel(&self, bind_id: String) -> Result<()>;
 

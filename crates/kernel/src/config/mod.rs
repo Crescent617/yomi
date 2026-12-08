@@ -821,6 +821,7 @@ fn redact_effective_config(mut config: Config) -> Config {
         match &mut channel.platform {
             crate::channels::PlatformConfig::Telegram { token } => token.clear(),
             crate::channels::PlatformConfig::Feishu { app_secret, .. } => app_secret.clear(),
+            crate::channels::PlatformConfig::Weixin { bot_token, .. } => bot_token.clear(),
         }
     }
     config

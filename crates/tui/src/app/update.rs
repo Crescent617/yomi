@@ -617,7 +617,14 @@ impl Model {
                     self.state.should_redraw = true;
                     None
                 }
-                Msg::CommandBind(platform) => {
+                Msg::ChannelUsage => {
+                    self.show_notification(&Notification::info(
+                        "用法：/channel connect <feishu|weixin>",
+                        4000,
+                    ));
+                    None
+                }
+                Msg::CommandConnect(platform) => {
                     let platform = platform.unwrap_or_else(|| "feishu".to_string());
                     // 重入：取消上一轮轮询，并通知 daemon 丢弃旧会话
                     if let Some(old) = self.bind_flow.take() {
@@ -653,7 +660,7 @@ impl Model {
                     // 无进行中的流程（弹窗已关/已取消）——丢弃迟到的轮询更新，
                     // 否则已关闭的弹窗会被重新弹出。
                     let flow = self.bind_flow.as_mut()?;
-                    // 代际过滤：begin 视图会无条件覆盖 bind_id，重入 /bind
+                    // 代际过滤：begin 视图会无条件覆盖 bind_id，重入 /channel connect
                     // 前旧流程迟到的视图不得落到新流程上。旧会话可能从未
                     // 收到取消通知（重入时旧流程 bind_id 尚未回填），丢弃
                     // 视图时顺手回收——cancel 幂等，已取消的会话是 no-op。
@@ -1164,7 +1171,7 @@ impl Model {
     }
 }
 
-/// `/bind` 流程的后台任务：向 daemon 申请绑定链接并弹出初始视图，
+/// `/channel connect` 流程的后台任务：向 daemon 申请二维码并弹出初始视图，
 /// 随后转入后台轮询。begin 在途期间流程被取代/关闭时回收 daemon 会话，
 /// 不得让旧会话的初始视图覆盖新弹窗。
 fn spawn_bind_flow(
@@ -1175,7 +1182,7 @@ fn spawn_bind_flow(
     generation: u64,
 ) {
     tokio::spawn(async move {
-        let view = match coord.channel_bind_begin(platform, None).await {
+        let view = match coord.channel_bind_begin(platform.clone(), None).await {
             Ok(begun) => {
                 if cancel.is_cancelled() {
                     let _ = coord.channel_bind_cancel(begun.bind_id).await;
@@ -1187,12 +1194,14 @@ fn spawn_bind_flow(
                     tx.clone(),
                     cancel.clone(),
                     begun.bind_id.clone(),
+                    begun.platform.clone(),
                     interval,
                     generation,
                 ));
                 crate::msg::BindView {
                     bind_id: begun.bind_id,
                     generation,
+                    platform: begun.platform,
                     url: begun.url,
                     status: "waiting".into(),
                     detail: None,
@@ -1205,6 +1214,7 @@ fn spawn_bind_flow(
                 crate::msg::BindView {
                     bind_id: String::new(),
                     generation,
+                    platform,
                     url: String::new(),
                     status: "failed".into(),
                     detail: Some(e.to_string()),
@@ -1225,6 +1235,7 @@ async fn bind_poll_loop(
     tx: tokio::sync::mpsc::UnboundedSender<Msg>,
     cancel: tokio_util::sync::CancellationToken,
     bind_id: String,
+    platform: String,
     interval: std::time::Duration,
     generation: u64,
 ) {
@@ -1236,16 +1247,39 @@ async fn bind_poll_loop(
         if cancel.is_cancelled() {
             break;
         }
-        match coord.channel_bind_poll(bind_id.clone()).await {
+        match coord.channel_bind_poll(bind_id.clone(), None).await {
             Ok(p) => {
-                let done = matches!(p.status.as_str(), "success" | "expired" | "failed");
-                let detail = p.error.clone().or(p.app_id.clone());
+                // need_verify_code 在 TUI 里做不了输入（弹窗没有输入框）：
+                // 当成终态停下，把「去 CLI 带上 --verify-code」说清楚。
+                // 会话也要顺手取消：留着它等于后台又挂了一个同 bot 的登录，
+                // 用户按指引去 CLI 重扫时两边会撞。
+                let needs_code = p.status == "need_verify_code";
+                if needs_code {
+                    let _ = coord.channel_bind_cancel(bind_id.clone()).await;
+                }
+                let done =
+                    needs_code || matches!(p.status.as_str(), "success" | "expired" | "failed");
+                let detail = if needs_code {
+                    Some(
+                        "在手机上输验证码这一步 TUI 做不了：跑 `yomi channel connect weixin --verify-code <数字>`"
+                            .to_string(),
+                    )
+                } else {
+                    p.error.clone().or(p.account_id.clone())
+                };
+                let status = if needs_code {
+                    "need_verify_code".to_string()
+                } else {
+                    p.status
+                };
                 if tx
                     .send(Msg::BindUpdate(crate::msg::BindView {
                         bind_id: bind_id.clone(),
                         generation,
-                        url: String::new(), // 由弹窗保留
-                        status: p.status,
+                        platform: platform.clone(),
+                        // 换码时 daemon 会带回新链接；空串表示沿用弹窗里已有那张。
+                        url: p.url.clone().unwrap_or_default(),
+                        status,
                         detail,
                     }))
                     .is_err()
@@ -1263,10 +1297,12 @@ async fn bind_poll_loop(
                     let _ = tx.send(Msg::BindUpdate(crate::msg::BindView {
                         bind_id: bind_id.clone(),
                         generation,
+                        platform: platform.clone(),
                         url: String::new(),
                         status: "failed".into(),
                         detail: Some(
-                            "bind session lost (daemon restarted) — run /bind again".into(),
+                            "connect session lost (daemon restarted) — run /channel connect again"
+                                .into(),
                         ),
                     }));
                     break;
@@ -1279,6 +1315,7 @@ async fn bind_poll_loop(
                     let _ = tx.send(Msg::BindUpdate(crate::msg::BindView {
                         bind_id: bind_id.clone(),
                         generation,
+                        platform: platform.clone(),
                         url: String::new(),
                         status: "restarting".into(),
                         detail: None,
@@ -1288,6 +1325,7 @@ async fn bind_poll_loop(
                     let _ = tx.send(Msg::BindUpdate(crate::msg::BindView {
                         bind_id: bind_id.clone(),
                         generation,
+                        platform: platform.clone(),
                         url: String::new(),
                         status: "waiting".into(),
                         detail: Some(format!("poll error (retrying): {e}")),

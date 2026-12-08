@@ -83,3 +83,31 @@ fn test_parse_other_commands_still_work() {
     );
     assert_eq!(InputComponent::parse_command("/new"), Some(Msg::CommandNew));
 }
+
+#[test]
+fn test_parse_channel_connect() {
+    // 通道连接统一在 channel 域 + connect 动词上；裸 /channel 给用法。
+    assert_eq!(
+        InputComponent::parse_command("/channel connect"),
+        Some(Msg::CommandConnect(None))
+    );
+    assert_eq!(
+        InputComponent::parse_command("/channel connect weixin"),
+        Some(Msg::CommandConnect(Some("weixin".to_string())))
+    );
+    assert_eq!(
+        InputComponent::parse_command("/channel CONNECT feishu"),
+        Some(Msg::CommandConnect(Some("feishu".to_string())))
+    );
+    assert_eq!(
+        InputComponent::parse_command("/channel"),
+        Some(Msg::ChannelUsage)
+    );
+    // 别的子命令不当消息发给 agent——给用法，避免「/channel foo」被当成闲聊。
+    assert_eq!(
+        InputComponent::parse_command("/channel foo"),
+        Some(Msg::ChannelUsage)
+    );
+    // 渠道内「把聊天绑到会话」的旧命令不再顶替连接通道。
+    assert_eq!(InputComponent::parse_command("/bind"), None);
+}

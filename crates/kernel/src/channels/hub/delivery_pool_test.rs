@@ -264,7 +264,7 @@ async fn channel_flags_maps_config_by_name() {
         ..ChannelConfig::default()
     };
     config.observability = false;
-    config.tool_trace = true;
+    config.tool_trace = Some(true);
     let instances: Arc<DashMap<String, ChannelInstance>> = Arc::new(DashMap::new());
     instances.insert(
         "feishu".to_string(),
@@ -762,4 +762,62 @@ fn event_is_droppable_classification() {
     for e in &critical {
         assert!(!super::event_is_droppable(e), "must not shed: {e:?}");
     }
+}
+
+/// `tool_trace` 没显式配置时按平台默认：飞书能把轨迹折叠起来，默认附；
+/// 纯文本平台（微信 / Telegram）默认不附——一整段工具行贴进聊天里没法看
+/// （2026-12-08 微信通道实测反馈）。显式写 `true` 仍然有效。
+#[tokio::test]
+async fn tool_trace_defaults_per_platform() {
+    async fn flags_for(
+        platform: crate::channels::PlatformConfig,
+        tool_trace: Option<bool>,
+    ) -> bool {
+        let db = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        run_migrations(&db).await.unwrap();
+        let store: Arc<dyn ChannelStore> = Arc::new(SqliteChannelStore::new(db));
+        let adapter = Arc::new(MockAdapter {
+            sent: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let config = ChannelConfig {
+            name: "feishu".to_string(),
+            enabled: true,
+            platform,
+            tool_trace,
+            ..ChannelConfig::default()
+        };
+        let instances: Arc<DashMap<String, ChannelInstance>> = Arc::new(DashMap::new());
+        instances.insert(
+            "feishu".to_string(),
+            ChannelInstance::test_instance(config, adapter),
+        );
+        let pool = DeliveryPool::for_test(store, instances);
+        channel_flags(&test_routing(), &pool.ctx)
+            .expect("instance exists")
+            .tool_trace
+    }
+
+    let feishu = crate::channels::PlatformConfig::Feishu {
+        app_id: "id".into(),
+        app_secret: "secret".into(),
+    };
+    let weixin = crate::channels::PlatformConfig::Weixin {
+        bot_token: "token".into(),
+        base_url: None,
+        account_id: None,
+    };
+    let telegram = crate::channels::PlatformConfig::Telegram {
+        token: "token".into(),
+    };
+
+    assert!(flags_for(feishu.clone(), None).await, "飞书默认附轨迹");
+    assert!(!flags_for(weixin.clone(), None).await, "微信默认不附轨迹");
+    assert!(!flags_for(telegram, None).await, "Telegram 默认不附轨迹");
+    // 显式配置盖过平台默认，两个方向都算。
+    assert!(flags_for(weixin.clone(), Some(true)).await);
+    assert!(!flags_for(feishu, Some(false)).await);
 }

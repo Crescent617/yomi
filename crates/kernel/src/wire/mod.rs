@@ -158,16 +158,19 @@ pub enum ReqMethod {
     // ── 扫码绑定（/bind feishu）─────────────────────────────────────
     /// 申请绑定链接：返回 `{ bind_id, url, expires_in_secs, poll_interval_ms }`。
     ChannelBindBegin {
-        /// 目标平台，当前仅 "feishu"
+        /// 目标平台：`feishu` | `weixin`
         platform: String,
         /// feishu（默认）| lark 国际版
         domain: Option<String>,
     },
-    /// 轮询绑定状态：`{ status: waiting|success|expired|failed, app_id?,
-    /// owner_open_id?, error?, poll_interval_ms }`。success 时凭据已写入
-    /// config 并触发 daemon 重启。
+    /// 轮询绑定状态：`{ status: waiting|need_verify_code|success|expired|
+    /// failed|pending_apply, account_id?, owner_id?, url?, error?,
+    /// poll_interval_ms }`。success 时凭据已写入 config 并触发 daemon 重启。
+    /// `verify_code` 只在平台在手机上要验证码时带上（微信风控）。
     ChannelBindPoll {
         bind_id: String,
+        #[serde(default)]
+        verify_code: Option<String>,
     },
     /// 取消并丢弃绑定会话。
     ChannelBindCancel {

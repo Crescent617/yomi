@@ -176,7 +176,8 @@
   const homeSlash = createSlashCompletion();
 
   /** 首页可执行的会话无关命令（其余命令需要会话上下文）。 */
-  const HOME_EXECUTABLE = new Set(["/bind"]);
+  // 会话无关、首页就能跑的命令（连接通道不需要先有会话）。
+  const HOME_EXECUTABLE = new Set(["/channel"]);
   const KNOWN_COMMANDS = new Set(SLASH_COMMANDS.map(([cmd]) => cmd));
 
   function acceptHomeCommand(cmd: string) {
@@ -348,16 +349,25 @@
       if (HOME_EXECUTABLE.has(cmd)) {
         homeInput = "";
         homeSlash.close();
-        if (cmd === "/bind") {
-          const platform = baseText.split(/\s+/)[1]?.toLowerCase() ?? "feishu";
-          if (platform !== "feishu") {
+        if (cmd === "/channel") {
+          const parts = baseText.split(/\s+/);
+          const sub = parts[1]?.toLowerCase();
+          const platform = parts[2]?.toLowerCase() ?? "feishu";
+          if (sub !== "connect") {
             showNotification(
-              `暂不支持绑定 ${platform}（当前仅 feishu）`,
+              "用法：/channel connect <feishu|weixin>",
               "warning",
             );
             return;
           }
-          await startBind(platform);
+          // 平台名不在这里白名单：内核的绑定入口认 feishu / lark / weixin
+          // （含 wechat 别名）并给得出清楚报错，前端再挡一遍只会把别名挡掉。
+          // 失败必须有人说话：startBind 进来先撤卡片，静默失败就是「点了没反应」。
+          try {
+            await startBind(platform);
+          } catch (e) {
+            showNotification(api.errorMessage(e), "error");
+          }
         }
         return;
       }

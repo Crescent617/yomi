@@ -1,18 +1,24 @@
-//! 扫码绑定渠道（`/bind feishu`）：设备授权流程申请绑定链接，用户扫码
-//! 授权后平台自动创建机器人并下发凭据，内核写入 `[[channels]]` 配置。
+//! 连接通道（`/channel connect <platform>`、`yomi channel connect <platform>`）：
+//! 两条平台各有一条取凭据的路，落盘共用一套。
 //!
-//! 流程（契约参照 dsh-im-connect src/channels/qr/feishu.ts）：
-//! `POST {accounts}/oauth/v1/app/registration`，form 表单三个 action——
-//! `init` → `begin`（拿 `device_code` + `verification_uri_complete`）→
-//! `poll`（授权后返回 `client_id`/`client_secret`/`user_info.open_id`）。
-//! 凭据只在内存流转，不写日志。
+//! - **feishu**：设备授权。`POST {accounts}/oauth/v1/app/registration`，form
+//!   三个 action——`init` → `begin`（拿 `device_code` +
+//!   `verification_uri_complete`）→ `poll`（授权后返回
+//!   `client_id`/`client_secret`/`user_info.open_id`），平台侧自动建好机器人。
+//! - **weixin**：腾讯 iLink 扫码（`weixin_login`）。取码 → 轮询状态 →
+//!   `confirmed` 下发 bot token；风控时可能要求手机上输四位验证码。
+//!
+//! 两条都收敛到同一件事：把一段 `[[channels]]` 块写进配置（同名原位替换、
+//! 写前备份），再由 daemon 重启/reconcile 让新通道上线。凭据只在内存流转，
+//! 不写日志。
 
 use std::collections::HashMap;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 
+use crate::channels::platform::weixin::login::{self as weixin_login, QrStatus};
 use crate::types::{KernelError, Result};
 
 #[cfg(test)]
@@ -22,70 +28,92 @@ mod tests;
 const ACCOUNTS_FEISHU: &str = "https://accounts.feishu.cn";
 const ACCOUNTS_LARK: &str = "https://accounts.larksuite.com";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
-/// 绑定会话整体保留时长（略长于二维码 1h 有效期，过期清理）
+/// 绑定会话整体保留时长（略长于二维码有效期，过期清理）。
 const SESSION_TTL: Duration = Duration::from_secs(3700);
+/// 微信扫码每次轮询的等待上限。服务端会挂 30–35 秒，但 GUI 每两秒来一次，
+/// 让 RPC 等 35 秒等于把界面按住；短超时按「还没变化」处理，状态不丢。
+const WEIXIN_POLL_TIMEOUT: Duration = Duration::from_secs(3);
+/// 微信二维码的有效期（服务端没给，按分钟级估；真的过期会回 expired）。
+const WEIXIN_TICKET_TTL: Duration = Duration::from_mins(10);
+const WEIXIN_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// 绑定目标平台。wire 传入的字符串在 begin 边界解析成类型，落盘时的
-/// 通道名与 platform type 都从会话里的该值派生——新增平台时不会出现
-/// 「begin 收了参数、落盘写死 feishu」的脱节。
+/// 能扫码连接的平台。wire 传入的字符串在 begin 边界解析成类型，落盘时的
+/// 通道名与 platform type 都从它派生——新增平台时不会出现「begin 收了参数、
+/// 落盘写死 feishu」的脱节。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BindPlatform {
+pub enum BindPlatform {
     Feishu,
+    Weixin,
 }
 
 impl BindPlatform {
-    fn parse(s: &str) -> Result<Self> {
+    pub fn parse(s: &str) -> Result<Self> {
         match s.to_ascii_lowercase().as_str() {
             "feishu" => Ok(Self::Feishu),
-            _ => Err(KernelError::Config(format!(
-                "platform '{s}' does not support QR binding"
+            // wechat 是同一个东西的常用叫法，收下当别名。
+            "weixin" | "wechat" => {
+                // 扫码流程本身不依赖适配器，但写进配置的通道要能起得来——
+                // feature 裁剪过的构建在这里就拒绝，别等到 daemon 报错。
+                if !cfg!(feature = "weixin") {
+                    return Err(KernelError::Config(
+                        "platform 'weixin' is not compiled in this build (kernel feature `weixin`)"
+                            .into(),
+                    ));
+                }
+                Ok(Self::Weixin)
+            }
+            other => Err(KernelError::Config(format!(
+                "platform '{other}' cannot be connected by QR \
+                 (supported: feishu, weixin)"
             ))),
         }
     }
 
     /// `[[channels]]` 块里的 platform type。
-    fn platform_type(self) -> &'static str {
+    pub fn platform_type(self) -> &'static str {
         match self {
             Self::Feishu => "feishu",
+            Self::Weixin => "weixin",
         }
     }
 
     /// 默认通道名（`<platform>-bot`）。
-    fn default_channel_name(self) -> String {
+    pub fn default_channel_name(self) -> String {
         format!("{}-bot", self.platform_type())
+    }
+
+    /// 界面上的平台名（卡片标题、CLI 提示用）。
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Feishu => "Feishu",
+            Self::Weixin => "WeChat",
+        }
     }
 }
 
-/// 进行中的绑定会话（`bind_id` 索引，daemon 级单例持有）
-pub struct BindSession {
-    platform: BindPlatform,
-    device_code: String,
-    base_url: String,
-    expires_at: Instant,
-    poll_interval: Duration,
-    /// 绑定结果状态机：`Granted`（凭据到手待落盘）→ `Success` / `PendingApply` /
-    /// `Failed`；终态保留供后续 poll 重放（success 后前端可能再拉一次）
-    outcome: Option<BindOutcome>,
-    /// daemon 重启只触发一次（dispatcher 据 `mark_restart_signalled` 判定）
-    restart_signalled: bool,
-    created: Instant,
+impl std::fmt::Display for BindPlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.platform_type())
+    }
 }
 
+/// 飞书的账户域名（国际版是 lark）。只对 feishu 有意义，weixin 忽略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BindDomain {
+pub enum BindDomain {
     Feishu,
     Lark,
 }
 
 impl BindDomain {
-    fn accounts_base(self) -> &'static str {
+    /// 该域名下的账户服务基址（设备授权接口就在这上面）。
+    pub fn accounts_base(self) -> &'static str {
         match self {
             Self::Feishu => ACCOUNTS_FEISHU,
             Self::Lark => ACCOUNTS_LARK,
         }
     }
 
-    fn parse(s: &str) -> Result<Self> {
+    pub fn parse(s: &str) -> Result<Self> {
         match s {
             "feishu" => Ok(Self::Feishu),
             "lark" => Ok(Self::Lark),
@@ -96,54 +124,275 @@ impl BindDomain {
     }
 }
 
-/// begin 的返回（wire 载荷）
+// ── wire 载荷 ───────────────────────────────────────────────────────
+
+/// begin 的返回。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BindBegin {
     pub bind_id: String,
+    /// 实际开始绑定的平台（`feishu` / `weixin`），界面据它选文案。
+    #[serde(default)]
+    pub platform: String,
+    /// 渲染成二维码给人扫的内容（飞书授权链接 / 微信 liteapp 链接）。
     pub url: String,
     pub expires_in_secs: u64,
     pub poll_interval_ms: u64,
 }
 
-/// poll 的返回（wire 载荷）。`status`: waiting/success/expired/failed/
-/// `pending_apply`（凭据已拿到但写配置失败，重试中——客户端继续轮询）。
+/// poll 的返回。`status`: `waiting` / `need_verify_code` / `success` /
+/// `expired` / `failed` / `pending_apply`（凭据已到手但写配置失败，重试中，
+/// 客户端继续轮询）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BindPoll {
     pub status: String,
+    /// 账号身份（飞书 `app_id` / 微信 bot id）。
+    #[serde(default, alias = "app_id", skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    /// 绑定者身份（飞书 `open_id` / 微信 `ilink_user_id`）。
+    #[serde(
+        default,
+        alias = "owner_open_id",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub owner_id: Option<String>,
+    /// 二维码换新时带回新链接（微信过期自动换码）；其余情况为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub app_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub owner_open_id: Option<String>,
+    pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub poll_interval_ms: u64,
 }
 
-enum BindOutcome {
-    /// 凭据已拿到、尚未落盘——瞬态，紧随其后的 apply 会转成下面三种之一。
-    /// secret 只在本变体与 `PendingApply` 中留存，写盘成功即丢弃。
+impl BindPoll {
+    fn waiting(interval: Duration) -> Self {
+        Self {
+            status: "waiting".into(),
+            account_id: None,
+            owner_id: None,
+            url: None,
+            error: None,
+            poll_interval_ms: interval.as_millis() as u64,
+        }
+    }
+
+    fn need_verify_code(interval: Duration) -> Self {
+        Self {
+            status: "need_verify_code".into(),
+            error: Some("手机端要求输入四位验证码".into()),
+            ..Self::waiting(interval)
+        }
+    }
+
+    fn expired(interval: Duration) -> Self {
+        Self {
+            status: "expired".into(),
+            error: Some("二维码已过期".into()),
+            ..Self::waiting(interval)
+        }
+    }
+
+    fn failed(message: impl Into<String>, interval: Duration) -> Self {
+        Self {
+            status: "failed".into(),
+            error: Some(message.into()),
+            ..Self::waiting(interval)
+        }
+    }
+
+    /// 换码：把新链接一起带回，卡片据此重画二维码。
+    fn refreshed(url: String, interval: Duration) -> Self {
+        Self {
+            url: Some(url),
+            ..Self::waiting(interval)
+        }
+    }
+}
+
+// ── 飞书设备授权（CLI 与绑定会话共用）────────────────────────────────
+
+pub struct FeishuTicket {
+    pub device_code: String,
+    pub url: String,
+    pub domain: BindDomain,
+    pub expires_in: Duration,
+    pub interval: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub enum FeishuStatus {
+    /// 还没授权。
+    Pending,
+    /// 请求太频繁，服务端要求放慢。
+    SlowDown,
     Granted {
         app_id: String,
         app_secret: String,
         owner_open_id: Option<String>,
     },
-    /// 已拿到凭据但写配置失败——凭据保留在内存，重复 poll 重试落盘。
+    Denied,
+    Expired,
+    Failed(String),
+}
+
+/// 申请一条设备授权链接。
+pub async fn feishu_begin(domain: BindDomain) -> Result<FeishuTicket> {
+    let base = domain.accounts_base();
+    http_call(base, "init", &[]).await?;
+    let r = http_call(
+        base,
+        "begin",
+        &[
+            ("archetype", "PersonalAgent"),
+            ("auth_method", "client_secret"),
+            ("request_user_info", "open_id"),
+        ],
+    )
+    .await?;
+
+    if let Some(err) = r.get("error").and_then(|e| e.as_str()) {
+        return Err(KernelError::Config(format!("bind begin failed: {err}")));
+    }
+    let device_code = r
+        .get("device_code")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let url = r
+        .get("verification_uri_complete")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_string();
+    if device_code.is_empty() || url.is_empty() {
+        return Err(KernelError::Config(
+            "bind begin returned incomplete qr payload".into(),
+        ));
+    }
+    let expires_in = r
+        .get("expire_in")
+        .or_else(|| r.get("expires_in"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(300)
+        .max(1);
+    let interval = r
+        .get("interval")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(5)
+        .max(1);
+    Ok(FeishuTicket {
+        device_code,
+        url,
+        domain,
+        expires_in: Duration::from_secs(expires_in),
+        interval: Duration::from_secs(interval),
+    })
+}
+
+/// 轮询一次授权状态。返回状态与「接下来该用的账户域名」——国际版租户在
+/// 首次 poll 时才认得出来，之后的请求要换到 lark。
+pub async fn feishu_poll(base_url: &str, device_code: &str) -> Result<(FeishuStatus, String)> {
+    let r = http_call(base_url, "poll", &[("device_code", device_code)]).await?;
+    let brand = r
+        .pointer("/user_info/tenant_brand")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let next_base = if brand == "lark" && base_url != ACCOUNTS_LARK {
+        ACCOUNTS_LARK.to_string()
+    } else {
+        base_url.to_string()
+    };
+
+    let app_id = r.get("client_id").and_then(|v| v.as_str()).unwrap_or("");
+    let app_secret = r
+        .get("client_secret")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !app_id.is_empty() && !app_secret.is_empty() {
+        let owner = r
+            .pointer("/user_info/open_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        return Ok((
+            FeishuStatus::Granted {
+                app_id: app_id.to_string(),
+                app_secret: app_secret.to_string(),
+                owner_open_id: owner,
+            },
+            next_base,
+        ));
+    }
+
+    let status = match r.get("error").and_then(|v| v.as_str()).unwrap_or("") {
+        "" | "authorization_pending" => FeishuStatus::Pending,
+        "slow_down" => FeishuStatus::SlowDown,
+        "access_denied" => FeishuStatus::Denied,
+        "expired_token" => FeishuStatus::Expired,
+        other => FeishuStatus::Failed(other.to_string()),
+    };
+    Ok((status, next_base))
+}
+
+// ── 绑定会话 ────────────────────────────────────────────────────────
+
+/// 凭据与它对应的落盘块。`block` 含 secret，只在本结构里流转，不进日志、
+/// 不出 wire。
+struct Credentials {
+    channel_name: String,
+    block: String,
+    account: String,
+    owner: Option<String>,
+}
+
+enum BindOutcome {
+    /// 凭据已拿到、尚未落盘——瞬态，紧随其后的 apply 会转成下面三种之一。
+    Granted(Credentials),
+    /// 正在写配置。写盘在锁外做，所以这个状态必须显式存在：后到的 poll
+    /// 看到它就等，既不重复打平台接口（微信会白换一张码），也不把它误判
+    /// 成「没有 outcome」。
+    Applying,
+    /// 已拿到凭据但写配置失败——凭据留内存，重复 poll 重试落盘。
     PendingApply {
-        app_id: String,
-        app_secret: String,
-        owner_open_id: Option<String>,
+        creds: Credentials,
         error: String,
     },
     /// 凭据已写入配置（secret 不再留存）。
     Success {
-        app_id: String,
-        owner_open_id: Option<String>,
+        account: String,
+        owner: Option<String>,
     },
     Failed(String),
 }
 
-/// 绑定会话表。daemon 级单例（Kernel 持有），进程内存即可——绑定是
-/// 分钟级一次性流程，daemon 重启丢弃可接受（前端重新 /bind 即可）。
+/// 每个平台各自要记住的东西。
+enum FlowState {
+    Feishu {
+        device_code: String,
+        base_url: String,
+    },
+    Weixin {
+        flow: weixin_login::LoginFlow,
+        /// 已经换过几张二维码（连续过期就停手，与 CLI 一致）。
+        refreshes: usize,
+    },
+}
+
+struct BindSession {
+    platform: BindPlatform,
+    channel_name: String,
+    state: FlowState,
+    expires_at: Instant,
+    poll_interval: Duration,
+    outcome: Option<BindOutcome>,
+    /// daemon 重启只触发一次（dispatcher 据 `mark_restart_signalled` 判定）
+    restart_signalled: bool,
+    created: Instant,
+}
+
+/// 绑定会话表。daemon 级单例（Kernel 持有），进程内存即可——绑定是分钟级
+/// 一次性流程，daemon 重启丢弃可接受（重新 connect 即可）。
+///
+/// 用异步互斥锁：微信那条要发 3 秒的 HTTP 轮询，请求在锁内 await；同一时刻
+/// 只可能有一个绑定在进行，串行化没有代价。
 pub struct BindSessions {
     sessions: Mutex<HashMap<String, BindSession>>,
     /// 配置路径与 reload 锁的唯一来源：凭据落盘写的就是 `path()`，
@@ -159,317 +408,312 @@ impl BindSessions {
         }
     }
 
-    /// 申请绑定链接。`platform` 当前仅支持 "feishu"；`domain` 缺省 feishu。
+    /// 申请二维码。`platform` = feishu | weixin；`domain` 只对 feishu 有意义
+    /// （feishu | lark，缺省 feishu）。
     pub async fn begin(&self, platform: &str, domain: Option<&str>) -> Result<BindBegin> {
         let platform = BindPlatform::parse(platform)?;
-        let domain = BindDomain::parse(domain.unwrap_or("feishu"))?;
-        self.purge_expired();
+        self.purge_expired().await;
+        let channel_name = platform.default_channel_name();
 
-        let base = domain.accounts_base();
-        http_call(base, "init", &[]).await?;
-        let r = http_call(
-            base,
-            "begin",
-            &[
-                ("archetype", "PersonalAgent"),
-                ("auth_method", "client_secret"),
-                ("request_user_info", "open_id"),
-            ],
-        )
-        .await?;
-
-        if let Some(err) = r.get("error").and_then(|e| e.as_str()) {
-            return Err(KernelError::Config(format!("bind begin failed: {err}")));
-        }
-        let device_code = r
-            .get("device_code")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        let url = r
-            .get("verification_uri_complete")
-            .and_then(|v| v.as_str())
-            .unwrap_or_default()
-            .to_string();
-        if device_code.is_empty() || url.is_empty() {
-            return Err(KernelError::Config(
-                "bind begin returned incomplete qr payload".into(),
-            ));
-        }
-        let expires_in = r
-            .get("expire_in")
-            .or_else(|| r.get("expires_in"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(300)
-            .max(1);
-        let interval = r
-            .get("interval")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(5)
-            .max(1);
+        let (state, url, ttl, interval) = match platform {
+            BindPlatform::Feishu => {
+                let domain = BindDomain::parse(domain.unwrap_or("feishu"))?;
+                let ticket = feishu_begin(domain).await?;
+                (
+                    FlowState::Feishu {
+                        device_code: ticket.device_code,
+                        base_url: ticket.domain.accounts_base().to_string(),
+                    },
+                    ticket.url,
+                    ticket.expires_in,
+                    ticket.interval,
+                )
+            }
+            BindPlatform::Weixin => {
+                let known = self.known_weixin_tokens();
+                let flow =
+                    weixin_login::LoginFlow::start_with_timeout(None, known, WEIXIN_POLL_TIMEOUT)
+                        .await?;
+                let url = flow.url().to_string();
+                (
+                    FlowState::Weixin { flow, refreshes: 0 },
+                    url,
+                    WEIXIN_TICKET_TTL,
+                    WEIXIN_POLL_INTERVAL,
+                )
+            }
+        };
 
         let bind_id = format!("bind_{}", ulid::Ulid::new());
         let session = BindSession {
             platform,
-            device_code,
-            base_url: base.to_string(),
-            expires_at: Instant::now() + Duration::from_secs(expires_in),
-            poll_interval: Duration::from_secs(interval),
+            channel_name,
+            state,
+            expires_at: Instant::now() + ttl,
+            poll_interval: interval,
             outcome: None,
             restart_signalled: false,
             created: Instant::now(),
         };
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(bind_id.clone(), session);
+        self.sessions.lock().await.insert(bind_id.clone(), session);
         Ok(BindBegin {
             bind_id,
+            platform: platform.platform_type().to_string(),
             url,
-            expires_in_secs: expires_in,
-            poll_interval_ms: interval * 1000,
+            expires_in_secs: ttl.as_secs(),
+            poll_interval_ms: interval.as_millis() as u64,
         })
     }
 
-    /// 轮询一次。拿到凭据即写配置（重启由 daemon dispatcher 在 success
-    /// 后额外触发，仅一次）；重复 poll 返回同一终态，幂等。
-    pub async fn poll(&self, bind_id: &str) -> Result<BindPoll> {
-        // 先取出需要的字段，锁不跨 await
-        let (device_code, base_url, interval, expired) = {
-            let sessions = self.sessions.lock().unwrap();
-            let s = sessions
-                .get(bind_id)
-                .ok_or_else(|| KernelError::Config(format!("unknown bind session '{bind_id}'")))?;
+    /// 轮询一次。拿到凭据即写配置（重启由 daemon dispatcher 在 success 后
+    /// 额外触发，仅一次）；重复 poll 返回同一终态，幂等。
+    ///
+    /// 锁在整个轮询期间持有（含 3 秒的微信 HTTP 等待）：同一时刻只会有一个
+    /// 绑定在进行，串行化没有代价，反而省掉一堆「取出来再放回去」的状态。
+    pub async fn poll(&self, bind_id: &str, verify_code: Option<&str>) -> Result<BindPoll> {
+        let mut guard = self.sessions.lock().await;
+
+        // 快照关键字段，避免后面的可变借用和它打架。
+        let (platform, channel_name, interval, expired, replay) = {
+            let Some(session) = guard.get(bind_id) else {
+                return Err(KernelError::Config(format!(
+                    "unknown bind session '{bind_id}'"
+                )));
+            };
+            let replay = match &session.outcome {
+                Some(o @ (BindOutcome::Success { .. } | BindOutcome::Failed(_))) => {
+                    Some(outcome_to_poll(Some(o), session.poll_interval))
+                }
+                // 正在写盘：别去打平台接口，也别报错，让客户端再轮一次。
+                Some(BindOutcome::Applying) => Some(BindPoll::waiting(session.poll_interval)),
+                _ => None,
+            };
             (
-                s.device_code.clone(),
-                s.base_url.clone(),
-                s.poll_interval,
-                Instant::now() >= s.expires_at,
+                session.platform,
+                session.channel_name.clone(),
+                session.poll_interval,
+                Instant::now() >= session.expires_at,
+                replay,
             )
         };
-
-        // 已有终态/待落盘凭据：不再向平台 poll，直接重放结果
-        if let Some(poll) = self.replay_outcome(bind_id, interval).await {
+        if let Some(poll) = replay {
             return Ok(poll);
         }
-        if expired {
-            return Ok(expired_poll(interval));
-        }
-
-        let r = http_call(&base_url, "poll", &[("device_code", &device_code)]).await?;
-        // tenant_brand=lark → 后续 poll 切国际版域名
-        let brand = r
-            .pointer("/user_info/tenant_brand")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_lowercase();
-        let new_base = if brand == "lark" && base_url != ACCOUNTS_LARK {
-            ACCOUNTS_LARK.to_string()
-        } else {
-            base_url
-        };
-
-        let app_id = r.get("client_id").and_then(|v| v.as_str()).unwrap_or("");
-        let app_secret = r
-            .get("client_secret")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if !app_id.is_empty() && !app_secret.is_empty() {
-            let owner = r
-                .pointer("/user_info/open_id")
-                .and_then(|v| v.as_str())
-                .map(str::to_string);
-            let outcome = BindOutcome::Granted {
-                app_id: app_id.to_string(),
-                app_secret: app_secret.to_string(),
-                owner_open_id: owner,
-            };
-            self.store_outcome(bind_id, new_base, outcome);
-            // 凭据落盘（daemon 与本地 in-process kernel 共用此路径；重启
-            // 由 daemon dispatcher 额外触发）。写失败不丢凭据——outcome
-            // 转为 PendingApply，后续 poll 重试落盘，前端能看到失败原因。
+        let awaiting_apply = matches!(
+            guard.get(bind_id).map(|s| &s.outcome),
+            Some(Some(
+                BindOutcome::Granted(_) | BindOutcome::PendingApply { .. }
+            ))
+        );
+        if awaiting_apply {
+            drop(guard);
             return Ok(self.apply_outcome(bind_id, interval).await);
         }
+        if expired {
+            return Ok(BindPoll::expired(interval));
+        }
 
-        let err = r.get("error").and_then(|v| v.as_str()).unwrap_or("");
-        match err {
-            "" | "authorization_pending" => Ok(BindPoll {
-                status: "waiting".into(),
-                app_id: None,
-                owner_open_id: None,
-                error: None,
-                poll_interval_ms: interval.as_millis() as u64,
-            }),
-            "slow_down" => Ok(BindPoll {
-                status: "waiting".into(),
-                app_id: None,
-                owner_open_id: None,
-                error: None,
-                poll_interval_ms: 10_000,
-            }),
-            "access_denied" => {
-                let outcome = BindOutcome::Failed("用户拒绝授权".into());
-                let poll = outcome_to_poll(&outcome, interval);
-                self.store_outcome(bind_id, new_base, outcome);
-                Ok(poll)
+        match platform {
+            BindPlatform::Feishu => {
+                let (device_code, base_url) = {
+                    let Some(session) = guard.get(bind_id) else {
+                        return Err(KernelError::Config(format!(
+                            "unknown bind session '{bind_id}'"
+                        )));
+                    };
+                    let FlowState::Feishu {
+                        device_code,
+                        base_url,
+                    } = &session.state
+                    else {
+                        return Err(KernelError::Config("bind session kind mismatch".into()));
+                    };
+                    (device_code.clone(), base_url.clone())
+                };
+                let (status, next_base) = feishu_poll(&base_url, &device_code).await?;
+                if let Some(s) = guard.get_mut(bind_id) {
+                    if let FlowState::Feishu { base_url, .. } = &mut s.state {
+                        *base_url = next_base;
+                    }
+                }
+                match status {
+                    FeishuStatus::Pending => Ok(BindPoll::waiting(interval)),
+                    FeishuStatus::SlowDown => Ok(BindPoll::waiting(Duration::from_secs(10))),
+                    FeishuStatus::Expired => Ok(BindPoll::expired(interval)),
+                    FeishuStatus::Denied => {
+                        let outcome = BindOutcome::Failed("用户拒绝授权".into());
+                        let poll = outcome_to_poll(Some(&outcome), interval);
+                        if let Some(s) = guard.get_mut(bind_id) {
+                            s.outcome = Some(outcome);
+                        }
+                        Ok(poll)
+                    }
+                    FeishuStatus::Failed(e) => {
+                        let outcome = BindOutcome::Failed(e);
+                        let poll = outcome_to_poll(Some(&outcome), interval);
+                        if let Some(s) = guard.get_mut(bind_id) {
+                            s.outcome = Some(outcome);
+                        }
+                        Ok(poll)
+                    }
+                    FeishuStatus::Granted {
+                        app_id,
+                        app_secret,
+                        owner_open_id,
+                    } => {
+                        let block = feishu_channel_block(
+                            &channel_name,
+                            &app_id,
+                            &app_secret,
+                            owner_open_id.as_deref(),
+                        );
+                        let creds = Credentials {
+                            channel_name,
+                            block,
+                            account: app_id,
+                            owner: owner_open_id,
+                        };
+                        if let Some(s) = guard.get_mut(bind_id) {
+                            s.outcome = Some(BindOutcome::Granted(creds));
+                        }
+                        drop(guard);
+                        Ok(self.apply_outcome(bind_id, interval).await)
+                    }
+                }
             }
-            "expired_token" => Ok(expired_poll(interval)),
-            other => {
-                let outcome = BindOutcome::Failed(other.to_string());
-                let poll = outcome_to_poll(&outcome, interval);
-                self.store_outcome(bind_id, new_base, outcome);
-                Ok(poll)
+
+            BindPlatform::Weixin => {
+                let (status, new_url) = {
+                    let Some(session) = guard.get_mut(bind_id) else {
+                        return Err(KernelError::Config(format!(
+                            "unknown bind session '{bind_id}'"
+                        )));
+                    };
+                    let FlowState::Weixin { flow, refreshes } = &mut session.state else {
+                        return Err(KernelError::Config("bind session kind mismatch".into()));
+                    };
+                    let status = flow.poll(verify_code).await?;
+                    // 过期/被拦就换一张（有限次），换完把新链接带回客户端。
+                    let mut new_url = None;
+                    if matches!(
+                        status,
+                        weixin_login::QrStatus::Expired | weixin_login::QrStatus::Blocked
+                    ) && *refreshes < weixin_login::MAX_QR_REFRESH
+                    {
+                        flow.refresh().await?;
+                        *refreshes += 1;
+                        new_url = Some(flow.url().to_string());
+                    }
+                    (status, new_url)
+                };
+
+                match status {
+                    QrStatus::Wait | QrStatus::Scanned | QrStatus::Redirect(_) => {
+                        Ok(BindPoll::waiting(interval))
+                    }
+                    QrStatus::NeedVerifyCode => Ok(BindPoll::need_verify_code(interval)),
+                    QrStatus::Expired | QrStatus::Blocked => match new_url {
+                        Some(url) => Ok(BindPoll::refreshed(url, interval)),
+                        None => Ok(BindPoll::expired(interval)),
+                    },
+                    QrStatus::AlreadyBound => Ok(BindPoll::failed(
+                        "这个微信 bot 已经绑过本机：配置里的 bot_token 仍然有效",
+                        interval,
+                    )),
+                    QrStatus::Confirmed(creds) => {
+                        let block = weixin_login::render_channel_block(&channel_name, &creds);
+                        let owner = (!creds.user_id.is_empty()).then_some(creds.user_id);
+                        let creds = Credentials {
+                            channel_name,
+                            block,
+                            account: creds.bot_id,
+                            owner,
+                        };
+                        if let Some(s) = guard.get_mut(bind_id) {
+                            s.outcome = Some(BindOutcome::Granted(creds));
+                        }
+                        drop(guard);
+                        Ok(self.apply_outcome(bind_id, interval).await)
+                    }
+                }
             }
         }
-    }
-
-    /// 记录绑定结果状态（Granted/Failed），供后续 poll 重放或重试落盘。
-    /// 仅在尚无 outcome 时写入（先到者赢）：平台分支只在 outcome 为
-    /// None 时才会到达，但并发首次 poll 可能都在 replay 看到 None、
-    /// 先后打到平台——后到者的平台错误不得覆盖先到者已推进的状态
-    /// （否则可能用 error 盖掉已落盘的 Success）。
-    fn store_outcome(&self, bind_id: &str, base_url: String, outcome: BindOutcome) {
-        let mut sessions = self.sessions.lock().unwrap();
-        if let Some(s) = sessions.get_mut(bind_id) {
-            if s.outcome.is_none() {
-                s.base_url = base_url;
-                s.outcome = Some(outcome);
-            }
-        }
-    }
-
-    /// 重放已有 outcome。终态（Success/Failed）直接重放；Granted 与
-    /// PendingApply（凭据已拿到但落盘未完成/失败）走 apply 重试写配置——
-    /// 写配置失败不该让凭据烂在内存里。
-    async fn replay_outcome(&self, bind_id: &str, interval: Duration) -> Option<BindPoll> {
-        let is_terminal = {
-            let sessions = self.sessions.lock().unwrap();
-            let outcome = sessions.get(bind_id)?.outcome.as_ref()?;
-            matches!(
-                outcome,
-                BindOutcome::Success { .. } | BindOutcome::Failed(_)
-            )
-        };
-        if is_terminal {
-            let sessions = self.sessions.lock().unwrap();
-            let outcome = sessions.get(bind_id)?.outcome.as_ref()?;
-            return Some(outcome_to_poll(outcome, interval));
-        }
-        Some(self.apply_outcome(bind_id, interval).await)
     }
 
     /// 对 outcome 中的凭据执行落盘：成功 → `Success`（secret 随之丢弃），
     /// 失败 → `PendingApply`（保留凭据与错误，下次 poll 重试）。
-    /// 返回给前端的 `BindPoll`。
     ///
-    /// 锁内只取凭据快照，文件 I/O 在锁外（`spawn_blocking`）执行：并发
-    /// poll 在落盘窗口内会看到 `Granted`/`PendingApply` 而加入重试——同内容
-    /// 原子写幂等，后写覆盖先写，结果一致。
+    /// 落盘路径与 reload 读盘同源（`store.path()` 是配置路径的单点事实源），
+    /// 并与 reload 的「读盘 → 换快照」串行：落盘要么先于本次读盘（被读到），
+    /// 要么后于换快照（留给下次）——不会被静默架空。
     async fn apply_outcome(&self, bind_id: &str, interval: Duration) -> BindPoll {
-        let (platform, app_id, app_secret, owner_open_id) = {
-            let sessions = self.sessions.lock().unwrap();
-            let Some(s) = sessions.get(bind_id) else {
-                return outcome_to_poll(
-                    &BindOutcome::Failed(format!("unknown bind session '{bind_id}'")),
-                    interval,
-                );
+        let pending = {
+            let mut guard = self.sessions.lock().await;
+            let Some(session) = guard.get_mut(bind_id) else {
+                return BindPoll::failed(format!("unknown bind session '{bind_id}'"), interval);
             };
-            match s.outcome.as_ref() {
-                Some(
-                    BindOutcome::Granted {
-                        app_id,
-                        app_secret,
-                        owner_open_id,
-                    }
-                    | BindOutcome::PendingApply {
-                        app_id,
-                        app_secret,
-                        owner_open_id,
-                        ..
-                    },
-                ) => (
-                    s.platform,
-                    app_id.clone(),
-                    app_secret.clone(),
-                    owner_open_id.clone(),
-                ),
-                Some(other) => return outcome_to_poll(other, interval),
-                None => {
-                    return outcome_to_poll(
-                        &BindOutcome::Failed("bind session has no outcome".into()),
-                        interval,
-                    )
+            match session.outcome.take() {
+                Some(BindOutcome::Granted(creds) | BindOutcome::PendingApply { creds, .. }) => {
+                    // 占位：写盘在锁外进行，期间的 poll 看到 Applying 就等。
+                    session.outcome = Some(BindOutcome::Applying);
+                    Some(creds)
                 }
+                Some(other) => {
+                    let poll = outcome_to_poll(Some(&other), interval);
+                    session.outcome = Some(other);
+                    drop(guard);
+                    return poll;
+                }
+                None => None,
             }
         };
+        let Some(creds) = pending else {
+            // 另一个 poll 刚把凭据取走（或本会话没有待落盘的凭据）：按「还在
+            // 进行」处理，客户端下一次轮询会读到写盘结果。
+            return BindPoll::waiting(interval);
+        };
 
-        // 落盘路径与 reload 读盘同源（`store.path()` 是配置路径的单点
-        // 事实源），并与 reload 的「读盘 → 换快照」串行：落盘要么先于
-        // 本次读盘（被读到），要么后于换快照（留给下次）——不会被静默
-        // 架空。guard 持有整个 read+upsert+write。
         let path = self.config_store.path().to_path_buf();
         let _guard = self.config_store.reload_lock().await;
-        // 凭据快照移入阻塞任务，完成后随结果归还，避免额外克隆。
-        let joined = tokio::task::spawn_blocking(move || {
-            let r = apply_credentials(
-                &path,
-                &platform.default_channel_name(),
-                platform.platform_type(),
-                &app_id,
-                &app_secret,
-                owner_open_id.as_deref(),
-            );
-            (app_id, app_secret, owner_open_id, r)
-        })
-        .await;
-        let (app_id, app_secret, owner_open_id, applied) = match joined {
-            Ok(t) => t,
-            // join 失败（任务 panic）拿不到归还的凭据，但会话里的
-            // Granted/PendingApply 仍持有凭据，下次 poll 会重试——
-            // 按可重试状态返回。
-            Err(e) => {
-                return BindPoll {
-                    status: "pending_apply".into(),
-                    app_id: None,
-                    owner_open_id: None,
-                    error: Some(format!("apply task join failed: {e}")),
-                    poll_interval_ms: interval.as_millis() as u64,
-                }
-            }
-        };
-        let applied = applied.map(|_| ()).map_err(|e| e.to_string());
+        let channel_name = creds.channel_name.clone();
+        let block = creds.block.clone();
+        let write =
+            tokio::task::spawn_blocking(move || apply_platform_block(&path, &channel_name, &block))
+                .await;
 
-        let outcome = match applied {
-            Ok(()) => BindOutcome::Success {
-                app_id,
-                owner_open_id,
+        let outcome = match write {
+            Ok(Ok(_)) => BindOutcome::Success {
+                account: creds.account,
+                owner: creds.owner,
+            },
+            Ok(Err(e)) => BindOutcome::PendingApply {
+                error: format!("凭据写配置失败: {e}"),
+                creds,
             },
             Err(e) => BindOutcome::PendingApply {
-                app_id,
-                app_secret,
-                owner_open_id,
-                error: format!("凭据写配置失败: {e}"),
+                error: format!("apply task join failed: {e}"),
+                creds,
             },
         };
-        let poll = outcome_to_poll(&outcome, interval);
+        let poll = outcome_to_poll(Some(&outcome), interval);
         // 落盘期间会话可能已被 cancel 丢弃——结果照常返回给本次调用者，
         // 只是不再留存。
-        if let Some(s) = self.sessions.lock().unwrap().get_mut(bind_id) {
+        if let Some(s) = self.sessions.lock().await.get_mut(bind_id) {
             s.outcome = Some(outcome);
         }
         poll
     }
 
     /// 取消并丢弃绑定会话。
-    pub fn cancel(&self, bind_id: &str) {
-        self.sessions.lock().unwrap().remove(bind_id);
+    pub async fn cancel(&self, bind_id: &str) {
+        self.sessions.lock().await.remove(bind_id);
     }
 
     /// 置位「已触发 daemon 重启」标记，仅第一次调用返回 true——
     /// dispatcher 据此保证重启只触发一次（重复 poll 到 success 不再重启）。
-    pub fn mark_restart_signalled(&self, bind_id: &str) -> bool {
-        let mut sessions = self.sessions.lock().unwrap();
-        match sessions.get_mut(bind_id) {
+    pub async fn mark_restart_signalled(&self, bind_id: &str) -> bool {
+        let mut guard = self.sessions.lock().await;
+        match guard.get_mut(bind_id) {
             Some(s) if !s.restart_signalled => {
                 s.restart_signalled = true;
                 true
@@ -478,73 +722,91 @@ impl BindSessions {
         }
     }
 
-    fn purge_expired(&self) {
-        let mut sessions = self.sessions.lock().unwrap();
-        sessions.retain(|_, s| s.created.elapsed() < SESSION_TTL);
+    async fn purge_expired(&self) {
+        let mut guard = self.sessions.lock().await;
+        guard.retain(|_, s| s.created.elapsed() < SESSION_TTL);
+    }
+
+    /// 配置里已有的微信 bot token（新的在前）——扫码时带给服务端，已绑过的
+    /// bot 会被认出（`binded_redirect`），免得多扫一遍。读失败按空处理：
+    /// 这只是省一步的信息，不该让连接流程失败。
+    fn known_weixin_tokens(&self) -> Vec<String> {
+        let Ok(content) = std::fs::read_to_string(self.config_store.path()) else {
+            return Vec::new();
+        };
+        let Ok(config) = toml::from_str::<crate::config::Config>(&content) else {
+            return Vec::new();
+        };
+        config
+            .channels
+            .iter()
+            .filter_map(|channel| match &channel.platform {
+                crate::channels::PlatformConfig::Weixin { bot_token, .. }
+                    if !bot_token.is_empty() =>
+                {
+                    Some(bot_token.clone())
+                }
+                _ => None,
+            })
+            .take(10)
+            .collect()
     }
 }
 
-fn expired_poll(interval: Duration) -> BindPoll {
-    BindPoll {
-        status: "expired".into(),
-        app_id: None,
-        owner_open_id: None,
-        error: Some("二维码已过期".into()),
-        poll_interval_ms: interval.as_millis() as u64,
-    }
-}
-
-fn outcome_to_poll(outcome: &BindOutcome, interval: Duration) -> BindPoll {
-    let ms = interval.as_millis() as u64;
+fn outcome_to_poll(outcome: Option<&BindOutcome>, interval: Duration) -> BindPoll {
+    let Some(outcome) = outcome else {
+        return BindPoll::waiting(interval);
+    };
     match outcome {
-        BindOutcome::Success {
-            app_id,
-            owner_open_id,
-            ..
-        } => BindPoll {
+        BindOutcome::Success { account, owner } => BindPoll {
             status: "success".into(),
-            app_id: Some(app_id.clone()),
-            owner_open_id: owner_open_id.clone(),
-            error: None,
-            poll_interval_ms: ms,
+            account_id: Some(account.clone()),
+            owner_id: owner.clone(),
+            ..BindPoll::waiting(interval)
         },
-        BindOutcome::Failed(e) => BindPoll {
-            status: "failed".into(),
-            app_id: None,
-            owner_open_id: None,
-            error: Some(e.clone()),
-            poll_interval_ms: ms,
-        },
-        BindOutcome::PendingApply {
-            app_id,
-            owner_open_id,
-            error,
-            ..
-        } => BindPoll {
+        BindOutcome::Failed(e) => BindPoll::failed(e.clone(), interval),
+        BindOutcome::PendingApply { creds, error } => BindPoll {
             // pending_apply 而非 failed：凭据已拿到、落盘失败会重试，
             // 客户端应继续轮询而不是终止。
             status: "pending_apply".into(),
-            app_id: Some(app_id.clone()),
-            owner_open_id: owner_open_id.clone(),
+            account_id: Some(creds.account.clone()),
+            owner_id: creds.owner.clone(),
             error: Some(error.clone()),
-            poll_interval_ms: ms,
+            ..BindPoll::waiting(interval)
         },
-        BindOutcome::Granted { .. } => BindPoll {
-            // Granted 是落盘进行中的瞬态（正常路径不会对外呈现）——按
-            // 可重试状态处理，客户端继续轮询即可拿到终态。
+        BindOutcome::Granted(creds) => BindPoll {
+            // Granted 是落盘进行中的瞬态——按可重试状态处理，客户端继续轮询。
             status: "pending_apply".into(),
-            app_id: None,
-            owner_open_id: None,
-            error: None,
-            poll_interval_ms: ms,
+            account_id: Some(creds.account.clone()),
+            owner_id: creds.owner.clone(),
+            ..BindPoll::waiting(interval)
         },
+        // 另一个 poll 正在写盘：让它写完，这一个是「还在跑」。
+        BindOutcome::Applying => BindPoll::waiting(interval),
     }
 }
 
+/// 飞书的 `[[channels]]` 块。CLI 的 `channel connect feishu` 与绑定会话共用
+/// 同一个渲染，避免两边写出不一样的字段集。
+pub fn feishu_channel_block(
+    channel_name: &str,
+    app_id: &str,
+    app_secret: &str,
+    owner_open_id: Option<&str>,
+) -> String {
+    render_channel_block(
+        channel_name,
+        BindPlatform::Feishu.platform_type(),
+        app_id,
+        app_secret,
+        owner_open_id,
+    )
+}
+
 /// 把绑定凭据写入 config.toml 的 `[[channels]]` 块（同名原位替换，其余
-/// 内容与注释逐字节保留），随后触发 daemon 重启。写前留 `config.toml.bind-bak`
-/// 备份。`channel_name` 与 `platform_type` 由调用方从绑定平台派生。
-/// 返回替换/追加动作。
+/// 内容与注释逐字节保留，写前留 `config.toml.bind-bak` 备份）。**注意它替
+/// 换的是整块**：用户在该通道下手写的字段（名单、`observability` 等）不会
+/// 保留——重扫是覆盖语义，不是合并。返回替换/追加动作。
 pub fn apply_credentials(
     config_path: &std::path::Path,
     channel_name: &str,
@@ -552,6 +814,24 @@ pub fn apply_credentials(
     app_id: &str,
     app_secret: &str,
     admin_open_id: Option<&str>,
+) -> Result<&'static str> {
+    let block = render_channel_block(
+        channel_name,
+        platform_type,
+        app_id,
+        app_secret,
+        admin_open_id,
+    );
+    apply_platform_block(config_path, channel_name, &block)
+}
+
+/// 把一段已渲染好的 `[[channels]]` 块写进配置（同名原位替换），其余内容
+/// 与注释逐字节保留，写前留 `.bind-bak` 备份。凭据字段每个平台不一样，
+/// 渲染交给调用方，落盘这一段共用。
+pub fn apply_platform_block(
+    config_path: &std::path::Path,
+    channel_name: &str,
+    block: &str,
 ) -> Result<&'static str> {
     // 仅「文件不存在」按空配置处理；读失败（权限/IO）直接报错，绝不
     // 以空文本为基础覆盖用户配置。
@@ -565,14 +845,7 @@ pub fn apply_credentials(
             )))
         }
     };
-    let block = render_channel_block(
-        channel_name,
-        platform_type,
-        app_id,
-        app_secret,
-        admin_open_id,
-    );
-    let (new_text, action) = upsert_channel(&text, channel_name, &block);
+    let (new_text, action) = upsert_channel(&text, channel_name, block);
     // 备份是安全网不是硬门槛：失败（如只读目录）只告警不阻断——
     // 真正的写入仍走 atomic_write，不会撕裂。
     let backup = backup_path(config_path);

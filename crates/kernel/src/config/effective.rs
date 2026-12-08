@@ -210,7 +210,7 @@ struct StoreInner {
     path: PathBuf,
     /// 最近一次失败的原因（status 如实展示，不靠调用方转述）。
     last_error: Mutex<Option<String>>,
-    /// 写盘与 reload 的串行锁：`/bind` 落凭据、`SetConfig` 写文件都在这把
+    /// 写盘与 reload 的串行锁：`/channel connect` 落凭据、`SetConfig` 写文件都在这把
     /// 锁里，保证「写盘」与「读盘算 diff + 换快照」不会交错。
     reload_lock: tokio::sync::Mutex<()>,
 }
@@ -239,7 +239,7 @@ impl ConfigStore {
         self.inner.snapshot.load_full()
     }
 
-    /// 配置文件的读写路径（单点事实源：reload 读它，`/bind` 与 `SetConfig`
+    /// 配置文件的读写路径（单点事实源：reload 读它，`/channel connect` 与 `SetConfig`
     /// 写它，CLI 的 `yomi daemon config` 比对它）。
     pub fn path(&self) -> &Path {
         &self.inner.path

@@ -584,7 +584,10 @@ fn channel_flags(routing: &SessionRouting, ctx: &DeliveryCtx) -> Option<ChannelF
         .map(|i| ChannelFlags {
             adapter: Arc::clone(&i.adapter),
             observability: i.config.observability,
-            tool_trace: i.config.tool_trace,
+            tool_trace: i
+                .config
+                .tool_trace
+                .unwrap_or_else(|| i.config.platform.default_tool_trace()),
             mid_run_split: i.config.mid_run_split,
         })
 }
