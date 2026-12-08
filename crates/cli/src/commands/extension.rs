@@ -1,7 +1,7 @@
 //! `yomi extension` — 扩展包管理（安装/清单/卸载）。
 //!
 //! 全走 KernelApi（remote daemon），与 cron 命令同轨道；包语义见
-//! `yomi doc extension` 与 docs/design/ext-packages.md。
+//! `yomi doc ext-pkg` 与 docs/design/ext-packages.md。
 
 use crate::args::GlobalArgs;
 use anyhow::{Context, Result};

@@ -198,7 +198,7 @@ pub async fn run(global: &GlobalArgs) -> Result<()> {
                         Level::Warn,
                         "extensions",
                         format!(
-                            "unhealthy: {} (see `yomi doc extension` 排障表)",
+                            "unhealthy: {} (see `yomi doc ext-pkg` 排障表)",
                             unhealthy.join(", ")
                         ),
                     ));

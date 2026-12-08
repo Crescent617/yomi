@@ -1,4 +1,4 @@
-# 扩展包契约（extension-pkg）
+# 扩展包契约（ext-pkg）
 
 相关：`yomi doc extensions`（扩展点总览）、`yomi doc cron`（包里常带 cron 任务）。
 

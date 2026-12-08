@@ -65,15 +65,17 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "extensions",
-        aliases: &[],
-        summary: "扩展点总览：hook/外挂 tool/飞书卡片触发器/扩展包的注册约定",
+        // `extension`（单数）也落在这里：问「怎么扩展 yomi」的人要的先是总览，
+        // 由总览那张表再指到具体的包契约。
+        aliases: &["extension"],
+        summary: "扩展 yomi 的方式总览：hook / 外挂 tool / 飞书卡片触发器 / 扩展包",
         content: include_str!("../../docs/extensions.md"),
     },
     Topic {
-        name: "extension-pkg",
-        aliases: &["extension"],
+        name: "ext-pkg",
+        aliases: &[],
         summary: "扩展包契约：ext.toml 格式、install/list/remove 幂等语义、snippet 拼装、bin/PATH",
-        content: include_str!("../../docs/extension-pkg.md"),
+        content: include_str!("../../docs/ext-pkg.md"),
     },
     Topic {
         name: "hooks",
@@ -240,7 +242,8 @@ pub fn run(topic: Option<&str>, section: Option<&str>) -> Result<()> {
         let valid = TOPICS.iter().map(|t| t.name).collect::<Vec<_>>().join(", ");
         bail!("unknown doc topic '{name}'. Topics: {valid}");
     };
-    let Some(needle) = section else {
+    // 空串按「没传」处理：脚本里 `yomi doc "$t" "$s"` 传空变量不该报错。
+    let Some(needle) = section.filter(|s| !s.trim().is_empty()) else {
         print!("{}", topic.content);
         return Ok(());
     };
@@ -295,10 +298,15 @@ mod tests {
     }
 
     #[test]
-    fn aliases_resolve_to_the_same_topic() {
-        // `extension` 是改名前的名字：旧习惯仍要能用。
-        assert_eq!(lookup("extension").unwrap().name, "extension-pkg");
-        assert_eq!(lookup("EXTENSION-PKG").unwrap().name, "extension-pkg");
+    fn one_word_extension_lands_on_the_overview() {
+        // 单数与复数落到同一篇（总览），再由总览那张表指到 `ext-pkg`。
+        // 两个几乎一样的名字各指一篇，正是当初读错的原因。
+        assert_eq!(lookup("extension").unwrap().name, "extensions");
+        assert_eq!(
+            lookup("extension").unwrap().name,
+            lookup("extensions").unwrap().name
+        );
+        assert_eq!(lookup("EXT-PKG").unwrap().name, "ext-pkg");
         assert!(lookup("nope").is_none());
     }
 
@@ -341,7 +349,7 @@ mod tests {
 
     #[test]
     fn a_third_level_section_brings_its_parent_heading() {
-        let hits = render_section(lookup("extension-pkg").unwrap(), "ext.toml");
+        let hits = render_section(lookup("ext-pkg").unwrap(), "ext.toml");
         assert_eq!(hits.len(), 1, "{}", hits.len());
         // 三级标题的片段要带上所属二级标题，否则看不出这节属于哪块。
         assert!(hits[0].contains("## 包格式"), "{}", hits[0]);
