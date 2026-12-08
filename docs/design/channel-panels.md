@@ -39,8 +39,10 @@
   里拒绝（"use … at top level"）。
 - **落点感知**：/model、/settings、/mention、/mailbox、/bind、
   /subscribe——thread 内 = thread 作用域。
-- **全局**：/status、/usage、/cron——与落点无关，cron 卡标题标
-  `all chats`。
+- **全局**：/status、/usage——与落点无关。
+- **默认本会话、`--all` 全局**：/cron、/bg——不带参数只看发往当前
+  会话的那一摊，`--all`（`-a`）才跨会话；卡标题写明是 this session 还是
+  all chats / all sessions。
 
 新命令/新面板默认落点感知；只有确实无 thread 粒度的才归
 chat-only，且必须在 thread 里给出拒绝文本。
@@ -50,7 +52,7 @@ chat-only，且必须在 thread 里给出拒绝文本。
 | 卡 | 作用域 | 标题 |
 |---|---|---|
 | settings | 落点感知（chat / thread） | `⚙️ Settings · this chat` / `· this thread` |
-| cron | 全局 | `⏰ Cron jobs · all chats` |
+| cron | session / 全局（--all） | `⏰ Cron jobs · this session` / `· all chats` |
 | mailbox | session（落点会话） | `⏳ Pending (n) · this session` |
 | bg | session / 全局（--all） | `🖥 Background tasks · this session` / `· all sessions` |
 | sessions | channel | `📋 Recent sessions (a–b) · this channel` |
