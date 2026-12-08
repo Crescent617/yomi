@@ -50,7 +50,7 @@ allowed_users = ["o9cq…@im.wechat"]   # 空 = 不限制
 
 `yomi daemon reload` 对通道是实例级收敛：门禁参数就地换，**增删通道、启停、换凭据**走蓝绿重建（先探活再切换，凭据改错保留旧连接）。完整的分段规则见 `yomi doc config`。
 
-`yomi channel connect` 写配置是**整块替换**同名通道块：手写的名单、`observability`、`enabled = false` 都会被覆盖，写前原文件留在 `config.toml.bak`（含凭据明文，权限 0600）。
+`yomi channel connect` 写配置是**整块替换**同名通道块：手写的名单、`observability`、`enabled = false` 都会被覆盖，写前原文件留在 `config.toml.bak`（含凭据明文，权限 0600；只有一份，再连一次会覆盖它）。
 
 ## 微信通道要记住的三件事
 

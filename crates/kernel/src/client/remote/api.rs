@@ -837,7 +837,7 @@ impl KernelApi for RemoteKernel {
         platform: String,
         domain: Option<String>,
     ) -> Result<crate::channels::connect::ConnectBegin> {
-        self.call_json(ReqMethod::ChannelBindBegin { platform, domain })
+        self.call_json(ReqMethod::ChannelConnectBegin { platform, domain })
             .await
     }
 
@@ -854,7 +854,7 @@ impl KernelApi for RemoteKernel {
     }
 
     async fn channel_connect_cancel(&self, connect_id: String) -> Result<()> {
-        self.call_unit(ReqMethod::ChannelBindCancel { connect_id })
+        self.call_unit(ReqMethod::ChannelConnectCancel { connect_id })
             .await
     }
 

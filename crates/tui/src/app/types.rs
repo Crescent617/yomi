@@ -161,15 +161,15 @@ pub struct Model {
     pub(crate) background_shell_count: usize,
     /// 进行中的 `/channel connect` 流程（弹窗 + 后台轮询）。None 表示无连接流程，
     /// 迟到的 `Msg::ConnectUpdate` 一律丢弃（已关闭的弹窗不得被重新弹出）。
-    pub(crate) bind_flow: Option<ConnectFlow>,
+    pub(crate) connect_flow: Option<ConnectFlow>,
     /// 连接流程代际计数器——每次 `CommandConnect` 递增，快照进 `ConnectFlow`、
     /// 盖戳到 `ConnectView`，用于丢弃重入前旧流程迟到的视图。
-    pub(crate) bind_generation: u64,
+    pub(crate) connect_generation: u64,
 }
 
 /// `/channel connect` 流程的会话状态
 pub(crate) struct ConnectFlow {
-    /// 流程代际（`Model.bind_generation` 的快照）——`ConnectUpdate` 凭它丢弃
+    /// 流程代际（`Model.connect_generation` 的快照）——`ConnectUpdate` 凭它丢弃
     /// 重入前旧流程迟到的视图。
     pub generation: u64,
     /// 取消后台轮询任务；弹窗关闭或重入时取消

@@ -8,7 +8,7 @@ import {
 } from "./api";
 
 export interface ConnectCardState {
-  bindId: string;
+  connectId: string;
   /** feishu | weixin——卡片按它选标题与扫码提示 */
   platform: string;
   url: string;
@@ -28,7 +28,7 @@ let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let pollInFlight = false;
 // startConnect 代际：begin 在途期间流程被重入取代时，迟到的 begin 结果
 // 不得覆盖新卡片，其 daemon 会话要回收（与 TUI 的取消令牌同义）。
-let bindGeneration = 0;
+let connectGeneration = 0;
 
 function stopPoll() {
   if (pollTimer !== null) {
@@ -39,20 +39,20 @@ function stopPoll() {
 
 export async function startConnect(platform: string): Promise<void> {
   stopPoll();
-  const generation = ++bindGeneration;
+  const generation = ++connectGeneration;
   // 重入：取消上一轮 daemon 会话并立即撤下旧卡片——否则 begin 失败时
   // 旧卡片成僵尸（session 已取消、轮询已停，却永远显示 waiting）。
   const prev = connectState.card;
   connectState.card = null;
-  if (prev) void channelConnectCancel(prev.bindId).catch(() => {});
+  if (prev) void channelConnectCancel(prev.connectId).catch(() => {});
   const begun = await channelConnectBegin(platform);
-  if (generation !== bindGeneration) {
+  if (generation !== connectGeneration) {
     // begin 在途期间已被新一轮取代——回收本轮会话后退出
     void channelConnectCancel(begun.connect_id).catch(() => {});
     return;
   }
   connectState.card = {
-    bindId: begun.connect_id,
+    connectId: begun.connect_id,
     platform: begun.platform || platform,
     url: begun.url,
     status: "waiting",
@@ -68,21 +68,21 @@ export async function submitConnectVerifyCode(code: string): Promise<void> {
   // 先掐掉在排的那一次：验证码是提交那一趟才带上的，留着旧链会让两条
   // 轮询并行（一条带码一条不带），结果互相覆盖。
   stopPoll();
-  await pollOnce(card.bindId, trimmed);
+  await pollOnce(card.connectId, trimmed);
 }
 
-function scheduleTick(bindId: string, interval: number): void {
+function scheduleTick(connectId: string, interval: number): void {
   // setTimeout 链而非 setInterval：拿到结果再排下一次，
   // 慢网络下不产生并发 poll（与 TUI 的串行轮询循环一致）。
-  pollTimer = setTimeout(() => void pollOnce(bindId, undefined), interval);
+  pollTimer = setTimeout(() => void pollOnce(connectId, undefined), interval);
 }
 
 async function pollOnce(
-  bindId: string,
+  connectId: string,
   verifyCode: string | undefined,
 ): Promise<void> {
   const card = connectState.card;
-  if (!card || card.bindId !== bindId) return;
+  if (!card || card.connectId !== connectId) return;
   // 一次只跑一条：提交验证码会掐掉在排的那次并立刻补一次，两条并行时
   // 一条带码一条不带，结果互相覆盖。
   if (pollInFlight) return;
@@ -92,10 +92,10 @@ async function pollOnce(
     1000,
   );
   try {
-    const p = await channelConnectPoll(bindId, verifyCode);
+    const p = await channelConnectPoll(connectId, verifyCode);
     // await 期间流程可能已被取代/关闭——不得覆盖新流程的卡片。
     const current = connectState.card;
-    if (!current || current.bindId !== bindId) return;
+    if (!current || current.connectId !== connectId) return;
     current.status = p.status;
     current.detail = p.error ?? undefined;
     current.account = p.account_id ?? current.account;
@@ -113,7 +113,7 @@ async function pollOnce(
     // 不终止轮询，把错误亮在卡片上。
     const msg = errorMessage(e);
     const current = connectState.card;
-    if (!current || current.bindId !== bindId) return;
+    if (!current || current.connectId !== connectId) return;
     if (msg.includes("unknown bind session")) {
       current.status = "failed";
       current.detail =
@@ -131,8 +131,8 @@ async function pollOnce(
   } finally {
     pollInFlight = false;
   }
-  if (connectState.card?.bindId !== bindId) return;
-  scheduleTick(bindId, interval);
+  if (connectState.card?.connectId !== connectId) return;
+  scheduleTick(connectId, interval);
 }
 
 export function closeConnectCard(): void {
@@ -141,5 +141,5 @@ export function closeConnectCard(): void {
   connectState.card = null;
   // 任何状态下关闭都通知 daemon 丢弃会话（与 TUI 一致）——pending_apply
   // 时凭据还在 daemon 内存里，不取消要挂到 TTL 才被清理。
-  if (card) void channelConnectCancel(card.bindId).catch(() => {});
+  if (card) void channelConnectCancel(card.connectId).catch(() => {});
 }

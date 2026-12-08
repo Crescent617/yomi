@@ -214,7 +214,7 @@ impl AppComponent<Msg, crate::msg::UserEvent> for ConnectDialog {
                 },
             ) => {
                 self.hide();
-                Some(Msg::CloseBindDialog)
+                Some(Msg::CloseConnectDialog)
             }
             _ => None,
         }

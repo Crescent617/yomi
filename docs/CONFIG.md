@@ -205,7 +205,7 @@ cron 主动投递）；没有卡片与表情回应，运行进度只用「正在
 
 `yomi channel connect` 写配置是**整块替换**：同名通道块里手写的字段
 （`allowed_users`、`observability`、`enabled = false` 等）会被覆盖掉，写前的
-原文件留在 `config.toml.bak`（含凭据明文，权限 0600），需要的话从那里找回。
+原文件留在 `config.toml.bak`（含凭据明文，权限 0600；只有一份，再连一次会覆盖），需要的话从那里找回。
 
 | 字段 | 说明 | 默认值 |
 |---|---|---|

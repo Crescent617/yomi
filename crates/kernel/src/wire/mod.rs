@@ -62,16 +62,19 @@ use serde::{Deserialize, Serialize};
 /// 33: `ReqMethod` 新增 `preview_system_prompt`——同上，Hello 处快速失败。
 /// 34: extension cron 收养改 refresh 语义（6e058a03）——安装报告的
 /// created/updated/untouched 值域变化，老客户端按旧语义解读会误判，同上升版。
-/// 35 起不再升版：`fs_*` 系列（远程文件系统能力）、
-/// `AgentStatus::Stopped.origin` 与 `ReqMethod::channel_connect_begin/poll/cancel`
-/// （`/channel connect` 扫码连接）均为纯增量，是新纪律的实践。
-pub const WIRE_PROTOCOL_VERSION: u32 = 34;
+/// 35: `ReqMethod` 的 `ChannelBind*` 变体改名为 `ChannelConnect*`（连接通道
+/// 的命名统一到 connect）——变体改名属破坏性，老端在 Hello 处快速失败，
+/// 而不是在扫码流程中间收到未知方法。同一版本里还含下面这些纯增量。
+/// 另：`fs_*` 系列（远程文件系统能力）、`AgentStatus::Stopped.origin` 与
+/// `ReqMethod::channel_connect_*` 都是纯增量，不单独占版本号——新纪律即
+/// 「增量不升版，靠 Hello 窗口内的逐帧容错」。
+pub const WIRE_PROTOCOL_VERSION: u32 = 35;
 
 /// Oldest peer wire protocol this build still interoperates with.
 /// Raised only together with a breaking [`WIRE_PROTOCOL_VERSION`] bump;
 /// while changes stay additive, client and daemon releases may drift
 /// apart by any number of versions and keep working.
-pub const WIRE_MIN_COMPATIBLE_VERSION: u32 = 34;
+pub const WIRE_MIN_COMPATIBLE_VERSION: u32 = 35;
 
 /// One party's wire compatibility window: the version it speaks and the
 /// oldest peer version it still interoperates with.
@@ -157,7 +160,7 @@ pub enum ReqMethod {
 
     // ── 扫码连接通道（/channel connect）─────────────────────────────
     /// 申请二维码链接：返回 `{ connect_id, url, expires_in_secs, poll_interval_ms }`。
-    ChannelBindBegin {
+    ChannelConnectBegin {
         /// 目标平台：`feishu` | `weixin`
         platform: String,
         /// feishu（默认）| lark 国际版
@@ -173,7 +176,7 @@ pub enum ReqMethod {
         verify_code: Option<String>,
     },
     /// 取消并丢弃连接会话。
-    ChannelBindCancel {
+    ChannelConnectCancel {
         connect_id: String,
     },
 

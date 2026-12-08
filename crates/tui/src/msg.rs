@@ -122,8 +122,8 @@ pub enum Msg {
     CloseHistoryPicker,      // Close history picker without selection
 
     // Help dialog
-    CloseHelpDialog, // Close the help dialog
-    CloseBindDialog, // Close the bind dialog（恢复焦点到输入框）
+    CloseHelpDialog,    // Close the help dialog
+    CloseConnectDialog, // Close the bind dialog（恢复焦点到输入框）
 
     // Checkpoint commands
     CommandRewind,                            // /rewind - show checkpoint picker

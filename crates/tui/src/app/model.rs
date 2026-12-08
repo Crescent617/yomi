@@ -89,8 +89,8 @@ impl Model {
             total_tokens: 0,
             active_subagents: std::collections::HashSet::new(),
             background_shell_count: 0,
-            bind_flow: None,
-            bind_generation: 0,
+            connect_flow: None,
+            connect_generation: 0,
         };
         model.refresh_mailbox();
         Ok(model)

@@ -491,7 +491,9 @@ impl KernelApi for Kernel {
         platform: String,
         domain: Option<String>,
     ) -> Result<crate::channels::connect::ConnectBegin> {
-        self.bind_sessions.begin(&platform, domain.as_deref()).await
+        self.connect_sessions
+            .begin(&platform, domain.as_deref())
+            .await
     }
 
     async fn channel_connect_poll(
@@ -499,13 +501,13 @@ impl KernelApi for Kernel {
         connect_id: String,
         verify_code: Option<String>,
     ) -> Result<crate::channels::connect::ConnectPoll> {
-        self.bind_sessions
+        self.connect_sessions
             .poll(&connect_id, verify_code.as_deref())
             .await
     }
 
     async fn channel_connect_cancel(&self, connect_id: String) -> Result<()> {
-        self.bind_sessions.cancel(&connect_id).await;
+        self.connect_sessions.cancel(&connect_id).await;
         Ok(())
     }
 
