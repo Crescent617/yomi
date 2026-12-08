@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.6] - 2026-12-08
+
 ### Changed
 
 - 纯文本通道（微信、Telegram）默认不再把运行轨迹——那一串工具调用行——贴在回复里；飞书仍照旧附可折叠面板。通道配置里写 `tool_trace = true` 可以打开。
