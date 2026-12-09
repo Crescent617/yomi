@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.9] - 2026-12-10
+
 ### Added
 
 - `yomi events --channels` 支持以 NDJSON 订阅各平台入站通道事件（消息、表情回应、云文档评论与权限申请、卡片回调、机器人入群），可加 `--channel <名称>` 只看单个通道、加 `--raw` 附带未解析的平台原始事件；卡片回调的临时授权 `token` 在输出中脱敏。
