@@ -283,21 +283,33 @@ struct BtwArgs {
 }
 
 #[derive(Parser)]
-struct EventsArgs {
+pub struct EventsArgs {
     #[command(flatten)]
-    global: GlobalArgs,
+    pub global: GlobalArgs,
 
     /// Session ID to subscribe to (defaults to current directory's last session)
-    #[arg(short, long, conflicts_with = "all")]
+    #[arg(short, long, conflicts_with_all = ["all", "channels"])]
     session: Option<String>,
 
     /// Subscribe to events from all sessions (real-time only, no replay)
-    #[arg(long)]
+    #[arg(long, conflicts_with = "channels")]
     all: bool,
 
     /// Resume after this event ID (single-session mode only)
     #[arg(long)]
     after_event_id: Option<String>,
+
+    /// Subscribe to inbound channel events across all platforms (real-time only)
+    #[arg(long)]
+    channels: bool,
+
+    /// Restrict --channels to one [[channels]].name
+    #[arg(long, requires = "channels")]
+    channel: Option<String>,
+
+    /// Include unparsed platform events (type = "raw") with --channels
+    #[arg(long, requires = "channels")]
+    raw: bool,
 }
 
 /// Send a raw wire-protocol request to the daemon (debug/tooling)
@@ -587,9 +599,7 @@ async fn main() -> Result<()> {
         Some(Commands::Skill(args)) => run_skill(args).await,
         Some(Commands::Config(args)) => run_config(args).await,
         Some(Commands::Usage(args)) => run_usage(args).await,
-        Some(Commands::Events(args)) => {
-            commands::events::run(&args.global, args.session, args.all, args.after_event_id).await
-        }
+        Some(Commands::Events(args)) => commands::events::run(args).await,
         Some(Commands::Btw(args)) => {
             commands::btw::run(&args.global, args.question, args.session).await
         }

@@ -892,6 +892,31 @@ impl KernelApi for RemoteKernel {
         .await
     }
 
+    async fn subscribe_channel_events(
+        &self,
+        channel: Option<String>,
+        raw: bool,
+    ) -> Result<mpsc::Receiver<crate::channels::ChannelWireEvent>> {
+        RemoteKernel::subscribe_channel_events(self, channel, raw).await
+    }
+
+    async fn resolve_channel_session(
+        &self,
+        req: crate::channels::ResolveChannelSessionRequest,
+    ) -> Result<crate::channels::ResolvedChannelSession> {
+        self.call_json(ReqMethod::ResolveChannelSession {
+            channel: req.channel,
+            chat_id: req.chat_id,
+            thread_id: req.thread_id,
+            root_id: req.root_id,
+            message_id: req.message_id,
+            is_group: req.is_group,
+            mapping_key: req.mapping_key,
+            create: req.create,
+        })
+        .await
+    }
+
     async fn list_models(&self) -> Result<Vec<crate::kernel::ModelInfo>> {
         self.call_json(ReqMethod::ListModels).await
     }

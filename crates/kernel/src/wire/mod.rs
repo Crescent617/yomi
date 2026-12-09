@@ -133,6 +133,10 @@ pub fn check_wire_compat(
 /// daemon's connection loop and the client's reader task.
 pub(crate) const MAX_CONSECUTIVE_UNDECODABLE_FRAMES: u32 = 16;
 
+fn default_is_group() -> bool {
+    true
+}
+
 /// All operations a client can request from the daemon.
 ///
 /// The derived `JsonSchema` powers `yomi rpc --help`: heavy payload types are
@@ -600,6 +604,47 @@ pub enum ReqMethod {
         chat_id: String,
         on: Option<bool>,
     },
+    /// Subscribe to inbound channel events across all platforms (real-time
+    /// only, no replay). Every event entering the channel hub is pushed as
+    /// `WireMsg::ChannelEvent`; with `raw = true`, platform events yomi
+    /// does not parse are also delivered as `ChannelEvent::Raw`.
+    SubscribeChannelEvents {
+        /// Restrict to one `[[channels]].name`; `None` = all channels.
+        #[serde(default)]
+        channel: Option<String>,
+        /// Also forward unparsed platform events as `raw`. Default false.
+        #[serde(default)]
+        raw: bool,
+    },
+    UnsubscribeChannelEvents,
+    /// Look up (or optionally create) the session mapped to a channel
+    /// conversation, using the exact same mapping-key rules as inbound
+    /// routing (`reply_in_thread`, per-chat `/threads` override, thread root).
+    /// Result: `{ session_id, mapping_key, created }` (`session_id: null`
+    /// on a lookup miss).
+    ResolveChannelSession {
+        channel: String,
+        /// Required when `create = true`; optional for pure lookup by
+        /// `mapping_key` / `thread_id` / `root_id` / `message_id`.
+        #[serde(default)]
+        chat_id: Option<String>,
+        #[serde(default)]
+        thread_id: Option<String>,
+        #[serde(default)]
+        root_id: Option<String>,
+        #[serde(default)]
+        message_id: Option<String>,
+        /// Private chats default `reply_in_thread` to off; Feishu DM and
+        /// group ids share the `oc_` prefix so callers must distinguish.
+        #[serde(default = "default_is_group")]
+        is_group: bool,
+        /// Explicit mapping key override (skips key derivation).
+        #[serde(default)]
+        mapping_key: Option<String>,
+        /// Default false: lookup only. True: create + bind on a miss.
+        #[serde(default)]
+        create: bool,
+    },
 
     // ── Extension（source 路由）───────────────────────────────────────
     /// source 路由：pseudo-channel + key → session（复用 channel
@@ -702,6 +747,10 @@ pub enum WireMsg {
 
     /// Server → Client: notification push from kernel.
     Noti(Notification),
+
+    /// Server → Client: inbound channel event push (opt-in via
+    /// `ReqMethod::SubscribeChannelEvents`).
+    ChannelEvent(crate::channels::ChannelWireEvent),
 
     /// Heartbeat ping.
     Ping,

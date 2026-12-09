@@ -31,6 +31,17 @@ pub(crate) const PAYLOAD_GZIP: u8 = 1;
 
 pub(crate) const PAYLOAD_PB: u8 = 2;
 
+/// Feishu v2 envelopes carry the verification token in `header.token`;
+/// v1 envelopes put it at the top level. Neither belongs on the wire.
+fn strip_verification_tokens(payload: &mut serde_json::Value) {
+    if let Some(header) = payload.get_mut("header").and_then(|h| h.as_object_mut()) {
+        header.remove("token");
+    }
+    if let Some(obj) = payload.as_object_mut() {
+        obj.remove("token");
+    }
+}
+
 /// Application-level ping cadence; the gateway answers every ping with a pong.
 pub(crate) const PING_INTERVAL: std::time::Duration = std::time::Duration::from_mins(1);
 
@@ -115,6 +126,24 @@ impl FeishuAdapter {
                     }
                     _ => {
                         debug!(msg_type, "ignoring unknown data frame type");
+                        if self.wants_raw() {
+                            if let Ok(mut payload) =
+                                serde_json::from_str::<serde_json::Value>(&text)
+                            {
+                                strip_verification_tokens(&mut payload);
+                                let event_type = payload["header"]["event_type"]
+                                    .as_str()
+                                    .or_else(|| payload["type"].as_str())
+                                    .unwrap_or(msg_type)
+                                    .to_string();
+                                let _ = incoming
+                                    .send(ChannelEvent::Raw {
+                                        event_type,
+                                        payload,
+                                    })
+                                    .await;
+                            }
+                        }
                     }
                 }
             }
@@ -140,7 +169,20 @@ impl FeishuAdapter {
                 debug!(msg_type = msg["type"].as_str(), "control msg");
                 Ok(())
             }
-            _ => Ok(()),
+            _ => {
+                if self.wants_raw() {
+                    let event_type = msg["type"].as_str().unwrap_or("unknown").to_string();
+                    let mut payload = msg;
+                    strip_verification_tokens(&mut payload);
+                    let _ = incoming
+                        .send(ChannelEvent::Raw {
+                            event_type,
+                            payload,
+                        })
+                        .await;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -189,6 +231,20 @@ impl FeishuAdapter {
             }
             _ => {
                 debug!(event_type, "ignoring event");
+                if self.wants_raw() && !event_type.is_empty() {
+                    let mut payload = msg.clone();
+                    strip_verification_tokens(&mut payload);
+                    if incoming
+                        .send(ChannelEvent::Raw {
+                            event_type: event_type.to_string(),
+                            payload,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return Err(api_err("incoming channel closed", ""));
+                    }
+                }
                 return Ok(None);
             }
         }

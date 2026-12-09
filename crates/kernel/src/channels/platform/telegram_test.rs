@@ -208,3 +208,44 @@ fn format_message_line_sanitizes_display_name() {
     );
     assert!(!line.contains("[chat_id: x]"), "forged field: {line}");
 }
+
+#[test]
+fn raw_telegram_update_extracts_kind_and_keeps_payload() {
+    let update: teloxide_core::types::Update = serde_json::from_str(
+        r#"{"update_id":42,"edited_message":{"message_id":7,"date":1700000000,"chat":{"id":100,"type":"private"},"text":"edited"}}"#,
+    )
+    .unwrap();
+    let ev = super::raw_telegram_update(&update).expect("raw event");
+    let crate::channels::ChannelEvent::Raw {
+        event_type,
+        payload,
+    } = ev
+    else {
+        panic!("expected Raw");
+    };
+    assert_eq!(event_type, "edited_message");
+    assert_eq!(payload["update_id"], 42);
+    assert_eq!(payload["edited_message"]["text"], "edited");
+}
+
+#[test]
+fn raw_telegram_update_preserves_unknown_kind_from_error_variant() {
+    let mut update: teloxide_core::types::Update =
+        serde_json::from_str(r#"{"update_id":43,"future_update":{"foo":"bar"}}"#).unwrap();
+    // Mirror teloxide-core `net/request.rs`: after `Vec<Update>` decodes
+    // with `Error({})`, it re-parses the body and stores the whole raw
+    // update object into `UpdateKind::Error`.
+    if let teloxide_core::types::UpdateKind::Error(ref mut v) = update.kind {
+        *v = serde_json::json!({"update_id": 43, "future_update": {"foo": "bar"}});
+    }
+    let ev = super::raw_telegram_update(&update).expect("raw event");
+    let crate::channels::ChannelEvent::Raw {
+        event_type,
+        payload,
+    } = ev
+    else {
+        panic!("expected Raw");
+    };
+    assert_eq!(event_type, "future_update");
+    assert_eq!(payload["future_update"]["foo"], "bar");
+}

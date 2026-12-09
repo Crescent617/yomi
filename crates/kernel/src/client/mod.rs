@@ -431,6 +431,23 @@ pub trait KernelApi: Send + Sync {
         on: Option<bool>,
     ) -> Result<serde_json::Value>;
 
+    /// Subscribe to inbound channel events across all channels (or one
+    /// `channel` when given; real-time only, no replay). With `raw = true`,
+    /// platform events yomi does not parse are also delivered as
+    /// `ChannelEvent::Raw`.
+    async fn subscribe_channel_events(
+        &self,
+        channel: Option<String>,
+        raw: bool,
+    ) -> Result<mpsc::Receiver<crate::channels::ChannelWireEvent>>;
+
+    /// Look up (or optionally create) the session mapped to a channel
+    /// conversation, using the exact routing rules of inbound messages.
+    async fn resolve_channel_session(
+        &self,
+        req: crate::channels::ResolveChannelSessionRequest,
+    ) -> Result<crate::channels::ResolvedChannelSession>;
+
     // ── Model ──────────────────────────────────────────────────────────────
     async fn list_models(&self) -> Result<Vec<crate::kernel::ModelInfo>>;
     async fn get_session_model(&self, session_id: &SessionId) -> Result<String>;

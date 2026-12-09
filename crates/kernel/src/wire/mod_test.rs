@@ -175,3 +175,63 @@ fn unsupported_method_error_names_the_method() {
     let err = unsupported_method_error(None, "bad frame");
     assert_eq!(err.code, "unsupported_method");
 }
+
+#[test]
+fn subscribe_channel_events_defaults_and_round_trips() {
+    let parsed: ReqMethod = serde_json::from_str(r#"{"subscribe_channel_events":{}}"#).unwrap();
+    assert_eq!(
+        parsed,
+        ReqMethod::SubscribeChannelEvents {
+            channel: None,
+            raw: false,
+        }
+    );
+    let method = ReqMethod::SubscribeChannelEvents {
+        channel: Some("bot".to_string()),
+        raw: true,
+    };
+    let json = serde_json::to_string(&method).unwrap();
+    assert_eq!(serde_json::from_str::<ReqMethod>(&json).unwrap(), method);
+    assert_eq!(
+        serde_json::to_string(&ReqMethod::UnsubscribeChannelEvents).unwrap(),
+        "\"unsubscribe_channel_events\""
+    );
+}
+
+#[test]
+fn resolve_channel_session_defaults_is_group_true() {
+    let parsed: ReqMethod =
+        serde_json::from_str(r#"{"resolve_channel_session":{"channel":"bot","chat_id":"oc_1"}}"#)
+            .unwrap();
+    assert_eq!(
+        parsed,
+        ReqMethod::ResolveChannelSession {
+            channel: "bot".to_string(),
+            chat_id: Some("oc_1".to_string()),
+            thread_id: None,
+            root_id: None,
+            message_id: None,
+            is_group: true,
+            mapping_key: None,
+            create: false,
+        }
+    );
+}
+
+#[test]
+fn channel_event_frame_round_trips_with_type_tag() {
+    let msg = WireMsg::ChannelEvent(crate::channels::ChannelWireEvent {
+        channel: "bot".to_string(),
+        platform: "feishu".to_string(),
+        event: crate::channels::ChannelEvent::BotAddedToChat {
+            chat_id: "oc_1".to_string(),
+        },
+    });
+    let json = serde_json::to_string(&msg).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["type"], "channel_event");
+    assert_eq!(value["channel"], "bot");
+    assert_eq!(value["platform"], "feishu");
+    assert_eq!(value["event"]["type"], "bot_added_to_chat");
+    assert_eq!(serde_json::from_str::<WireMsg>(&json).unwrap(), msg);
+}

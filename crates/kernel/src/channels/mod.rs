@@ -409,7 +409,7 @@ pub enum FileFetch {
 }
 
 /// Platform-independent message from an external chat platform
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChannelMessage {
     pub external_chat_id: String,
     pub external_user_id: String,
@@ -456,7 +456,8 @@ pub struct ChannelMessage {
 /// Platform inbound payload: a chat message, a platform event, or a card
 /// button callback. Platform events and callbacks bypass access control
 /// and the mention requirement (they are not user chat messages).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChannelEvent {
     Message(ChannelMessage),
     /// Feishu `drive.file.permission_member_applied_v1`: someone requested
@@ -482,12 +483,127 @@ pub enum ChannelEvent {
     /// as `ChannelMessage::image_keys`). Reaction removals are not
     /// forwarded (rarely actionable).
     MessageReaction(ReactionNotice),
+    /// Platform event yomi does not parse (e.g. Feishu
+    /// `im.message.reaction.deleted_v1`, read receipts). Emitted only
+    /// while at least one raw WS subscriber exists; never enters the
+    /// gate/dispatch path.
+    Raw {
+        /// Platform event name (Feishu `header.event_type`, Telegram
+        /// `UpdateKind` field, `WeChat` `"msg"`).
+        event_type: String,
+        /// Verbatim platform JSON (Feishu `header.token` stripped).
+        payload: serde_json::Value,
+    },
+}
+
+/// Shared count of WS subscribers asking for raw channel events. Lives on
+/// `ChannelHub`; adapters clone platform payloads only when it is > 0.
+pub type RawEventCounter = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+
+/// RAII refcount for one raw-event subscriber. Construct before
+/// `tokio::spawn` and move into the task so aborting before the first
+/// poll still releases the count.
+pub struct RawEventGuard(Option<RawEventCounter>);
+
+impl RawEventGuard {
+    pub fn new(counter: RawEventCounter, active: bool) -> Self {
+        if active {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Self(active.then_some(counter))
+    }
+}
+
+impl Drop for RawEventGuard {
+    fn drop(&mut self) {
+        if let Some(counter) = self.0.take() {
+            counter.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Per-adapter slot for the hub's [`RawEventCounter`]. Adapters skip
+/// cloning raw platform payloads unless a raw subscriber is attached.
+#[derive(Default)]
+pub struct RawSubscriberState(std::sync::Mutex<RawEventCounter>);
+
+impl RawSubscriberState {
+    pub fn wants_raw(&self) -> bool {
+        self.0
+            .lock()
+            .is_ok_and(|c| c.load(std::sync::atomic::Ordering::Relaxed) > 0)
+    }
+
+    pub fn set(&self, count: RawEventCounter) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = count;
+        }
+    }
+}
+
+/// One inbound channel event tagged with its channel instance and platform,
+/// broadcast by `ChannelHub` to opted-in WS subscribers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChannelWireEvent {
+    pub channel: String,
+    pub platform: String,
+    pub event: ChannelEvent,
+}
+
+impl ChannelWireEvent {
+    /// Whether this event passes a subscription's `(channel, raw)` filter.
+    pub fn matches(&self, channel: Option<&str>, raw: bool) -> bool {
+        if channel.is_some_and(|c| c != self.channel) {
+            return false;
+        }
+        raw || !matches!(self.event, ChannelEvent::Raw { .. })
+    }
+}
+
+fn default_is_group() -> bool {
+    true
+}
+
+/// Input for [`crate::client::KernelApi::resolve_channel_session`] and the
+/// `ResolveChannelSession` wire RPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveChannelSessionRequest {
+    pub channel: String,
+    /// Required when `create = true`; optional for pure lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    /// Defaults to `true`. Private chats only open threads via a per-chat
+    /// `/threads on` override, so DM callers must pass `false`.
+    #[serde(default = "default_is_group")]
+    pub is_group: bool,
+    /// Explicit mapping key override (skips key derivation when non-empty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapping_key: Option<String>,
+    /// Default `false`: lookup only. `true`: create + bind on a miss.
+    #[serde(default)]
+    pub create: bool,
+}
+
+/// Result of resolving a channel conversation's session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedChannelSession {
+    /// `None` on a lookup miss (`create = false`).
+    pub session_id: Option<SessionId>,
+    pub mapping_key: String,
+    /// `true` only when this call created the session.
+    pub created: bool,
 }
 
 /// A Feishu `im.message.reaction.created_v1` event (ids only). Bot-authored
 /// reactions (`operator_type = "app"` — every ack/settle the bot adds)
 /// are filtered at the adapter and never reach the hub.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReactionNotice {
     /// The reacted-to message (the event carries no chat id).
     pub message_id: String,
@@ -517,7 +633,7 @@ pub struct ReactionTarget {
 }
 
 /// A Feishu `drive.notice.comment_add_v1` event (ids only).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocCommentNotice {
     pub file_token: String,
     /// docx/sheet/bitable/...
@@ -548,7 +664,7 @@ pub struct DocCommentNotice {
 /// is session state: a document's session is shared by all its comment
 /// threads, so the target moves with each trigger and is persisted on the
 /// mapping row (its `reply_msg_id` column), not baked into the session key.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocCommentRef {
     pub file_token: String,
     pub file_type: String,
@@ -647,7 +763,7 @@ pub(crate) fn doc_link(file_type: &str, file_token: &str) -> String {
 
 /// A Feishu cloud-document collaborator-permission application. The
 /// applicant can be any mix of users / chats / departments.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocPermissionRequest {
     pub file_token: String,
     /// docx/sheet/bitable/...
@@ -664,7 +780,7 @@ pub struct DocPermissionRequest {
 }
 
 /// A card button callback (`card.action.trigger`).
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CardAction {
     pub operator_open_id: String,
     /// Union id of the operator, when the platform provides it.
@@ -1082,6 +1198,11 @@ pub trait PlatformAdapter: Send + Sync {
         incoming: mpsc::Sender<ChannelEvent>,
         cancel: CancellationToken,
     ) -> Result<(), ChannelError>;
+
+    /// Attach the hub's raw-event subscriber counter. Adapters that emit
+    /// [`ChannelEvent::Raw`] clone platform payloads only when it is > 0.
+    /// Default no-op so test mocks need no plumbing.
+    fn set_raw_subscriber_count(&self, _count: RawEventCounter) {}
 
     /// 蓝绿重建探活：等待 adapter 首次连接就绪（或明确失败）并报告
     /// 结果。凭据类错误常在 receiver 里无限重试、永不上浮——reconcile

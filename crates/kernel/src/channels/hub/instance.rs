@@ -164,6 +164,7 @@ impl ChannelHub {
         }
 
         let adapter = self.make_adapter(&config.platform, resume_pending)?;
+        adapter.set_raw_subscriber_count(self.raw_event_subscribers());
         let status = Arc::new(AtomicU8::new(STATUS_CONNECTING));
 
         let (incoming_tx, incoming_rx) = mpsc::channel::<ChannelEvent>(256);
@@ -230,6 +231,7 @@ impl ChannelHub {
             startup: Arc::clone(&config),
         };
         let ask_gate = Arc::clone(&self.ask);
+        let event_tx = self.event_tx.clone();
 
         // Gated messages awaiting serial dispatch (session routing,
         // history backfill, receipts) — bounded like the incoming queue.
@@ -264,8 +266,20 @@ impl ChannelHub {
                         break;
                     }
                     Some(event) = incoming_rx.recv() => {
+                        // Opt-in WS tap: runs before gating so dropped
+                        // chatter and platform callbacks are all visible.
+                        // Clone only when at least one subscriber listens.
+                        if event_tx.receiver_count() > 0 {
+                            let _ = event_tx.send(crate::channels::ChannelWireEvent {
+                                channel: name_gate.clone(),
+                                platform: config_gate.get().platform.name().to_string(),
+                                event: event.clone(),
+                            });
+                        }
                         let msg = match event {
                             ChannelEvent::Message(msg) => msg,
+                            // Raw passthrough frames feed WS subscribers only.
+                            ChannelEvent::Raw { .. } => continue,
                             // Platform events and callbacks bypass access
                             // control / the mention requirement — they are
                             // not user chat messages (callbacks have their

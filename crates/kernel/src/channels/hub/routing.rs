@@ -12,6 +12,10 @@ use crate::channels::{
     ChannelConfig, ChannelMessage, ChannelStore, HistoryContainer, PlatformAdapter, PlatformConfig,
 };
 
+#[cfg(test)]
+#[path = "routing_test.rs"]
+mod tests;
+
 /// Why a `/thread` command cannot open a thread off this message (its
 /// refusal text), if it can't. Telegram has no threads at all — the
 /// message-id-keyed session would be an orphan there; without the
@@ -450,6 +454,77 @@ pub(crate) async fn get_or_create_session_locked(
         .await?;
     info!(channel = %channel_name, mapping_key, session_id = %sid.0, "created session");
     Ok((sid, false))
+}
+
+impl super::ChannelHub {
+    /// Resolve (or optionally create) the session mapped to a channel
+    /// conversation using the exact key rules of inbound message routing
+    /// (`resolve_reply_in_thread` + `effective_mapping_key`).
+    pub(crate) async fn resolve_channel_session(
+        &self,
+        kernel: &Kernel,
+        params: crate::channels::ResolveChannelSessionRequest,
+    ) -> Result<crate::channels::ResolvedChannelSession> {
+        let (_name, config, adapter) = self.resolve_channel(Some(&params.channel), "")?;
+        let chat_id = params.chat_id.clone().unwrap_or_default();
+        let msg = ChannelMessage {
+            external_chat_id: chat_id.clone(),
+            external_user_id: String::new(),
+            external_message_id: params.message_id.clone(),
+            is_mention: false,
+            raw_text: None,
+            content: Vec::new(),
+            image_keys: Vec::new(),
+            thread_id: params.thread_id.clone(),
+            root_id: params.root_id.clone(),
+            parent_id: None,
+            is_group: params.is_group,
+            create_time: None,
+            doc_comment: None,
+        };
+        let rit = resolve_reply_in_thread(&self.store, &config, &msg).await;
+        let mapping_key = match params.mapping_key {
+            Some(key) if !key.trim().is_empty() => key,
+            _ => {
+                effective_mapping_key(&self.store, &adapter, &params.channel, &msg, &chat_id, rit)
+                    .await?
+            }
+        };
+
+        if !params.create {
+            let sid = self
+                .store
+                .find_mapping(&params.channel, &mapping_key)
+                .await?;
+            return Ok(crate::channels::ResolvedChannelSession {
+                session_id: sid,
+                mapping_key,
+                created: false,
+            });
+        }
+
+        if chat_id.is_empty() {
+            return Err(crate::types::KernelError::tool(
+                "chat_id is required when create = true",
+            ));
+        }
+        let anchor = reply_anchor(&msg, rit);
+        let (sid, reused) = get_or_create_session(
+            &params.channel,
+            &self.store,
+            kernel,
+            &chat_id,
+            &mapping_key,
+            anchor.as_deref(),
+            crate::channels::MappingKind::Normal,
+        )
+        .await?;
+        Ok(crate::channels::ResolvedChannelSession {
+            session_id: Some(sid),
+            mapping_key,
+            created: !reused,
+        })
+    }
 }
 
 /// The session's model key, or what a fresh session would resolve to

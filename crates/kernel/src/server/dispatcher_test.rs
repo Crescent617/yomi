@@ -861,3 +861,143 @@ async fn test_task_wire_round_trip() {
 
     shutdown.cancel();
 }
+
+struct StubChannelAdapter;
+
+#[async_trait::async_trait]
+impl crate::channels::PlatformAdapter for StubChannelAdapter {
+    async fn await_ready(&self, _timeout: std::time::Duration) -> bool {
+        true
+    }
+
+    async fn run_receiver(
+        &self,
+        _incoming: tokio::sync::mpsc::Sender<crate::channels::ChannelEvent>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> std::result::Result<(), crate::channels::ChannelError> {
+        cancel.cancelled().await;
+        Ok(())
+    }
+
+    async fn send_message(
+        &self,
+        _chat_id: &str,
+        _blocks: Vec<crate::types::ContentBlock>,
+        _reply_msg_id: Option<&str>,
+    ) -> std::result::Result<Option<String>, crate::channels::ChannelError> {
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn channel_events_and_session_resolution_round_trip_over_wire() {
+    use crate::channels::{ChannelEvent, ChannelWireEvent, ResolveChannelSessionRequest};
+
+    let tmp = TempDir::new().unwrap();
+    let mut config = Config {
+        data_dir: tmp.path().to_path_buf(),
+        ..Config::default()
+    };
+    config.channels.push(crate::channels::ChannelConfig {
+        name: "bot".to_string(),
+        enabled: true,
+        reply_in_thread: true,
+        platform: crate::channels::PlatformConfig::Feishu {
+            app_id: "stub".into(),
+            app_secret: "stub".into(),
+        },
+        ..Default::default()
+    });
+    config.finalize();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
+    let hub = kernel.channel_manager().expect("hub configured");
+    hub.instances.insert(
+        "bot".to_string(),
+        crate::channels::hub::ChannelInstance::test_instance(
+            config.channels[0].clone(),
+            Arc::new(StubChannelAdapter),
+        ),
+    );
+
+    let server = crate::server::KernelServer::with_lifecycle(Arc::clone(&kernel), None);
+    server.start(&config).await;
+    let (addr, listener) = bind_platform(tmp.path()).await;
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let serve_shutdown = shutdown.clone();
+    tokio::spawn(async move {
+        let _ = server.serve(vec![listener], serve_shutdown).await;
+    });
+    let client = RemoteKernel::connect(&addr).await.unwrap();
+
+    let mut parsed_rx = client
+        .subscribe_channel_events(Some("bot".into()), false)
+        .await
+        .unwrap();
+    let mut raw_rx = client
+        .subscribe_channel_events(Some("bot".into()), true)
+        .await
+        .unwrap();
+
+    for event in [
+        ChannelEvent::Raw {
+            event_type: "custom".into(),
+            payload: serde_json::json!({"x": 1}),
+        },
+        ChannelEvent::BotAddedToChat {
+            chat_id: "oc_1".into(),
+        },
+    ] {
+        let _ = hub.event_tx.send(ChannelWireEvent {
+            channel: "bot".into(),
+            platform: "feishu".into(),
+            event,
+        });
+    }
+
+    let raw_ev = tokio::time::timeout(std::time::Duration::from_secs(2), raw_rx.recv())
+        .await
+        .expect("raw subscriber receives event")
+        .expect("raw stream open");
+    assert!(matches!(raw_ev.event, ChannelEvent::Raw { .. }));
+    let parsed_ev = tokio::time::timeout(std::time::Duration::from_secs(2), parsed_rx.recv())
+        .await
+        .expect("parsed subscriber receives event")
+        .expect("parsed stream open");
+    assert!(matches!(
+        parsed_ev.event,
+        ChannelEvent::BotAddedToChat { .. }
+    ));
+    assert!(
+        parsed_rx.try_recv().is_err(),
+        "raw event must not reach non-raw subscriber"
+    );
+
+    let req = ResolveChannelSessionRequest {
+        channel: "bot".into(),
+        chat_id: Some("oc_1".into()),
+        thread_id: None,
+        root_id: None,
+        message_id: Some("om_1".into()),
+        is_group: true,
+        mapping_key: None,
+        create: true,
+    };
+    let created = client.resolve_channel_session(req.clone()).await.unwrap();
+    assert!(created.created);
+    assert_eq!(created.mapping_key, "om_1");
+    let sid = created.session_id.clone().expect("session id");
+
+    let looked_up = client
+        .resolve_channel_session(ResolveChannelSessionRequest {
+            create: false,
+            ..req
+        })
+        .await
+        .unwrap();
+    assert!(!looked_up.created);
+    assert_eq!(looked_up.session_id, Some(sid));
+
+    shutdown.cancel();
+    client.stop().await;
+    kernel.stop().await;
+}

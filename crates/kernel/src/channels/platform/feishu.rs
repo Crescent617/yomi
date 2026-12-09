@@ -116,6 +116,8 @@ pub struct FeishuAdapter {
     /// 凭据错误在 receiver 的重试循环里永不上浮，这是 reconcile 重建
     /// 探活（`await_ready`）唯一的诚实判据。
     ready: tokio::sync::watch::Sender<Option<bool>>,
+    /// WS raw 订阅计数（hub 注入）；> 0 时才把未识别事件透传为 `Raw`。
+    raw_subscribers: crate::channels::RawSubscriberState,
 }
 
 pub(crate) fn cached_token(cache: Option<&TokenCache>) -> Option<String> {
@@ -207,7 +209,12 @@ impl FeishuAdapter {
             thread_roots: tokio::sync::Mutex::new(LruCache::new(THREAD_ROOT_CAP)),
             user_names: tokio::sync::Mutex::new(LruCache::new(USER_NAME_CAP)),
             ready: tokio::sync::watch::channel(None).0,
+            raw_subscribers: crate::channels::RawSubscriberState::default(),
         }
+    }
+
+    pub(crate) fn wants_raw(&self) -> bool {
+        self.raw_subscribers.wants_raw()
     }
 
     /// 落首次探活结果（set-once：只记第一次，后续重连不改判）。
@@ -828,6 +835,10 @@ impl FeishuAdapter {
 
 #[async_trait::async_trait]
 impl PlatformAdapter for FeishuAdapter {
+    fn set_raw_subscriber_count(&self, count: crate::channels::RawEventCounter) {
+        self.raw_subscribers.set(count);
+    }
+
     async fn run_receiver(
         &self,
         incoming: mpsc::Sender<ChannelEvent>,
