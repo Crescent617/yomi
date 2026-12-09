@@ -15,6 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.8] - 2026-12-09
+
+### Changed
+
+- 同一批工具调用里，`grep` 与 `glob` 改为按发出顺序逐个执行：先 `edit`/`write` 再 `grep`/`glob` 同一文件时，搜索读到的就是刚写入的内容。
+- `edit` 工具说明精简，并修正并行指引：不同文件的独立编辑可放在同一轮，依赖前一次修改结果的编辑需拆到下一轮。
+
+### Fixed
+
+- 中断会话（如 `/stop`）时，正在执行的 `grep`/`glob` 会立即停止，不再因长时间搜索拖住会话退出。
+
 ## [0.13.7] - 2026-12-08
 
 ### Changed
