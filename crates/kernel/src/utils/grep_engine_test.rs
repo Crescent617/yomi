@@ -18,6 +18,7 @@ fn params(pattern: &str) -> SearchParams<'_> {
         glob_patterns: &[],
         file_type: None,
         deadline: None,
+        cancel: None,
     }
 }
 
@@ -253,6 +254,22 @@ fn deadline_returns_timeout() {
         search(dir.path(), SearchMode::Content, &p),
         Err(SearchError::Timeout(_))
     ));
+}
+
+#[test]
+fn cancelled_token_returns_cancelled() {
+    let dir = tempfile::TempDir::new().unwrap();
+    write_file(&dir, "a.rs", "x\n");
+    let token = tokio_util::sync::CancellationToken::new();
+    token.cancel();
+    for mode in [SearchMode::Files, SearchMode::Count, SearchMode::Content] {
+        let mut p = params("x");
+        p.cancel = Some(token.clone());
+        assert!(
+            matches!(search(dir.path(), mode, &p), Err(SearchError::Cancelled)),
+            "mode {mode:?} should honor cancellation"
+        );
+    }
 }
 
 #[test]

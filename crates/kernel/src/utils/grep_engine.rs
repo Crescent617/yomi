@@ -46,6 +46,8 @@ pub struct SearchParams<'a> {
     pub file_type: Option<&'a str>,
     /// 截止时刻（超时返回 [`SearchError::Timeout`]）。
     pub deadline: Option<Instant>,
+    /// 取消令牌（命中返回 [`SearchError::Cancelled`]）。
+    pub cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 /// 输出模式（与工具 `output_mode` 参数对应）。
@@ -84,6 +86,8 @@ pub enum SearchError {
     FileType(String),
     /// 超过截止时刻。
     Timeout(Duration),
+    /// 调用方取消。
+    Cancelled,
 }
 
 impl std::fmt::Display for SearchError {
@@ -93,6 +97,7 @@ impl std::fmt::Display for SearchError {
             Self::Glob(e) => write!(f, "invalid glob: {e}"),
             Self::FileType(e) => write!(f, "{e}"),
             Self::Timeout(d) => write!(f, "search timed out after {} seconds", d.as_secs()),
+            Self::Cancelled => write!(f, "search cancelled"),
         }
     }
 }
@@ -140,6 +145,7 @@ pub fn search(
     // sink 内命中截止时刻的标记（跨每文件 sink 共享）。
     let hit_deadline = Cell::new(false);
     let deadline_passed = || params.deadline.is_some_and(|dl| Instant::now() >= dl);
+    let cancelled = || params.cancel.as_ref().is_some_and(|t| t.is_cancelled());
 
     let mut files = Vec::new();
     let mut counts = Vec::new();
@@ -147,7 +153,7 @@ pub fn search(
     let mut file_errors = Vec::new();
 
     for entry in build_walker(root, params)? {
-        if deadline_passed() {
+        if cancelled() || deadline_passed() {
             break;
         }
         let entry = match entry {
@@ -175,7 +181,7 @@ pub fn search(
                 }
                 // 无匹配文件搜索过程无回调，无法中途打断；读完即查，
                 // 避免一连串无匹配大文件读穿时间预算。
-                if deadline_passed() {
+                if cancelled() || deadline_passed() {
                     hit_deadline.set(true);
                 }
             }
@@ -184,7 +190,7 @@ pub fn search(
                 let n = Cell::new(0usize);
                 let count = &n;
                 let mut sink = grep_searcher::sinks::Lossy(move |_line_number, _line| {
-                    if deadline_passed() {
+                    if cancelled() || deadline_passed() {
                         hit.set(true);
                         return Ok(false);
                     }
@@ -207,6 +213,7 @@ pub fn search(
                     matches: &mut content.matches,
                     path,
                     deadline: params.deadline,
+                    cancel: params.cancel.as_ref(),
                     hit_deadline: &hit_deadline,
                     binary_hit: false,
                     quit_on_binary: !explicit_file,
@@ -227,11 +234,14 @@ pub fn search(
                 }
             }
         }
-        if hit_deadline.get() || deadline_passed() {
+        if cancelled() || hit_deadline.get() || deadline_passed() {
             break;
         }
     }
 
+    if cancelled() {
+        return Err(SearchError::Cancelled);
+    }
     if hit_deadline.get() || deadline_passed() {
         return Err(SearchError::Timeout(timeout_dur.unwrap_or(Duration::ZERO)));
     }
@@ -297,6 +307,7 @@ struct CollectSink<'a> {
     matches: &'a mut Vec<GrepMatch>,
     path: &'a Path,
     deadline: Option<Instant>,
+    cancel: Option<&'a tokio_util::sync::CancellationToken>,
     hit_deadline: &'a Cell<bool>,
     binary_hit: bool,
     /// 探测到二进制字节时是否停止该文件（quit 策略）；convert 策略
@@ -306,6 +317,9 @@ struct CollectSink<'a> {
 
 impl CollectSink<'_> {
     fn push(&mut self, line_number: Option<u64>, bytes: &[u8]) -> bool {
+        if self.cancel.is_some_and(|t| t.is_cancelled()) {
+            return false;
+        }
         if self.deadline.is_some_and(|dl| Instant::now() >= dl) {
             self.hit_deadline.set(true);
             return false;

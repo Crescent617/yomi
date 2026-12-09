@@ -310,23 +310,28 @@ impl Tool for GrepTool {
         let file_type = file_type.map(str::to_string);
         let deadline = std::time::Instant::now() + SEARCH_TIMEOUT;
 
-        // 引擎是同步库：整体放进阻塞线程池，内部按截止时刻自控超时。
-        let report = tokio::task::spawn_blocking(move || {
-            let params = SearchParams {
-                pattern: &pattern,
-                case_insensitive,
-                multiline,
-                context_before: ctx_before,
-                context_after: ctx_after,
-                glob_patterns: &glob_patterns,
-                file_type: file_type.as_deref(),
-                deadline: Some(deadline),
-            };
-            search(&search_path, mode, &params)
-        })
-        .await
-        .map_err(|e| KernelError::tool(format!("search thread failed: {e}")))?
-        .map_err(|e| KernelError::tool(e.to_string()))?;
+        // 引擎是同步库：整体放进阻塞线程池，内部按截止时刻与取消令牌退出。
+        let cancel = ctx.cancel_token.clone();
+        let report = tokio::select! {
+            biased;
+            () = ctx.cancelled() => return Err(KernelError::cancelled("grep cancelled")),
+            res = tokio::task::spawn_blocking(move || {
+                let params = SearchParams {
+                    pattern: &pattern,
+                    case_insensitive,
+                    multiline,
+                    context_before: ctx_before,
+                    context_after: ctx_after,
+                    glob_patterns: &glob_patterns,
+                    file_type: file_type.as_deref(),
+                    deadline: Some(deadline),
+                    cancel,
+                };
+                search(&search_path, mode, &params)
+            }) => res
+                .map_err(|e| KernelError::tool(format!("search thread failed: {e}")))?
+                .map_err(|e| KernelError::tool(e.to_string()))?,
+        };
 
         let limit = limit.unwrap_or(DEFAULT_HEAD_LIMIT);
         let response = match report.outcome {

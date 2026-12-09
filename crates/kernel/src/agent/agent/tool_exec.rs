@@ -27,15 +27,16 @@
 //!
 //! # Scheduling semantics
 //!
-//! Two classes, one ordering contract. Local millisecond-scale calls
+//! Two classes, one ordering contract. Local file/state calls
 //! ([`runs_inline`]: [`INLINE_TOOL_NAMES`] plus `cron`'s CRUD actions)
 //! run inline, sequentially, in issue order — two edits to the same
-//! file, or a `write` then a `read` of the same path, resolve in a fixed
-//! order instead of racing on the per-path lock. Everything that can
-//! block (shells, subagents, network, MCP/extension tools) is spawned
-//! into a concurrent pool capped at [`MAX_CONCURRENT_TOOL_CALLS`],
-//! *before* the inline phase, so a slow call never waits behind the fast
-//! ones. The split is about duration, not safety.
+//! file, or a `write`/`edit` followed by a `read`/`grep`/`glob` of the
+//! same path, resolve in a fixed order instead of racing on the
+//! per-path lock or missing an in-flight write. Everything else
+//! (shells, subagents, network, MCP/extension tools) is spawned into a
+//! concurrent pool capped at [`MAX_CONCURRENT_TOOL_CALLS`], *before*
+//! the inline phase, so a slow call never waits behind the fast ones.
+//! The split is about locality and ordering, not safety.
 //!
 //! Results are buffered and persisted in CALL order either way; denied
 //! results still land first. Cross-call dependencies remain the model's
@@ -46,8 +47,8 @@ use crate::tools::executor::{
     build_tool_result, execute_single_tool, log_tool_result, ToolExecutionResult,
 };
 use crate::tools::{
-    Tool, ToolExecCtx, CRON_TOOL_NAME, EDIT_TOOL_NAME, READ_TOOL_NAME, REMINDER_TOOL_NAME,
-    SKILL_TOOL_NAME, TODO_TOOL_NAME, WRITE_TOOL_NAME,
+    Tool, ToolExecCtx, CRON_TOOL_NAME, EDIT_TOOL_NAME, GLOB_TOOL_NAME, GREP_TOOL_NAME,
+    READ_TOOL_NAME, REMINDER_TOOL_NAME, SKILL_TOOL_NAME, TODO_TOOL_NAME, WRITE_TOOL_NAME,
 };
 use crate::types::{Message, MessageId, Role, ToolCall};
 use futures::FutureExt;
@@ -64,13 +65,16 @@ use crate::agent::AgentState;
 /// valve for pathological batches; normal batches (3-5 calls) never queue.
 const MAX_CONCURRENT_TOOL_CALLS: usize = 10;
 
-/// Local, millisecond-scale tools. [`runs_inline`] is the full
-/// classification (it also admits `cron`'s CRUD actions); everything it
-/// rejects goes to the pool.
+/// Local file/state tools. [`runs_inline`] is the full classification
+/// (it also admits `cron`'s CRUD actions); everything it rejects goes to
+/// the pool. `grep`/`glob` poll the cancel token inside their blocking
+/// walks so a slow search still exits within the conductor's grace period.
 const INLINE_TOOL_NAMES: &[&str] = &[
     READ_TOOL_NAME,
     EDIT_TOOL_NAME,
     WRITE_TOOL_NAME,
+    GREP_TOOL_NAME,
+    GLOB_TOOL_NAME,
     TODO_TOOL_NAME,
     REMINDER_TOOL_NAME,
     SKILL_TOOL_NAME,

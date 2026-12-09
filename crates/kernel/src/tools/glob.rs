@@ -38,8 +38,10 @@ impl GlobTool {
         include_ignored: bool,
         include_hidden: bool,
         limit: usize,
+        cancel: Option<tokio_util::sync::CancellationToken>,
     ) -> Result<Vec<PathBuf>> {
         let matcher = Self::build_matcher(&pattern)?;
+        let walk_cancel = cancel.clone();
 
         let files = tokio::task::spawn_blocking(move || {
             let mut files = Vec::new();
@@ -61,6 +63,9 @@ impl GlobTool {
                 .build();
 
             for entry in walker {
+                if walk_cancel.as_ref().is_some_and(|t| t.is_cancelled()) {
+                    break;
+                }
                 let Ok(entry) = entry else {
                     continue;
                 };
@@ -89,6 +94,10 @@ impl GlobTool {
         })
         .await
         .map_err(|e| KernelError::tool(format!("search thread join error: {e}")))?;
+
+        if cancel.as_ref().is_some_and(|t| t.is_cancelled()) {
+            return Ok(Vec::new());
+        }
 
         // Get modification times concurrently with limited concurrency
         // to avoid file descriptor exhaustion on large directories
@@ -189,15 +198,18 @@ impl Tool for GlobTool {
         );
 
         // Search files using ignore crate
-        let files = self
-            .search_files(
+        let files = tokio::select! {
+            biased;
+            () = ctx.cancelled() => return Err(KernelError::cancelled("glob cancelled")),
+            res = self.search_files(
                 search_dir,
                 pattern.to_string(),
                 include_ignored,
                 include_hidden,
                 MAX_RESULTS,
-            )
-            .await?;
+                ctx.cancel_token.clone(),
+            ) => res?,
+        };
 
         let truncated = files.len() >= MAX_RESULTS;
         let total_files = files.len();

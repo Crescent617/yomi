@@ -147,13 +147,10 @@ impl Tool for EditTool {
     }
 
     fn desc(&self) -> &'static str {
-        "Replace text in a file. Use this instead of sed.
-Rules:
-1. EXACT: old_str must be a VERBATIM copy from the file (indentation included).
-2. MINIMAL: just the line(s) being changed, never include large blocks.
-3. UNIQUE: If the text appears multiple times, add 1-2 surrounding lines to disambiguate. Or use replace_all=true for global replacement.
-4. ACCURACY: old_str must match the file's current bytes; if unsure of the current content, read the file first.
-5. PARALLEL: Make edits in parallel (in same response) rather than one by one."
+        "Replace exact text in a file. Use instead of sed.
+- old_str must match current file bytes verbatim (indentation included); read the file first if unsure.
+- Keep old_str minimal and unique unless replace_all=true; add 1-2 surrounding lines to disambiguate.
+- Batch independent edits (e.g. different files) in one response; split edits that depend on an earlier edit's output into separate turns."
     }
 
     fn schema(&self) -> Value {
@@ -166,15 +163,15 @@ Rules:
                 },
                 "old_str": {
                     "type": "string",
-                    "description": "The text to find and replace. Should be unique enough to identify the location."
+                    "description": "Exact text to find"
                 },
                 "new_str": {
                     "type": "string",
-                    "description": "The new text to replace old_str with"
+                    "description": "Replacement text"
                 },
                 "replace_all": {
                     "type": "boolean",
-                    "description": "If true, replace all occurrences. Default false (replace first only).",
+                    "description": "Replace all occurrences (default: false)",
                     "default": false
                 }
             },
@@ -250,20 +247,15 @@ Rules:
             ));
         }
 
-        // Find the actual string in the file (handles quote normalization)
+        // Find the actual string in the file (handles quote/whitespace normalization)
         let Some(actual_old_str) = find_actual_string(&content, old_str) else {
             return Ok(ToolOutput::error(format!(
                 "Could not find 'old_str' in file. String not found:\n{old_str}"
             )));
         };
 
-        // Count occurrences
+        // Count occurrences (find_actual_string guarantees >= 1)
         let occurrences = content.matches(&actual_old_str).count();
-        if occurrences == 0 {
-            return Ok(ToolOutput::error(format!(
-                "Could not find 'old_str' in file. String not found:\n{old_str}"
-            )));
-        }
 
         // Check for multiple matches when replace_all is false
         if occurrences > 1 && !replace_all {

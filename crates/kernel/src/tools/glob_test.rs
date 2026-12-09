@@ -226,3 +226,19 @@ async fn test_glob_tool_brace_expansion() {
         "Should not match .txt files"
     );
 }
+
+#[tokio::test]
+async fn test_glob_tool_cancelled() {
+    let temp_dir = TempDir::new().unwrap();
+    std::fs::File::create(temp_dir.path().join("a.rs")).unwrap();
+    let token = tokio_util::sync::CancellationToken::new();
+    token.cancel();
+    let ctx = ToolExecCtx::new("test_tool_call", temp_dir.path(), "test-session")
+        .with_cancel_token(Some(token));
+
+    let err = GlobTool::new()
+        .exec(serde_json::json!({"pattern": "*.rs"}), ctx)
+        .await
+        .expect_err("cancelled glob must error");
+    assert!(err.is_cancelled(), "unexpected error: {err}");
+}

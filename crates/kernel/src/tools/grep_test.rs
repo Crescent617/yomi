@@ -199,3 +199,21 @@ async fn test_grep_tool_hidden_files() {
     assert!(result.success());
     assert!(result.text_content().contains(".hidden.rs"));
 }
+
+#[tokio::test]
+async fn test_grep_tool_cancelled() {
+    let temp_dir = TempDir::new().unwrap();
+    tokio::fs::write(temp_dir.path().join("a.rs"), "fn main() {}\n")
+        .await
+        .unwrap();
+    let token = tokio_util::sync::CancellationToken::new();
+    token.cancel();
+    let ctx = ToolExecCtx::new("test_tool_call", temp_dir.path(), "test-session")
+        .with_cancel_token(Some(token));
+
+    let err = GrepTool::new()
+        .exec(serde_json::json!({"pattern": "fn"}), ctx)
+        .await
+        .expect_err("cancelled grep must error");
+    assert!(err.is_cancelled(), "unexpected error: {err}");
+}

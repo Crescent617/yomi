@@ -543,10 +543,10 @@ async fn fresh_results_do_not_trip_the_guard() {
     );
 }
 
-// ── dispatch semantics: duration-based scheduling ───────────────────────────
+// ── dispatch semantics: inline vs pool scheduling ────────────────────────────
 
-/// Shared harness for the two dispatch tests below: spawn a bare agent and
-/// register mock tools under the given names.
+/// Shared harness for dispatch tests: spawn a bare agent and register
+/// mock tools under the given names.
 #[cfg(test)]
 mod dispatch {
     use crate::agent::{Agent, AgentShared, AgentSpawnArgs};
@@ -694,8 +694,120 @@ async fn inline_calls_run_sequentially_in_issue_order() {
     assert_eq!(tool_result_ids(&agent), ["call-1", "call-2"]);
 }
 
-/// 池先于内联启动：内联的 edit（10ms）在池里的 grep（120ms）结束前
-/// 完成，但落库仍按发出序（grep 在前）。
+/// 同批先 edit 再 grep 同一路径：grep 必须看到 edit 落盘后的内容。
+#[tokio::test]
+async fn edit_then_grep_same_file_observes_write() {
+    use crate::tools::{EditTool, GrepTool};
+    use crate::types::Message;
+    use dispatch::*;
+    use std::sync::Arc;
+
+    let mut agent = spawn_agent().await;
+    tokio::fs::create_dir_all(&agent.working_dir).await.unwrap();
+    tokio::fs::write(agent.working_dir.join("a.txt"), "foo\n")
+        .await
+        .unwrap();
+    agent.tool_registry.register(EditTool::new());
+    agent.tool_registry.register(GrepTool::new());
+
+    let mut assistant = Message::assistant("dispatching");
+    assistant.tool_calls = Some(vec![
+        ToolCall {
+            id: "call-edit".into(),
+            name: "edit".into(),
+            arguments: json!({"path": "a.txt", "old_str": "foo", "new_str": "bar"}),
+        },
+        ToolCall {
+            id: "call-grep".into(),
+            name: "grep".into(),
+            arguments: json!({"pattern": "bar", "output_mode": "content"}),
+        },
+    ]);
+    agent.message_buffer.push_arc(Arc::new(assistant));
+
+    agent.handle_execute_tool().await.expect("batch");
+
+    let texts: Vec<String> = agent
+        .message_buffer
+        .messages()
+        .iter()
+        .filter(|m| m.role == crate::types::Role::Tool)
+        .map(|m| match m.content.first() {
+            Some(crate::types::ContentBlock::Text { text }) => text.clone(),
+            other => panic!("expected text, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(texts.len(), 2);
+    assert!(!texts[0].starts_with("Error:"), "edit failed: {texts:?}");
+    assert!(texts[1].contains("bar"), "grep missed the edit: {texts:?}");
+}
+
+/// 慢内联 grep 响应取消：取消后立即返回，排在后面的内联 edit 不再
+/// 启动，整批在导体的 5s 宽限内收尾，结果仍按发出序补齐。
+#[tokio::test]
+async fn cancel_during_slow_inline_grep_settles_promptly() {
+    use crate::tools::{Tool, ToolExecCtx};
+    use crate::types::{KernelError, Result, ToolOutput};
+    use async_trait::async_trait;
+    use dispatch::*;
+    use serde_json::Value;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    struct CancellableGrep(Arc<Notify>);
+
+    #[async_trait]
+    impl Tool for CancellableGrep {
+        fn name(&self) -> &'static str {
+            "grep"
+        }
+        fn desc(&self) -> &'static str {
+            "waits for cancel"
+        }
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        async fn exec(&self, _args: Value, ctx: ToolExecCtx<'_>) -> Result<ToolOutput> {
+            self.0.notify_one();
+            ctx.cancelled().await;
+            Err(KernelError::cancelled("grep cancelled"))
+        }
+    }
+
+    let mut agent = spawn_agent().await;
+    let started = Arc::new(Notify::new());
+    let log = order_log();
+    agent
+        .tool_registry
+        .register(CancellableGrep(started.clone()));
+    agent
+        .tool_registry
+        .register(logging_tool("edit", log.clone(), "never-edit", 10));
+    push_batch(
+        &mut agent,
+        vec![("call-grep", "grep"), ("call-edit", "edit")],
+    );
+
+    let cancel = agent.cancel_token.clone();
+    tokio::spawn(async move {
+        started.notified().await;
+        cancel.cancel();
+    });
+
+    let result = tokio::time::timeout(Duration::from_secs(2), agent.handle_execute_tool())
+        .await
+        .expect("cancellable inline grep must settle well within the 5s conductor grace");
+    assert!(matches!(
+        result,
+        Err(crate::agent::AgentError::Cancelled(_))
+    ));
+    assert!(log.lock().unwrap().is_empty(), "queued edit must not start");
+    assert_eq!(tool_result_ids(&agent), ["call-grep", "call-edit"]);
+}
+
+/// 池先于内联启动：内联的 edit（10ms）在池里的 shell（120ms）结束前
+/// 完成，但落库仍按发出序（shell 在前）。
 #[tokio::test]
 async fn pool_starts_before_inline_and_results_keep_call_order() {
     use dispatch::*;
@@ -704,13 +816,13 @@ async fn pool_starts_before_inline_and_results_keep_call_order() {
     let log = order_log();
     agent
         .tool_registry
-        .register(logging_tool("grep", log.clone(), "slow-grep", 120));
+        .register(logging_tool("shell", log.clone(), "slow-shell", 120));
     agent
         .tool_registry
         .register(logging_tool("edit", log.clone(), "fast-edit", 10));
     push_batch(
         &mut agent,
-        vec![("call-grep", "grep"), ("call-edit", "edit")],
+        vec![("call-shell", "shell"), ("call-edit", "edit")],
     );
 
     agent.handle_execute_tool().await.expect("batch");
@@ -723,10 +835,10 @@ async fn pool_starts_before_inline_and_results_keep_call_order() {
             .unwrap_or_else(|| panic!("missing {needle} in {entries:?}"))
     };
     assert!(
-        pos("end:fast-edit") < pos("end:slow-grep"),
+        pos("end:fast-edit") < pos("end:slow-shell"),
         "the inline call must finish while the pooled one is still running: {entries:?}"
     );
-    assert_eq!(tool_result_ids(&agent), ["call-grep", "call-edit"]);
+    assert_eq!(tool_result_ids(&agent), ["call-shell", "call-edit"]);
 }
 
 /// 内联阶段被取消：已完成的内联调用留真实结果，没轮到的内联调用和
@@ -840,16 +952,19 @@ async fn cancel_during_inline_phase_persists_placeholders() {
     }
 }
 
-/// 分级只看耗时：cron 的 CRUD 内联、trigger 进池（shell job 最长
-/// 300s）；未知/缺失 action 默认进池。
+/// 本地文件/状态工具与 cron CRUD 内联；shell、子代理、网络与扩展工具
+/// 进池。cron trigger 在进程内跑 job（shell job 最长 300s），未知/缺失
+/// action 默认进池。
 #[test]
-fn inline_classification_splits_by_duration() {
+fn inline_classification_splits_local_from_pooled() {
     let call = |name: &str, args: serde_json::Value| ToolCall {
         id: "c".to_string(),
         name: name.to_string(),
         arguments: args,
     };
-    for name in ["read", "edit", "write", "todo", "reminder", "skill"] {
+    for name in [
+        "read", "edit", "write", "grep", "glob", "todo", "reminder", "skill",
+    ] {
         assert!(
             super::runs_inline(&call(name, json!({}))),
             "{name} is inline"
@@ -858,8 +973,6 @@ fn inline_classification_splits_by_duration() {
     for name in [
         "shell",
         "agent",
-        "grep",
-        "glob",
         "sleep",
         "web_search",
         "ask_user",
