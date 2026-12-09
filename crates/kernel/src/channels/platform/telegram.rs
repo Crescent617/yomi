@@ -16,6 +16,7 @@ pub struct TelegramAdapter {
     /// 处理位点，未确认的更新是重建窗口的在途消息——续传，不能像
     /// 冷启动那样 `skip_backlog` 确认丢弃。
     resume_pending: bool,
+    raw_subscribers: crate::channels::RawSubscriberState,
 }
 
 /// Display name for a message header — Telegram carries it in the
@@ -54,6 +55,7 @@ impl TelegramAdapter {
             bot,
             bot_username: tokio::sync::OnceCell::new(),
             resume_pending,
+            raw_subscribers: crate::channels::RawSubscriberState::default(),
         }
     }
 
@@ -439,8 +441,33 @@ async fn skip_backlog(bot: &teloxide_core::Bot) -> i64 {
     }
 }
 
+/// Serialize a non-`Message` update for raw subscribers. For unknown or
+/// failed-to-parse kinds, teloxide deserializes `UpdateKind::Error({})` and
+/// its `getUpdates` response path (`net/request.rs`, `Vec<Update>` fill-in
+/// hack) repopulates `Error` with the raw update object, so the payload and
+/// kind key survive. If that fill-in ever stops happening, the frame
+/// degrades to `event_type = "unknown"` with only `update_id`.
+fn raw_telegram_update(update: &teloxide_core::types::Update) -> Option<ChannelEvent> {
+    let serde_json::Value::Object(map) = serde_json::to_value(update).ok()? else {
+        return None;
+    };
+    let event_type = map
+        .keys()
+        .find(|k| k.as_str() != "update_id")
+        .cloned()
+        .unwrap_or_else(|| "unknown".to_string());
+    Some(ChannelEvent::Raw {
+        event_type,
+        payload: serde_json::Value::Object(map),
+    })
+}
+
 #[async_trait::async_trait]
 impl PlatformAdapter for TelegramAdapter {
+    fn set_raw_subscriber_count(&self, count: crate::channels::RawEventCounter) {
+        self.raw_subscribers.set(count);
+    }
+
     async fn run_receiver(
         &self,
         incoming: mpsc::Sender<ChannelEvent>,
@@ -481,6 +508,7 @@ impl PlatformAdapter for TelegramAdapter {
             match result {
                 Ok(updates) => {
                     let mut messages = Vec::new();
+                    let mut raws = Vec::new();
                     for update in updates {
                         offset = offset.max(i64::from(update.id.0) + 1);
                         if let teloxide_core::types::UpdateKind::Message(ref m) = update.kind {
@@ -493,6 +521,17 @@ impl PlatformAdapter for TelegramAdapter {
                                 continue;
                             }
                             messages.push(m.clone());
+                        } else if self.raw_subscribers.wants_raw() {
+                            if let Some(raw) = raw_telegram_update(&update) {
+                                raws.push(raw);
+                            }
+                        }
+                    }
+
+                    for raw in raws {
+                        if incoming.send(raw).await.is_err() {
+                            warn!("incoming channel closed, stopping Telegram receiver");
+                            return Ok(());
                         }
                     }
 

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
+mod channel_subscription;
 mod dispatcher;
 mod event_buffer;
 use event_buffer::{EventBuffer, SessionSubscribers};
@@ -87,6 +88,7 @@ fn wire_msg_summary(msg: &WireMsg) -> String {
             envelope.session_id, envelope.event_id
         ),
         WireMsg::Noti(_) => "notification".to_owned(),
+        WireMsg::ChannelEvent(ev) => format!("channel_event channel={}", ev.channel),
         WireMsg::Ping => "ping".to_owned(),
         WireMsg::Pong => "pong".to_owned(),
     }
@@ -652,7 +654,10 @@ impl KernelServer {
                         break;
                     }
                 }
-                WireMsg::Event { .. } | WireMsg::Response { .. } | WireMsg::Noti { .. } => {
+                WireMsg::Event { .. }
+                | WireMsg::Response { .. }
+                | WireMsg::Noti { .. }
+                | WireMsg::ChannelEvent { .. } => {
                     tracing::warn!("Unexpected message from client: {:?}", msg);
                 }
                 WireMsg::Pong => {}

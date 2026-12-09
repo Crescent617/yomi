@@ -3331,3 +3331,84 @@ async fn receiver_does_not_latch_ready_on_ws_connect_failure() {
     cancel.cancel();
     run.await.unwrap();
 }
+
+#[tokio::test]
+async fn unparsed_event_dropped_without_raw_subscriber_and_forwarded_with_stripped_token() {
+    use std::sync::atomic::AtomicUsize;
+    let adapter = super::FeishuAdapter::new("app".to_string(), "secret".to_string());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let event = json!({
+        "schema": "2.0",
+        "header": {
+            "event_id": "ev_1",
+            "event_type": "im.message.reaction.deleted_v1",
+            "token": "verify-secret",
+        },
+        "token": "v1-verify-secret",
+        "event": { "message_id": "om_1", "reaction_type": { "emoji_type": "THUMBSUP" } }
+    });
+
+    adapter.parse_event_json(&event, &tx).await.unwrap();
+    assert!(rx.try_recv().is_err(), "dropped when no raw subscriber");
+
+    adapter.set_raw_subscriber_count(Arc::new(AtomicUsize::new(1)));
+    adapter.parse_event_json(&event, &tx).await.unwrap();
+    let ev = rx.try_recv().expect("raw event forwarded");
+    let crate::channels::ChannelEvent::Raw {
+        event_type,
+        payload,
+    } = ev
+    else {
+        panic!("expected Raw, got {ev:?}");
+    };
+    assert_eq!(event_type, "im.message.reaction.deleted_v1");
+    assert!(payload["header"].get("token").is_none(), "{payload}");
+    assert!(payload.get("token").is_none(), "{payload}");
+    assert_eq!(payload["event"]["message_id"], "om_1");
+}
+
+#[tokio::test]
+async fn parsed_event_not_duplicated_as_raw() {
+    use std::sync::atomic::AtomicUsize;
+    let stub = StubFeishu::start().await;
+    let adapter = stub_adapter(&stub.base_url);
+    adapter.set_raw_subscriber_count(Arc::new(AtomicUsize::new(1)));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    adapter
+        .parse_event_json(&receive_event("text", &json!({ "text": "hi" })), &tx)
+        .await
+        .unwrap();
+    let first = rx.try_recv().expect("parsed message");
+    assert!(matches!(first, crate::channels::ChannelEvent::Message(_)));
+    assert!(
+        rx.try_recv().is_err(),
+        "parsed event must not also emit Raw"
+    );
+}
+
+#[tokio::test]
+async fn handle_text_forwards_unknown_type_as_raw_but_not_control_frames() {
+    use std::sync::atomic::AtomicUsize;
+    let adapter = super::FeishuAdapter::new("app".to_string(), "secret".to_string());
+    adapter.set_raw_subscriber_count(Arc::new(AtomicUsize::new(1)));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    adapter
+        .handle_text(r#"{"type":"ping"}"#, &tx)
+        .await
+        .unwrap();
+    assert!(rx.try_recv().is_err());
+    adapter
+        .handle_text(r#"{"type":"custom_v1","token":"tok","data":{"x":1}}"#, &tx)
+        .await
+        .unwrap();
+    let crate::channels::ChannelEvent::Raw {
+        event_type,
+        payload,
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("expected Raw");
+    };
+    assert_eq!(event_type, "custom_v1");
+    assert!(payload.get("token").is_none());
+    assert_eq!(payload["data"]["x"], 1);
+}

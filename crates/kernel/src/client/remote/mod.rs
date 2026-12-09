@@ -3,7 +3,9 @@
 //! in [`api`].
 
 mod api;
+mod channel_events;
 
+use crate::channels::ChannelWireEvent;
 use crate::notification::Notification;
 use crate::transport::{recv_frame_payload, send_frame, ReadHalf, SocketAddr, Stream, WriteHalf};
 use crate::types::{KernelError, Result, SessionError, SessionId};
@@ -78,6 +80,16 @@ struct Connection {
     cancel: tokio_util::sync::CancellationToken,
 }
 
+/// Shared sinks the reader task fans inbound frames out to.
+struct ReaderContext {
+    write_half: Arc<Mutex<WriteHalf>>,
+    pending: Arc<PendingMap>,
+    event_routers: Arc<EventRouterMap>,
+    channel_events: Arc<channel_events::ChannelEventRouter>,
+    notification_tx: broadcast::Sender<Notification>,
+    last_pong: Arc<std::sync::Mutex<tokio::time::Instant>>,
+}
+
 impl Drop for Connection {
     fn drop(&mut self) {
         // 断开即停 reader/heartbeat：hello 探测（`try_connect_hello`）
@@ -102,6 +114,12 @@ pub struct RemoteKernel {
     /// Lifetime is independent of individual connections so that receivers
     /// survive reconnects.
     event_routers: Arc<EventRouterMap>,
+    /// Persistent local channel-event subscribers; fanned out from
+    /// `WireMsg::ChannelEvent` and re-subscribed on reconnect.
+    channel_events: Arc<channel_events::ChannelEventRouter>,
+    /// Serializes channel-subscription union updates and RPC writes against
+    /// reconnect replays (the server keeps one subscription per connection).
+    channel_sub_lock: tokio::sync::Mutex<()>,
     /// Local broadcast channel for notifications received from the wire.
     notification_tx: broadcast::Sender<Notification>,
     /// Poll budget for the replacement instance after a wire restart.
@@ -122,6 +140,8 @@ impl RemoteKernel {
             req_id: RequestIdGenerator::new(),
             connection: Arc::new(Mutex::new(None)),
             event_routers: Arc::new(EventRouterMap::new()),
+            channel_events: Arc::new(channel_events::ChannelEventRouter::default()),
+            channel_sub_lock: tokio::sync::Mutex::new(()),
             notification_tx,
             restart_instance_timeout: RESTART_INSTANCE_TIMEOUT,
             reload_timeout: RELOAD_TIMEOUT,
@@ -154,17 +174,21 @@ impl RemoteKernel {
         let write_half = Arc::new(Mutex::new(write_half));
         let pending: Arc<PendingMap> = Arc::new(PendingMap::new());
         let event_routers: Arc<EventRouterMap> = Arc::new(EventRouterMap::new());
+        let channel_events = Arc::new(channel_events::ChannelEventRouter::default());
         let cancel = tokio_util::sync::CancellationToken::new();
         let last_pong = Arc::new(std::sync::Mutex::new(tokio::time::Instant::now()));
         let (notification_tx, _) = broadcast::channel(256);
 
         let reader = Self::spawn_reader(
             read_half,
-            Arc::clone(&write_half),
-            Arc::clone(&pending),
-            Arc::clone(&event_routers),
-            notification_tx.clone(),
-            Arc::clone(&last_pong),
+            ReaderContext {
+                write_half: Arc::clone(&write_half),
+                pending: Arc::clone(&pending),
+                event_routers: Arc::clone(&event_routers),
+                channel_events: Arc::clone(&channel_events),
+                notification_tx: notification_tx.clone(),
+                last_pong: Arc::clone(&last_pong),
+            },
             cancel.clone(),
         );
         let heartbeat = Self::spawn_heartbeat(Arc::clone(&write_half), last_pong, cancel.clone());
@@ -175,6 +199,8 @@ impl RemoteKernel {
             req_id: RequestIdGenerator::new(),
             connection: Arc::new(Mutex::new(None)),
             event_routers,
+            channel_events,
+            channel_sub_lock: tokio::sync::Mutex::new(()),
             notification_tx,
             restart_instance_timeout: RESTART_INSTANCE_TIMEOUT,
             reload_timeout: RELOAD_TIMEOUT,
@@ -191,13 +217,17 @@ impl RemoteKernel {
 
     fn spawn_reader(
         mut read_half: ReadHalf,
-        write_half: Arc<Mutex<WriteHalf>>,
-        pending: Arc<PendingMap>,
-        event_routers: Arc<EventRouterMap>,
-        notification_tx: broadcast::Sender<Notification>,
-        last_pong: Arc<std::sync::Mutex<tokio::time::Instant>>,
+        ctx: ReaderContext,
         cancel: tokio_util::sync::CancellationToken,
     ) -> tokio::task::JoinHandle<()> {
+        let ReaderContext {
+            write_half,
+            pending,
+            event_routers,
+            channel_events,
+            notification_tx,
+            last_pong,
+        } = ctx;
         tokio::spawn(async move {
             let mut consecutive_bad_frames: u32 = 0;
             loop {
@@ -273,6 +303,9 @@ impl RemoteKernel {
                             }
                             WireMsg::Noti(noti) => {
                                 let _ = notification_tx.send(noti);
+                            }
+                            WireMsg::ChannelEvent(ev) => {
+                                channel_events.dispatch(&ev);
                             }
                             WireMsg::Ping => {
                                 let mut guard = write_half.lock().await;
@@ -443,11 +476,14 @@ impl RemoteKernel {
 
         let reader = Self::spawn_reader(
             read_half,
-            Arc::clone(&write_half),
-            Arc::clone(&pending),
-            Arc::clone(&self.event_routers),
-            self.notification_tx.clone(),
-            Arc::clone(&last_pong),
+            ReaderContext {
+                write_half: Arc::clone(&write_half),
+                pending: Arc::clone(&pending),
+                event_routers: Arc::clone(&self.event_routers),
+                channel_events: Arc::clone(&self.channel_events),
+                notification_tx: self.notification_tx.clone(),
+                last_pong: Arc::clone(&last_pong),
+            },
             cancel.clone(),
         );
         let heartbeat = Self::spawn_heartbeat(Arc::clone(&write_half), last_pong, cancel.clone());
@@ -486,6 +522,17 @@ impl RemoteKernel {
             .await
             {
                 tracing::warn!("Re-subscribe failed: {e}");
+            }
+        }
+        {
+            // Hold `channel_sub_lock` across reading the union and writing
+            // the RPC (via `call_raw`, never `call`, which would re-enter
+            // `ensure_connected` and deadlock on this same lock).
+            let _sync = self.channel_sub_lock.lock().await;
+            if let Some(method) = self.channel_events.active_method() {
+                if let Err(e) = self.call_raw(method).await {
+                    tracing::warn!("Re-subscribe channel events failed: {e}");
+                }
             }
         }
 
@@ -628,6 +675,27 @@ impl RemoteKernel {
     async fn call_unit(&self, method: ReqMethod) -> Result<()> {
         self.call(method).await?;
         Ok(())
+    }
+
+    /// Subscribe to inbound channel events across all channels (or one
+    /// `channel` when given). With `raw = true`, platform events yomi does
+    /// not parse are also delivered as `ChannelEvent::Raw`.
+    pub async fn subscribe_channel_events(
+        &self,
+        channel: Option<String>,
+        raw: bool,
+    ) -> Result<mpsc::Receiver<ChannelWireEvent>> {
+        self.ensure_connected().await?;
+        // Serialize union computation + RPC write against concurrent
+        // subscribes and reconnect replays; otherwise an older narrower
+        // filter can hit the wire last and silently starve a subscriber.
+        let _sync = self.channel_sub_lock.lock().await;
+        let (id, method, rx) = self.channel_events.subscribe(channel, raw);
+        if let Err(e) = self.call_raw(method).await {
+            self.channel_events.remove(id);
+            return Err(e);
+        }
+        Ok(rx)
     }
 
     async fn subscribe_events_internal(

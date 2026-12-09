@@ -1,6 +1,7 @@
 use crate::cron::CronJobId;
 use crate::kernel::CreateSessionInput;
 use crate::kernel::Kernel;
+use crate::server::channel_subscription;
 use crate::server::KernelServer;
 use crate::types::{EventId, ProjectId, Result, SessionId};
 use crate::wire::{ReqMethod, RespBody, RpcError, WireMsg};
@@ -399,6 +400,72 @@ impl KernelServer {
                     result: serde_json::Value::Null,
                 }
             }
+            ReqMethod::SubscribeChannelEvents { channel, raw } => {
+                let Some(hub) = self.kernel.channel_manager() else {
+                    return rpc_error("subscribe_channel_events_failed", "no channels are running");
+                };
+                let mut subs = subscriptions.write().await;
+                if let Some(old) = subs.remove(channel_subscription::KEY) {
+                    old.abort();
+                }
+                let handle = channel_subscription::spawn(
+                    &hub,
+                    send_tx.clone(),
+                    cancel.clone(),
+                    channel,
+                    raw,
+                );
+                subs.insert(channel_subscription::KEY.to_string(), handle);
+                RespBody::Ok {
+                    result: serde_json::Value::Null,
+                }
+            }
+            ReqMethod::UnsubscribeChannelEvents => {
+                if let Some(handle) = subscriptions
+                    .write()
+                    .await
+                    .remove(channel_subscription::KEY)
+                {
+                    handle.abort();
+                }
+                RespBody::Ok {
+                    result: serde_json::Value::Null,
+                }
+            }
+            ReqMethod::ResolveChannelSession {
+                channel,
+                chat_id,
+                thread_id,
+                root_id,
+                message_id,
+                is_group,
+                mapping_key,
+                create,
+            } => rpc_body(
+                "resolve_channel_session_failed",
+                async {
+                    let hub = self.kernel.channel_manager().ok_or_else(|| {
+                        crate::types::KernelError::Config("no channels are running".to_string())
+                    })?;
+                    let res = hub
+                        .resolve_channel_session(
+                            &self.kernel,
+                            crate::channels::ResolveChannelSessionRequest {
+                                channel,
+                                chat_id,
+                                thread_id,
+                                root_id,
+                                message_id,
+                                is_group,
+                                mapping_key,
+                                create,
+                            },
+                        )
+                        .await?;
+                    Ok(serde_json::to_value(res)?)
+                }
+                .await,
+            ),
             ReqMethod::ListMessages { session_id } => rpc_body(
                 "list_messages_failed",
                 self.kernel

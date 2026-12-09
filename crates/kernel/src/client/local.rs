@@ -559,6 +559,50 @@ impl KernelApi for Kernel {
         Ok(serde_json::to_value(status)?)
     }
 
+    async fn subscribe_channel_events(
+        &self,
+        channel: Option<String>,
+        raw: bool,
+    ) -> Result<mpsc::Receiver<crate::channels::ChannelWireEvent>> {
+        let hub = self.channel_manager().ok_or_else(|| {
+            crate::types::KernelError::Config("no channels are running".to_string())
+        })?;
+        let mut rx = hub.subscribe_events();
+        let raw_guard = crate::channels::RawEventGuard::new(hub.raw_event_subscribers(), raw);
+        let (tx, mpsc_rx) = mpsc::channel(256);
+        tokio::spawn(async move {
+            let _raw_guard = raw_guard;
+            loop {
+                let ev = tokio::select! {
+                    biased;
+                    () = tx.closed() => break,
+                    ev = rx.recv() => match ev {
+                        Ok(ev) => ev,
+                        Err(broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!(dropped = n, "channel-event subscriber lagged");
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                };
+                if ev.matches(channel.as_deref(), raw) && tx.send(ev).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(mpsc_rx)
+    }
+
+    async fn resolve_channel_session(
+        &self,
+        req: crate::channels::ResolveChannelSessionRequest,
+    ) -> Result<crate::channels::ResolvedChannelSession> {
+        let hub = self.channel_manager().ok_or_else(|| {
+            crate::types::KernelError::Config("no channels are running".to_string())
+        })?;
+        hub.resolve_channel_session(self, req).await
+    }
+
     async fn list_models(&self) -> Result<Vec<crate::kernel::ModelInfo>> {
         Self::list_models(self).await
     }

@@ -108,9 +108,14 @@ const LIVE_CARD_REFRESH_INTERVAL: std::time::Duration = std::time::Duration::fro
 /// messages to the kernel.
 pub struct ChannelHub {
     store: Arc<dyn ChannelStore>,
-    instances: Arc<DashMap<String, ChannelInstance>>,
+    pub(crate) instances: Arc<DashMap<String, ChannelInstance>>,
     obs: Arc<ObsTracker>,
     ask: Arc<AskCardRegistry>,
+    /// Live inbound event stream for opted-in WS subscribers (no replay).
+    pub(crate) event_tx: tokio::sync::broadcast::Sender<crate::channels::ChannelWireEvent>,
+    /// Shared with adapters so raw JSON is cloned only when raw WS
+    /// subscribers exist.
+    raw_event_subscribers: crate::channels::RawEventCounter,
     #[cfg(test)]
     adapter_factory: std::sync::Mutex<Option<AdapterFactory>>,
 }
@@ -122,9 +127,23 @@ impl ChannelHub {
             instances: Arc::new(DashMap::new()),
             obs: Arc::new(ObsTracker::new()),
             ask: Arc::new(AskCardRegistry::new()),
+            event_tx: tokio::sync::broadcast::channel(1024).0,
+            raw_event_subscribers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             adapter_factory: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Subscribe to the live inbound channel event stream (real-time only).
+    pub(crate) fn subscribe_events(
+        &self,
+    ) -> tokio::sync::broadcast::Receiver<crate::channels::ChannelWireEvent> {
+        self.event_tx.subscribe()
+    }
+
+    /// Shared raw-subscriber counter handed to adapters on creation.
+    pub(crate) fn raw_event_subscribers(&self) -> crate::channels::RawEventCounter {
+        Arc::clone(&self.raw_event_subscribers)
     }
 
     /// 测试用：注入 adapter 工厂（reconcile 重建探活的可控 mock）。

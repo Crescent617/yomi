@@ -49,6 +49,7 @@ pub struct WeixinAdapter {
     context_tokens: Mutex<HashMap<String, String>>,
     /// 每个用户的 `typing_ticket`（`正在输入` 用，取一次缓存）。
     typing_tickets: Mutex<HashMap<String, String>>,
+    raw_subscribers: crate::channels::RawSubscriberState,
 }
 
 impl WeixinAdapter {
@@ -63,6 +64,7 @@ impl WeixinAdapter {
             cdn_base: media::CDN_BASE.to_string(),
             context_tokens: Mutex::new(HashMap::new()),
             typing_tickets: Mutex::new(HashMap::new()),
+            raw_subscribers: crate::channels::RawSubscriberState::default(),
         })
     }
 
@@ -78,6 +80,7 @@ impl WeixinAdapter {
     async fn fetch_updates(
         &self,
         cursor: &str,
+        incoming: &mpsc::Sender<ChannelEvent>,
     ) -> std::result::Result<(String, Vec<Inbound>), ApiError> {
         let value = self
             .api
@@ -94,18 +97,29 @@ impl WeixinAdapter {
             .to_string();
         // 整批解析不能因为一条坏消息全丢：逐条反序列化，坏的记一条 warn。
         let msgs = match value.get("msgs") {
-            Some(Value::Array(items)) => items
-                .iter()
-                .filter_map(
-                    |item| match serde_json::from_value::<Inbound>(item.clone()) {
-                        Ok(m) => Some(m),
+            Some(Value::Array(items)) => {
+                let mut parsed = Vec::with_capacity(items.len());
+                for item in items {
+                    match serde_json::from_value::<Inbound>(item.clone()) {
+                        Ok(m) => parsed.push(m),
                         Err(e) => {
                             warn!(error = %e, "skipping unparsable WeChat message");
-                            None
+                            if self.raw_subscribers.wants_raw()
+                                && incoming
+                                    .send(ChannelEvent::Raw {
+                                        event_type: "msg".to_string(),
+                                        payload: item.clone(),
+                                    })
+                                    .await
+                                    .is_err()
+                            {
+                                warn!("incoming channel closed, dropping raw WeChat message");
+                            }
                         }
-                    },
-                )
-                .collect(),
+                    }
+                }
+                parsed
+            }
             _ => Vec::new(),
         };
         Ok((cursor, msgs))
@@ -248,6 +262,10 @@ fn platform_err(e: ApiError) -> ChannelError {
 
 #[async_trait::async_trait]
 impl PlatformAdapter for WeixinAdapter {
+    fn set_raw_subscriber_count(&self, count: crate::channels::RawEventCounter) {
+        self.raw_subscribers.set(count);
+    }
+
     async fn run_receiver(
         &self,
         incoming: mpsc::Sender<ChannelEvent>,
@@ -277,7 +295,7 @@ impl PlatformAdapter for WeixinAdapter {
                     info!("WeChat receiver cancelled, exiting");
                     break;
                 }
-                r = self.fetch_updates(&cursor) => r,
+                r = self.fetch_updates(&cursor, &incoming) => r,
             };
 
             match result {

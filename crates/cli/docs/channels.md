@@ -60,6 +60,13 @@ allowed_users = ["o9cq…@im.wechat"]   # 空 = 不限制
 
 媒体：入站图片下载后进上下文，文件与视频下载到工作区附件目录；出站按扩展名自动选图片/视频/文件气泡。语音只取微信自带的转写文字，没有转写就留一行说明。
 
+## 插件订阅通道事件
+
+- `yomi events --channels [--channel <name>] [--raw]`：把入站通道事件按 NDJSON 打到终端（门禁前广播，未 @ 的消息也能看到；卡片回调的 `token` 输出时脱敏）。
+- WS 协议提供 `subscribe_channel_events` / `unsubscribe_channel_events` 订阅事件，`resolve_channel_session` 按入站路由规则查/建会话。
+
+帧格式、事件字段、raw 语义、订阅与重连规则、mapping key 参数详见 `yomi doc wire`。
+
 ## 排查
 
 - 日志里通道起没起：`starting channel channel=<name>`；微信另有 `starting WeChat (iLink) long-poll receiver`。

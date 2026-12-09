@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `yomi events --channels` 支持以 NDJSON 订阅各平台入站通道事件（消息、表情回应、云文档评论与权限申请、卡片回调、机器人入群），可加 `--channel <名称>` 只看单个通道、加 `--raw` 附带未解析的平台原始事件；卡片回调的临时授权 `token` 在输出中脱敏。
+- WS 协议新增 `subscribe_channel_events` / `unsubscribe_channel_events` 与 `resolve_channel_session`：插件可订阅通道事件，并按通道的会话映射规则查询或创建会话（`create` 默认 `false`）。
+- 内置手册新增 `yomi doc wire`（别名 `protocol`）：WS/IPC 连接鉴权、帧格式与 `hello` 握手、RPC 方法发现、订阅语义，以及通道事件与 `resolve_channel_session` 的字段说明。
+
 ## [0.13.8] - 2026-12-09
 
 ### Changed

@@ -92,6 +92,12 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../../docs/card-triggers.md"),
     },
     Topic {
+        name: "wire",
+        aliases: &["protocol"],
+        summary: "WS/IPC wire 协议：连接鉴权、帧格式与 hello 握手、rpc 方法发现、通道事件订阅与 resolve_channel_session",
+        content: include_str!("../../docs/wire.md"),
+    },
+    Topic {
         name: "debug",
         aliases: &[],
         summary: "调试：headless 运行与退出码、events 流、rpc 逃生舱口、usage 用量、gc 清理、日志",

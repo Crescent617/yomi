@@ -175,9 +175,13 @@ pub async fn run(args: crate::RpcArgs) -> Result<()> {
 
     if matches!(
         method,
-        ReqMethod::Subscribe { .. } | ReqMethod::SubscribeAll
+        ReqMethod::Subscribe { .. }
+            | ReqMethod::SubscribeAll
+            | ReqMethod::SubscribeChannelEvents { .. }
     ) {
-        eprintln!("note: subscribe only returns an ack here; use `yomi events` to stream events");
+        eprintln!(
+            "note: subscribe only returns an ack here; use `yomi events` (or `yomi events --channels`) to stream events"
+        );
     }
 
     let kernel = crate::daemon::connect_strict().await?;
