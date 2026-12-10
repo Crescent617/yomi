@@ -36,8 +36,8 @@ receipt），bot 对群里的讨论完全无感。想要的是 bot 作为群的*
   无 reaction、无订阅通知（事件转发器 → delivery pool 一处挡下）。其最终
   文本只落 session transcript（可审计）。说话的唯一形式是 skill 发出的
   普通消息。
-- 契约不进首条消息（会被 compaction 摘要掉）：spawn 时 conductor 按 routing
-  kind 把 `prompt::watch_section` 追加进 system prompt，免疫压缩。off 期间
+- 契约不进首条消息（会被 compaction 摘要掉）：spawn 时按 routing kind
+  渲染内置 `sp.md` 的 `# Watch mode` 条件块进 system prompt，免疫压缩。off 期间
   （kind=normal）不追加——它就是个普通会话，拿普通契约。契约正文刻意
   极简，只有三句：处于 watch mode（每条消息镜像给你）、你的正常输出
   无人可见（channel 不代发）、觉得需要回复就经 skill 发言——何时发言
@@ -157,7 +157,7 @@ receipt），bot 对群里的讨论完全无感。想要的是 bot 作为群的*
   存活，悬空行删除重建；kind 只在建行时写入，reuse 仅刷新 anchor。
 - `kernel/mod.rs`：`delete_session` 级联删除 channel mappings。
 - `kernel/conductor.rs` + `prompt/mod.rs`：spawn 按 routing kind==Watch
-  追加 `watch_section` 契约。
+  渲染内置 `sp.md` 的 `# Watch mode` 条件契约。
 - `channels/hub/handlers.rs`：`/watch`（admin、chat 级）；`/bind` 拒绝跨群
   重绑 watch 会话、`/sessions` 👁、`/info` watch 行。
 - `platform/feishu_events.rs` / `telegram.rs`：消息头增 `[msg_id: …]`。

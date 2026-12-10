@@ -28,6 +28,7 @@ tokio-util = { workspace = true }
 futures = { workspace = true, features = ["std"] }
 smol_str = { workspace = true, features = ["serde"] }
 serde_yaml = { workspace = true }
+minijinja = { workspace = true }
 toml = { workspace = true }
 
 reqwest = { workspace = true }

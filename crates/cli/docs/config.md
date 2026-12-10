@@ -28,6 +28,36 @@
 - 出站连接遵循标准代理环境变量：`[env]` 里设 `HTTPS_PROXY`（大小写皆可，`ALL_PROXY` 兜底）后，飞书长连接与 REST 调用一起走该 HTTP 代理；`NO_PROXY` 列出的主机直连。都未设时全部直连。
 - 字段全量参考：仓库 `docs/CONFIG.md`；搜索类 env（SearXNG/Kimi/Serper/Brave）见 `yomi doc websearch`。
 
+## System prompt 模板
+
+`[agent].system_prompt` 与子代理 `agents/<name>/ROLE.md` 支持 Jinja2 语法；不含 `{{` / `{%` / `{#` 时按纯文本原样使用。改完 `yomi daemon reload` 热生效，下一轮会话 spawn 用新模板（正在跑的 turn 与 `/clear` 不换）。
+
+```toml
+[agent]
+system_prompt = '''
+You are {{name}}.
+{% if is_watch_mode %}
+{{builtin_sp}}
+当前在 {{platform}} 群 {{chat_id}} 观察，非必要不发言。
+{% endif %}
+{% include "extra-rules.md" %}
+'''
+```
+
+| 变量 | 类型 | 含义 |
+| --- | --- | --- |
+| `name` | string | `[agent].name` |
+| `builtin_sp` | string | 内置 SP（`{{name}}` 已替换为 `name`，直接输出即可） |
+| `is_watch_mode` | bool | 当前会话是否处于 `/watch` 观察模式 |
+| `is_sub_agent` | bool | 是否子代理 |
+| `channel_routed` / `enable_attachments` | bool | 是否通道会话 / 是否开启附件契约 |
+| `channel` / `platform` / `chat_id` | string | 通道实例名 / 平台名 / 群 ID（子代理继承父会话）；非通道会话为 `""`（`{% if chat_id %}` 为 false） |
+
+- **include 路径**：`{% include "extra-rules.md" %}` 只从 `$YOMI_DATA_DIR/prompts/` 读取（支持子目录），拒绝绝对路径、`..` 与符号链接逃逸，单文件上限 64 KiB。
+- **报错与兜底**：模板语法错误在 `reload` / 写盘时直接拒绝并保留旧配置；运行期错误（如 include 文件事后被删、循环超步数上限）记 warn 并回退内置 SP。
+- **预览**：`yomi rpc preview_system_prompt` 预览本地新会话；加 `'{"chat_id":"oc_…"}'` 按该群实际路由与 watch 状态预览（该群须已有会话映射）。
+- `# Attachments`、`# Mentions`、`# Watch mode` 已内置在 `sp.md` 里按条件渲染；自定义 `system_prompt` 完整接管 base 段，用 `{{builtin_sp}}` 可继承当前模式下渲染好的完整内置 SP。模板之后仍由系统追加群/会话 rules、`AGENTS.md`、扩展 snippets、`# Skills`、`# Environment`。
+
 ## socket 鉴权（ws 远端 attach）
 
 daemon 只听 unix socket 或明文 ws——TLS 靠反代终结，客户端连 `wss://`。鉴权在 ws Upgrade 握手查 `Authorization: Bearer`，不过即 401（映射 PermissionDenied）。

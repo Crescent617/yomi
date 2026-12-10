@@ -534,6 +534,8 @@ impl Config {
     /// 的规则只写一次——分开写会出现「启动放行、reload 报错」的两套标准。
     pub fn validate(&self) -> std::result::Result<(), KernelError> {
         self.validate_unique_model_names()?;
+        crate::prompt::template::validate(&self.agent.system_prompt)
+            .map_err(|e| KernelError::config(format!("agent.system_prompt: {e}")))?;
         let compactor = &self.agent.compactor;
         if !(compactor.threshold_ratio.is_finite()
             && 0.0 < compactor.threshold_ratio

@@ -682,6 +682,9 @@ pub enum ReqMethod {
     PreviewSystemPrompt {
         working_dir: Option<String>,
         session_id: Option<String>,
+        /// 传入时按该群的实际通道路由（含 watch 状态）渲染 SP 模板。
+        #[serde(default)]
+        chat_id: Option<String>,
     },
 
     // ── Model ────────────────────────────────────────────────────────
