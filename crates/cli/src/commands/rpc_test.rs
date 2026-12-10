@@ -56,6 +56,7 @@ fn bare_struct_method_defaults_to_empty_params() {
         ReqMethod::PreviewSystemPrompt {
             working_dir: None,
             session_id: None,
+            chat_id: None,
         }
     );
 }

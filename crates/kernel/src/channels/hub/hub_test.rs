@@ -12440,6 +12440,129 @@ async fn reload_config_applies_values_and_refuses_restart_only_fields() {
     kernel.stop().await;
 }
 
+/// 守护故障：坏模板语法必须死在配置校验门——reload 拒绝且旧快照原样
+/// 保留；修好后下一次 reload 正常生效。
+#[tokio::test]
+async fn reload_config_rejects_invalid_prompt_template() {
+    let _guard = crate::config::env_test_lock();
+    let _data_dir_env = crate::config::EnvGuard::remove("YOMI_DATA_DIR");
+    let tmp = tempfile::TempDir::new().unwrap();
+    let base = format!(
+        "data_dir = \"{}\"\n\n[agent]\nsystem_prompt = 'You are {{{{name}}}}.'\n",
+        tmp.path().display()
+    );
+    let kernel = build_reload_test_kernel(tmp.path(), &base).await;
+    let path = tmp.path().join("config.toml");
+
+    let bad = base.replace("You are {{name}}.", "{% if is_watch_mode %}unclosed");
+    std::fs::write(&path, &bad).unwrap();
+    let err = kernel.reload_config().await.unwrap_err().to_string();
+    assert!(
+        err.contains("agent.system_prompt") && err.contains("invalid Jinja template"),
+        "{err}"
+    );
+    assert_eq!(
+        kernel.config_store().get().file.agent.system_prompt,
+        "You are {{name}}.",
+        "failed reload must keep the old template"
+    );
+    assert!(kernel.config_status().last_error.is_some());
+
+    let good = base.replace(
+        "You are {{name}}.",
+        "{% if is_watch_mode %}WATCH{% else %}NORMAL{% endif %}",
+    );
+    std::fs::write(&path, &good).unwrap();
+    let resp = kernel.reload_config().await.unwrap();
+    assert_eq!(resp["changed"], true);
+    assert_eq!(
+        kernel.config_store().get().file.agent.system_prompt,
+        "{% if is_watch_mode %}WATCH{% else %}NORMAL{% endif %}"
+    );
+
+    kernel.stop().await;
+}
+
+/// 守护故障：`preview_system_prompt` 传 `chat_id` 时必须走真实通道路由
+/// （platform/channel/chat_id 变量 + watch 分支 + `# Watch mode` 段）。
+#[tokio::test]
+async fn preview_system_prompt_renders_chat_watch_branch() {
+    let _guard = crate::config::env_test_lock();
+    let _data_dir_env = crate::config::EnvGuard::remove("YOMI_DATA_DIR");
+    let tmp = tempfile::TempDir::new().unwrap();
+    let content = format!(
+        r#"data_dir = "{}"
+
+[agent]
+name = "Claw"
+system_prompt = '{{{{builtin_sp}}}} You are {{{{name}}}} on {{{{platform}}}}/{{{{channel}}}} {{{{chat_id}}}}:{{% if is_watch_mode %}}WATCH{{% else %}}NORMAL{{% endif %}}'
+
+[[channels]]
+name = "mock-feishu"
+enabled = true
+
+  [channels.platform]
+  type = "feishu"
+  app_id = "cli_test"
+  app_secret = "secret"
+"#,
+        tmp.path().display()
+    );
+    let kernel = build_reload_test_kernel(tmp.path(), &content).await;
+    let hub = kernel.channel_manager().expect("channel hub");
+    let ch_config = kernel.config_store().get().file.channels[0].clone();
+    assert_eq!(ch_config.name, "mock-feishu");
+    assert_eq!(ch_config.platform.name(), "feishu");
+    let (_mock, _cancel) = insert_test_instance(&hub, &ch_config);
+
+    let store = hub.store();
+    for (chat, kind) in [
+        ("oc_normal", MappingKind::Normal),
+        ("oc_watch", MappingKind::Watch),
+    ] {
+        let sid = crate::types::SessionId::new();
+        kernel
+            .session_store()
+            .await
+            .create(crate::storage::NewSession::new(sid.clone()))
+            .await
+            .unwrap();
+        store
+            .save_mapping("mock-feishu", chat, &sid, chat, None, kind)
+            .await
+            .unwrap();
+    }
+
+    let normal = kernel
+        .preview_system_prompt(None, None, Some("oc_normal".to_string()))
+        .await
+        .unwrap();
+    assert!(
+        normal.contains("You are Claw on feishu/mock-feishu oc_normal:NORMAL"),
+        "{normal}"
+    );
+    assert!(!normal.contains("# Watch mode"), "{normal}");
+
+    let watched = kernel
+        .preview_system_prompt(None, None, Some("oc_watch".to_string()))
+        .await
+        .unwrap();
+    assert!(
+        watched.contains("You are Claw on feishu/mock-feishu oc_watch:WATCH"),
+        "{watched}"
+    );
+    assert!(watched.contains("# Watch mode"), "{watched}");
+
+    let err = kernel
+        .preview_system_prompt(None, None, Some("oc_missing".to_string()))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no channel mapping found"), "{err}");
+
+    kernel.stop().await;
+}
+
 /// 守护故障：channels 经 kernel reload 的 reconcile 接线断裂
 /// （self_weak / hub 句柄 / reconciled 上报任一环节），以及「启动时无
 /// channels 的 daemon」被允许热加 channel（没有 hub，只能谎报成功）。

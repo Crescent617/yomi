@@ -482,8 +482,9 @@ impl KernelApi for Kernel {
         &self,
         working_dir: Option<String>,
         session_id: Option<String>,
+        chat_id: Option<String>,
     ) -> Result<String> {
-        Self::preview_system_prompt(self, working_dir, session_id).await
+        Self::preview_system_prompt(self, working_dir, session_id, chat_id).await
     }
 
     async fn channel_connect_begin(

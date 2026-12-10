@@ -14,9 +14,8 @@
 //! `lark` for feishu) — with no matching skill it is a pure read-only
 //! observer. `/watch off` flips the kind back to `normal`: the SAME
 //! session answers mentions again, its watch-period memory intact. The
-//! watch contract lives in the system prompt
-//! ([`crate::prompt::watch_section`], appended by the conductor at
-//! spawn while kind is `watch`), so it survives context compaction.
+//! watch contract lives in `agent/prompts/sp.md` (`is_watch_mode` branch,
+//! rendered at spawn while kind is `watch`), so it survives compaction.
 //!
 //! Mirror bounds (observer is a long-lived session; bounded by design,
 //! not by hope — both confined to this module, other modes untouched):

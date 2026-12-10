@@ -14,8 +14,8 @@ use thiserror::Error;
 // Independent feature switches; a bool per capability is the intended shape.
 #[allow(clippy::struct_excessive_bools)]
 pub struct AgentConfig {
-    /// Agent identity name. Substituted into the `{{name}}` placeholder of
-    /// `system_prompt` when the config is finalized in `build_agent_config`.
+    /// Agent identity name. Exposed as `{{name}}` when the system prompt
+    /// template is rendered at session spawn.
     pub name: String,
     /// Default model name for new sessions (points to a model in Config.models)
     pub default_model: String,
@@ -29,7 +29,8 @@ pub struct AgentConfig {
     pub tool_loop_break_threshold: usize,
     /// Allow the agent to spawn sub-agents
     pub enable_subagent: bool,
-    /// Custom system prompt override; supports the {{name}} placeholder.
+    /// Custom system prompt template; rendered at session spawn with Jinja2
+    /// (`{{name}}`, `{{builtin_sp}}`, `{% if is_watch_mode %}`…).
     /// The built-in default prompt is used when unset.
     pub system_prompt: String,
     /// Tool blocklist (regex patterns) for disabling tools
@@ -236,22 +237,10 @@ impl Default for AgentConfig {
     }
 }
 
-/// Default system prompt for the agent
-const DEFAULT_SYSTEM_PROMPT: &str = include_str!("prompts/sp.md");
-
-/// Placeholder in `system_prompt` replaced with [`AgentConfig::name`] by
-/// [`AgentConfig::rendered_system_prompt`].
-const NAME_PLACEHOLDER: &str = "{{name}}";
+/// Default system prompt template for the agent (`agent/prompts/sp.md`).
+pub(crate) const DEFAULT_SYSTEM_PROMPT: &str = include_str!("prompts/sp.md");
 
 impl AgentConfig {
-    /// Render the system prompt with every `{{name}}` placeholder replaced by
-    /// the configured agent name. Prompts without the placeholder pass through
-    /// unchanged.
-    #[must_use]
-    pub fn rendered_system_prompt(&self) -> String {
-        self.system_prompt.replace(NAME_PLACEHOLDER, &self.name)
-    }
-
     /// 装配运行时的循环哨兵阈值。
     #[must_use]
     pub const fn tool_loop_guard(&self) -> super::LoopGuard {

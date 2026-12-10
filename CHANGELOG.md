@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `[agent].system_prompt` 与子代理 `ROLE.md` 支持 Jinja2 模板渲染：可用 `{{name}}`、`{{builtin_sp}}`、`{% if is_watch_mode %}` 等变量与条件分支，并通过 `{% include "…" %}` 引用 `$YOMI_DATA_DIR/prompts/` 下的片段文件；语法错误在 `yomi daemon reload` / 写盘时直接拒绝，预览命令 `yomi rpc preview_system_prompt` 新增可选 `chat_id` 参数按群实际路由与观察模式预览。
+
+### Changed
+
+- `# Attachments`、`# Mentions`、`# Watch mode` 三段契约并入内置 `sp.md` 按条件渲染（默认输出不变）：自定义 `[agent].system_prompt` 现在完整接管 base 段，不再隐式追加这三段，需要时用 `{{builtin_sp}}` 引入当前模式下渲染好的内置 SP。
+
 ## [0.13.9] - 2026-12-10
 
 ### Added

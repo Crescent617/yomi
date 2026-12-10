@@ -512,3 +512,133 @@ async fn max_iterations_orphan_forwards_with_warning_tag() {
         "unexpected forwarded text: {text}"
     );
 }
+
+/// 子代理 spawn 经 conductor 解析上下文：沿 parent_id 继承通道路由变量，
+/// 但不带 watch 契约、群 rules 与会话 rules；父会话自身保留完整 watch 装配。
+#[tokio::test]
+async fn subagent_context_inherits_channel_vars_without_watch_or_rules() {
+    use crate::channels::hub::ChannelHub;
+    use crate::channels::store::SqliteChannelStore;
+    use crate::channels::ChannelStore;
+
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    let session_store: Arc<dyn SessionStore> = Arc::new(SqliteSessionStore::new(pool.clone()));
+    let channel_store = Arc::new(SqliteChannelStore::new(pool));
+
+    let parent_id = SessionId::from("sess_watch_parent");
+    let sub_id = SessionId::from("sub_route_child");
+    session_store
+        .create(NewSession::new(parent_id.clone()))
+        .await
+        .unwrap();
+    session_store
+        .create(NewSession {
+            parent_id: Some(parent_id.clone()),
+            template: Some("spy".to_string()),
+            ..NewSession::new(sub_id.clone())
+        })
+        .await
+        .unwrap();
+    channel_store
+        .save_mapping(
+            "mock-feishu",
+            "oc_watch",
+            &parent_id,
+            "oc_watch",
+            None,
+            crate::channels::MappingKind::Watch,
+        )
+        .await
+        .unwrap();
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let data_dir = tmp.path();
+    let role_dir = data_dir.join("agents").join("spy");
+    std::fs::create_dir_all(&role_dir).unwrap();
+    std::fs::write(
+        role_dir.join("ROLE.md"),
+        "SPY {{name}} ch={{channel}} plat={{platform}} chat={{chat_id}} watch={{is_watch_mode}} sub={{is_sub_agent}} routed={{channel_routed}}",
+    )
+    .unwrap();
+    let chat_rules = data_dir.join("channels").join("rules");
+    std::fs::create_dir_all(&chat_rules).unwrap();
+    std::fs::write(chat_rules.join("oc_watch.md"), "CHAT_RULES_MARKER").unwrap();
+    let sess_rules = data_dir.join("sessions").join("rules");
+    std::fs::create_dir_all(&sess_rules).unwrap();
+    std::fs::write(sess_rules.join("sub_route_child.md"), "SUB_RULES_MARKER").unwrap();
+
+    let cfg: crate::config::Config = toml::from_str(
+        r#"
+[agent]
+name = "Claw"
+
+[[channels]]
+name = "mock-feishu"
+enabled = true
+
+  [channels.platform]
+  type = "feishu"
+  app_id = "cli_test"
+  app_secret = "secret"
+"#,
+    )
+    .unwrap();
+    let snapshot = crate::config::derive(&cfg).await;
+    let config_store = crate::config::ConfigStore::new(snapshot, data_dir.join("config.toml"));
+
+    let message_store: Arc<dyn MessageStore> = Arc::new(JsonlMessageStore::new(data_dir, data_dir));
+    let event_bus = EventBus::new();
+    let input_bus = InputBus::new();
+    let rx = input_bus.subscribe_all();
+    let mut shared = AgentShared::with_data_dir(
+        config_store.clone(),
+        None,
+        None,
+        Some(session_store),
+        Some(message_store),
+        None,
+        None,
+        Vec::new(),
+        None,
+        data_dir.to_path_buf(),
+    );
+    shared.channel_hub = Some(Arc::new(ChannelHub::new(channel_store)));
+    let conductor = Conductor::new(
+        Arc::new(shared),
+        config_store,
+        rx,
+        Arc::clone(&event_bus),
+        Arc::clone(&input_bus),
+        data_dir.to_path_buf(),
+        Arc::new(NotificationBus::new()),
+        CancellationToken::new(),
+    );
+
+    let sub_ctx = conductor.resolve_session_context(&sub_id).await;
+    assert_eq!(
+        sub_ctx.base_prompt,
+        "SPY Claw ch=mock-feishu plat=feishu chat=oc_watch watch=False sub=True routed=True"
+    );
+
+    let parent_ctx = conductor.resolve_session_context(&parent_id).await;
+    assert!(
+        parent_ctx.base_prompt.contains("You are Claw,"),
+        "{}",
+        parent_ctx.base_prompt
+    );
+    assert!(
+        parent_ctx.base_prompt.contains("# Watch mode"),
+        "{}",
+        parent_ctx.base_prompt
+    );
+    assert!(
+        parent_ctx.base_prompt.ends_with("CHAT_RULES_MARKER"),
+        "{}",
+        parent_ctx.base_prompt
+    );
+}
