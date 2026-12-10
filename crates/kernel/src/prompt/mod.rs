@@ -4,6 +4,8 @@ use chrono::Local;
 use std::fmt::Write;
 use std::sync::Arc;
 
+pub(crate) mod template;
+
 /// Builder for system prompts with skill integration
 #[derive(Debug, Default)]
 pub struct SystemPromptBuilder<'a> {
@@ -22,22 +24,6 @@ const SKILL_SECTION_HEADER: &str = "# Skills\nIMPORTANT: before replying, you mu
 const SKILL_EMPTY_HINT: &str =
     "# Skills\nNone installed. To add one, create `<name>/SKILL.md` under `~/.agents/skills/` (see `yomi doc skills`).\n\n";
 
-/// Attachment contract for every non-sub-agent session (when the
-/// `attachments` feature is on): files declared in a `<yomi_attachments>`
-/// block reach the user as attachments alongside the message — on
-/// card-capable channels images render inline at the block's position
-/// in the text, other files go as follow-up file messages; the app
-/// shows clickable items. Appended to the base prompt by the conductor
-/// at spawn time. Sub-agents never get it: a sub-agent's parent decides
-/// what becomes an attachment.
-pub(crate) const ATTACHMENTS_SECTION: &str = "# Attachments\nTo attach files to your reply, include an attachments block, one path per line (absolute, `~/`-prefixed, or relative to the workspace). On card-capable surfaces, only images render inline, at the block's position; other files go as follow-up file messages:\n\n<yomi_attachments>\noutput/plot.png\n</yomi_attachments>\n\nTo show this syntax to the user instead of attaching files, wrap it in a fenced code block.";
-
-/// Mention contract for channel-routed sessions: `<@USER_ID>` in a reply
-/// is rewritten by each platform adapter into its native mention (feishu
-/// `<at id=…>`, telegram `tg://user?id=…`). Sub-agents and local sessions
-/// never get it — no platform is there to render it.
-pub(crate) const MENTIONS_SECTION: &str = "# Mentions\nTo mention a user in your reply, write `<@USER_ID>` — the platform renders it as a real mention with notification. Use it only when warranted: the user asked you to @ someone, or you are addressing a bot — in that case the mention is required (it won't receive your message otherwise). Never @ any human gratuitously.";
-
 /// Legacy control token from the removed end-of-turn marker feature. It is
 /// no longer taught in prompts nor honored by the agent loop; display layers
 /// still strip a trailing token so sessions recorded while the feature
@@ -53,49 +39,6 @@ pub fn strip_end_turn_marker(text: &str) -> &str {
         Some(head) => head.trim_end(),
         None => text,
     }
-}
-
-/// Watch-observer contract for a watched chat's session (`/watch`,
-/// mapping kind `watch`). Deliberately minimal: state the mode (every
-/// message is mirrored for observation), the hard boundary (nothing the
-/// session outputs reaches the chat), and the only way out (speak via
-/// skill — stated as exclusivity: only skill-sent messages are visible,
-/// 2026-09-21 hrli 要求强调). No operational hints — the skill list is in the prompt
-/// already, and the message headers carry the reply anchors; when to
-/// speak is the agent's own judgement. The single format note
-/// (undownloaded `[lark_image: KEY]` / lark-file placeholders, fetchable
-/// via the header's `msg_id`) is message comprehension, not an operation
-/// nudge. Appended to the base prompt by
-/// the conductor at spawn (while the routing row's kind is `watch`), so
-/// it survives context compaction.
-pub(crate) fn watch_section(channel_name: &str, chat_id: &str) -> String {
-    format!(
-        "# Watch mode\n\
-         You are in watch mode for chat `{chat_id}` on channel `{channel_name}`: every \
-         non-command message here is mirrored to you for observation.\n\
-         Nothing you output reaches the chat: your reply text is never posted, and no cards or \
-         reactions mark your runs.\n\
-         If you think a reply is needed, speak via skill — only messages sent through a \
-         skill are visible to the chat.\n\
-         Images and files are mirrored undownloaded: `[<platform>_image: KEY]` / \
-         `[file: name (lark_file_key: KEY)]` — fetch via skill using the header's msg_id."
-    )
-}
-
-/// Contract sections appended after the base prompt for non-sub-agent
-/// sessions (the caller owns that gate): attachment syntax when the
-/// feature is on, mention syntax when a platform is there to render it
-/// (channel-routed sessions). Each enabled section leads with a blank
-/// line, so the result appends to the base prompt verbatim.
-pub(crate) fn contract_sections(enable_attachments: bool, channel_routed: bool) -> String {
-    let mut sections = String::new();
-    if enable_attachments {
-        sections = format!("{sections}\n\n{ATTACHMENTS_SECTION}");
-    }
-    if channel_routed {
-        sections = format!("{sections}\n\n{MENTIONS_SECTION}");
-    }
-    sections
 }
 
 /// Channel rules: `<data_dir>/channels/rules/<chat_id>.md`, appended to
@@ -220,12 +163,20 @@ pub(crate) async fn session_rules_section(
 pub(crate) struct SystemPromptParts<'a> {
     pub base_prompt: String,
     pub template_body: Option<String>,
+    pub agent_name: &'a str,
     pub is_sub_agent: bool,
     pub enable_attachments: bool,
     pub channel_routed: bool,
-    /// `(channel_name, chat_id)` — set while the session's chat is
-    /// watch-on (derived from its routing row; see [`watch_section`]).
-    pub watch: Option<(&'a str, &'a str)>,
+    /// Whether the session's own chat is watch-on (always `false` for
+    /// sub-agents, which never speak as the chat's watch voice).
+    pub is_watch_mode: bool,
+    /// Channel instance name for the SP template (when channel-routed).
+    pub channel: Option<&'a str>,
+    /// Platform name (`feishu` / `telegram` / `weixin`) for the SP template.
+    pub platform: Option<&'a str>,
+    /// Chat id for the SP template (inherited from the parent for
+    /// sub-agents; independent of `rules_chat`).
+    pub chat_id: Option<&'a str>,
     /// Chat id selecting the channel rules file when the session is
     /// channel-routed (see [`channel_rules_section`]); `None` for
     /// local/sub-agent sessions (no chat to hang rules on).
@@ -238,30 +189,25 @@ pub(crate) struct SystemPromptParts<'a> {
     pub data_dir: &'a std::path::Path,
 }
 
-/// Assemble the system prompt for one spawn. Template body wins outright;
-/// otherwise a main session gets base + capability contract sections
-/// (attachments, mentions) + the watch-observer section when it observes
-/// a chat, while sub-agents keep the bare base. Either way the rules
-/// layers append verbatim when present: channel rules (chat-scoped,
-/// [`channel_rules_section`]) then session rules (this session only,
-/// [`session_rules_section`]) — the narrower scope speaks last and wins
-/// conflicts for this session only.
+/// Assemble the system prompt for one spawn: render the sub-agent template
+/// body (when present) or the base prompt as a Jinja template with the
+/// session's context vars (capability/watch contracts live in `sp.md`).
+/// Rules layers then append verbatim when present: channel rules
+/// (chat-scoped, [`channel_rules_section`]) then session rules (this session
+/// only, [`session_rules_section`]) — the narrower scope speaks last and
+/// wins conflicts for this session only.
 pub(crate) async fn compose_system_prompt(parts: SystemPromptParts<'_>) -> String {
-    let mut prompt = match &parts.template_body {
-        Some(t) => t.clone(),
-        None if !parts.is_sub_agent => {
-            let mut p = parts.base_prompt;
-            p.push_str(&contract_sections(
-                parts.enable_attachments,
-                parts.channel_routed,
-            ));
-            if let Some((channel, chat_id)) = parts.watch {
-                p = format!("{p}\n\n{}", watch_section(channel, chat_id));
-            }
-            p
-        }
-        None => parts.base_prompt,
-    };
+    let mut tpl_ctx = template::SpTemplateContext::new(parts.agent_name);
+    tpl_ctx.is_watch_mode = parts.is_watch_mode;
+    tpl_ctx.is_sub_agent = parts.is_sub_agent;
+    tpl_ctx.channel_routed = parts.channel_routed;
+    tpl_ctx.enable_attachments = parts.enable_attachments;
+    tpl_ctx.channel = parts.channel.unwrap_or("");
+    tpl_ctx.platform = parts.platform.unwrap_or("");
+    tpl_ctx.chat_id = parts.chat_id.unwrap_or("");
+
+    let source = parts.template_body.as_deref().unwrap_or(&parts.base_prompt);
+    let mut prompt = template::render(source, tpl_ctx, parts.data_dir);
     if let Some(chat_id) = parts.rules_chat {
         if let Some(rules) = channel_rules_section(parts.data_dir, chat_id).await {
             prompt = format!("{prompt}\n\n{rules}");

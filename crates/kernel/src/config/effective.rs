@@ -31,7 +31,7 @@ use std::sync::{Arc, Mutex};
 pub struct Snapshot {
     /// 解析 + env overrides + finalize 之后的文件配置（意图侧）。
     pub file: Config,
-    /// 派生后的 agent 配置（`system_prompt` 已渲染、feature 开关已拍平）。
+    /// 派生后的 agent 配置（`system_prompt` 保留模板原文、spawn 时渲染，feature 开关已拍平）。
     pub agent: AgentConfig,
     /// 模型注册表（按 name 有序）。
     pub models: Arc<BTreeMap<String, ModelConfig>>,

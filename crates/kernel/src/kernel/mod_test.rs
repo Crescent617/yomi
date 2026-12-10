@@ -833,6 +833,7 @@ async fn preview_system_prompt_matches_spawn() {
         .preview_system_prompt(
             Some(tmp.path().to_string_lossy().to_string()),
             Some(sid.0.to_string()),
+            None,
         )
         .await
         .expect("preview ok");

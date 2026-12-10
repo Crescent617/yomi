@@ -135,9 +135,9 @@ pub fn create_provider_for_model(model: &ModelConfig) -> Result<Arc<dyn Provider
 /// `skill::SkillLoader`.
 pub async fn build_agent_config(config: &Config) -> AgentConfig {
     let mut agent = config.agent.clone();
-    // Bake the identity name into the prompt template: custom prompts get the
-    // same `{{name}}` treatment, prompts without the placeholder pass through.
-    agent.system_prompt = agent.rendered_system_prompt();
+    // Keep the prompt template verbatim: context vars (is_watch_mode,
+    // channel, …) only exist at session spawn, where `prompt::template`
+    // renders it (including `{{name}}`).
     agent.enable_cron_tool = config.features.cron_tool_enabled();
     agent.enable_todo_tool = config.features.todo_tool_enabled();
     agent.enable_attachments = config.features.attachments_enabled();

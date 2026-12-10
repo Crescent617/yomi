@@ -385,10 +385,12 @@ pub trait KernelApi: Send + Sync {
     async fn extension_remove(&self, name: String) -> Result<crate::extension::RemoveReport>;
     /// 预览某工作目录（None = daemon 默认 workspace）新会话将获得的
     /// 完整 system prompt（与 spawn 同装配路径，调试/装扩展后验收）。
+    /// `chat_id` 传入时按该群的实际通道路由（含 watch 状态）渲染。
     async fn preview_system_prompt(
         &self,
         working_dir: Option<String>,
         session_id: Option<String>,
+        chat_id: Option<String>,
     ) -> Result<String>;
 
     // ── 扫码连接通道（/channel connect）────────────────────────────────
