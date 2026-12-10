@@ -824,10 +824,12 @@ impl KernelApi for RemoteKernel {
         &self,
         working_dir: Option<String>,
         session_id: Option<String>,
+        chat_id: Option<String>,
     ) -> Result<String> {
         self.call_json(ReqMethod::PreviewSystemPrompt {
             working_dir,
             session_id,
+            chat_id,
         })
         .await
     }

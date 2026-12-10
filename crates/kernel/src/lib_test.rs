@@ -11,19 +11,12 @@ fn hermetic_config() -> Config {
 }
 
 #[tokio::test]
-async fn build_agent_config_renders_default_name() {
-    let config = hermetic_config();
-    let agent = build_agent_config(&config).await;
-    assert!(agent.system_prompt.starts_with("You are Yomi,"));
-    assert!(!agent.system_prompt.contains("{{name}}"));
-}
-
-#[tokio::test]
-async fn build_agent_config_renders_configured_name() {
+async fn build_agent_config_keeps_template_verbatim() {
     let mut config = hermetic_config();
     config.agent.name = "Claw".to_string();
+    config.agent.system_prompt = "You are {{name}}.".to_string();
     let agent = build_agent_config(&config).await;
-    assert!(agent.system_prompt.starts_with("You are Claw,"));
+    assert_eq!(agent.system_prompt, "You are {{name}}.");
 }
 
 #[tokio::test]
@@ -41,7 +34,7 @@ async fn build_kernel_applies_configured_skill_scan_depth() {
     shallow.data_dir = tmp.path().join("data-shallow");
     let kernel = build_kernel(&shallow, false, None).await.unwrap();
     let prompt = kernel
-        .preview_system_prompt(Some(tmp.path().to_string_lossy().into_owned()), None)
+        .preview_system_prompt(Some(tmp.path().to_string_lossy().into_owned()), None, None)
         .await
         .unwrap();
     assert!(!prompt.contains("group:child"));
@@ -51,7 +44,7 @@ async fn build_kernel_applies_configured_skill_scan_depth() {
     deep.skill_scan_depth = 2;
     let kernel = build_kernel(&deep, false, None).await.unwrap();
     let prompt = kernel
-        .preview_system_prompt(Some(tmp.path().to_string_lossy().into_owned()), None)
+        .preview_system_prompt(Some(tmp.path().to_string_lossy().into_owned()), None, None)
         .await
         .unwrap();
     assert!(prompt.contains("name: group:child\n"));

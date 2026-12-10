@@ -272,6 +272,16 @@ async fn test_agent_templates_wire_round_trip() {
         .save_agent_template(None, TemplateScope::Workspace, "ws-role", "x")
         .await
         .is_err());
+    // invalid Jinja syntax rejected at save time, not deferred to spawn
+    assert!(client
+        .save_agent_template(
+            None,
+            TemplateScope::Global,
+            "bad-jinja",
+            "{% if is_sub_agent %}unclosed",
+        )
+        .await
+        .is_err());
 
     shutdown.cancel();
 }

@@ -68,33 +68,63 @@ async fn environment_section_points_to_builtin_manual() {
         .contains("skills, config, channels, sessions, cron, tasks, daemon, extensions, debug"));
 }
 
-#[test]
-fn contract_sections_matrix() {
-    // attachments on + channel-routed → 两段都在
-    let both = contract_sections(true, true);
-    assert!(both.contains("# Attachments"));
-    assert!(both.contains("# Mentions"));
+#[tokio::test]
+async fn builtin_sp_matches_legacy_rust_assembly() {
+    // 契约段从 Rust 常量迁入 `sp.md` 后，默认配置下各模式的输出必须与
+    // 旧版逐字一致（含空行）。
+    const ATTACHMENTS: &str = "# Attachments\nTo attach files to your reply, include an attachments block, one path per line (absolute, `~/`-prefixed, or relative to the workspace). On card-capable surfaces, only images render inline, at the block's position; other files go as follow-up file messages:\n\n<yomi_attachments>\noutput/plot.png\n</yomi_attachments>\n\nTo show this syntax to the user instead of attaching files, wrap it in a fenced code block.";
+    const MENTIONS: &str = "# Mentions\nTo mention a user in your reply, write `<@USER_ID>` — the platform renders it as a real mention with notification. Use it only when warranted: the user asked you to @ someone, or you are addressing a bot — in that case the mention is required (it won't receive your message otherwise). Never @ any human gratuitously.";
+    let watch = "# Watch mode\nYou are in watch mode for chat `oc_1` on channel `feishu`: every non-command message here is mirrored to you for observation.\nNothing you output reaches the chat: your reply text is never posted, and no cards or reactions mark your runs.\nIf you think a reply is needed, speak via skill — only messages sent through a skill are visible to the chat.\nImages and files are mirrored undownloaded: `[<platform>_image: KEY]` / `[file: name (lark_file_key: KEY)]` — fetch via skill using the header's msg_id.";
 
-    // 本地会话：attachments only
-    let local = contract_sections(true, false);
-    assert!(local.contains("# Attachments"));
-    assert!(!local.contains("# Mentions"));
+    let base = crate::agent::DEFAULT_SYSTEM_PROMPT
+        .replace("{{name}}", "Yomi")
+        .split("\n{%- if not is_sub_agent %}")
+        .next()
+        .unwrap()
+        .trim_end()
+        .to_string();
 
-    // attachments feature 关闭：channel 会话 mentions only
-    let no_attach = contract_sections(false, true);
-    assert!(!no_attach.contains("# Attachments"));
-    assert!(no_attach.contains("# Mentions"));
-
-    // 全关：空
-    assert_eq!(contract_sections(false, false), "");
-}
-
-#[test]
-fn contract_sections_append_verbatim() {
-    // 每段自带前导空行，直接拼在 base 后即为合法 prompt
-    let prompt = format!("base{}", contract_sections(true, true));
-    assert!(prompt.starts_with("base\n\n# Attachments"));
-    assert!(prompt.contains("\n\n# Mentions"));
+    let tmp = tempfile::TempDir::new().unwrap();
+    for (is_sub, attachments, routed, is_watch) in [
+        (false, true, false, false),
+        (false, false, true, false),
+        (false, true, true, true),
+        (true, true, true, false),
+    ] {
+        let mut expected = base.clone();
+        if !is_sub {
+            if attachments {
+                expected.push_str(&format!("\n\n{ATTACHMENTS}"));
+            }
+            if routed {
+                expected.push_str(&format!("\n\n{MENTIONS}"));
+            }
+            if is_watch {
+                expected.push_str(&format!("\n\n{watch}"));
+            }
+        }
+        let actual = compose_system_prompt(SystemPromptParts {
+            base_prompt: crate::agent::DEFAULT_SYSTEM_PROMPT.into(),
+            template_body: None,
+            agent_name: "Yomi",
+            is_sub_agent: is_sub,
+            enable_attachments: attachments,
+            channel_routed: routed,
+            is_watch_mode: is_watch,
+            channel: routed.then_some("feishu"),
+            platform: routed.then_some("feishu"),
+            chat_id: routed.then_some("oc_1"),
+            rules_chat: routed.then_some("oc_1"),
+            rules_session: None,
+            data_dir: tmp.path(),
+        })
+        .await;
+        assert_eq!(
+            actual, expected,
+            "mismatch for sub={is_sub} watch={is_watch}"
+        );
+        assert!(!actual.contains("{%"), "unrendered tag: {actual}");
+    }
 }
 
 #[tokio::test]
@@ -142,32 +172,6 @@ async fn empty_skill_section_hints_install_location() {
     assert!(prompt.contains("yomi doc skills"));
     assert!(!prompt.contains("## Available Skills"));
     assert!(!prompt.contains("scan available skills"));
-}
-
-#[test]
-fn watch_section_states_the_contract() {
-    let section = crate::prompt::watch_section("feishu", "oc_1");
-    // The mode + the chat it watches (commands never mirror).
-    assert!(section.contains("watch mode"));
-    assert!(section.contains("oc_1"));
-    assert!(section.contains("feishu"));
-    assert!(section.contains("non-command message"));
-    // The hard boundary: nothing it outputs reaches the chat.
-    assert!(section.contains("never posted"));
-    // The only way out: speak via skill — stated as an exclusivity
-    // contract (only skill-sent messages are visible). No operational
-    // hints (the skill list is in the prompt, headers carry the
-    // anchors), and no scripted defaults for when to speak.
-    assert!(section.contains("speak via skill"));
-    assert!(section.contains("only messages sent through a skill are visible"));
-    // The one format note: mirrored attachments stay undownloaded
-    // references, fetchable via the header's msg_id — comprehension,
-    // not an operational hint.
-    assert!(section.contains("[<platform>_image: KEY]"));
-    assert!(section.contains("msg_id"));
-    assert!(!section.contains("[msg_id:"));
-    assert!(!section.contains("usually respond"));
-    assert!(!section.contains("silence"));
 }
 
 #[tokio::test]
@@ -278,10 +282,14 @@ async fn compose_system_prompt_without_rules_chat_ignores_rules_file() {
     let prompt = compose_system_prompt(SystemPromptParts {
         base_prompt: "BASE".into(),
         template_body: None,
+        agent_name: "Yomi",
         is_sub_agent: true,
         enable_attachments: true,
         channel_routed: false,
-        watch: None,
+        is_watch_mode: false,
+        channel: None,
+        platform: None,
+        chat_id: None,
         rules_chat: None,
         rules_session: None,
         data_dir: tmp.path(),
@@ -299,21 +307,26 @@ async fn compose_system_prompt_main_session_full_stack() {
     std::fs::write(dir.join("oc_1.md"), "群里少说话。").unwrap();
 
     let prompt = compose_system_prompt(SystemPromptParts {
-        base_prompt: "BASE".into(),
+        base_prompt: "BASE\n\n{{builtin_sp}}".into(),
         template_body: None,
+        agent_name: "Yomi",
         is_sub_agent: false,
         enable_attachments: true,
         channel_routed: true,
-        watch: Some(("feishu", "oc_1")),
+        is_watch_mode: true,
+        channel: Some("feishu"),
+        platform: Some("feishu"),
+        chat_id: Some("oc_1"),
         rules_chat: Some("oc_1"),
         rules_session: None,
         data_dir: tmp.path(),
     })
     .await;
 
-    assert!(prompt.starts_with("BASE\n\n# Attachments"));
+    assert!(prompt.starts_with("BASE\n\nYou are Yomi,"));
+    assert!(prompt.contains("\n\n# Attachments"));
     assert!(prompt.contains("\n\n# Mentions"));
-    assert!(prompt.contains("\n\n# Watch mode"));
+    assert_eq!(prompt.matches("# Watch mode").count(), 1);
     assert!(prompt.ends_with("\n\n群里少说话。"));
 }
 
@@ -326,18 +339,93 @@ async fn compose_system_prompt_template_wins_rules_still_appended() {
 
     let prompt = compose_system_prompt(SystemPromptParts {
         base_prompt: "BASE".into(),
-        template_body: Some("TEMPLATE".into()),
+        template_body: Some("TEMPLATE for {{name}} (sub={{is_sub_agent}})".into()),
+        agent_name: "Claw",
         is_sub_agent: true,
         enable_attachments: true,
         channel_routed: false,
-        watch: None,
+        is_watch_mode: false,
+        channel: None,
+        platform: None,
+        chat_id: None,
         rules_chat: Some("oc_t"),
         rules_session: None,
         data_dir: tmp.path(),
     })
     .await;
 
-    assert_eq!(prompt, "TEMPLATE\n\n模板也有规矩。");
+    assert_eq!(prompt, "TEMPLATE for Claw (sub=True)\n\n模板也有规矩。");
+}
+
+#[tokio::test]
+async fn compose_system_prompt_renders_watch_conditional_template() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let base_prompt =
+        "{{builtin_sp}}\nYou are {{name}} on {{platform}}/{{channel}} ({{chat_id}}).\n\
+                       {% if is_watch_mode %}MODE=WATCH{% else %}MODE=NORMAL{% endif %}";
+
+    let normal = compose_system_prompt(SystemPromptParts {
+        base_prompt: base_prompt.into(),
+        template_body: None,
+        agent_name: "Claw",
+        is_sub_agent: false,
+        enable_attachments: false,
+        channel_routed: true,
+        is_watch_mode: false,
+        channel: Some("my-feishu"),
+        platform: Some("feishu"),
+        chat_id: Some("oc_1"),
+        rules_chat: Some("oc_1"),
+        rules_session: None,
+        data_dir: tmp.path(),
+    })
+    .await;
+    assert!(normal.contains("You are Claw on feishu/my-feishu (oc_1).\nMODE=NORMAL"));
+    assert!(!normal.contains("# Watch mode"));
+
+    let watched = compose_system_prompt(SystemPromptParts {
+        base_prompt: base_prompt.into(),
+        template_body: None,
+        agent_name: "Claw",
+        is_sub_agent: false,
+        enable_attachments: false,
+        channel_routed: true,
+        is_watch_mode: true,
+        channel: Some("my-feishu"),
+        platform: Some("feishu"),
+        chat_id: Some("oc_1"),
+        rules_chat: Some("oc_1"),
+        rules_session: None,
+        data_dir: tmp.path(),
+    })
+    .await;
+    assert!(watched.contains("You are Claw on feishu/my-feishu (oc_1).\nMODE=WATCH"));
+    assert_eq!(watched.matches("# Watch mode").count(), 1);
+}
+
+#[tokio::test]
+async fn compose_system_prompt_without_template_renders_sub_agent_base() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let prompt = compose_system_prompt(SystemPromptParts {
+        base_prompt: "You are {{name}} (sub={{is_sub_agent}}, watch={{is_watch_mode}}).".into(),
+        template_body: None,
+        agent_name: "Claw",
+        is_sub_agent: true,
+        enable_attachments: true,
+        channel_routed: true,
+        is_watch_mode: false,
+        channel: Some("my-feishu"),
+        platform: Some("feishu"),
+        chat_id: Some("oc_1"),
+        rules_chat: None,
+        rules_session: None,
+        data_dir: tmp.path(),
+    })
+    .await;
+
+    assert_eq!(prompt, "You are Claw (sub=True, watch=False).");
+    assert!(!prompt.contains("# Mentions"));
+    assert!(!prompt.contains("# Watch mode"));
 }
 
 #[tokio::test]
@@ -347,10 +435,14 @@ async fn compose_system_prompt_without_rules_file_leaves_prompt_untouched() {
     let prompt = compose_system_prompt(SystemPromptParts {
         base_prompt: "BASE".into(),
         template_body: None,
+        agent_name: "Yomi",
         is_sub_agent: false,
         enable_attachments: false,
         channel_routed: false,
-        watch: None,
+        is_watch_mode: false,
+        channel: None,
+        platform: None,
+        chat_id: None,
         rules_chat: Some("oc_ghost"),
         rules_session: None,
         data_dir: tmp.path(),
@@ -409,10 +501,14 @@ async fn compose_system_prompt_session_rules_speak_after_channel_rules() {
     let prompt = compose_system_prompt(SystemPromptParts {
         base_prompt: "BASE".into(),
         template_body: None,
+        agent_name: "Yomi",
         is_sub_agent: false,
         enable_attachments: false,
         channel_routed: false,
-        watch: None,
+        is_watch_mode: false,
+        channel: None,
+        platform: None,
+        chat_id: None,
         rules_chat: Some("oc_1"),
         rules_session: Some("sess_1"),
         data_dir: tmp.path(),
@@ -442,10 +538,14 @@ async fn compose_system_prompt_without_rules_session_ignores_session_file() {
     let prompt = compose_system_prompt(SystemPromptParts {
         base_prompt: "BASE".into(),
         template_body: None,
+        agent_name: "Yomi",
         is_sub_agent: true,
         enable_attachments: false,
         channel_routed: false,
-        watch: None,
+        is_watch_mode: false,
+        channel: None,
+        platform: None,
+        chat_id: None,
         rules_chat: None,
         rules_session: None,
         data_dir: tmp.path(),

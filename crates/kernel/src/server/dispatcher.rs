@@ -76,9 +76,12 @@ impl KernelServer {
             ReqMethod::PreviewSystemPrompt {
                 working_dir,
                 session_id,
+                chat_id,
             } => rpc_body(
                 "preview_system_prompt_failed",
-                self.kernel.preview_system_prompt(working_dir, session_id).await,
+                self.kernel
+                    .preview_system_prompt(working_dir, session_id, chat_id)
+                    .await,
             ),
 
             // ── Config ───────────────────────────────────────────────────

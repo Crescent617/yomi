@@ -28,11 +28,11 @@
           "type": "integer"
         },
         "name": {
-          "description": "Agent identity name. Substituted into the `{{name}}` placeholder of\n`system_prompt` when the config is finalized in `build_agent_config`.",
+          "description": "Agent identity name. Exposed as `{{name}}` when the system prompt\ntemplate is rendered at session spawn.",
           "type": "string"
         },
         "system_prompt": {
-          "description": "Custom system prompt override; supports the {{name}} placeholder.\nThe built-in default prompt is used when unset.",
+          "description": "Custom system prompt template; rendered at session spawn with Jinja2\n(`{{name}}`, `{{builtin_sp}}`, `{% if is_watch_mode %}`…).\nThe built-in default prompt is used when unset.",
           "type": "string"
         },
         "tool_blocklist": {

@@ -55,6 +55,12 @@ directories = "6.0"
 md5 = "0.8"
 rand = "0.10"
 serde_yaml = "0.9"
+minijinja = { version = "3.1", default-features = false, features = [
+    "builtins",
+    "multi_template",
+    "serde",
+    "fuel",
+] }
 schemars = { version = "1", features = ["chrono04"] }
 smol_str = "0.3"
 tempfile = "3.0"

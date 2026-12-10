@@ -679,31 +679,39 @@ impl Conductor {
     ///
     /// Subagent sessions don't carry their own channel mapping, so the parent
     /// chain is walked to find a channel-routed ancestor.
-    async fn is_channel_routed(
+    async fn find_channel_routing(
         &self,
         sid: &SessionId,
         session_info: Option<&crate::storage::SessionInfo>,
-    ) -> bool {
-        let Some(hub) = &self.agent_shared.channel_hub else {
-            return false;
-        };
-        if hub.is_channel_session(sid).await {
-            return true;
+    ) -> Option<crate::channels::SessionRouting> {
+        let hub = self.agent_shared.channel_hub.as_ref()?;
+        if let Some(routing) = hub
+            .store()
+            .find_routing_by_session(sid)
+            .await
+            .ok()
+            .flatten()
+        {
+            return Some(routing);
         }
-        let Some(store) = &self.agent_shared.session_store else {
-            return false;
-        };
+        let store = self.agent_shared.session_store.as_ref()?;
         let mut cursor = session_info.and_then(|i| i.parent_id.clone());
         while let Some(pid) = cursor {
-            if hub.is_channel_session(&pid).await {
-                return true;
+            if let Some(routing) = hub
+                .store()
+                .find_routing_by_session(&pid)
+                .await
+                .ok()
+                .flatten()
+            {
+                return Some(routing);
             }
             cursor = match store.get(&pid).await {
                 Ok(Some(info)) => info.parent_id,
                 _ => None,
             };
         }
-        false
+        None
     }
 
     /// spawn 与旁问（`kernel::btw`）共用的会话上下文解析：历史（排空
@@ -804,27 +812,19 @@ impl Conductor {
         // NB (2026-08): ask_user 已整体下线（tools/mod.rs 不再注册），
         // 本 heuristic 随之惰性（blocklist 匹配不到任何已注册工具），
         // 保留仅以便工具回归时恢复。
-        // Channel routing shapes three decisions below (watch contract,
-        // chat-scoped rules, ask_user blocklist) — resolve it once.
-        // Subagent sessions carry no mapping of their own; their rules
-        // scope stays None (a sub-agent is a tool, not a chat voice).
-        let routing = match &self.agent_shared.channel_hub {
-            Some(hub) if !is_sub_agent => hub
-                .store()
-                .find_routing_by_session(sid)
-                .await
-                .ok()
-                .flatten(),
-            _ => None,
+        // Channel routing shapes the decisions below (watch contract,
+        // chat-scoped rules, ask_user blocklist, SP template channel vars)
+        // — resolve it once (walking the parent chain for sub-agents).
+        let routing = self.find_channel_routing(sid, session_info.as_ref()).await;
+        let channel_routed = routing.is_some();
+        // Watch contract and chat-scoped rules belong to the chat's own
+        // session only — a sub-agent is a tool, not a chat voice.
+        let is_watch_mode = !is_sub_agent && routing.as_ref().is_some_and(|r| r.is_watch());
+        let rules_chat = if is_sub_agent {
+            None
+        } else {
+            routing.as_ref().map(|r| r.external_chat_id.as_str())
         };
-        // Watch observers (a watched chat's mirror session, `/watch`)
-        // learn their contract from the routing row's kind.
-        let watch_routing = routing.as_ref().filter(|r| r.is_watch());
-        // The chat id rides every routing row (thread rows denormalize
-        // it into actual_chat_id), so the chat-scoped rules file needs
-        // no thread→chat lookup — and no chat session to exist.
-        let rules_chat = routing.as_ref().map(|r| r.external_chat_id.as_str());
-        let channel_routed = self.is_channel_routed(sid, session_info.as_ref()).await;
         let ask_card_capable = match &self.agent_shared.channel_hub {
             Some(hub) if !is_sub_agent => hub.session_channel_supports_cards(sid).await,
             _ => false,
@@ -874,18 +874,26 @@ impl Conductor {
         // sections: their output never leaves the parent. Note the
         // narrower predicate than the ask_user blocklist above, which
         // covers every sub-agent outright.
+        let channel = routing.as_ref().map(|r| r.channel_name.as_str());
+        let platform = channel.and_then(|name| {
+            cfg.file
+                .channels
+                .iter()
+                .find(|c| c.name == name)
+                .map(|c| c.platform.name())
+        });
+        let chat_id = routing.as_ref().map(|r| r.external_chat_id.as_str());
         let base_prompt = crate::prompt::compose_system_prompt(crate::prompt::SystemPromptParts {
             base_prompt: cfg.agent.system_prompt.clone(),
             template_body: template.as_ref().map(|t| t.body.clone()),
+            agent_name: cfg.agent.name.as_str(),
             is_sub_agent,
+            is_watch_mode,
             enable_attachments: cfg.agent.enable_attachments,
             channel_routed,
-            watch: watch_routing.map(|routing| {
-                (
-                    routing.channel_name.as_str(),
-                    routing.external_chat_id.as_str(),
-                )
-            }),
+            channel,
+            platform,
+            chat_id,
             rules_chat,
             // Session rules are the only rules layer local/GUI sessions
             // have; sub-agents get none (a sub-agent is a tool, not a
@@ -927,15 +935,16 @@ impl Conductor {
 
     /// 组装一份"若现在 spawn 主会话会得到"的完整 system prompt——
     /// `preview_system_prompt` RPC 的实现，供调试与装扩展后验收。
-    /// 与 spawn 同路径：compose 基础段（无 channel/watch/模板——预览
-    /// 未路由主会话的默认形态）→ `SystemPromptBuilder` 拼项目 memory +
-    /// skills 表 + 扩展 snippets。`working_dir` 缺省 daemon 默认
-    /// workspace；`session_id` 仅影响 rules 段与 builder 的会话槽位。
+    /// 与 spawn 同路径：compose 基础段 → `SystemPromptBuilder` 拼项目
+    /// memory + skills 表 + 扩展 snippets。`working_dir` 缺省 daemon 默认
+    /// workspace；`session_id` 仅影响 rules 段与 builder 的会话槽位；
+    /// `chat_id` 传入时按该群的实际通道路由（含 watch 状态）渲染模板。
     pub async fn preview_system_prompt(
         &self,
         working_dir: Option<std::path::PathBuf>,
         session_id: Option<&str>,
-    ) -> String {
+        chat_id: Option<&str>,
+    ) -> crate::types::Result<String> {
         let cwd = crate::utils::path::session_workspace_dir(&self.data_dir, working_dir);
         let workspace_skill_dir = crate::skill::workspace_skill_dir(&cwd).await;
         let skill_folders = crate::skill::session_skill_folders(
@@ -944,26 +953,63 @@ impl Conductor {
         );
         let skills = self.agent_shared.skill_loader.load(skill_folders).await;
         let cfg = self.cfg();
+
+        let mut routed: Option<(String, &'static str, bool, crate::types::SessionId)> = None;
+        if let Some(chat_id) = chat_id {
+            let hub = self
+                .agent_shared
+                .channel_hub
+                .as_ref()
+                .ok_or_else(|| crate::types::KernelError::config("channels are not running"))?;
+            let store = hub.store();
+            for ch in &cfg.file.channels {
+                if let Some((sid, kind)) = store.find_mapping_kind(&ch.name, chat_id).await? {
+                    routed = Some((
+                        ch.name.clone(),
+                        ch.platform.name(),
+                        matches!(kind, crate::channels::MappingKind::Watch),
+                        sid,
+                    ));
+                    break;
+                }
+            }
+            if routed.is_none() {
+                return Err(crate::types::KernelError::config(format!(
+                    "no channel mapping found for chat_id `{chat_id}`; \
+                     trigger the chat once or run /watch on first"
+                )));
+            }
+        }
+        let channel = routed.as_ref().map(|(name, _, _, _)| name.as_str());
+        let platform = routed.as_ref().map(|(_, platform, _, _)| *platform);
+        let is_watch = routed.as_ref().is_some_and(|(_, _, watch, _)| *watch);
+        let mapped_sid = routed.as_ref().map(|(_, _, _, sid)| sid.0.as_str());
+        let effective_sid = session_id.or(mapped_sid);
+
         let composed = crate::prompt::compose_system_prompt(crate::prompt::SystemPromptParts {
             base_prompt: cfg.agent.system_prompt.clone(),
             template_body: None,
+            agent_name: cfg.agent.name.as_str(),
             is_sub_agent: false,
+            is_watch_mode: is_watch,
             enable_attachments: cfg.agent.enable_attachments,
-            channel_routed: false,
-            watch: None,
-            rules_chat: None,
-            rules_session: session_id,
+            channel_routed: chat_id.is_some(),
+            channel,
+            platform,
+            chat_id,
+            rules_chat: chat_id,
+            rules_session: effective_sid,
             data_dir: &self.data_dir,
         })
         .await;
-        crate::prompt::SystemPromptBuilder::new()
+        Ok(crate::prompt::SystemPromptBuilder::new()
             .base_prompt(&composed)
             .with_skills(&skills)
             .with_working_dir(&cwd)
-            .with_session_id(session_id.unwrap_or("preview"))
+            .with_session_id(effective_sid.unwrap_or("preview"))
             .with_data_dir(&self.data_dir)
             .build()
-            .await
+            .await)
     }
 
     /// 应答一条旁问（`AgentInput::Btw` 的唯一归宿）：只读公共源冻结

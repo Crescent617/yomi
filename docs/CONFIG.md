@@ -88,11 +88,11 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 
 | 字段 | 类型 | 说明 | 默认值 |
 |---|---|---|---|
-| `name` | string | Agent 身份名，替换 system prompt 的 `{{name}}` | `"Yomi"` |
+| `name` | string | Agent 身份名，作为 SP 模板的 `{{name}}` 变量 | `"Yomi"` |
 | `default_model` | string | 默认模型标识名 | `"default"` |
 | `max_iterations` | integer | 单轮最大迭代次数 | `100` |
 | `enable_subagent` | boolean | 允许 spawn 子 agent | `true` |
-| `system_prompt` | string | 自定义系统提示（支持 `{{name}}`） | 内置 |
+| `system_prompt` | string | 自定义系统提示模板（Jinja2：`{{name}}`、`{{builtin_sp}}`、`{% if is_watch_mode %}` 等，见 `yomi doc config`） | 内置 |
 | `tool_blocklist` | string[] | 工具禁用列表（正则） | `[]` |
 | `max_tool_output_length` | integer | 最大工具输出（字节） | `40000` |
 

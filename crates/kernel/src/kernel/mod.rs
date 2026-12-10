@@ -1573,6 +1573,8 @@ impl Kernel {
         name: &str,
         body: &str,
     ) -> Result<()> {
+        crate::prompt::template::validate(body)
+            .map_err(|e| KernelError::config(format!("agent template `{name}`: {e}")))?;
         let root = self.agent_template_root(session_id, scope).await?;
         crate::agent_tmpl::save(&root, name, body).await?;
         Ok(())
@@ -2614,6 +2616,7 @@ impl Kernel {
         &self,
         working_dir: Option<String>,
         session_id: Option<String>,
+        chat_id: Option<String>,
     ) -> Result<String> {
         // 与 create_session 同款 canonicalize（create 时定型存储，预览
         // 必须走同一解析，否则 /var→/private/var 之类会让预览与真实
@@ -2622,10 +2625,9 @@ impl Kernel {
             Some(p) => Some(tokio::fs::canonicalize(&p).await.unwrap_or(p)),
             None => None,
         };
-        Ok(self
-            .conductor
-            .preview_system_prompt(working_dir, session_id.as_deref())
-            .await)
+        self.conductor
+            .preview_system_prompt(working_dir, session_id.as_deref(), chat_id.as_deref())
+            .await
     }
 }
 

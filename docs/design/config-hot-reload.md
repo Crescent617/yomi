@@ -27,7 +27,7 @@
 3. `diff(当前快照.file, 盘上配置)`。无差异 → `{changed:false}` 短路，
    不动磁盘也不动内存。
 4. 命中资源类 → 报错点名，内存与磁盘都不动（**没有半生效状态**）。
-5. `derive()` 派生新快照（system_prompt 渲染、feature 拍平、模型表建表）。
+5. `derive()` 派生新快照（`system_prompt` 保留模板原文、spawn 时渲染，feature 拍平、模型表建表）。
 6. `[[channels]]` 有差异 → `ChannelHub::reconcile` 实例级收敛（见下），
    失败则以旧配置再收敛一次还原实例，仍报错、仍不 commit。
 7. `commit()` 一次换快照。响应 `{changed, applied}`。

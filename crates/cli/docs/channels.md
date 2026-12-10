@@ -43,6 +43,7 @@ allowed_users = ["o9cq…@im.wechat"]   # 空 = 不限制
 
 - 名单：`allowed_users` / `allowed_chats`（空 = 全放行）、`blocked_users` / `blocked_chats`（最高优先）、`chat_users`（按群追加 `chat_id → [用户]`，`"*"` = 该群全放）、`admin_users`（`/restart`、`/permits`、审批按钮的鉴权）。
 - 观察项：`observability`（状态卡与运行回执）、`tool_trace`、`history_context`（触发时注入最近几条）、`reply_in_thread`、`mid_run_split`、`auto_approve_level`。
+- 事件开关：`disabled_events`（飞书可写 `"reaction"` / `"doc_comment"` / `"welcome"`）：只关 yomi 内核对该事件的消费（零平台 API 调用），不影响 WS 订阅广播。
 
 字段全量用 `yomi config schema` 查（由代码生成）。
 
