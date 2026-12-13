@@ -173,10 +173,20 @@ pub struct ThinkingConfig {
     pub enabled: bool,
     /// Maximum tokens for thinking (Anthropic `budget_tokens`)
     pub budget_tokens: u32,
-    /// Reasoning effort / output quality level (low/medium/high)
-    /// Used for `OpenAI` `reasoning_effort` and `Anthropic` `output_config.effort`
+    /// Reasoning effort / output quality level (`low`/`medium`/`high`, plus OpenAI `none`/`minimal`).
+    /// Sent whenever set (even with `enabled = false`, e.g. OpenAI `"none"` to disable
+    /// server-default reasoning); when `None`, defaults to `"medium"` only if `enabled`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+}
+
+/// Resolve the OpenAI `reasoning_effort` / Responses `reasoning.effort` value.
+/// `None` omits the field so non-reasoning models (e.g. `gpt-4o`) are unaffected.
+pub(crate) fn reasoning_effort(thinking: &ThinkingConfig) -> Option<String> {
+    thinking
+        .effort
+        .clone()
+        .or_else(|| thinking.enabled.then(|| "medium".to_string()))
 }
 
 impl Default for ThinkingConfig {
@@ -280,6 +290,22 @@ pub(crate) fn parse_retry_after(
         .parse::<u64>()
         .ok()
         .map(std::time::Duration::from_secs)
+}
+
+/// Build an HTTP provider error from a non-2xx response (UTF-8-safe log truncation).
+pub(crate) fn http_error(
+    status: reqwest::StatusCode,
+    body: &str,
+    headers: &reqwest::header::HeaderMap,
+) -> ProviderError {
+    let truncated: String = body.chars().take(200).collect();
+    let suffix = if body.chars().count() > 200 {
+        "... (truncated)"
+    } else {
+        ""
+    };
+    tracing::error!("Provider API error: {status} - {truncated}{suffix}");
+    ProviderError::Http(HttpError::new(status.as_u16(), parse_retry_after(headers)))
 }
 
 /// Provider error type using thiserror

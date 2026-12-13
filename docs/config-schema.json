@@ -469,7 +469,7 @@
           "type": "integer"
         },
         "effort": {
-          "description": "Reasoning effort / output quality level (low/medium/high)\nUsed for `OpenAI` `reasoning_effort` and `Anthropic` `output_config.effort`",
+          "description": "Reasoning effort / output quality level (`low`/`medium`/`high`, plus OpenAI `none`/`minimal`).\nSent whenever set (even with `enabled = false`, e.g. OpenAI `\"none\"` to disable\nserver-default reasoning); when `None`, defaults to `\"medium\"` only if `enabled`.",
           "type": [
             "string",
             "null"

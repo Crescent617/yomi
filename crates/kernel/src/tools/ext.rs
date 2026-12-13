@@ -144,8 +144,7 @@ impl Tool for SpawnTool {
                 let collected =
                     crate::utils::image_marker::collect_image_markers(&stdout, &ctx.working_dir)
                         .await;
-                // Truncation + full-output spill is centralized in the tool
-                // executor so oversized ext output is preserved on disk too.
+                // 截断与超限落盘统一由 executor 收口。
                 let mut contents = vec![crate::types::ToolOutputBlock::Text {
                     text: collected.text,
                 }];

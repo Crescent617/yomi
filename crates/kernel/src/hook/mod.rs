@@ -84,13 +84,9 @@ pub(crate) const POINT_DAEMON_DOWN: &str = "daemon_down";
 pub(crate) const POINT_TURN_START: &str = "turn_start";
 pub(crate) const POINT_TURN_END: &str = "turn_end";
 
-/// 工具结果写入消息缓冲后的通知点（无否决语义）：并发批次按调用顺序
-/// 逐个 await，同 session 经 `run_session_point` 的锁串行。拒绝执行的
-/// 调用（`pre_tool_use` 否决 / 权限拒绝）未真正运行，不触发本点。
+/// 工具结果写入消息缓冲后触发（按调用序，可取消，无否决）。
 pub(crate) const POINT_POST_TOOL_USE: &str = "post_tool_use";
-/// 判定需要压缩、进入 `Compacting` 之后，实际改写历史之前触发的通知点
-/// （无否决语义，同步 await）。`trigger` 区分 `auto`（阈值或上下文溢出
-/// 恢复）与 `manual`（`/compact`）。
+/// 进入 `Compacting` 后、改写历史前触发（可取消，无否决）。
 pub(crate) const POINT_PRE_COMPACT: &str = "pre_compact";
 
 /// `post_tool_use` 的 `tool_output_preview` 字符上限。
@@ -155,7 +151,7 @@ pub struct TurnEndInput {
     pub error: Option<String>,
 }
 
-/// `post_tool_use` stdin 负载（通知型，工具结果写入消息缓冲后按调用序触发）。
+/// `post_tool_use` stdin 负载。
 #[derive(Debug, serde::Serialize)]
 pub struct PostToolUseInput {
     pub v: u32,
@@ -164,17 +160,15 @@ pub struct PostToolUseInput {
     pub hook_event_name: &'static str,
     pub tool_name: String,
     pub tool_input: serde_json::Value,
-    /// 结果首个文本块的单行预览（换行压平，截断 2000 字符）。
+    /// 首个文本块的单行预览（截 2000 字符）。
     pub tool_output_preview: String,
     pub is_error: bool,
     pub duration_ms: u64,
-    /// 通用工具输出是否因超过 `max_tool_output_length` 被截断（落盘成功
-    /// 时结果附 `Full output:` 路径，写盘失败回退头尾截断；`read`/`shell`
-    /// 自管分页与日志，不置位）。
+    /// 通用输出超 `max_tool_output_length` 被截断（`read`/`shell` 不置位）。
     pub truncated: bool,
 }
 
-/// `pre_compact` stdin 负载（通知型，进入 `Compacting` 后、改写历史前触发）。
+/// `pre_compact` stdin 负载。
 #[derive(Debug, serde::Serialize)]
 pub struct PreCompactInput {
     pub v: u32,
@@ -495,10 +489,7 @@ pub async fn run_session_point(
     run_session_point_with_cancel(data_dir, point, session_id, working_dir, payload, None).await;
 }
 
-/// `run_session_point` 的可取消变体：`cancel` 生效时不再等待会话锁、
-/// 不再启动后续脚本，并终止在跑的脚本进程树（用于 `post_tool_use` /
-/// `pre_compact` 等可被 `/stop` 打断的通知点；`turn_start`/`turn_end`
-/// 收尾清理仍走不可取消的 [`run_session_point`]）。
+/// 可取消的会话通知点：`cancel` 生效时不再等锁或启动后续脚本，并终止在跑进程树。
 pub async fn run_session_point_with_cancel(
     data_dir: &Path,
     point: &str,
@@ -546,16 +537,14 @@ pub async fn run_session_point_with_cancel(
     }
 }
 
-/// 快速探测通知点目录是否存在，供调用方在构造大 payload 前跳过无 hook
-/// 的热路径；实际执行仍以会话锁内的 [`list_hooks`] 为准。
+/// 通知点目录是否存在；供构造大 payload 前快速跳过，实扫以锁内 `list_hooks` 为准。
 pub async fn has_hooks(data_dir: &Path, point: &str) -> bool {
     tokio::fs::try_exists(point_dir(data_dir, point))
         .await
         .unwrap_or(false)
 }
 
-/// 序列化并运行会话级通知点；序列化失败只 warn（fail-open），不影响主流程。
-/// `cancel` 生效时中断等待与在跑脚本（见 [`run_session_point_with_cancel`]）。
+/// 序列化并运行会话级通知点（fail-open）。
 pub async fn run_session_notify<T: serde::Serialize>(
     data_dir: &Path,
     point: &str,

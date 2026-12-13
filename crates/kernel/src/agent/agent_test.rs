@@ -459,7 +459,7 @@ async fn force_full_compact_emits_event_bracket_on_early_failure() {
     let mut subscriber = event_bus.subscribe(session_id.clone());
     let mut agent = Agent::new(&shared, args).await;
 
-    let result = agent.force_full_compact().await;
+    let result = agent.force_full_compact("manual").await;
     assert!(result.is_err(), "no models configured — must fail");
 
     // Drain until Compacted shows up, collecting the compact event flow.

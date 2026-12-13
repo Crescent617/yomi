@@ -33,7 +33,7 @@ const CONTEXT_OVERFLOW_TRIM_PERCENT: usize = 20;
 /// Summary prompt for full compaction
 const SUMMARY_PROMPT: &str = include_str!("summary_prompt.txt");
 /// Appended to the summary prompt on overflow retries after trimming history.
-const TRUNCATED_HISTORY_NOTE: &str = "\n\n[Note: The oldest portion of the conversation was truncated to fit the context window. Do not infer or reconstruct the missing beginning; summarize only from the available history and prioritize the latest user intent.]";
+const TRUNCATED_HISTORY_NOTE: &str = "\n\n[Note: The oldest portion of the conversation was truncated to fit the context window. Do not infer or reconstruct the missing beginning; summarize only from the available history.]";
 /// Maximum number of recently loaded skills / modified files listed in the handoff.
 const MAX_RECOVERY_ITEMS: usize = 10;
 
@@ -164,8 +164,8 @@ fn skill_label_from_read(path: &str) -> Option<String> {
         .and_then(|dir| dir.file_name())
         .and_then(|s| s.to_str())
     {
-        Some(dir) if !dir.is_empty() => Some(format!("{dir} ({path})")),
-        Some(_) | None => Some(path.to_string()),
+        Some(dir) => Some(format!("{dir} ({path})")),
+        None => Some(path.to_string()),
     }
 }
 
@@ -470,13 +470,10 @@ impl Compactor {
             }
         }
         let recent = non_system[recent_start..].to_vec();
-        let summary_input = crate::agent::MessageBuffer::sanitized_model_messages(messages);
-        // Extract from the untrimmed sanitized history so overflow retries
-        // never lose recently loaded skills or modified files, and dangling
-        // tool calls without results never count as executed.
+        let mut summary_input = crate::agent::MessageBuffer::sanitized_model_messages(messages);
+        // Extract before overflow trimming; sanitized batches exclude dangling calls.
         let recovery = RecoveryContext::extract(&summary_input);
 
-        let mut summary_input = summary_input;
         let mut overflow_retries = 0;
         let (summary_text, token_usage) = loop {
             // Overflow retries already broke the shared prompt-cache prefix, so
@@ -615,7 +612,22 @@ async fn generate_summary(
         tools,
         &ModelConfig {
             max_tokens: Some(summary_max_tokens),
-            thinking: crate::provider::ThinkingConfig::default(),
+            thinking: match model_config.provider {
+                crate::config::ModelProvider::OpenAI
+                | crate::config::ModelProvider::OpenAIResponse => {
+                    crate::provider::ThinkingConfig {
+                        enabled: false,
+                        budget_tokens: 0,
+                        // Reasoning models otherwise burn `summary_max_tokens`
+                        // on hidden reasoning and truncate `<summary>`.
+                        effort: Some("none".to_string()),
+                    }
+                }
+                // Anthropic already disables thinking when `thinking` is omitted.
+                crate::config::ModelProvider::Anthropic => {
+                    crate::provider::ThinkingConfig::default()
+                }
+            },
             ..model_config.clone()
         },
     )
@@ -717,9 +729,12 @@ async fn generate_summary(
 /// Build the user-facing continuation message stored after compaction.
 fn build_continuation_summary(summary: &str, recovery: &RecoveryContext) -> String {
     let mut out = format!(
-        "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n{summary}\n\nContinue the conversation from where it left off without asking the user to repeat information already included here. Resume the latest unfinished task directly. Re-read files and reload skills mentioned in the summary or handoff lists below before relying on their contents. Do not acknowledge this summary, do not recap the conversation, and do not preface the response with phrases such as \"I'll continue\"."
+        "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n{summary}"
     );
     recovery.append_handoff(&mut out);
+    out.push_str(
+        "\n\nContinue the conversation from where it left off without asking the user to repeat information already included here. Resume the latest unfinished task directly. Re-read files and SKILL.md files mentioned in the summary or handoff lists above before relying on their contents. Do not acknowledge this summary, do not recap the conversation, and do not preface the response with phrases such as \"I'll continue\".",
+    );
     out
 }
 

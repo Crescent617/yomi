@@ -11,11 +11,8 @@ pub struct ToolExecutionResult {
     pub message_id: MessageId,
     pub message: Message,
     pub event: ToolEvent,
-    /// Whether generic output exceeded `max_tool_output_length` and was
-    /// truncated by the executor. When spilling succeeds the full output is
-    /// on disk and referenced via `Full output:`; on spill failure the result
-    /// falls back to head+tail truncation without a path. Self-truncating
-    /// tools (`read`, `shell`) are not flagged here.
+    /// Generic output exceeded `max_tool_output_length` and was truncated
+    /// (`read`/`shell` self-truncate and are not flagged).
     pub truncated: bool,
 }
 
@@ -24,8 +21,7 @@ fn tool_handles_truncation(tool_name: &str) -> bool {
     tool_name == READ_TOOL_NAME || tool_name == SHELL_TOOL_NAME
 }
 
-/// Whether generic output exceeds `max_len` and will be truncated by the
-/// executor. Self-truncating tools (`read`, `shell`) are not flagged here.
+/// Whether generic output exceeds `max_len` without allocating the full text.
 pub fn generic_output_exceeds_limit(tool_name: &str, output: &ToolOutput, max_len: usize) -> bool {
     if tool_handles_truncation(tool_name) {
         return false;
@@ -45,38 +41,21 @@ pub fn generic_output_exceeds_limit(tool_name: &str, output: &ToolOutput, max_le
     len > max_len
 }
 
-/// Root directory holding spilled oversized tool outputs, one subdirectory
-/// per session (`<data_dir>/run/tool_outputs/<session_id>/`). Shared with
-/// session GC so the layout has a single definition.
+/// Root directory of spilled tool outputs (`<data_dir>/run/tool_outputs/`), shared with session GC.
 pub(crate) fn tool_outputs_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("run").join("tool_outputs")
 }
 
-/// Persist oversized tool output to `<data_dir>/run/tool_outputs/<session>/<call>-<msg>.txt`
-/// before truncation so generic tools never lose the middle or tail. Tools that
-/// manage their own pagination/logging (`read`, `shell`) are skipped. The unique
-/// `message_id` suffix prevents repeated provider `call_id`s across turns from
-/// overwriting an earlier spill still referenced in history. Returns `None` when
-/// output fits or when the spill write fails (caller falls back to plain
-/// truncation).
-pub async fn spill_oversized_tool_output(
+/// Spill oversized output before truncation. Returns `None` on write failure
+/// so the caller falls back to lossy truncation without exposing a partial file.
+pub async fn spill_tool_output(
     data_dir: &Path,
     session_id: &str,
     call_id: &str,
     message_id: &MessageId,
-    tool_name: &str,
-    output: &ToolOutput,
-    max_len: usize,
+    full_text: &str,
 ) -> Option<PathBuf> {
-    if !generic_output_exceeds_limit(tool_name, output, max_len) {
-        return None;
-    }
-    let full_text = if output.success() {
-        content_blocks_to_text(&output.contents)
-    } else {
-        format!("Error: {}", output.error_text())
-    };
-    let dir = tool_outputs_dir(data_dir).join(sanitize_path_component(session_id));
+    let dir = tool_outputs_dir(data_dir).join(sanitize_path_component(session_id, 128));
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
         tracing::warn!(
             "Failed to create tool output spill dir {}: {e}",
@@ -85,8 +64,7 @@ pub async fn spill_oversized_tool_output(
         return None;
     }
     let path = dir.join(spill_file_name(call_id, message_id));
-    // Same 0600 create/truncate helper as shell run logs: spilled tool
-    // output can carry sensitive content.
+    // 0600: spilled output can carry sensitive content.
     let write_result = match crate::utils::spawn::open_log_file(&path).await {
         Ok(mut file) => {
             use tokio::io::AsyncWriteExt as _;
@@ -102,17 +80,16 @@ pub async fn spill_oversized_tool_output(
 }
 
 fn spill_file_name(call_id: &str, message_id: &MessageId) -> String {
-    // Keep the unique suffix intact even when a provider sends a huge call_id.
-    let call: String = sanitize_path_component(call_id).chars().take(96).collect();
+    // Unique `message_id` suffix keeps repeated provider `call_id`s from overwriting.
     format!(
-        "{call}-{}.txt",
-        sanitize_path_component(message_id.as_str())
+        "{}-{}.txt",
+        sanitize_path_component(call_id, 96),
+        sanitize_path_component(message_id.as_str(), 128)
     )
 }
 
-/// Keep only filename-safe characters so provider-supplied IDs cannot escape
-/// the spill directory. Shared with session GC so lookup and cleanup agree.
-pub(crate) fn sanitize_path_component(raw: &str) -> String {
+/// Sanitize a provider-supplied ID into a filename component capped at `max` chars.
+pub(crate) fn sanitize_path_component(raw: &str, max: usize) -> String {
     let cleaned: String = raw
         .chars()
         .map(|c| {
@@ -122,24 +99,13 @@ pub(crate) fn sanitize_path_component(raw: &str) -> String {
                 '_'
             }
         })
-        .take(128)
+        .take(max)
         .collect();
     if cleaned.is_empty() {
         "unknown".to_string()
     } else {
         cleaned
     }
-}
-
-fn truncate_with_spill_notice(text: &str, max_len: usize, spill_path: &Path) -> String {
-    if text.len() <= max_len {
-        return text.to_string();
-    }
-    let notice = format!(
-        "\n\n[Output truncated due to limit. Full output: {}]",
-        spill_path.display()
-    );
-    truncate_keep_edges(text, max_len, &notice)
 }
 
 /// Truncate tool output blocks, skipping tools that manage truncation themselves.
@@ -155,7 +121,11 @@ fn truncate_blocks(
         return blocks.to_vec();
     }
     if let Some(path) = spill_path {
-        let text = truncate_with_spill_notice(&content_blocks_to_text(blocks), max_len, path);
+        let notice = format!(
+            "\n\n[Output truncated due to limit. Full output: {}]",
+            path.display()
+        );
+        let text = truncate_keep_edges(&content_blocks_to_text(blocks), max_len, &notice);
         let mut out = Vec::with_capacity(blocks.len());
         let mut text_emitted = false;
         for block in blocks {
@@ -204,30 +174,9 @@ fn to_content_blocks(blocks: &[crate::types::ToolOutputBlock]) -> Vec<ContentBlo
         .collect()
 }
 
-/// Build a `ToolExecutionResult` from a raw `ToolOutput`.
-/// Handles both success and error cases, applying truncation where appropriate.
+/// Build the `ToolEvent::End` + `Role::Tool` message pair from a raw `ToolOutput`,
+/// applying head+tail truncation and attaching `Full output:` when spilled.
 pub fn build_tool_result(
-    call_id: &str,
-    tool_name: &str,
-    output: &ToolOutput,
-    elapsed_ms: u64,
-    message_id: MessageId,
-    max_tool_output_length: usize,
-) -> (ToolEvent, Message) {
-    build_tool_result_with_spill(
-        call_id,
-        tool_name,
-        output,
-        elapsed_ms,
-        message_id,
-        max_tool_output_length,
-        None,
-    )
-}
-
-/// Same as `build_tool_result`, attaching a spilled full-output path to
-/// truncated success or error text when available.
-pub fn build_tool_result_with_spill(
     call_id: &str,
     tool_name: &str,
     output: &ToolOutput,
@@ -249,14 +198,17 @@ pub fn build_tool_result_with_spill(
         // `read`/`shell` format errors (including footers such as
         // `Log file: <path>`) within `max_tool_output_length` themselves;
         // prepending `Error: ` must not head-truncate that footer away.
-        let full_err = format!("Error: {}", output.error_text());
+        let full_err = full_output_text(output);
         let text = if tool_handles_truncation(tool_name) {
             full_err
+        } else if let Some(path) = spill_path {
+            let notice = format!(
+                "\n\n[Output truncated due to limit. Full output: {}]",
+                path.display()
+            );
+            truncate_keep_edges(&full_err, max_tool_output_length, &notice)
         } else {
-            match spill_path {
-                Some(path) => truncate_with_spill_notice(&full_err, max_tool_output_length, path),
-                None => truncate_keep_edges(&full_err, max_tool_output_length, TRUNCATION_MESSAGE),
-            }
+            truncate_keep_edges(&full_err, max_tool_output_length, TRUNCATION_MESSAGE)
         };
         let blocks = vec![crate::types::ToolOutputBlock::Text { text: text.clone() }];
         let content = vec![ContentBlock::Text { text }];
@@ -308,6 +260,7 @@ pub fn build_cancelled_result(
         0,
         message_id,
         max_tool_output_length,
+        None,
     );
     message.metadata = Some(std::collections::HashMap::from([(
         crate::types::TOOL_CANCELLED_META_KEY.to_string(),
@@ -336,6 +289,15 @@ pub fn log_tool_result(result: &ToolExecutionResult) {
         } else {
             tracing::debug!("Tool {} completed in {}ms", result.tool_call_id, elapsed_ms);
         }
+    }
+}
+
+/// Model-facing plain text of a tool output (also written verbatim to spill files).
+pub(crate) fn full_output_text(output: &ToolOutput) -> String {
+    if output.success() {
+        content_blocks_to_text(&output.contents)
+    } else {
+        format!("Error: {}", output.error_text())
     }
 }
 

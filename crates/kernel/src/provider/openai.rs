@@ -1,7 +1,7 @@
 use crate::event::ContentChunk;
 use crate::provider::{
-    root_cause_message, HttpError, ModelConfig, ModelStream, ModelStreamItem, Provider,
-    ProviderError, ToolCallRequest,
+    root_cause_message, ModelConfig, ModelStream, ModelStreamItem, Provider, ProviderError,
+    ToolCallRequest,
 };
 use crate::types::{FinishReason, Message, Result, Role, ToolDefinition};
 use async_trait::async_trait;
@@ -224,7 +224,7 @@ impl Provider for OpenAIProvider {
             messages,
             crate::utils::image::MAX_REQUEST_IMAGES,
         );
-        let request_body = OpenAIRequest {
+        let mut request_body = OpenAIRequest {
             model: config.model_id.clone(),
             messages: Self::convert_messages(messages),
             tools: if tools.is_empty() {
@@ -238,17 +238,7 @@ impl Provider for OpenAIProvider {
             }),
             max_tokens: config.max_tokens,
             temperature: config.temperature,
-            reasoning_effort: if config.thinking.enabled {
-                Some(
-                    config
-                        .thinking
-                        .effort
-                        .clone()
-                        .unwrap_or_else(|| "medium".to_string()),
-                )
-            } else {
-                None
-            },
+            reasoning_effort: super::reasoning_effort(&config.thinking),
             has_image,
         };
 
@@ -263,34 +253,40 @@ impl Provider for OpenAIProvider {
             );
         }
 
-        let request = self
-            .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", config.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request_body);
-
-        // Inject custom headers from config
-        let request = config
-            .headers
-            .iter()
-            .fold(request, |req, (k, v)| req.header(k, v));
-        let response = request.send().await?;
+        let send = |body: &OpenAIRequest| {
+            let req = self
+                .client
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", config.api_key))
+                .header("Content-Type", "application/json")
+                .json(body);
+            config
+                .headers
+                .iter()
+                .fold(req, |req, (k, v)| req.header(k, v))
+                .send()
+        };
+        let mut response = send(&request_body).await?;
+        if response.status() == reqwest::StatusCode::BAD_REQUEST
+            && request_body.reasoning_effort.is_some()
+        {
+            let status = response.status();
+            let headers = response.headers().clone();
+            let text = response.text().await.unwrap_or_default();
+            if text.to_ascii_lowercase().contains("reasoning") {
+                // Non-reasoning models (e.g. gpt-4o) reject `reasoning_effort`.
+                tracing::debug!("OpenAI endpoint rejected reasoning_effort; retrying without it");
+                request_body.reasoning_effort = None;
+                response = send(&request_body).await?;
+            } else {
+                return Err(super::http_error(status, &text, &headers));
+            }
+        }
         if !response.status().is_success() {
             let status = response.status();
-            let retry_after = super::parse_retry_after(response.headers());
+            let headers = response.headers().clone();
             let text = response.text().await.unwrap_or_default();
-            // Truncate error message if too long
-            let truncated = if text.len() > 200 {
-                format!("{}... (truncated)", &text[..200])
-            } else {
-                text
-            };
-            tracing::error!("OpenAI API error: {} - {}", status, truncated);
-            return Err(ProviderError::Http(HttpError::new(
-                status.as_u16(),
-                retry_after,
-            )));
+            return Err(super::http_error(status, &text, &headers));
         }
 
         tracing::debug!("OpenAI API response received, starting stream processing");

@@ -307,8 +307,9 @@ impl GarbageCollector {
                 )
                 .await;
             }
-            let spill_dir = crate::tools::executor::tool_outputs_dir(self.storage.data_dir())
-                .join(crate::tools::executor::sanitize_path_component(id.as_str()));
+            let spill_dir = crate::tools::executor::tool_outputs_dir(self.storage.data_dir()).join(
+                crate::tools::executor::sanitize_path_component(id.as_str(), 128),
+            );
             if spill_dir.is_dir() {
                 self.execute(
                     SweepAction::Dir {
@@ -401,7 +402,7 @@ impl GarbageCollector {
         // Spill dirs use the same sanitized session-id mapping as the writer.
         let live_spill_dirs: HashSet<String> = live
             .iter()
-            .map(|id| crate::tools::executor::sanitize_path_component(id))
+            .map(|id| crate::tools::executor::sanitize_path_component(id, 128))
             .collect();
         for (base, live_names) in [
             (self.checkpoints_dir(), live),

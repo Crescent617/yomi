@@ -22,7 +22,7 @@ readdir，目录是真相）、隐藏项跳过、符号链接跟随（stow/nix �
 名，tool 为 `tool`，卡片触发器为 `card_trigger`）、`YOMI_DATA_DIR`、
 `YOMI_STATE_DIR`、`YOMI_SESSION_ID`（daemon 通知点与卡片触发器不
 注入）。`pre_tool_use` 另有兼容变量
-`YOMI_HOOK_EVENT`（同 `YOMI_EVENT`；daemon 通知点没有也不继承）。
+`YOMI_HOOK_EVENT`（同 `YOMI_EVENT`；仅 `pre_tool_use` 注入，其余 hook 点显式移除）。
 回连 yomi 走 CLI（如
 `yomi session cat "$YOMI_SESSION_ID"`），不碰 socket。
 
@@ -63,8 +63,7 @@ session；`YOMI_SESSION_ID` 不注入。）
 **退出码**：`0`=放行；`2`=否决，stderr 即原因（带 `[hook:<文件名>]`
 前缀回流给 agent）；其他非零/超时（固定 30s）= hook 自身故障，
 **fail-open 放行** + warn 日志——否决必须是显式行为。通知型事件
-（`turn_*`、daemon）无否决语义：退出码只记日志，不影响流程也不
-中断后续脚本。
+无否决语义：退出码只记日志，不影响流程也不中断后续脚本。
 
 **turn 生命周期钩子**：turn = agent 锚定一条 user 消息到回到 Idle
 的完整周期（= checkpoint 粒度）。**不变量：每次 `turn_start` 恰好配
@@ -127,19 +126,13 @@ CLI；要常驻进程就在脚本里放后台（`nohup … &`），脚本本身�
 
 ### post_tool_use 与 pre_compact
 
-两个点都是通知型：无否决语义，单条 30s 硬顶，故障 fail-open 只记 warn
-日志，与 `turn_start`/`turn_end` 等会话通知点共用一把锁串行执行。
-`/stop` 或 daemon 关停时跳过未开始的脚本并终止在跑脚本。
+通知型点：无否决、不改写输出，单条 30s 硬顶，fail-open；与 `turn_start`/`turn_end` 共用同一会话锁串行执行，`/stop` 或 daemon 关停时终止在跑脚本并跳过后续脚本。
 
-- `post_tool_use`：每个已执行工具的结果写入内存消息缓冲后触发；一批结果全部入缓冲后，按调用顺序逐个 await（不是池内完成顺序）。落盘经 bus 异步进行，`yomi session cat` 可能暂读不到本条结果，审计请以 stdin payload 为准。被 `pre_tool_use` 否决或权限拒绝的调用未执行，不触发；取消批次（含取消前已完成的结果）不触发。不支持改写工具输出。
-- `pre_compact`：判定需要压缩、进入 `Compacting` 之后，实际改写历史
-  之前同步 await；`trigger` 为 `auto`（阈值触发或上下文溢出恢复）或
-  `manual`（`/compact`）。空会话（仅 System/Internal）不触发。
+- `post_tool_use`：一批已执行工具的结果全部写入内存消息缓冲后，按调用顺序逐个 await。落盘经 bus 异步进行，`yomi session cat` 可能暂读不到本条结果，审计以 stdin 为准。`pre_tool_use` 否决、权限拒绝与取消批次（含取消前已完成的结果）不触发。
+- `pre_compact`：进入 `Compacting` 后、改写历史前同步 await；空会话（仅 System/Internal）不触发。
 
 ```json
-// post_tool_use（tool_output_preview 为首个文本块单行预览，截 2000 字符；
-// truncated 表示通用工具输出超过 max_tool_output_length 被截断；落盘成功时
-// 结果附 Full output: 全文路径，写盘失败回退头尾截断无路径；read/shell 自管不置位）
+// post_tool_use
 {"v":1,"session_id":"sess_…","cwd":"/work/dir","hook_event_name":"post_tool_use",
  "tool_name":"web_search","tool_input":{"query":"rust"},"tool_output_preview":"HEAD…Full output: /path…",
  "is_error":false,"duration_ms":123,"truncated":true}
@@ -147,6 +140,8 @@ CLI；要常驻进程就在脚本里放后台（`nohup … &`），脚本本身�
 {"v":1,"session_id":"sess_…","cwd":"/work/dir","hook_event_name":"pre_compact",
  "trigger":"auto","estimated_tokens":180000,"threshold":179200}
 ```
+
+字段口径（`tool_output_preview`、`truncated`、`trigger`、`estimated_tokens`/`threshold`）见 `yomi doc hooks`。
 
 ## tool：自定义工具
 
@@ -183,8 +178,8 @@ stdin 单行 JSON：
 ```
 
 **返回**：`exit 0` → stdout 即工具结果（超过 `max_tool_output_length` 时先把全文
-落盘到 `<data_dir>/run/tool_outputs/`，上下文保留头尾并附 `Full output:` 路径）；
-非零/超时/spawn 失败 → stderr（截 2000 字符，前缀 `[ext:<名>]`）作为
+落盘到 `<data_dir>/run/tool_outputs/<session_id>/`，上下文保留头尾并附 `Full output:` 路径；
+写盘失败仅保留头尾）；非零/超时/spawn 失败 → stderr（截 2000 字符，前缀 `[ext:<名>]`）作为
 tool error 喂回 agent。示例：`examples/tools/stock_quote/`（python，
 20 行，无 SDK）。
 
