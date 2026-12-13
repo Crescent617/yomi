@@ -835,9 +835,9 @@ fn test_convert_empty_tool_message_gets_no_output_placeholder() {
     assert_eq!(blocks[0].text.as_deref(), Some("(no output)"));
 }
 
-/// Compactor sends `reasoning_effort: "none"` to stop server-default reasoning
-/// from eating `summary_max_tokens`; endpoints that reject the field (e.g.
-/// gpt-4o) get one retry without it, while unconfigured models never send it.
+/// Explicitly configured `reasoning_effort` is sent to stop server-default
+/// reasoning; endpoints that reject the field (e.g. gpt-4o) get one retry
+/// without it, while unconfigured models never send it.
 #[tokio::test]
 async fn reasoning_effort_sent_and_dropped_on_400() {
     use crate::provider::ThinkingConfig;

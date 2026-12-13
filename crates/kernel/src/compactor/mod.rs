@@ -22,8 +22,6 @@ pub const DEFAULT_CONTEXT_WINDOW: u32 = 204_800; // 200k
 const KEEP_RECENT_MESSAGES: usize = 0;
 /// Number of recent messages whose tool results survive micro-compaction
 const KEEP_RECENT_TOOL_RESULTS: usize = 5;
-/// Max tokens for summary generation
-const SUMMARY_MAX_TOKENS: u32 = 10_240; // 8k tokens for summary
 /// Minimum useful summary output reserved before compaction is triggered.
 const MIN_SUMMARY_OUTPUT_TOKENS: u32 = 2_048;
 /// Maximum retries after a provider reports that the summary input is too large.
@@ -280,8 +278,6 @@ pub struct Compactor {
     pub keep_recent_messages: usize,
     /// Number of recent messages whose tool results survive micro-compaction
     pub keep_recent_tool_results: usize,
-    /// Max tokens for summary
-    pub summary_max_tokens: u32,
 }
 
 impl Default for Compactor {
@@ -291,7 +287,6 @@ impl Default for Compactor {
             threshold_ratio: DEFAULT_THRESHOLD_RATIO,
             keep_recent_messages: KEEP_RECENT_MESSAGES,
             keep_recent_tool_results: KEEP_RECENT_TOOL_RESULTS,
-            summary_max_tokens: SUMMARY_MAX_TOKENS,
         }
     }
 }
@@ -302,21 +297,19 @@ impl Compactor {
         threshold_ratio: f32,
         keep_recent_messages: usize,
         keep_recent_tool_results: usize,
-        summary_max_tokens: u32,
     ) -> Self {
         Self {
             micro_compact_enabled: false,
             threshold_ratio,
             keep_recent_messages,
             keep_recent_tool_results,
-            summary_max_tokens,
         }
     }
 
     fn summary_reserve(&self) -> u32 {
         CONTEXT_SAFETY_BUFFER_TOKENS
             .saturating_add(crate::utils::tokens::estimate_tokens(SUMMARY_PROMPT) as u32)
-            .saturating_add(MIN_SUMMARY_OUTPUT_TOKENS.min(self.summary_max_tokens))
+            .saturating_add(MIN_SUMMARY_OUTPUT_TOKENS)
     }
 
     /// The fixed remaining-token and summary reserves are applied only when the
@@ -485,7 +478,6 @@ impl Compactor {
                 attempt_tools,
                 Arc::clone(&provider),
                 model_config,
-                self.summary_max_tokens,
                 overflow_retries > 0,
                 cancel_token.clone(),
             )
@@ -588,7 +580,6 @@ async fn generate_summary(
     tools: &[Arc<crate::types::ToolDefinition>],
     provider: Arc<dyn Provider>,
     model_config: &ModelConfig,
-    summary_max_tokens: u32,
     history_truncated: bool,
     cancel_token: Option<CancellationToken>,
 ) -> Result<(String, crate::provider::TokenUsage), CompactionError> {
@@ -607,31 +598,11 @@ async fn generate_summary(
     };
     summary_messages.push(Arc::new(Message::user(prompt)));
 
-    let summary_config = crate::provider::resolve_request_config(
-        &summary_messages,
-        tools,
-        &ModelConfig {
-            max_tokens: Some(summary_max_tokens),
-            thinking: match model_config.provider {
-                crate::config::ModelProvider::OpenAI
-                | crate::config::ModelProvider::OpenAIResponse => {
-                    crate::provider::ThinkingConfig {
-                        enabled: false,
-                        budget_tokens: 0,
-                        // Reasoning models otherwise burn `summary_max_tokens`
-                        // on hidden reasoning and truncate `<summary>`.
-                        effort: Some("none".to_string()),
-                    }
-                }
-                // Anthropic already disables thinking when `thinking` is omitted.
-                crate::config::ModelProvider::Anthropic => {
-                    crate::provider::ThinkingConfig::default()
-                }
-            },
-            ..model_config.clone()
-        },
-    )
-    .map_err(CompactionError::from)?;
+    // Keep the session's model parameters (output limit, thinking, sampling)
+    // unchanged so the compaction request matches a normal agent turn.
+    let summary_config =
+        crate::provider::resolve_request_config(&summary_messages, tools, model_config)
+            .map_err(CompactionError::from)?;
 
     // Spawn provider request in a separate task to allow cancellation
     let summary_messages_clone = summary_messages;

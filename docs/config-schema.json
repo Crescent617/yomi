@@ -190,12 +190,6 @@
           "description": "Whether client-side micro-compaction is enabled",
           "type": "boolean"
         },
-        "summary_max_tokens": {
-          "description": "Max tokens for summary",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
-        },
         "threshold_ratio": {
           "description": "Ratio (0.0–1.0) of the context window at which compaction is triggered",
           "format": "float",
