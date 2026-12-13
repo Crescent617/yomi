@@ -32,7 +32,9 @@ pub fn estimate_request_input_tokens(
 ///
 /// Providers must not mutate or infer output limits. Callers resolve the limit
 /// once from the exact messages/tools they are about to send, then pass the
-/// returned config unchanged to the provider.
+/// returned config unchanged to the provider. Insufficient remaining context
+/// returns [`ProviderError::ContextOverflow`]; contradictory static settings
+/// return [`ProviderError::Config`].
 pub fn resolve_request_config(
     messages: &[Arc<Message>],
     tools: &[Arc<ToolDefinition>],
@@ -44,29 +46,30 @@ pub fn resolve_request_config(
         .saturating_sub(input_tokens)
         .saturating_sub(CONTEXT_SAFETY_BUFFER_TOKENS);
     if available_output == 0 {
-        return Err(ProviderError::Config(format!(
-            "Insufficient context for model output: context_window={}, estimated_input={}, safety_buffer={}",
+        return Err(ProviderError::ContextOverflow(format!(
+            "context_window={}, estimated_input={}, safety_buffer={}",
             config.context_window, input_tokens, CONTEXT_SAFETY_BUFFER_TOKENS
         )));
     }
 
-    let resolved_max_tokens = config
-        .max_tokens
-        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
-        .min(available_output);
-    if resolved_max_tokens == 0 {
+    let requested_max_tokens = config.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+    if requested_max_tokens == 0 {
         return Err(ProviderError::Config(
-            "Resolved max_tokens must be greater than 0".to_string(),
+            "max_tokens must be greater than 0".to_string(),
         ));
     }
-    if config.provider == crate::config::ModelProvider::Anthropic
-        && config.thinking.enabled
-        && config.thinking.budget_tokens >= resolved_max_tokens
-    {
-        return Err(ProviderError::Config(format!(
-            "Anthropic thinking budget ({}) must be smaller than resolved max_tokens ({resolved_max_tokens})",
-            config.thinking.budget_tokens
-        )));
+    let resolved_max_tokens = requested_max_tokens.min(available_output);
+    if let Some(budget) = config.thinking_budget() {
+        if budget >= resolved_max_tokens {
+            if resolved_max_tokens < requested_max_tokens {
+                return Err(ProviderError::ContextOverflow(format!(
+                    "remaining output ({resolved_max_tokens}) cannot fit thinking budget ({budget})"
+                )));
+            }
+            return Err(ProviderError::Config(format!(
+                "thinking budget ({budget}) must be smaller than max_tokens ({resolved_max_tokens})"
+            )));
+        }
     }
 
     let mut resolved = config.clone();
@@ -173,10 +176,95 @@ pub struct ThinkingConfig {
     pub enabled: bool,
     /// Maximum tokens for thinking (Anthropic `budget_tokens`)
     pub budget_tokens: u32,
-    /// Reasoning effort / output quality level (low/medium/high)
-    /// Used for `OpenAI` `reasoning_effort` and `Anthropic` `output_config.effort`
+    /// Reasoning effort / output quality level (`low`/`medium`/`high`, plus OpenAI `none`/`minimal`).
+    /// Sent whenever set (even with `enabled = false`, e.g. OpenAI `"none"` to disable
+    /// server-default reasoning); when `None`, defaults to `"medium"` only if `enabled`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+}
+
+impl ThinkingConfig {
+    /// Resolve the OpenAI `reasoning_effort` / Responses `reasoning.effort` value.
+    /// `None` omits the field so non-reasoning models (e.g. `gpt-4o`) are unaffected.
+    pub fn reasoning_effort(&self) -> Option<String> {
+        self.effort
+            .clone()
+            .or_else(|| self.enabled.then(|| "medium".to_string()))
+    }
+
+    /// Whether the resolved effort turns reasoning on (`"none"` explicitly disables it).
+    pub fn is_reasoning_active(&self) -> bool {
+        self.reasoning_effort().is_some_and(|e| e != "none")
+    }
+}
+
+/// Structured error detail shared by OpenAI (`error.code`) and Anthropic (`error.type`).
+#[derive(Debug, serde::Deserialize)]
+struct ApiErrorEnvelope {
+    error: Option<ApiErrorDetail>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ApiErrorDetail {
+    /// OpenAI `error.code` (string, or numeric on OpenAI-compatible APIs).
+    code: Option<serde_json::Value>,
+    /// Anthropic `error.type`; Responses errors can carry both `code` and `type`.
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    param: Option<String>,
+    message: Option<String>,
+}
+
+impl ApiErrorDetail {
+    /// Specific `code` when present, falling back to `type`.
+    fn code(&self) -> Option<String> {
+        match &self.code {
+            Some(serde_json::Value::String(code)) => Some(code.clone()),
+            Some(serde_json::Value::Number(code)) => Some(code.to_string()),
+            _ => self.kind.clone(),
+        }
+    }
+}
+
+impl ApiErrorEnvelope {
+    fn parse(body: &str) -> Option<Self> {
+        serde_json::from_str(body).ok()
+    }
+}
+
+/// Whether a 400 body says one of `params` is unrecognized (as on gpt-4o),
+/// rather than an invalid value (e.g. `"none"` on o1) or an unrelated parameter
+/// error — dropping the field on the latter would silently change semantics.
+pub(crate) fn is_unsupported_param(body: &str, params: &[&str]) -> bool {
+    if let Some(envelope) = ApiErrorEnvelope::parse(body) {
+        if let Some(detail) = envelope.error {
+            if let Some(param) = detail.param.as_deref() {
+                if !params.contains(&param) {
+                    return false;
+                }
+            }
+            if detail
+                .code()
+                .as_deref()
+                .is_some_and(|c| matches!(c, "unsupported_parameter" | "unknown_parameter"))
+            {
+                return true;
+            }
+            return detail
+                .message
+                .as_deref()
+                .is_some_and(|m| is_unrecognized_param_message(m, params));
+        }
+    }
+    is_unrecognized_param_message(body, params)
+}
+
+fn is_unrecognized_param_message(message: &str, params: &[&str]) -> bool {
+    let lower = message.to_ascii_lowercase();
+    params.iter().any(|p| lower.contains(p))
+        && (lower.contains("unrecognized request argument")
+            || lower.contains("unknown parameter")
+            || lower.contains("unsupported parameter"))
 }
 
 impl Default for ThinkingConfig {
@@ -240,6 +328,14 @@ impl ModelConfig {
     pub const fn has_api_key(&self) -> bool {
         !self.api_key.is_empty()
     }
+
+    /// Provider-enforced thinking budget that `max_tokens` must strictly exceed
+    /// (Anthropic extended thinking). Used by both request budgeting and the
+    /// compactor's trigger reserve so the constraint lives in one place.
+    pub fn thinking_budget(&self) -> Option<u32> {
+        (self.provider == crate::config::ModelProvider::Anthropic && self.thinking.enabled)
+            .then_some(self.thinking.budget_tokens)
+    }
 }
 
 /// HTTP error with status code for retry decisions
@@ -282,6 +378,84 @@ pub(crate) fn parse_retry_after(
         .map(std::time::Duration::from_secs)
 }
 
+/// Build a provider error from a non-2xx response (UTF-8-safe log truncation).
+/// Context-window rejections (HTTP 400/413) become [`ProviderError::ContextOverflow`];
+/// everything else stays [`ProviderError::Http`] with its `Retry-After` hint.
+pub(crate) fn http_error(
+    status: reqwest::StatusCode,
+    body: &str,
+    headers: &reqwest::header::HeaderMap,
+) -> ProviderError {
+    let truncated: String = body.chars().take(200).collect();
+    let suffix = if body.chars().count() > 200 {
+        "... (truncated)"
+    } else {
+        ""
+    };
+    tracing::error!("Provider API error: {status} - {truncated}{suffix}");
+
+    if status == reqwest::StatusCode::BAD_REQUEST
+        || status == reqwest::StatusCode::PAYLOAD_TOO_LARGE
+    {
+        let detail = ApiErrorEnvelope::parse(body).and_then(|e| e.error);
+        let code = detail.as_ref().and_then(ApiErrorDetail::code);
+        let message = detail
+            .and_then(|d| d.message)
+            .unwrap_or_else(|| body.to_string());
+        if is_context_overflow_rejection(code.as_deref(), &message) {
+            return ProviderError::ContextOverflow(message);
+        }
+    }
+
+    ProviderError::Http(HttpError::new(status.as_u16(), parse_retry_after(headers)))
+}
+
+/// Shared classification of provider error codes (OpenAI `code` / Anthropic `type`).
+pub(crate) fn is_transient_api_code(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some(
+            "server_error"
+                | "internal_server_error"
+                | "api_error"
+                | "rate_limit_exceeded"
+                | "rate_limited"
+                | "rate_limit_error"
+                | "overloaded"
+                | "overloaded_error"
+                | "service_unavailable"
+                | "temporarily_unavailable"
+                | "timeout"
+                | "api_timeout_error"
+        )
+    )
+}
+
+fn is_context_overflow_code(code: &str) -> bool {
+    matches!(
+        code.to_ascii_lowercase().as_str(),
+        "context_length_exceeded" | "input_too_long" | "prompt_too_long" | "request_too_large"
+    )
+}
+
+fn is_context_overflow_message(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    message.contains("context_length_exceeded")
+        || message.contains("input_too_long")
+        || message.contains("context window")
+        || message.contains("context length")
+        || message.contains("maximum context")
+        || message.contains("max context")
+        || message.contains("input tokens exceed")
+        || message.contains("input exceeds")
+        || message.contains("prompt is too long")
+        || message.contains("insufficient context")
+}
+
+fn is_context_overflow_rejection(code: Option<&str>, message: &str) -> bool {
+    code.is_some_and(is_context_overflow_code) || is_context_overflow_message(message)
+}
+
 /// Provider error type using thiserror
 #[derive(Error, Debug, Clone)]
 pub enum ProviderError {
@@ -313,40 +487,38 @@ pub enum ProviderError {
         retryable: bool,
     },
 
+    /// Input exceeded the context window, or remaining context cannot fit the
+    /// configured output/thinking budget. Trimming history can make room.
+    #[error("Context overflow: {0}")]
+    ContextOverflow(String),
+
     /// Configuration error
     #[error("Configuration error: {0}")]
     Config(String),
 }
 
 impl ProviderError {
-    /// Returns true when the provider rejected the request because the input exceeded its context window.
-    pub fn is_context_overflow(&self) -> bool {
-        let contains_overflow = |message: &str| {
-            let message = message.to_ascii_lowercase();
-            message.contains("context_length_exceeded")
-                || message.contains("input_too_long")
-                || message.contains("context window")
-                || message.contains("context length")
-                || message.contains("maximum context")
-                || message.contains("max context")
-                || message.contains("input tokens exceed")
-                || message.contains("input exceeds")
-                || message.contains("prompt is too long")
-                || message.contains("insufficient context")
-        };
-        match self {
-            ProviderError::Api { code, message, .. } => {
-                code.as_deref().is_some_and(|code| {
-                    code.eq_ignore_ascii_case("context_length_exceeded")
-                        || code.eq_ignore_ascii_case("input_too_long")
-                        || code.eq_ignore_ascii_case("prompt_too_long")
-                }) || contains_overflow(message)
+    /// Classify a provider-reported API error (HTTP body or in-stream error event).
+    pub(crate) fn from_api_rejection(
+        code: Option<String>,
+        message: String,
+        retryable: bool,
+    ) -> Self {
+        if is_context_overflow_rejection(code.as_deref(), &message) {
+            Self::ContextOverflow(message)
+        } else {
+            Self::Api {
+                code,
+                message,
+                retryable,
             }
-            ProviderError::Parse(message) | ProviderError::Config(message) => {
-                contains_overflow(message)
-            }
-            _ => false,
         }
+    }
+
+    /// Returns true when the request exceeded the context window or remaining
+    /// context cannot fit the configured output budget.
+    pub const fn is_context_overflow(&self) -> bool {
+        matches!(self, Self::ContextOverflow(_))
     }
 
     /// Returns true if this error is retryable
@@ -355,7 +527,9 @@ impl ProviderError {
             ProviderError::Http(e) => e.is_retryable(),
             ProviderError::Timeout(_) | ProviderError::Request(_) | ProviderError::Sse(_) => true,
             ProviderError::Api { retryable, .. } => *retryable,
-            ProviderError::Parse(_) | ProviderError::Config(_) => false,
+            ProviderError::ContextOverflow(_)
+            | ProviderError::Parse(_)
+            | ProviderError::Config(_) => false,
         }
     }
 

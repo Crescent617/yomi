@@ -834,3 +834,109 @@ fn test_convert_empty_tool_message_gets_no_output_placeholder() {
     assert_eq!(blocks.len(), 1);
     assert_eq!(blocks[0].text.as_deref(), Some("(no output)"));
 }
+
+/// Explicitly configured `reasoning_effort` is sent to stop server-default
+/// reasoning; endpoints that reject the field (e.g. gpt-4o) get one retry
+/// without it, while unconfigured models never send it.
+#[tokio::test]
+async fn reasoning_effort_sent_and_dropped_on_400() {
+    use crate::provider::ThinkingConfig;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = Arc::clone(&calls);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let calls = Arc::clone(&calls_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+                    {
+                        break pos;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let content_length: usize = headers
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                while buf.len() - header_end < content_length {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body: serde_json::Value =
+                    serde_json::from_slice(&buf[header_end..header_end + content_length]).unwrap();
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let (status, resp_body) = if n == 0 {
+                    assert_eq!(body["reasoning_effort"], "none");
+                    (
+                        "400 Bad Request",
+                        r#"{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}"#.to_string(),
+                    )
+                } else {
+                    assert!(body.get("reasoning_effort").is_none());
+                    (
+                        "200 OK",
+                        concat!(
+                            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"<summary>ok</summary>\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n",
+                        )
+                        .to_string(),
+                    )
+                };
+                let content_type = if n == 0 {
+                    "application/json"
+                } else {
+                    "text/event-stream"
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let provider = OpenAIProvider::new().unwrap();
+    let config = ModelConfig {
+        model_id: "stub".to_string(),
+        endpoint: format!("http://{addr}"),
+        api_key: "k".to_string(),
+        max_tokens: Some(512),
+        thinking: ThinkingConfig {
+            enabled: false,
+            budget_tokens: 0,
+            effort: Some("none".to_string()),
+        },
+        ..Default::default()
+    };
+    let messages = vec![Arc::new(Message::user("hi"))];
+    let mut stream = provider.stream(&messages, &[], &config).await.unwrap();
+    let mut text = String::new();
+    while let Some(item) = stream.next().await {
+        if let ModelStreamItem::Chunk(ContentChunk::Text(t)) = item.unwrap() {
+            text.push_str(&t);
+        }
+    }
+    assert_eq!(text, "<summary>ok</summary>");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}

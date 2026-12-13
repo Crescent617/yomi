@@ -791,14 +791,7 @@ impl Conductor {
         );
         let skills = self.agent_shared.skill_loader.load(skill_folders).await;
 
-        // Clone AgentShared so we can mutate skill_folders per-session
-        // （追加 workspace 供 skill_load 工具按名解析；与 loader 同一目录
-        // 列表（重复留最后），工具 rev 扫描与分层合并同胜者）
-        let mut base_clone: AgentShared = (*self.agent_shared).clone();
-        base_clone.skill_folders = crate::skill::session_skill_folders(
-            &self.agent_shared.skill_folders,
-            workspace_skill_dir.clone(),
-        );
+        let base_clone: AgentShared = (*self.agent_shared).clone();
 
         let working_dir = cwd.clone();
 

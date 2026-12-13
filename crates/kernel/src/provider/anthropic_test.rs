@@ -187,6 +187,23 @@ fn test_premature_end_is_retryable_and_does_not_flush_partial_tool_call() {
 }
 
 #[test]
+fn test_stream_state_error_event_classification() {
+    let mut state = AnthropicStreamState::new();
+    let err = state
+        .process(r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#)
+        .unwrap_err();
+    assert!(!err.is_context_overflow());
+    assert!(err.is_retryable(), "{err}");
+
+    let mut state = AnthropicStreamState::new();
+    let err = state
+        .process(r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 213501 tokens > 200000 maximum"}}"#)
+        .unwrap_err();
+    assert!(err.is_context_overflow(), "{err}");
+    assert!(!err.is_retryable());
+}
+
+#[test]
 fn test_unknown_anthropic_content_block_is_a_parse_error() {
     let mut state = AnthropicStreamState::new();
     let error = state

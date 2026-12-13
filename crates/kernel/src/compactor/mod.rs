@@ -22,8 +22,6 @@ pub const DEFAULT_CONTEXT_WINDOW: u32 = 204_800; // 200k
 const KEEP_RECENT_MESSAGES: usize = 0;
 /// Number of recent messages whose tool results survive micro-compaction
 const KEEP_RECENT_TOOL_RESULTS: usize = 5;
-/// Max tokens for summary generation
-const SUMMARY_MAX_TOKENS: u32 = 10_240; // 8k tokens for summary
 /// Minimum useful summary output reserved before compaction is triggered.
 const MIN_SUMMARY_OUTPUT_TOKENS: u32 = 2_048;
 /// Maximum retries after a provider reports that the summary input is too large.
@@ -32,6 +30,145 @@ const MAX_CONTEXT_OVERFLOW_RETRIES: usize = 3;
 const CONTEXT_OVERFLOW_TRIM_PERCENT: usize = 20;
 /// Summary prompt for full compaction
 const SUMMARY_PROMPT: &str = include_str!("summary_prompt.txt");
+/// Appended to the summary prompt on overflow retries after trimming history.
+const TRUNCATED_HISTORY_NOTE: &str = "\n\n[Note: The oldest portion of the conversation was truncated to fit the context window. Do not infer or reconstruct the missing beginning; summarize only from the available history.]";
+/// Maximum number of recently loaded skills / modified files listed in the handoff.
+const MAX_RECOVERY_ITEMS: usize = 10;
+
+/// Deterministic handoff hints extracted from history so post-compaction
+/// recovery does not rely on the summarizer remembering them.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RecoveryContext {
+    skills: Vec<String>,
+    files: Vec<String>,
+}
+
+impl RecoveryContext {
+    /// Collect recently loaded skills and modified files (most recent first).
+    /// Only calls with a matching successful tool result in the same batch
+    /// are included, so rejected writes and dangling calls never enter the
+    /// handoff list.
+    fn extract(messages: &[Arc<Message>]) -> Self {
+        let mut skills = Vec::new();
+        let mut files = Vec::new();
+        for (idx, message) in messages.iter().enumerate().rev() {
+            if message.role != Role::Assistant {
+                continue;
+            }
+            let Some(calls) = &message.tool_calls else {
+                continue;
+            };
+            // Callers pass sanitized history, where a valid tool-call batch
+            // is immediately followed by its results. Match within this
+            // batch so a `call_id` reused in a later turn is not excluded
+            // by an earlier turn's failure.
+            let batch_end = (idx + 1 + calls.len()).min(messages.len());
+            let results = &messages[idx + 1..batch_end];
+            for call in calls.iter().rev() {
+                let succeeded = results.iter().any(|result| {
+                    result.role == Role::Tool
+                        && result.tool_call_id.as_deref() == Some(call.id.as_str())
+                        && !result.is_tool_error()
+                });
+                if !succeeded {
+                    continue;
+                }
+                match call.name.as_str() {
+                    "skill" => {
+                        // Removed `skill` tool (pre-removal transcripts only);
+                        // skills now load via `read` on `*SKILL.md`.
+                        let target = call.arguments["path"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| call.arguments["name"].as_str().filter(|s| !s.is_empty()));
+                        if let Some(target) = target {
+                            push_unique_capped(&mut skills, target.to_string());
+                        }
+                    }
+                    "read" => {
+                        // yomi loads skills by reading SKILL.md from the
+                        // `# Skills` index.
+                        if let Some(label) = call.arguments["path"]
+                            .as_str()
+                            .and_then(skill_label_from_read)
+                        {
+                            push_unique_capped(&mut skills, label);
+                        }
+                    }
+                    "edit" => {
+                        if let Some(path) =
+                            call.arguments["path"].as_str().filter(|s| !s.is_empty())
+                        {
+                            push_unique_capped(&mut files, path.to_string());
+                        }
+                    }
+                    "write" => {
+                        if let Some(path) = call.arguments["file_path"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                        {
+                            push_unique_capped(&mut files, path.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self { skills, files }
+    }
+
+    fn append_handoff(&self, out: &mut String) {
+        if !self.skills.is_empty() {
+            out.push_str(
+                "\n\nPreviously loaded skills (re-read SKILL.md at the given path or its `# Skills` index entry if still relevant): ",
+            );
+            out.push_str(
+                &self
+                    .skills
+                    .iter()
+                    .map(|s| format!("`{s}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+        if !self.files.is_empty() {
+            out.push_str("\n\nRecently modified files (re-read before editing): ");
+            out.push_str(
+                &self
+                    .files
+                    .iter()
+                    .map(|s| format!("`{s}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+    }
+}
+
+/// Label a `read` of `*SKILL.md` as `<dir-name> (<path>)` so the handoff
+/// carries both the index name and a directly readable path (nested suite
+/// skills are not listed in `# Skills`). Non-skill reads return `None`.
+fn skill_label_from_read(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    if !crate::skill::is_skill_file(p) {
+        return None;
+    }
+    match p
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|s| s.to_str())
+    {
+        Some(dir) => Some(format!("{dir} ({path})")),
+        None => Some(path.to_string()),
+    }
+}
+
+fn push_unique_capped(items: &mut Vec<String>, item: String) {
+    let item = item.replace(['\r', '\n'], " ");
+    if items.len() < MAX_RECOVERY_ITEMS && !items.contains(&item) {
+        items.push(item);
+    }
+}
 
 /// Compaction result containing compacted messages and token usage
 #[derive(Debug, Clone)]
@@ -69,10 +206,11 @@ impl CompactionError {
 
 impl From<crate::provider::ProviderError> for CompactionError {
     fn from(error: crate::provider::ProviderError) -> Self {
-        if error.is_context_overflow() {
-            Self::ContextOverflow(error.to_string())
-        } else {
-            Self::Api(error.to_string())
+        match error {
+            crate::provider::ProviderError::ContextOverflow(message) => {
+                Self::ContextOverflow(message)
+            }
+            other => Self::Api(other.to_string()),
         }
     }
 }
@@ -107,21 +245,10 @@ fn trim_oldest_context_rounds(messages: &[Arc<Message>]) -> Option<Vec<Arc<Messa
     let drop_count = (rounds.len() * CONTEXT_OVERFLOW_TRIM_PERCENT / 100).max(1);
     let keep_from = drop_count.min(rounds.len() - 1);
     let mut trimmed = system;
+    // Every retained round starts with `Role::User` (only `rounds[0]` could
+    // start otherwise, and `keep_from >= 1` always skips it).
     trimmed.extend(rounds.into_iter().skip(keep_from).flatten());
     clear_stale_token_usage(&mut trimmed);
-
-    let first_non_system = trimmed.iter().find(|message| message.role != Role::System);
-    if first_non_system.is_some_and(|message| message.role != Role::User) {
-        trimmed.insert(
-            trimmed
-                .iter()
-                .position(|message| message.role != Role::System)
-                .unwrap_or(trimmed.len()),
-            Arc::new(Message::user(
-                "[Earlier conversation was truncated for compaction retry.]",
-            )),
-        );
-    }
     Some(trimmed)
 }
 
@@ -137,8 +264,6 @@ pub struct Compactor {
     pub keep_recent_messages: usize,
     /// Number of recent messages whose tool results survive micro-compaction
     pub keep_recent_tool_results: usize,
-    /// Max tokens for summary
-    pub summary_max_tokens: u32,
 }
 
 impl Default for Compactor {
@@ -148,7 +273,6 @@ impl Default for Compactor {
             threshold_ratio: DEFAULT_THRESHOLD_RATIO,
             keep_recent_messages: KEEP_RECENT_MESSAGES,
             keep_recent_tool_results: KEEP_RECENT_TOOL_RESULTS,
-            summary_max_tokens: SUMMARY_MAX_TOKENS,
         }
     }
 }
@@ -159,35 +283,37 @@ impl Compactor {
         threshold_ratio: f32,
         keep_recent_messages: usize,
         keep_recent_tool_results: usize,
-        summary_max_tokens: u32,
     ) -> Self {
         Self {
             micro_compact_enabled: false,
             threshold_ratio,
             keep_recent_messages,
             keep_recent_tool_results,
-            summary_max_tokens,
         }
     }
 
-    fn summary_reserve(&self) -> u32 {
+    fn summary_reserve(&self, model_config: &ModelConfig) -> u32 {
+        // Reserve the provider-enforced thinking budget alongside the visible
+        // summary so the first untrimmed summary request fits both.
         CONTEXT_SAFETY_BUFFER_TOKENS
             .saturating_add(crate::utils::tokens::estimate_tokens(SUMMARY_PROMPT) as u32)
-            .saturating_add(MIN_SUMMARY_OUTPUT_TOKENS.min(self.summary_max_tokens))
+            .saturating_add(MIN_SUMMARY_OUTPUT_TOKENS)
+            .saturating_add(model_config.thinking_budget().unwrap_or(0))
     }
 
     /// The fixed remaining-token and summary reserves are applied only when the
     /// context window can fit them. Smaller windows retain the ratio policy and
     /// let request budgeting report insufficient context explicitly.
     #[allow(clippy::cast_precision_loss)]
-    pub fn threshold(&self, context_window: u32) -> u32 {
+    pub fn threshold(&self, model_config: &ModelConfig) -> u32 {
+        let context_window = model_config.context_window;
         let ratio_threshold = (context_window as f32 * self.threshold_ratio) as u32;
         let remaining_tokens_threshold = context_window
             .checked_sub(DEFAULT_COMPACTION_REMAINING_TOKENS)
             .filter(|&threshold| threshold > 0)
             .unwrap_or(u32::MAX);
         let summary_threshold = context_window
-            .checked_sub(self.summary_reserve())
+            .checked_sub(self.summary_reserve(model_config))
             .filter(|&threshold| threshold > 0)
             .unwrap_or(u32::MAX);
 
@@ -222,7 +348,7 @@ impl Compactor {
     ) -> bool {
         let provider_messages = crate::agent::MessageBuffer::sanitized_model_messages(messages);
         let estimated_tokens = Self::calculate_tokens(&provider_messages, tools, model_config);
-        let threshold = self.threshold(model_config.context_window);
+        let threshold = self.threshold(model_config);
         let should_compact = estimated_tokens >= threshold;
         if should_compact {
             tracing::info!(
@@ -231,7 +357,7 @@ impl Compactor {
                 context_window = model_config.context_window,
                 threshold_ratio = self.threshold_ratio,
                 remaining_tokens_reserve = DEFAULT_COMPACTION_REMAINING_TOKENS,
-                summary_reserve = self.summary_reserve(),
+                summary_reserve = self.summary_reserve(model_config),
                 "auto-compaction threshold reached"
             );
         }
@@ -299,14 +425,17 @@ impl Compactor {
     ) -> Result<CompactionResult, CompactionError> {
         // System messages stay in the summary request for prompt-cache sharing,
         // but are not returned because Agent::apply_compacted_messages preserves
-        // the original system prompt separately.
-        let non_system: Vec<_> = messages
+        // the original system prompt separately. Both the summary input and the
+        // retained suffix come from the same sanitized provider-facing view.
+        let mut summary_input = crate::agent::MessageBuffer::sanitized_model_messages(messages);
+        let mut non_system: Vec<_> = summary_input
             .iter()
-            .filter(|message| !matches!(message.role, Role::System | Role::Internal))
+            .filter(|message| message.role != Role::System)
             .cloned()
             .collect();
 
         if non_system.len() <= self.keep_recent_messages {
+            clear_stale_token_usage(&mut non_system);
             return Ok(CompactionResult::new(
                 non_system,
                 crate::provider::TokenUsage::default(),
@@ -327,8 +456,9 @@ impl Compactor {
             }
         }
         let recent = non_system[recent_start..].to_vec();
+        // Extract before overflow trimming; sanitized batches exclude dangling calls.
+        let recovery = RecoveryContext::extract(&summary_input);
 
-        let mut summary_input = crate::agent::MessageBuffer::sanitized_model_messages(messages);
         let mut overflow_retries = 0;
         let (summary_text, token_usage) = loop {
             // Overflow retries already broke the shared prompt-cache prefix, so
@@ -340,7 +470,7 @@ impl Compactor {
                 attempt_tools,
                 Arc::clone(&provider),
                 model_config,
-                self.summary_max_tokens,
+                overflow_retries > 0,
                 cancel_token.clone(),
             )
             .await
@@ -369,7 +499,7 @@ impl Compactor {
         // Store a continuation instruction with the durable summary so the next
         // normal turn resumes the unfinished task instead of acknowledging the
         // compaction event.
-        let summary = Message::user(build_continuation_summary(&summary_text));
+        let summary = Message::user(build_continuation_summary(&summary_text, &recovery));
         // Reconstruct: summary + recent (system_msgs NOT included)
         let mut result: Vec<Arc<Message>> =
             std::iter::once(Arc::new(summary)).chain(recent).collect();
@@ -435,6 +565,7 @@ impl Compactor {
 }
 
 /// Generate summary using API call.
+/// `messages` must already be sanitized via `MessageBuffer::sanitized_model_messages`.
 /// Returns (summary, `token_usage`) or Err if cancelled or API fails.
 #[allow(clippy::semicolon_if_nothing_returned)]
 async fn generate_summary(
@@ -442,29 +573,29 @@ async fn generate_summary(
     tools: &[Arc<crate::types::ToolDefinition>],
     provider: Arc<dyn Provider>,
     model_config: &ModelConfig,
-    summary_max_tokens: u32,
+    history_truncated: bool,
     cancel_token: Option<CancellationToken>,
 ) -> Result<(String, crate::provider::TokenUsage), CompactionError> {
-    use crate::agent::MessageBuffer;
-
-    let messages = MessageBuffer::sanitized_model_messages(messages);
-
     // Reuse the normal conversation system prompt and history so the compactor
     // request can share the provider's prompt cache prefix. Compact-specific
     // instructions are appended as the final user message.
-    let mut summary_messages = messages;
-    summary_messages.push(Arc::new(Message::user(SUMMARY_PROMPT)));
+    let mut summary_messages = messages.to_vec();
+    let prompt = if history_truncated {
+        format!("{SUMMARY_PROMPT}{TRUNCATED_HISTORY_NOTE}")
+    } else {
+        SUMMARY_PROMPT.to_string()
+    };
+    summary_messages.push(Arc::new(Message::user(prompt)));
 
-    let summary_config = crate::provider::resolve_request_config(
-        &summary_messages,
-        tools,
-        &ModelConfig {
-            max_tokens: Some(summary_max_tokens),
-            thinking: crate::provider::ThinkingConfig::default(),
-            ..model_config.clone()
-        },
-    )
-    .map_err(CompactionError::from)?;
+    // Keep the session's model parameters (output limit, thinking, sampling)
+    // unchanged so the compaction request matches a normal agent turn.
+    let summary_config =
+        crate::provider::resolve_request_config(&summary_messages, tools, model_config)
+            .map_err(CompactionError::from)?;
+    let output_clamped = summary_config.max_tokens.unwrap_or_default()
+        < model_config
+            .max_tokens
+            .unwrap_or(crate::provider::DEFAULT_MAX_OUTPUT_TOKENS);
 
     // Spawn provider request in a separate task to allow cancellation
     let summary_messages_clone = summary_messages;
@@ -546,6 +677,13 @@ async fn generate_summary(
         }
     }
     if finish_reason != Some(FinishReason::Stop) {
+        if finish_reason == Some(FinishReason::MaxTokens) && output_clamped {
+            // Trimming oldest rounds frees remaining context so the next
+            // attempt gets a larger output budget without touching model config.
+            return Err(CompactionError::ContextOverflow(
+                "Summary output truncated at context-clamped max_tokens".to_string(),
+            ));
+        }
         return Err(CompactionError::Api(format!(
             "Summary generation did not finish normally: {finish_reason:?}"
         )));
@@ -560,15 +698,20 @@ async fn generate_summary(
 }
 
 /// Build the user-facing continuation message stored after compaction.
-fn build_continuation_summary(summary: &str) -> String {
-    format!(
-        "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n{summary}\n\nContinue the conversation from where it left off without asking the user to repeat information already included here. Resume the latest unfinished task directly. Re-read files and reload skills mentioned in the summary before relying on their contents. Do not acknowledge this summary, do not recap the conversation, and do not preface the response with phrases such as \"I'll continue\"."
-    )
+fn build_continuation_summary(summary: &str, recovery: &RecoveryContext) -> String {
+    let mut out = format!(
+        "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n{summary}"
+    );
+    recovery.append_handoff(&mut out);
+    out.push_str(
+        "\n\nContinue the conversation from where it left off without asking the user to repeat information already included here. Resume the latest unfinished task directly. Re-read files and SKILL.md files mentioned in the summary or handoff lists above before relying on their contents. Do not acknowledge this summary, do not recap the conversation, and do not preface the response with phrases such as \"I'll continue\".",
+    );
+    out
 }
 
-/// Extract the durable summary from the model's XML response and discard the
-/// private drafting block. When the model omits the optional XML wrappers, keep
-/// the text rather than losing a potentially useful summary.
+/// Extract the durable summary from the model's XML response. If a model still
+/// emits a legacy `<analysis>` block out of habit, discard it; when the model
+/// omits XML wrappers entirely, keep the plain text.
 fn parse_summary_xml(raw: &str) -> Result<String, CompactionError> {
     if let Some(summary_start) = raw.find("<summary>") {
         let content_start = summary_start + "<summary>".len();

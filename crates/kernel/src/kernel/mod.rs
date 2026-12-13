@@ -966,7 +966,8 @@ impl Kernel {
 
     /// Delete a project **and all its sessions** (including subagent children)
     /// with their resources: message history, todos, file states,
-    /// checkpoints and channel mappings. `token_usage` rows are kept.
+    /// checkpoints, spilled tool outputs and channel mappings. `token_usage`
+    /// rows are kept.
     ///
     /// Running agents of affected sessions are cancelled (best-effort) before
     /// deletion. Returns a [`crate::storage::GcReport`] describing what was
@@ -988,6 +989,7 @@ impl Kernel {
             sessions = report.sessions.len(),
             files = report.files_deleted,
             checkpoints = report.checkpoint_dirs_deleted,
+            tool_outputs = report.tool_output_dirs_deleted,
             bytes = report.bytes_reclaimed,
             "project deleted (cascade)"
         );

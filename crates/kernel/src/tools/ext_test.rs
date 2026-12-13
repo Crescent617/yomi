@@ -157,8 +157,11 @@ async fn exec_timeout_is_error() {
     assert!(text_of(&out).contains("timed out"));
 }
 
+/// `SpawnTool::exec` returns captured stdout without truncating to the tool
+/// budget (spawn capture keeps head+tail up to 64 KB); budget truncation and
+/// spilling are handled centrally by the executor (`run_single_tool`).
 #[tokio::test]
-async fn exec_stdout_respects_budget() {
+async fn exec_stdout_is_not_pre_truncated() {
     let dir = tempfile::TempDir::new().unwrap();
     write_tool(
         dir.path(),
@@ -171,7 +174,59 @@ async fn exec_stdout_respects_budget() {
     let mut c = ctx(dir.path());
     c.max_tool_output_length = 1000;
     let out = tools[0].exec(serde_json::json!({}), c).await.unwrap();
-    assert!(text_of(&out).len() <= 1100);
+    assert!(
+        text_of(&out).len() > 1000,
+        "ext must not pre-truncate to budget"
+    );
+}
+
+/// 外挂 stdout 超限时由 executor 落盘完整文本，上下文保留头尾 + `Full output:`。
+#[tokio::test]
+async fn exec_oversized_stdout_spills_via_executor() {
+    use crate::tools::executor::{ToolExecutionResult, ToolResultParams};
+    use crate::types::{ContentBlock, MessageId};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    write_tool(
+        dir.path(),
+        "chatty",
+        MANIFEST,
+        Some("printf 'HEAD'; dd if=/dev/zero bs=1024 count=20 2>/dev/null | tr '\\0' 'a'; printf 'TAIL'\n"),
+        true,
+    );
+    let tools = scan(dir.path()).await;
+    let mut c = ctx(dir.path());
+    c.max_tool_output_length = 1000;
+    let out = tools[0].exec(serde_json::json!({}), c).await.unwrap();
+
+    let result = ToolExecutionResult::from_output(
+        ToolResultParams {
+            call_id: "call_1".into(),
+            tool_name: "chatty".into(),
+            message_id: MessageId::new(),
+            max_output_len: 1000,
+            self_manages_truncation: false,
+        },
+        out,
+        0,
+        Some((dir.path(), "sess_test")),
+    )
+    .await;
+
+    assert!(result.truncated);
+    let spill = result.spill_path.expect("oversized ext stdout spills");
+    let spilled = tokio::fs::read_to_string(&spill).await.unwrap();
+    assert!(spilled.starts_with("HEAD"));
+    assert!(spilled.ends_with("TAIL"));
+    assert_eq!(spilled.len(), 20 * 1024 + 8);
+
+    let ContentBlock::Text { text } = &result.message.content[0] else {
+        panic!("expected text block");
+    };
+    assert!(text.len() <= 1000);
+    assert!(text.starts_with("HEAD"));
+    assert!(text.contains("TAIL"));
+    assert!(text.contains(&format!("Full output: {}", spill.display())));
 }
 
 /// scan 之后 run 被删：引擎 `SpawnError` → fail-closed 的 tool error

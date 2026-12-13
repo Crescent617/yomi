@@ -88,8 +88,8 @@ $YOMI_DATA_DIR/
 | `daemon_up` | `hooks/daemon_up/` | 裸文件或`<名>/run`目录，按条目名字典序 | 服务就绪后（后台跑，daemon 不等） | N 串行 | 忽略（通知型，无否决） | fail-silent warn | 30s 固定 |
 | `daemon_down` | `hooks/daemon_down/` | 裸文件或`<名>/run`目录，按条目名字典序 | 关停流程中（等其跑完再拆） | N 串行 | 忽略（通知型，无否决） | fail-silent warn | 30s 固定 |
 | `tool` | `tools/<名>/` | manifest+run | agent 调用该名 | 1/名 | 0=成功（stdout=结果）；非零=tool error（stderr 回流 agent） | fail-closed 报错+warn | manifest，缺省 60，上限 600 |
-| `post_tool_use`（预留，本期不实现） | `hooks/post_tool_use/` | 裸文件 | 工具调用后 | N 串行 | 忽略 | fail-silent | 待定 |
-| `pre_compact` / `session_end`（预留，接 memory.md） | `hooks/<event>/` | 裸文件 | 会话生命周期 | N 串行 | 事件定 | 事件定 | 事件定 |
+| `post_tool_use` | `hooks/post_tool_use/` | 裸文件或`<名>/run`目录，按条目名字典序 | 工具结果写入消息缓冲后（按调用序） | N 串行 | 忽略（通知型，无否决） | fail-silent warn | 30s 固定 |
+| `pre_compact` | `hooks/pre_compact/` | 裸文件或`<名>/run`目录，按条目名字典序 | 进入 `Compacting` 后、改写历史前 | N 串行 | 忽略（通知型，无否决） | fail-silent warn | 30s 固定 |
 
 新增事件类型的全部工作：定表上一行 + kernel 加一处 dispatch 调用点。
 
@@ -137,8 +137,8 @@ at-least-once（有副作用自行幂等）。
 `pre_tool_use` 语义逐项保留现 hook 行为：字典序串行、单 call 首个否决
 短路、多 call 间串行、exit 2 的 stderr 作否决原因回流、故障 fail-open、
 30s 固定超时。对 custom tool 的调用同样过闸（现行为不变，融合后只是
-同一管线显式化）。未来 hook point（post_tool_use、pre_compact、
-session_end……）以同级事件目录加入，接 memory.md 的接缝需求。
+同一管线显式化）。`post_tool_use` 与 `pre_compact` 已作为通知型点接入
+（契约见 `docs/EXTENSIONS.md`）。
 
 `daemon_up`/`daemon_down` 是首个通知型点（设计上的 Sink 端口落位）：
 无否决语义、退出码只留痕、不接取消（down 必须跑完）、stdin 精简契约
@@ -190,6 +190,5 @@ agent 调用 `stock_quote {"symbol":"600519"}`：
 - serve 模式（常驻进程/热状态）：留给 MCP 路线，不重建连接生命周期。
 - `tool` 多处理器/fallback 链：一名一处理器。
 - stdout 富内容（content parts）：契约只增不改，有真实需求再加。
-- 预留 hook point（post_tool_use / pre_compact / session_end）本期不实现，
-  只占事件表的行。
+- `session_end` 不实现（会话常驻，除删除与 daemon 关停外无自然结束边界）。
 - HTTP webhook 入站：留给渠道适配器路线。

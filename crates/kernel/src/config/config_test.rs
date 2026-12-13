@@ -416,8 +416,7 @@ fn validate_rejects_invalid_compactor_settings() {
     assert!(config.validate().is_err());
 
     config.agent.compactor.threshold_ratio = 0.9;
-    config.agent.compactor.summary_max_tokens = 0;
-    assert!(config.validate().is_err());
+    assert!(config.validate().is_ok());
 }
 
 #[test]

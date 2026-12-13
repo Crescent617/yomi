@@ -10,8 +10,8 @@
 //! provides the full conversation history on every request.
 use crate::event::ContentChunk;
 use crate::provider::{
-    root_cause_message, HttpError, ModelConfig, ModelStream, ModelStreamItem, Provider,
-    ProviderError, ToolCallRequest,
+    root_cause_message, ModelConfig, ModelStream, ModelStreamItem, Provider, ProviderError,
+    ToolCallRequest,
 };
 use crate::types::{ContentBlock, FinishReason, Message, Result, Role, ToolDefinition};
 use async_trait::async_trait;
@@ -186,25 +186,19 @@ impl Provider for OpenAIResponseProvider {
             config.thinking.enabled
         );
 
-        let reasoning = if config.thinking.enabled {
-            Some(ReasoningParam {
-                effort: config
-                    .thinking
-                    .effort
-                    .clone()
-                    .unwrap_or_else(|| "medium".to_string()),
-                summary: "auto".to_string(),
-            })
-        } else {
-            None
-        };
+        let effort = config.thinking.reasoning_effort();
+        // Reasoning models reject `temperature` whenever an active reasoning
+        // effort is sent; explicit `effort = "none"` disables reasoning.
+        let reasoning_active = config.thinking.is_reasoning_active();
+        let reasoning = effort.map(|effort| ReasoningParam {
+            effort,
+            summary: reasoning_active.then_some("auto"),
+        });
 
-        // Reasoning models reject the temperature parameter (400).
-        // Drop it silently when thinking is enabled.
-        let temperature = if config.thinking.enabled {
+        let temperature = if reasoning_active {
             if config.temperature.is_some() {
                 tracing::debug!(
-                    "Dropping temperature for reasoning model {} (thinking enabled)",
+                    "Dropping temperature for reasoning model {} (reasoning active)",
                     config.model_id
                 );
             }
@@ -219,7 +213,7 @@ impl Provider for OpenAIResponseProvider {
             messages,
             crate::utils::image::MAX_REQUEST_IMAGES,
         );
-        let request_body = ResponsesRequest {
+        let mut request_body = ResponsesRequest {
             model: config.model_id.clone(),
             input: Self::convert_messages(messages),
             instructions: Self::extract_instructions(messages),
@@ -235,34 +229,39 @@ impl Provider for OpenAIResponseProvider {
             reasoning,
         };
 
-        let request = self
-            .client
-            .post(&url)
-            .header("Authorization", format!("Bearer {}", config.api_key))
-            .header("Content-Type", "application/json")
-            .json(&request_body);
-
-        // Inject custom headers from config
-        let request = config
-            .headers
-            .iter()
-            .fold(request, |req, (k, v)| req.header(k, v));
-
-        let response = request.send().await?;
+        let send = |body: &ResponsesRequest| {
+            let req = self
+                .client
+                .post(&url)
+                .header("Authorization", format!("Bearer {}", config.api_key))
+                .header("Content-Type", "application/json")
+                .json(body);
+            config
+                .headers
+                .iter()
+                .fold(req, |req, (k, v)| req.header(k, v))
+                .send()
+        };
+        let mut response = send(&request_body).await?;
+        if response.status() == reqwest::StatusCode::BAD_REQUEST && request_body.reasoning.is_some()
+        {
+            let status = response.status();
+            let headers = response.headers().clone();
+            let text = response.text().await.unwrap_or_default();
+            if super::is_unsupported_param(&text, &["reasoning", "reasoning_effort"]) {
+                // Older / non-reasoning models reject `reasoning`.
+                tracing::debug!("Responses endpoint rejected reasoning; retrying without it");
+                request_body.reasoning = None;
+                response = send(&request_body).await?;
+            } else {
+                return Err(super::http_error(status, &text, &headers));
+            }
+        }
         if !response.status().is_success() {
             let status = response.status();
-            let retry_after = super::parse_retry_after(response.headers());
+            let headers = response.headers().clone();
             let text = response.text().await.unwrap_or_default();
-            let truncated = if text.len() > 200 {
-                format!("{}... (truncated)", &text[..200])
-            } else {
-                text
-            };
-            tracing::error!("OpenAI Responses API error: {} - {}", status, truncated);
-            return Err(ProviderError::Http(HttpError::new(
-                status.as_u16(),
-                retry_after,
-            )));
+            return Err(super::http_error(status, &text, &headers));
         }
 
         tracing::debug!("OpenAI Responses API response received, starting stream processing");
@@ -426,15 +425,11 @@ impl ResponseAssembler {
             .and_then(Value::as_str)
             .unwrap_or(outer_message)
             .to_string();
-        if code.is_none() && !ProviderError::Parse(message.clone()).is_context_overflow() {
+        if code.is_none() && !super::is_context_overflow_rejection(None, &message) {
             return None;
         }
-        let retryable = Self::is_transient_error_code(code.as_deref());
-        Some(ProviderError::Api {
-            code,
-            message,
-            retryable,
-        })
+        let retryable = super::is_transient_api_code(code.as_deref());
+        Some(ProviderError::from_api_rejection(code, message, retryable))
     }
 
     /// Process one SSE event's data payload.
@@ -581,17 +576,13 @@ impl ResponseAssembler {
                     .map(|e| e.message)
                     .or(event.message)
                     .unwrap_or_else(|| "unknown error".to_string());
-                let retryable = Self::is_transient_error_code(code.as_deref());
+                let retryable = super::is_transient_api_code(code.as_deref());
                 tracing::error!(
                     "OpenAI Responses API stream error: code={:?}, message={}",
                     code,
                     message
                 );
-                return Err(ProviderError::Api {
-                    code,
-                    message,
-                    retryable,
-                });
+                return Err(ProviderError::from_api_rejection(code, message, retryable));
             }
             // Known-but-ignored lifecycle events: response.in_progress,
             // response.output_text.done, response.content_part.*,
@@ -637,22 +628,6 @@ impl ResponseAssembler {
             name,
             arguments,
         }))
-    }
-
-    fn is_transient_error_code(code: Option<&str>) -> bool {
-        matches!(
-            code,
-            Some(
-                "server_error"
-                    | "internal_server_error"
-                    | "rate_limit_exceeded"
-                    | "rate_limited"
-                    | "overloaded"
-                    | "service_unavailable"
-                    | "temporarily_unavailable"
-                    | "timeout"
-            )
-        )
     }
 
     fn unexpected_end(end: &str) -> ProviderError {
@@ -745,7 +720,8 @@ struct ResponsesRequest {
 #[derive(Debug, Serialize)]
 struct ReasoningParam {
     effort: String,
-    summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]

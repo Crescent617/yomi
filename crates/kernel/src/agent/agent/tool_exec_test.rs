@@ -22,6 +22,7 @@ async fn preassigned_message_id_is_preserved_by_tool_result() {
         message_id: message_id.clone(),
         cancel_token: CancellationToken::new(),
         working_dir: std::path::PathBuf::from("."),
+        data_dir: std::env::temp_dir(),
         session_id: "session".to_string(),
         turn: None,
         max_tool_output_length: 1024,
@@ -45,6 +46,74 @@ async fn preassigned_message_id_is_preserved_by_tool_result() {
         }
         event => panic!("expected tool end event, got {event:?}"),
     }
+}
+
+/// `run_single_tool` spills oversized generic tool output under
+/// `<data_dir>/run/tool_outputs/<session>/<call>.txt` and keeps head +
+/// tail + `Full output:` pointer in the persisted message.
+#[tokio::test]
+async fn run_single_tool_spills_oversized_output_under_data_dir() {
+    use crate::tools::{Tool, ToolExecCtx};
+    use crate::types::{ContentBlock, Result, ToolOutput};
+    use async_trait::async_trait;
+    use serde_json::Value;
+    use std::sync::Arc;
+
+    struct VerboseTool(String);
+
+    #[async_trait]
+    impl Tool for VerboseTool {
+        fn name(&self) -> &'static str {
+            "verbose_probe"
+        }
+        fn desc(&self) -> &'static str {
+            "returns oversized output"
+        }
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        async fn exec(&self, _args: Value, _ctx: ToolExecCtx<'_>) -> Result<ToolOutput> {
+            Ok(ToolOutput::text(&self.0))
+        }
+    }
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let full = format!("BEGIN{}END", "m".repeat(4_000));
+    let message_id = crate::types::MessageId::new();
+    let spill_file = data_dir
+        .path()
+        .join("run")
+        .join("tool_outputs")
+        .join("session")
+        .join(format!("tool-call-{}.txt", message_id.as_str()));
+
+    let result = run_single_tool(RunSingleToolParams {
+        tool_opt: Some(Arc::new(VerboseTool(full.clone()))),
+        call_id: "tool-call".to_string(),
+        call_name: "verbose_probe".to_string(),
+        arguments: json!({}),
+        message_id,
+        cancel_token: CancellationToken::new(),
+        working_dir: std::path::PathBuf::from("."),
+        data_dir: data_dir.path().to_path_buf(),
+        session_id: "session".to_string(),
+        turn: None,
+        max_tool_output_length: 1024,
+    })
+    .await;
+
+    assert_eq!(tokio::fs::read_to_string(&spill_file).await.unwrap(), full);
+    let text = match result.message.content.first() {
+        Some(ContentBlock::Text { text }) => text,
+        other => panic!("expected text content, got {other:?}"),
+    };
+    assert!(text.len() <= 1024, "{} bytes", text.len());
+    assert!(text.starts_with("BEGIN"), "{text}");
+    assert!(text.contains("END"), "{text}");
+    assert!(
+        text.contains(&format!("Full output: {}", spill_file.display())),
+        "{text}"
+    );
 }
 
 /// Mid-batch cancel: calls that already finished keep their real results;
@@ -579,9 +648,12 @@ mod dispatch {
     }
 
     pub(super) async fn spawn_agent() -> Agent {
-        let shared = Arc::new(AgentShared::new(
-            Arc::new(BTreeMap::new()),
-            "test".to_string(),
+        spawn_agent_with_data_dir(std::path::PathBuf::new()).await
+    }
+
+    pub(super) async fn spawn_agent_with_data_dir(data_dir: std::path::PathBuf) -> Agent {
+        let shared = Arc::new(AgentShared::with_data_dir(
+            crate::config::test_store(Arc::new(BTreeMap::new()), "test"),
             None,
             None,
             None,
@@ -590,6 +662,7 @@ mod dispatch {
             None,
             Vec::new(),
             None,
+            data_dir,
         ));
         let working_dir = tempfile::tempdir().unwrap();
         let args = AgentSpawnArgs {
@@ -962,9 +1035,7 @@ fn inline_classification_splits_local_from_pooled() {
         name: name.to_string(),
         arguments: args,
     };
-    for name in [
-        "read", "edit", "write", "grep", "glob", "todo", "reminder", "skill",
-    ] {
+    for name in ["read", "edit", "write", "grep", "glob", "todo", "reminder"] {
         assert!(
             super::runs_inline(&call(name, json!({}))),
             "{name} is inline"
@@ -1043,4 +1114,196 @@ async fn batch_concurrency_is_capped() {
     assert!(peak <= 10, "peak concurrency must be capped, got {peak}");
     assert!(peak > 1, "calls must still run in parallel, got {peak}");
     assert_eq!(tool_result_ids(&agent).len(), 15);
+}
+
+/// `post_tool_use` 在批收尾按调用序逐个 await（即使池内完成序相反），
+/// 载荷带 preview / is_error / truncated；被 `pre_tool_use` 否决、从未
+/// 执行的调用不触发。
+#[cfg(unix)]
+#[tokio::test]
+async fn post_tool_use_fires_in_call_order_and_skips_denied() {
+    use crate::types::ToolOutput;
+    use dispatch::*;
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::Duration;
+
+    let data_dir = tempfile::tempdir().unwrap();
+    for point in ["pre_tool_use", "post_tool_use"] {
+        std::fs::create_dir_all(data_dir.path().join("hooks").join(point)).unwrap();
+    }
+    let write_hook = |point: &str, name: &str, body: &str| {
+        let path = data_dir.path().join("hooks").join(point).join(name);
+        let mut f = std::fs::File::create(&path).unwrap();
+        writeln!(f, "#!/bin/sh\n{body}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_hook(
+        "pre_tool_use",
+        "10-deny",
+        "case \"$(cat)\" in *probe_blocked*) echo 'blocked' >&2; exit 2;; esac\nexit 0\n",
+    );
+    write_hook(
+        "post_tool_use",
+        "10-record",
+        "cat >> \"$YOMI_DATA_DIR/post.jsonl\"; echo >> \"$YOMI_DATA_DIR/post.jsonl\"\n",
+    );
+
+    let mut agent = spawn_agent_with_data_dir(data_dir.path().to_path_buf()).await;
+    // Exercise the production 16 KB budget so the 2,000-char preview cannot
+    // reach the middle `Full output:` notice; the path must come from the field.
+    agent.max_tool_output_length = crate::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH;
+    // Keep the hook's cwd alive for the duration of the test.
+    let work = tempfile::tempdir().unwrap();
+    agent.working_dir = work.path().to_path_buf();
+    agent.tool_registry.register(NamedTool {
+        name: "probe_slow",
+        run: Box::new(|| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                ToolOutput::text("slow ok")
+            })
+        }),
+    });
+    agent.tool_registry.register(NamedTool {
+        name: "probe_fast",
+        run: Box::new(|| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                ToolOutput::text(format!("HEAD{}TAIL", "x".repeat(20_000)))
+            })
+        }),
+    });
+    push_batch(
+        &mut agent,
+        vec![
+            ("call-slow", "probe_slow"),
+            ("call-fast", "probe_fast"),
+            ("call-blocked", "probe_blocked"),
+        ],
+    );
+
+    agent.handle_execute_tool().await.expect("batch");
+
+    let raw = tokio::fs::read_to_string(data_dir.path().join("post.jsonl"))
+        .await
+        .expect("post_tool_use log written");
+    let events: Vec<serde_json::Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2, "denied call must not fire post_tool_use");
+    assert_eq!(events[0]["tool_call_id"], "call-slow");
+    assert_eq!(events[0]["tool_name"], "probe_slow");
+    assert_eq!(events[0]["tool_output_preview"], "slow ok");
+    assert_eq!(events[0]["is_error"], false);
+    assert_eq!(events[0]["truncated"], false);
+    assert!(events[0].get("full_output_path").is_none());
+    assert_eq!(events[1]["tool_call_id"], "call-fast");
+    assert_eq!(events[1]["tool_name"], "probe_fast");
+    let preview = events[1]["tool_output_preview"].as_str().unwrap();
+    assert!(preview.starts_with("HEAD"), "{preview}");
+    assert!(preview.ends_with("..."), "{preview}");
+    assert!(!preview.contains("Full output:"), "{preview}");
+    assert_eq!(events[1]["truncated"], true);
+    let spill_path = events[1]["full_output_path"]
+        .as_str()
+        .expect("spilled path must be present in payload");
+    assert_eq!(
+        std::fs::read_to_string(spill_path).unwrap(),
+        format!("HEAD{}TAIL", "x".repeat(20_000))
+    );
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(spill_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    assert_eq!(
+        tool_result_ids(&agent),
+        ["call-blocked", "call-slow", "call-fast"]
+    );
+}
+
+/// 批内所有结果先写入内存缓冲，再按序触发 `post_tool_use`；钩子在途时
+/// `/stop`/shutdown 立即终止脚本、跳过后续钩子、不丢任何工具结果，且
+/// `handle_execute_tool` 返回 `Cancelled` 而非切回 `Streaming` 多发一轮请求。
+#[cfg(unix)]
+#[tokio::test]
+async fn post_tool_use_persists_batch_first_and_cancels_promptly() {
+    use crate::agent::{AgentError, AgentState};
+    use crate::event::StopReason;
+    use crate::types::{Role, ToolOutput};
+    use dispatch::*;
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let hook_dir = data_dir.path().join("hooks").join("post_tool_use");
+    std::fs::create_dir_all(&hook_dir).unwrap();
+    let write_hook = |name: &str, body: &str| {
+        let path = hook_dir.join(name);
+        let mut f = std::fs::File::create(&path).unwrap();
+        writeln!(f, "#!/bin/sh\n{body}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let started_file = data_dir.path().join("started");
+    let second_file = data_dir.path().join("second");
+    write_hook(
+        "10-slow",
+        &format!("touch {}; sleep 5\n", started_file.display()),
+    );
+    write_hook("20-second", &format!("touch {}\n", second_file.display()));
+
+    let mut agent = spawn_agent_with_data_dir(data_dir.path().to_path_buf()).await;
+    agent.context.transition_to(AgentState::ExecutingTool);
+    let work = tempfile::tempdir().unwrap();
+    agent.working_dir = work.path().to_path_buf();
+    for name in ["probe_a", "probe_b"] {
+        agent.tool_registry.register(NamedTool {
+            name,
+            run: Box::new(|| Box::pin(async { ToolOutput::text("ok") })),
+        });
+    }
+    push_batch(
+        &mut agent,
+        vec![("call-a", "probe_a"), ("call-b", "probe_b")],
+    );
+
+    let cancel = agent.cancel_token.clone();
+    let watcher = tokio::spawn(async move {
+        while !started_file.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel.cancel_for_shutdown();
+    });
+
+    let t0 = Instant::now();
+    let result = agent.handle_execute_tool().await;
+    watcher.await.unwrap();
+
+    assert!(
+        matches!(result, Err(AgentError::Cancelled(_))),
+        "cancel during post_tool_use must return Cancelled, got {result:?}"
+    );
+    assert_ne!(
+        agent.context.current_state(),
+        AgentState::Streaming,
+        "cancelled batch must not re-enter Streaming"
+    );
+    assert!(t0.elapsed() < Duration::from_secs(2), "hook must be killed");
+    assert!(!second_file.exists(), "second hook skipped after cancel");
+    assert_eq!(tool_result_ids(&agent), ["call-a", "call-b"]);
+
+    // Shutdown attribution is consumed exactly once by `handle_cancel`.
+    agent.handle_cancel("tool execution").await.unwrap();
+    assert_eq!(agent.last_stop_reason, Some(StopReason::Shutdown));
+    let markers: Vec<String> = agent
+        .message_buffer
+        .messages()
+        .iter()
+        .filter(|m| m.role == Role::User && m.text_content().starts_with("[interrupted:"))
+        .map(|m| m.text_content())
+        .collect();
+    assert_eq!(markers, vec!["[interrupted: daemon shutdown]"]);
 }

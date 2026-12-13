@@ -78,9 +78,9 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 |---|---|---|
 | `enabled` | 启用 thinking | Claude / o 系列 |
 | `budget_tokens` | thinking token 预算 | Claude |
-| `effort` | `low` / `medium` / `high` | o 系列 |
+| `effort` | `low` / `medium` / `high`（OpenAI 另支持 `none` / `minimal`）；`enabled = false` 时显式设 `none` 可关闭 OpenAI 服务端默认推理（旧模型 400 报参数不支持时自动去掉重发） | o 系列 / Claude |
 
-> `openai_response` 在 `thinking.enabled = true` 时不发送 `temperature`（推理模型不支持）；其余 provider 原样发送。
+> `openai_response` 在发送推理参数（`thinking.enabled = true` 或显式设了非 `none` 的 `effort`）时不发送 `temperature`，也不请求推理摘要（`effort = "none"` 时保留 `temperature`）；其余 provider 原样发送。
 
 ---
 
@@ -94,7 +94,7 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 | `enable_subagent` | boolean | 允许 spawn 子 agent | `true` |
 | `system_prompt` | string | 自定义系统提示模板（Jinja2：`{{name}}`、`{{builtin_sp}}`、`{% if is_watch_mode %}` 等，见 `yomi doc config`） | 内置 |
 | `tool_blocklist` | string[] | 工具禁用列表（正则） | `[]` |
-| `max_tool_output_length` | integer | 最大工具输出（字节） | `40000` |
+| `max_tool_output_length` | integer | 最大工具输出（字节），超限先落盘再保留头尾（`read`/`shell` 自管分页与日志） | `16000` |
 
 **`[agent.compactor]` — 上下文压缩（新起的 run 用新值，进行中的 run 不变）：**
 
@@ -104,7 +104,6 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 | `threshold_ratio` | float | 触发压缩的上下文比例 | `0.9` |
 | `keep_recent_messages` | integer | 全量压缩保留的最近消息数 | `0` |
 | `keep_recent_tool_results` | integer | 微压缩保留的最近工具结果数 | `5` |
-| `summary_max_tokens` | integer | 压缩摘要 token 上限 | `10240` |
 
 ---
 
@@ -259,7 +258,7 @@ cron 主动投递）；没有卡片与表情回应，运行进度只用「正在
 | `YOMI_ENABLE_SUB_AGENTS` | 启用子 agent | `true` |
 | `YOMI_CONTEXT_WINDOW` | 上下文窗口 | `131072` |
 | `YOMI_COMPACTOR_RATIO` | 压缩阈值比例 | `0.9` |
-| `YOMI_MAX_TOOL_OUTPUT_LENGTH` | 最大工具输出（字节） | `40000` |
+| `YOMI_MAX_TOOL_OUTPUT_LENGTH` | 最大工具输出（字节） | `16000` |
 | `YOMI_MAX_CHECKPOINTS` | 最大检查点数 | `5` |
 | `YOMI_TOOL_BLOCKLIST` | 工具禁用列表（逗号分隔正则） | — |
 | `YOMI_DEFAULT_MODEL` | 默认模型标识名 | — |
