@@ -21,6 +21,16 @@ use tracing::{info, Instrument};
 /// `turn_start` hook payload 里 `input_preview` 的字符数上限。
 const TURN_HOOK_INPUT_PREVIEW_CHARS: usize = 200;
 
+/// Compaction failure at the agent layer. `Cancelled` unwinds through
+/// `Agent::handle_cancel`; `Failed` is a non-fatal compaction error.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum CompactError {
+    #[error("Compaction was cancelled")]
+    Cancelled,
+    #[error("{0}")]
+    Failed(String),
+}
+
 /// Input messages that can be sent to an Agent
 #[derive(Clone)]
 pub enum AgentInput {
@@ -1017,9 +1027,15 @@ impl Agent {
             }
             AgentInput::Compact => {
                 tracing::info!("received compact request");
-                let result = self.force_full_compact("manual").await;
-                if let Err(e) = result {
-                    tracing::warn!("force_full_compact failed: {}", e);
+                match self
+                    .force_full_compact(crate::hook::CompactTrigger::Manual)
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(CompactError::Cancelled) => self.handle_cancel("compaction").await?,
+                    Err(CompactError::Failed(e)) => {
+                        tracing::warn!("force_full_compact failed: {}", e);
+                    }
                 }
                 Ok(())
             }
@@ -1344,8 +1360,11 @@ impl Agent {
         Ok(result)
     }
 
-    /// Force full compaction (skip micro-compaction). `trigger` is `"manual"` or `"auto"`.
-    pub async fn force_full_compact(&mut self, trigger: &'static str) -> Result<String, String> {
+    /// Force full compaction (skip micro-compaction).
+    pub(super) async fn force_full_compact(
+        &mut self,
+        trigger: crate::hook::CompactTrigger,
+    ) -> Result<String, CompactError> {
         // Bracket the whole attempt (model resolution included) so every
         // manual compact — even one that fails up front — emits the event
         // pair status cards materialize and settle on. The agent state
@@ -1361,7 +1380,7 @@ impl Agent {
                 self.emit_compaction_event(false);
                 self.emit_compacted(&Err(error.clone()));
                 self.restore_compaction_state(prev_state);
-                return Err(error);
+                return Err(CompactError::Failed(error));
             }
         };
         let Some(compactor) = self.shared.compactor.as_ref() else {
@@ -1369,7 +1388,7 @@ impl Agent {
             self.emit_compaction_event(false);
             self.emit_compacted(&Err(error.clone()));
             self.restore_compaction_state(prev_state);
-            return Err(error);
+            return Err(CompactError::Failed(error));
         };
         let old_count = self.message_buffer.len();
         let tools = self.tool_registry.definitions();
@@ -1402,7 +1421,7 @@ impl Agent {
     /// 在锁内扫目录后跳过负载构造。
     async fn run_pre_compact_hook(
         &self,
-        trigger: &'static str,
+        trigger: crate::hook::CompactTrigger,
         compactor: &crate::compactor::Compactor,
         tools: &[Arc<crate::types::ToolDefinition>],
         model_config: &crate::provider::ModelConfig,
@@ -1471,12 +1490,14 @@ impl Agent {
     }
 
     /// Handle compaction result and persist every rewrite.
+    /// Cancellation is returned as [`CompactError::Cancelled`] without side
+    /// effects so every caller unwinds through `handle_cancel` exactly once.
     async fn handle_compaction_result(
         &mut self,
         result: Result<Option<crate::compactor::CompactionResult>, CompactionError>,
         old_count: usize,
         model_config: &crate::provider::ModelConfig,
-    ) -> Result<String, String> {
+    ) -> Result<String, CompactError> {
         let compact_result = match result {
             Ok(None) => Ok("No compaction needed".to_string()),
             Ok(Some(compaction_result)) => {
@@ -1504,24 +1525,12 @@ impl Agent {
             }
             Err(CompactionError::Cancelled) => {
                 tracing::info!("compaction cancelled");
-                // During an active turn, `handle_cancel` records the marker
-                // and shutdown attribution once; standalone `/compact` in
-                // Idle has no turn wind-down and handles it here.
-                if self.current_turn.is_none() {
-                    if self.cancel_token.take_for_shutdown() {
-                        self.mark_interrupted("daemon shutdown", true).await;
-                        self.note_stopped_shutdown();
-                    } else {
-                        self.mark_interrupted("cancelled", false).await;
-                        self.note_operation_cancelled("compaction");
-                    }
-                }
-                Err("Compaction was cancelled".to_string())
+                Err(CompactError::Cancelled)
             }
             Err(CompactionError::Api(e) | CompactionError::ContextOverflow(e)) => {
                 tracing::warn!("compaction failed: {}", e);
-                self.emit_error(crate::event::ErrorPhase::Compaction, &e.clone(), false);
-                Err(format!("Compaction failed: {e}"))
+                self.emit_error(crate::event::ErrorPhase::Compaction, &e, false);
+                Err(CompactError::Failed(format!("Compaction failed: {e}")))
             }
         };
 
@@ -1531,10 +1540,10 @@ impl Agent {
 
     /// Emit the compaction outcome — always after the matching
     /// `Compacting { active: false }`, so consumers settle in order.
-    fn emit_compacted(&self, result: &Result<String, String>) {
+    fn emit_compacted<E: std::fmt::Display>(&self, result: &Result<String, E>) {
         let (summary, is_error) = match result {
             Ok(summary) => (summary.clone(), false),
-            Err(error) => (error.clone(), true),
+            Err(error) => (error.to_string(), true),
         };
         self.emit(Event::Model(ModelEvent::Compacted { summary, is_error }));
     }
@@ -1628,8 +1637,13 @@ impl Agent {
         }
         let old_count = self.message_buffer.len();
         let prev_state = self.begin_compaction();
-        self.run_pre_compact_hook("auto", compactor, &tools, model_config)
-            .await;
+        self.run_pre_compact_hook(
+            crate::hook::CompactTrigger::Auto,
+            compactor,
+            &tools,
+            model_config,
+        )
+        .await;
         let result = compactor
             .auto_compact(
                 self.message_buffer.messages(),
@@ -1645,10 +1659,8 @@ impl Agent {
             .await
         {
             Ok(_) => Ok(true),
-            Err(_) if self.cancel_token.is_cancelled() => {
-                Err(AgentError::Cancelled("compaction".into()))
-            }
-            Err(e) => {
+            Err(CompactError::Cancelled) => Err(AgentError::Cancelled("compaction".into())),
+            Err(CompactError::Failed(e)) => {
                 tracing::warn!("auto-compaction failed: {}", e);
                 Ok(false)
             }
@@ -1776,18 +1788,27 @@ impl Agent {
                     tracing::warn!(
                         "streaming input exceeded the provider context window; forcing compaction"
                     );
-                    if let Err(compaction_error) = self.force_full_compact("auto").await {
-                        if self.cancel_token.is_cancelled() {
+                    match self
+                        .force_full_compact(crate::hook::CompactTrigger::Auto)
+                        .await
+                    {
+                        Ok(_) => {
+                            tracing::info!(
+                                "context overflow recovery compaction completed; retrying"
+                            );
+                        }
+                        Err(CompactError::Cancelled) => {
                             return Err(AgentError::Cancelled("compaction".into()));
                         }
-                        return self
-                            .fail_agent(
-                                "Context overflow recovery compaction failed",
-                                AgentError::Other(compaction_error),
-                            )
-                            .await;
+                        Err(CompactError::Failed(e)) => {
+                            return self
+                                .fail_agent(
+                                    "Context overflow recovery compaction failed",
+                                    AgentError::Other(e),
+                                )
+                                .await;
+                        }
                     }
-                    tracing::info!("context overflow recovery compaction completed; retrying");
                 }
                 Err(e) if e.is_context_overflow() => {
                     return self

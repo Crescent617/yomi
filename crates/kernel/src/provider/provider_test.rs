@@ -12,24 +12,26 @@ fn config(context_window: u32, max_tokens: Option<u32>) -> ModelConfig {
 
 #[test]
 fn provider_error_context_overflow_classification() {
-    assert!(ProviderError::Api {
-        code: Some("context_length_exceeded".into()),
-        message: "too long".into(),
-        retryable: false,
+    for (code, message) in [
+        (Some("context_length_exceeded"), "too long"),
+        (Some("request_too_large"), "request_too_large"),
+        (None, "context window exceeded"),
+        (None, "maximum context length is 128k"),
+        (None, "input tokens exceed the model's maximum"),
+    ] {
+        let err =
+            ProviderError::from_api_rejection(code.map(str::to_string), message.to_string(), false);
+        assert!(err.is_context_overflow(), "{err}");
+        assert!(!err.is_retryable());
     }
-    .is_context_overflow());
-    assert!(ProviderError::Parse("context window exceeded".into()).is_context_overflow());
-    assert!(ProviderError::Parse("maximum context length is 128k".into()).is_context_overflow());
-    assert!(
-        ProviderError::Parse("input tokens exceed the model's maximum".into())
-            .is_context_overflow()
+
+    let transient = ProviderError::from_api_rejection(
+        Some("overloaded_error".to_string()),
+        "overloaded".to_string(),
+        is_transient_api_code(Some("overloaded_error")),
     );
-    assert!(!ProviderError::Api {
-        code: Some("server_error".into()),
-        message: "boom".into(),
-        retryable: true,
-    }
-    .is_context_overflow());
+    assert!(!transient.is_context_overflow());
+    assert!(transient.is_retryable());
 }
 
 #[test]
@@ -67,7 +69,7 @@ fn resolve_request_config_errors_when_safety_buffer_exhausts_context() {
     let messages = vec![Arc::new(Message::user("x".repeat(30_000)))];
     let error = resolve_request_config(&messages, &[], &config(10_000, None))
         .expect_err("request must not be sent without output space");
-    assert!(matches!(error, ProviderError::Config(_)));
+    assert!(matches!(error, ProviderError::ContextOverflow(_)));
 }
 
 #[test]
@@ -88,7 +90,7 @@ fn anthropic_thinking_budget_must_fit_resolved_output() {
         &model_config,
     )
     .expect_err("thinking budget must fit resolved max_tokens");
-    assert!(matches!(error, ProviderError::Config(_)));
+    assert!(matches!(error, ProviderError::ContextOverflow(_)));
 }
 
 #[test]
@@ -207,32 +209,31 @@ fn root_cause_message_drills_to_deepest_source() {
 
 #[test]
 fn reasoning_effort_explicit_none_wins_over_disabled() {
-    use crate::provider::{reasoning_effort, ThinkingConfig};
+    use crate::provider::ThinkingConfig;
 
-    assert_eq!(
-        reasoning_effort(&ThinkingConfig {
-            enabled: false,
-            effort: None,
-            ..Default::default()
-        }),
-        None
-    );
-    assert_eq!(
-        reasoning_effort(&ThinkingConfig {
-            enabled: true,
-            effort: None,
-            ..Default::default()
-        }),
-        Some("medium".to_string())
-    );
-    assert_eq!(
-        reasoning_effort(&ThinkingConfig {
-            enabled: false,
-            effort: Some("none".to_string()),
-            ..Default::default()
-        }),
-        Some("none".to_string())
-    );
+    let disabled = ThinkingConfig {
+        enabled: false,
+        effort: None,
+        ..Default::default()
+    };
+    assert_eq!(disabled.reasoning_effort(), None);
+    assert!(!disabled.is_reasoning_active());
+
+    let enabled = ThinkingConfig {
+        enabled: true,
+        effort: None,
+        ..Default::default()
+    };
+    assert_eq!(enabled.reasoning_effort(), Some("medium".to_string()));
+    assert!(enabled.is_reasoning_active());
+
+    let explicit_none = ThinkingConfig {
+        enabled: false,
+        effort: Some("none".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(explicit_none.reasoning_effort(), Some("none".to_string()));
+    assert!(!explicit_none.is_reasoning_active());
 }
 
 #[test]
@@ -269,25 +270,31 @@ fn anthropic_thinking_budget_clamped_by_context_is_overflow() {
 
 #[test]
 fn unsupported_reasoning_param_ignores_invalid_values_and_other_params() {
-    use crate::provider::is_unsupported_reasoning_param;
+    use crate::provider::is_unsupported_param;
 
-    assert!(is_unsupported_reasoning_param(
-        r#"{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}"#
+    let reasoning_params = &["reasoning", "reasoning_effort"];
+    assert!(is_unsupported_param(
+        r#"{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}"#,
+        reasoning_params,
     ));
-    assert!(is_unsupported_reasoning_param(
-        r#"{"error":{"param":"reasoning","code":"unsupported_parameter","message":"Unsupported parameter"}}"#
+    assert!(is_unsupported_param(
+        r#"{"error":{"param":"reasoning","code":"unsupported_parameter","message":"Unsupported parameter"}}"#,
+        reasoning_params,
     ));
     // Invalid enum value (e.g. "none" on o1): dropping the field would
     // silently re-enable server-default reasoning, so do not retry.
-    assert!(!is_unsupported_reasoning_param(
-        r#"{"error":{"param":"reasoning_effort","code":"unsupported_value","message":"Unsupported value: 'reasoning_effort' does not support 'none'"}}"#
+    assert!(!is_unsupported_param(
+        r#"{"error":{"param":"reasoning_effort","code":"unsupported_value","message":"Unsupported value: 'reasoning_effort' does not support 'none'"}}"#,
+        reasoning_params,
     ));
     // Unrelated parameter whose message mentions reasoning.
-    assert!(!is_unsupported_reasoning_param(
-        r#"{"error":{"param":"temperature","message":"temperature is unsupported for reasoning models"}}"#
+    assert!(!is_unsupported_param(
+        r#"{"error":{"param":"temperature","message":"temperature is unsupported for reasoning models"}}"#,
+        reasoning_params,
     ));
-    assert!(!is_unsupported_reasoning_param(
-        r#"{"error":{"message":"prompt is too long for this reasoning model"}}"#
+    assert!(!is_unsupported_param(
+        r#"{"error":{"message":"prompt is too long for this reasoning model"}}"#,
+        reasoning_params,
     ));
 }
 
@@ -329,4 +336,49 @@ fn http_error_classifies_context_overflow_bodies() {
     );
     assert!(matches!(err, ProviderError::Http(_)));
     assert!(!err.is_context_overflow());
+}
+
+#[test]
+fn error_detail_accepts_coexisting_code_and_type_and_numeric_code() {
+    // OpenAI / Responses 400 bodies carry both `type` and `code`; `code` wins.
+    let both = r#"{"error":{"type":"invalid_request_error","code":"prompt_too_long","param":"input","message":"Too many tokens"}}"#;
+    let err = http_error(
+        reqwest::StatusCode::BAD_REQUEST,
+        both,
+        &reqwest::header::HeaderMap::new(),
+    );
+    assert!(err.is_context_overflow(), "{err}");
+    assert!(matches!(err, ProviderError::ContextOverflow(ref m) if m == "Too many tokens"));
+
+    // Null `code` falls back to `type`.
+    let null_code =
+        r#"{"error":{"type":"prompt_too_long","code":null,"message":"Too many tokens"}}"#;
+    let err = http_error(
+        reqwest::StatusCode::BAD_REQUEST,
+        null_code,
+        &reqwest::header::HeaderMap::new(),
+    );
+    assert!(err.is_context_overflow(), "{err}");
+
+    // Numeric `code` on OpenAI-compatible providers must still parse the envelope.
+    let numeric =
+        r#"{"error":{"type":"invalid_request_error","code":40001,"message":"prompt is too long"}}"#;
+    let err = http_error(
+        reqwest::StatusCode::BAD_REQUEST,
+        numeric,
+        &reqwest::header::HeaderMap::new(),
+    );
+    assert!(err.is_context_overflow(), "{err}");
+    assert!(matches!(err, ProviderError::ContextOverflow(ref m) if m == "prompt is too long"));
+
+    // Coexisting `type` must not break `param` / `code` guards in `is_unsupported_param`.
+    assert!(!is_unsupported_param(
+        r#"{"error":{"type":"invalid_request_error","param":"temperature","code":"unsupported_parameter","message":"Unsupported parameter: reasoning_effort"}}"#,
+        &["reasoning", "reasoning_effort"],
+    ));
+    assert!(is_unsupported_param(
+        r#"{"error":{"type":"invalid_request_error","param":"reasoning_effort","code":"unsupported_parameter","message":"Unsupported parameter"}}"#,
+        &["reasoning", "reasoning_effort"],
+    ));
+    assert!(is_transient_api_code(Some("api_timeout_error")));
 }

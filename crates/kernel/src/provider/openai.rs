@@ -238,7 +238,7 @@ impl Provider for OpenAIProvider {
             }),
             max_tokens: config.max_tokens,
             temperature: config.temperature,
-            reasoning_effort: super::reasoning_effort(&config.thinking),
+            reasoning_effort: config.thinking.reasoning_effort(),
             has_image,
         };
 
@@ -273,7 +273,7 @@ impl Provider for OpenAIProvider {
             let status = response.status();
             let headers = response.headers().clone();
             let text = response.text().await.unwrap_or_default();
-            if super::is_unsupported_reasoning_param(&text) {
+            if super::is_unsupported_param(&text, &["reasoning_effort", "reasoning"]) {
                 // Non-reasoning models (e.g. gpt-4o) reject `reasoning_effort`.
                 tracing::debug!("OpenAI endpoint rejected reasoning_effort; retrying without it");
                 request_body.reasoning_effort = None;

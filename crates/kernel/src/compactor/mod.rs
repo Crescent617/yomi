@@ -68,7 +68,7 @@ impl RecoveryContext {
                 let succeeded = results.iter().any(|result| {
                     result.role == Role::Tool
                         && result.tool_call_id.as_deref() == Some(call.id.as_str())
-                        && !result.text_content().starts_with("Error: ")
+                        && !result.is_tool_error()
                 });
                 if !succeeded {
                     continue;
@@ -206,10 +206,11 @@ impl CompactionError {
 
 impl From<crate::provider::ProviderError> for CompactionError {
     fn from(error: crate::provider::ProviderError) -> Self {
-        if error.is_context_overflow() {
-            Self::ContextOverflow(error.to_string())
-        } else {
-            Self::Api(error.to_string())
+        match error {
+            crate::provider::ProviderError::ContextOverflow(message) => {
+                Self::ContextOverflow(message)
+            }
+            other => Self::Api(other.to_string()),
         }
     }
 }
@@ -292,20 +293,12 @@ impl Compactor {
     }
 
     fn summary_reserve(&self, model_config: &ModelConfig) -> u32 {
-        // Anthropic requires `max_tokens > thinking.budget_tokens`; reserve the
-        // thinking budget alongside the visible summary so the first untrimmed
-        // summary request still fits both.
-        let thinking_reserve = if model_config.provider == crate::config::ModelProvider::Anthropic
-            && model_config.thinking.enabled
-        {
-            model_config.thinking.budget_tokens
-        } else {
-            0
-        };
+        // Reserve the provider-enforced thinking budget alongside the visible
+        // summary so the first untrimmed summary request fits both.
         CONTEXT_SAFETY_BUFFER_TOKENS
             .saturating_add(crate::utils::tokens::estimate_tokens(SUMMARY_PROMPT) as u32)
             .saturating_add(MIN_SUMMARY_OUTPUT_TOKENS)
-            .saturating_add(thinking_reserve)
+            .saturating_add(model_config.thinking_budget().unwrap_or(0))
     }
 
     /// The fixed remaining-token and summary reserves are applied only when the

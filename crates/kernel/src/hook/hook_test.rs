@@ -970,7 +970,7 @@ fn post_tool_use_and_pre_compact_wire_shape() {
         session_id: "sess_1".to_string(),
         cwd: "/work".to_string(),
         hook_event_name: POINT_PRE_COMPACT,
-        trigger: "auto",
+        trigger: crate::hook::CompactTrigger::Auto,
         estimated_tokens: 180_000,
         threshold: 179_200,
     })

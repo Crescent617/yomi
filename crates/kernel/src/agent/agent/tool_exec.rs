@@ -45,8 +45,7 @@
 
 use crate::event::{Event, StopReason, ToolEvent};
 use crate::tools::executor::{
-    build_tool_result, execute_single_tool, full_output_text, generic_output_exceeds_limit,
-    log_tool_result, spill_tool_output, ToolExecutionResult,
+    execute_single_tool, log_tool_result, ToolExecutionResult, ToolResultParams,
 };
 use crate::tools::{
     Tool, ToolExecCtx, CRON_TOOL_NAME, EDIT_TOOL_NAME, GLOB_TOOL_NAME, GREP_TOOL_NAME,
@@ -288,27 +287,36 @@ impl Agent {
         }
     }
 
+    /// Result identity and output cap shared by kernel-synthesized results
+    /// (cancelled, denied), binding the pre-assigned `MessageId`.
+    fn result_params(
+        &self,
+        call_id: &str,
+        tool_name: &str,
+        message_ids: &BTreeMap<String, MessageId>,
+    ) -> ToolResultParams {
+        ToolResultParams {
+            call_id: call_id.to_string(),
+            tool_name: tool_name.to_string(),
+            message_id: message_ids[call_id].clone(),
+            max_output_len: self.max_tool_output_length,
+            self_manages_truncation: false,
+        }
+    }
+
     /// Build a cancelled tool result for a call aborted mid-batch (user
-    /// interrupt or shutdown). Thin wrapper over the shared
-    /// `executor::build_cancelled_result`, binding the pre-assigned
-    /// `MessageId` (shared with the `Start` event) and this agent's
-    /// output cap.
+    /// interrupt or shutdown) via the shared `executor::build_cancelled_result`.
     fn build_cancelled_result(
         &self,
         call_id: &str,
         tool_name: &str,
         message_ids: &BTreeMap<String, MessageId>,
     ) -> ToolExecutionResult {
-        let message_id = message_ids[call_id].clone();
-        let (event, message) = crate::tools::executor::build_cancelled_result(
-            call_id,
-            tool_name,
-            message_id.clone(),
-            self.max_tool_output_length,
-        );
+        let params = self.result_params(call_id, tool_name, message_ids);
+        let (event, message) = crate::tools::executor::build_cancelled_result(params);
         ToolExecutionResult {
             tool_call_id: call_id.to_string(),
-            message_id,
+            message_id: message_ids[call_id].clone(),
             event,
             message,
             truncated: false,
@@ -355,25 +363,10 @@ impl Agent {
         error_msg: String,
         message_ids: &BTreeMap<String, MessageId>,
     ) -> ToolExecutionResult {
-        let message_id = message_ids[call_id].clone();
-        let output = crate::types::ToolOutput::error(error_msg);
-        let (event, message) = build_tool_result(
-            call_id,
-            tool_name,
-            &output,
-            0,
-            message_id.clone(),
-            self.max_tool_output_length,
-            None,
-        );
-        ToolExecutionResult {
-            tool_call_id: call_id.to_string(),
-            message_id,
-            event,
-            message,
-            truncated: false,
-            spill_path: None,
-        }
+        ToolExecutionResult::from_short_output(
+            self.result_params(call_id, tool_name, message_ids),
+            &crate::types::ToolOutput::error(error_msg),
+        )
     }
 
     /// Emit + persist a batch of results immediately.
@@ -689,7 +682,7 @@ async fn execute_call_guarded(p: RunSingleToolParams) -> ToolExecutionResult {
     let call_id = p.call_id.clone();
     let call_name = p.call_name.clone();
     let message_id = p.message_id.clone();
-    let max_len = p.max_tool_output_length;
+    let max_output_len = p.max_tool_output_length;
     let result = std::panic::AssertUnwindSafe(run_single_tool(p))
         .catch_unwind()
         .await;
@@ -699,24 +692,16 @@ async fn execute_call_guarded(p: RunSingleToolParams) -> ToolExecutionResult {
         Err(e) => {
             let msg = panic_message(&e);
             tracing::error!("Tool '{}' panicked: {}", call_name, msg);
-            let output = crate::types::ToolOutput::error(format!("Tool panicked: {msg}"));
-            let (event, message) = build_tool_result(
-                &call_id,
-                &call_name,
-                &output,
-                0,
-                message_id.clone(),
-                max_len,
-                None,
-            );
-            ToolExecutionResult {
-                tool_call_id: call_id,
-                message_id,
-                message,
-                event,
-                truncated: false,
-                spill_path: None,
-            }
+            ToolExecutionResult::from_short_output(
+                ToolResultParams {
+                    call_id,
+                    tool_name: call_name,
+                    message_id,
+                    max_output_len,
+                    self_manages_truncation: false,
+                },
+                &crate::types::ToolOutput::error(format!("Tool panicked: {msg}")),
+            )
         }
     }
 }
@@ -731,47 +716,28 @@ async fn run_single_tool(p: RunSingleToolParams) -> ToolExecutionResult {
     ctx.turn = p.turn;
     ctx.max_tool_output_length = p.max_tool_output_length;
 
+    let self_manages_truncation = p
+        .tool_opt
+        .as_ref()
+        .is_some_and(|tool| tool.self_manages_truncation());
     let output = match p.tool_opt {
         Some(tool) => execute_single_tool(tool, p.arguments, ctx).await,
         None => crate::types::ToolOutput::error(format!("Unknown tool: {}", p.call_name)),
     };
 
-    let elapsed_ms = start.elapsed().as_millis() as u64;
-    let truncated = generic_output_exceeds_limit(&p.call_name, &output, p.max_tool_output_length);
-    let spill_path = if truncated {
-        spill_tool_output(
-            &p.data_dir,
-            &p.session_id,
-            &p.call_id,
-            &p.message_id,
-            &full_output_text(&output),
-        )
-        .await
-    } else {
-        None
-    };
-    let (event, mut message) = build_tool_result(
-        &p.call_id,
-        &p.call_name,
-        &output,
-        elapsed_ms,
-        p.message_id.clone(),
-        p.max_tool_output_length,
-        spill_path.as_deref(),
-    );
-    // Recompress over-cap inline images (any tool, not just Read) so the
-    // persisted context stays within provider image limits; runs on the
-    // blocking pool. Once per tool result, before persistence.
-    crate::utils::image::normalize_image_blocks(&mut message.content).await;
-
-    ToolExecutionResult {
-        tool_call_id: p.call_id,
-        message_id: p.message_id,
-        message,
-        event,
-        truncated,
-        spill_path,
-    }
+    ToolExecutionResult::from_output(
+        ToolResultParams {
+            call_id: p.call_id,
+            tool_name: p.call_name,
+            message_id: p.message_id,
+            max_output_len: p.max_tool_output_length,
+            self_manages_truncation,
+        },
+        output,
+        start.elapsed().as_millis() as u64,
+        Some((&p.data_dir, &p.session_id)),
+    )
+    .await
 }
 
 #[cfg(test)]

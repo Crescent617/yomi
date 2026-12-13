@@ -15,25 +15,29 @@ fn image_url_of(msg: &Message) -> &str {
         .expect("image block")
 }
 
+fn params(call_id: &str, tool_name: &str, max_output_len: usize) -> ToolResultParams {
+    ToolResultParams {
+        call_id: call_id.to_string(),
+        tool_name: tool_name.to_string(),
+        message_id: MessageId::new(),
+        max_output_len,
+        self_manages_truncation: false,
+    }
+}
+
 #[tokio::test]
 async fn tool_result_image_stays_within_provider_cap() {
     let png = noisy_png(2000, 1300);
     let url = to_data_url("image/png", &png);
     let output = ToolOutput::image(url);
 
-    let (_, mut msg) = build_tool_result(
-        "call-1",
-        "screenshot",
-        &output,
-        0,
-        MessageId::new(),
-        10_000,
-        None,
-    );
-    // Mirror the tool_exec call site: normalization is a separate step.
-    crate::utils::image::normalize_image_blocks(&mut msg.content).await;
+    let result =
+        ToolExecutionResult::from_output(params("call-1", "screenshot", 10_000), output, 0, None)
+            .await;
+    assert!(!result.truncated);
+    assert!(result.spill_path.is_none());
 
-    let url = image_url_of(&msg);
+    let url = image_url_of(&result.message);
     assert!(
         url.starts_with("data:image/jpeg;base64,"),
         "recompressed: {}...",
@@ -65,18 +69,12 @@ async fn tool_result_small_image_and_remote_url_untouched() {
         is_error: false,
     };
 
-    let (_, mut msg) = build_tool_result(
-        "call-1",
-        "screenshot",
-        &output,
-        0,
-        MessageId::new(),
-        10_000,
-        None,
-    );
-    crate::utils::image::normalize_image_blocks(&mut msg.content).await;
+    let result =
+        ToolExecutionResult::from_output(params("call-1", "screenshot", 10_000), output, 0, None)
+            .await;
 
-    let urls: Vec<&str> = msg
+    let urls: Vec<&str> = result
+        .message
         .content
         .iter()
         .filter_map(|b| {
@@ -106,33 +104,30 @@ async fn oversized_output_spills_full_text_and_truncates_with_path() {
     let full = format!("HEAD{}TAIL", "x".repeat(2_000));
     let output = ToolOutput::text(&full);
     let max_len = 256;
-    let msg_id = MessageId::new();
 
-    let spill = spill_tool_output(data_dir.path(), "sess-1", "call-1", &msg_id, &full)
-        .await
-        .expect("oversized output should spill");
+    let result = ToolExecutionResult::from_output(
+        params("call-1", "web_search", max_len),
+        output,
+        3,
+        Some((data_dir.path(), "sess-1")),
+    )
+    .await;
 
+    assert!(result.truncated);
+    let spill = result.spill_path.as_ref().expect("spill path");
+    let msg_id = &result.message_id;
     assert_eq!(
         spill,
-        data_dir
+        &data_dir
             .path()
             .join("run")
             .join("tool_outputs")
             .join("sess-1")
             .join(format!("call-1-{}.txt", msg_id.as_str()))
     );
-    assert_eq!(tokio::fs::read_to_string(&spill).await.unwrap(), full);
+    assert_eq!(tokio::fs::read_to_string(spill).await.unwrap(), full);
 
-    let (event, msg) = build_tool_result(
-        "call-1",
-        "web_search",
-        &output,
-        3,
-        msg_id,
-        max_len,
-        Some(&spill),
-    );
-    let text = message_text(&msg);
+    let text = message_text(&result.message);
     assert!(text.len() <= max_len, "{} bytes", text.len());
     assert!(text.starts_with("HEAD"), "{text}");
     assert!(text.contains("TAIL"), "{text}");
@@ -141,7 +136,7 @@ async fn oversized_output_spills_full_text_and_truncates_with_path() {
         "{text}"
     );
 
-    match event {
+    match &result.event {
         ToolEvent::End {
             content_blocks,
             is_error,
@@ -150,7 +145,7 @@ async fn oversized_output_spills_full_text_and_truncates_with_path() {
             assert!(!is_error);
             assert_eq!(
                 content_blocks,
-                vec![ToolOutputBlock::Text {
+                &vec![ToolOutputBlock::Text {
                     text: text.to_string()
                 }]
             );
@@ -162,13 +157,12 @@ async fn oversized_output_spills_full_text_and_truncates_with_path() {
 #[test]
 fn generic_limit_skips_small_output_and_self_truncating_tools() {
     let small = ToolOutput::text("short");
-    assert!(!generic_output_exceeds_limit("web_search", &small, 256));
+    assert!(!output_exceeds_limit(&small, 256));
 
     let large = ToolOutput::text("y".repeat(2_000));
-    assert!(generic_output_exceeds_limit("web_search", &large, 256));
-    for tool in ["read", "shell"] {
-        assert!(!generic_output_exceeds_limit(tool, &large, 256));
-    }
+    assert!(output_exceeds_limit(&large, 256));
+    assert!(crate::tools::ReadTool.self_manages_truncation());
+    assert!(crate::tools::ShellTool::new().self_manages_truncation());
 }
 
 #[tokio::test]
@@ -248,39 +242,30 @@ async fn oversized_error_output_spills_and_truncates() {
     let data_dir = tempfile::tempdir().unwrap();
     let output = ToolOutput::error("boom ".repeat(100));
     let max_len = 200;
-    let msg_id = MessageId::new();
 
-    let spill = spill_tool_output(
-        data_dir.path(),
-        "sess-1",
-        "call-err",
-        &msg_id,
-        &full_output_text(&output),
+    let result = ToolExecutionResult::from_output(
+        params("call-err", "web_search", max_len),
+        output,
+        0,
+        Some((data_dir.path(), "sess-1")),
     )
-    .await
-    .expect("oversized error should spill");
+    .await;
+
+    assert!(result.truncated);
+    let spill = result.spill_path.expect("oversized error should spill");
     assert_eq!(
         tokio::fs::read_to_string(&spill).await.unwrap(),
-        format!("Error: {}", output.error_text())
+        format!("Error: {}", "boom ".repeat(100))
     );
 
-    let (event, msg) = build_tool_result(
-        "call-err",
-        "web_search",
-        &output,
-        0,
-        msg_id,
-        max_len,
-        Some(&spill),
-    );
-    let text = message_text(&msg);
+    let text = message_text(&result.message);
     assert!(text.len() <= max_len);
     assert!(text.starts_with("Error: boom"), "{text}");
     assert!(
         text.contains(&format!("Full output: {}", spill.display())),
         "{text}"
     );
-    match event {
+    match result.event {
         ToolEvent::End { is_error, .. } => assert!(is_error),
         other => panic!("expected End event, got {other:?}"),
     }
@@ -294,26 +279,16 @@ async fn spill_write_failure_falls_back_to_plain_truncation() {
     tokio::fs::write(&file_path, "x").await.unwrap();
     let output = ToolOutput::text(format!("{}TAIL", "q".repeat(2_000)));
 
-    let spill = spill_tool_output(
-        &file_path,
-        "sess-1",
-        "call-1",
-        &MessageId::new(),
-        &full_output_text(&output),
+    let result = ToolExecutionResult::from_output(
+        params("call-1", "web_search", 256),
+        output.clone(),
+        0,
+        Some((&file_path, "sess-1")),
     )
     .await;
-    assert!(spill.is_none());
-
-    let (_, msg) = build_tool_result(
-        "call-1",
-        "web_search",
-        &output,
-        0,
-        MessageId::new(),
-        256,
-        spill.as_deref(),
-    );
-    let text = message_text(&msg);
+    assert!(result.truncated);
+    assert!(result.spill_path.is_none());
+    let text = message_text(&result.message);
     assert!(text.len() <= 256);
     assert!(text.contains(TRUNCATION_MESSAGE));
     assert!(text.ends_with("TAIL"), "fallback keeps tail: {text}");
@@ -364,15 +339,7 @@ fn multi_block_without_spill_respects_total_budget() {
         ],
         is_error: false,
     };
-    let (_, msg) = build_tool_result(
-        "call-multi",
-        "screenshot",
-        &output,
-        0,
-        MessageId::new(),
-        1_000,
-        None,
-    );
+    let (_, msg) = build_tool_result(&params("call-multi", "screenshot", 1_000), &output, 0, None);
     assert_eq!(msg.content.len(), 2, "one text block + one image block");
     let text = message_text(&msg);
     assert!(text.len() <= 1_000, "{} bytes", text.len());
@@ -401,33 +368,25 @@ async fn multi_block_text_with_image_spills_combined_text_once() {
         is_error: false,
     };
     let max_len = 1_000;
-    let msg_id = MessageId::new();
 
-    let spill = spill_tool_output(
-        data_dir.path(),
-        "sess-1",
-        "call-multi",
-        &msg_id,
-        &full_output_text(&output),
+    let result = ToolExecutionResult::from_output(
+        params("call-multi", "screenshot", max_len),
+        output,
+        0,
+        Some((data_dir.path(), "sess-1")),
     )
-    .await
-    .expect("combined text exceeds budget");
+    .await;
+
+    assert!(result.truncated);
+    let spill = result.spill_path.expect("combined text exceeds budget");
     let spilled = tokio::fs::read_to_string(&spill).await.unwrap();
     assert!(spilled.starts_with("FIRST"));
     assert!(spilled.ends_with("SECOND"));
     assert!(!spilled.contains("base64"));
 
-    let (_, msg) = build_tool_result(
-        "call-multi",
-        "screenshot",
-        &output,
-        0,
-        msg_id,
-        max_len,
-        Some(&spill),
-    );
+    let msg = &result.message;
     assert_eq!(msg.content.len(), 2, "one text block + one image block");
-    let text = message_text(&msg);
+    let text = message_text(msg);
     assert!(text.len() <= max_len);
     assert!(text.starts_with("FIRST"));
     assert!(text.ends_with("SECOND"));
@@ -449,12 +408,12 @@ fn shell_error_keeps_log_file_footer() {
     assert!(raw_len > max_len && raw_len <= max_len + 16);
 
     let (_, msg) = build_tool_result(
-        "call-sh",
-        "shell",
+        &ToolResultParams {
+            self_manages_truncation: true,
+            ..params("call-sh", "shell", max_len)
+        },
         &output,
         0,
-        MessageId::new(),
-        max_len,
         None,
     );
     let text = message_text(&msg);
@@ -463,19 +422,15 @@ fn shell_error_keeps_log_file_footer() {
     assert!(text.ends_with("Log file: /tmp/yomi-shell-123.log"));
 }
 
-#[test]
-fn oversized_output_without_spill_uses_plain_truncation() {
+#[tokio::test]
+async fn oversized_output_without_spill_uses_plain_truncation() {
     let output = ToolOutput::text("q".repeat(2_000));
-    let (_, msg) = build_tool_result(
-        "call-1",
-        "web_search",
-        &output,
-        0,
-        MessageId::new(),
-        256,
-        None,
-    );
-    let text = message_text(&msg);
+    let result =
+        ToolExecutionResult::from_output(params("call-1", "web_search", 256), output, 0, None)
+            .await;
+    assert!(result.truncated);
+    assert!(result.spill_path.is_none());
+    let text = message_text(&result.message);
     assert!(text.len() <= 256);
     assert!(text.contains(TRUNCATION_MESSAGE));
     assert!(!text.contains("Full output:"));

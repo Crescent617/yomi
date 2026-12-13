@@ -709,11 +709,9 @@ impl Provider for OverflowThenSuccessProvider {
                 .map_or_else(String::new, |m| m.text_content()),
         );
         if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
-            return Err(ProviderError::Api {
-                code: Some("context_length_exceeded".to_string()),
-                message: "input exceeds context window".to_string(),
-                retryable: false,
-            });
+            return Err(ProviderError::ContextOverflow(
+                "input exceeds context window".to_string(),
+            ));
         }
         Ok(Box::pin(stream::iter(vec![
             Ok(ModelStreamItem::Chunk(crate::event::ContentChunk::Text(
@@ -1444,4 +1442,67 @@ async fn recent_suffix_uses_sanitized_history_and_clears_usage() {
     assert_eq!(result.messages[1].text_content(), "recent task");
     assert_eq!(result.messages[2].text_content(), "kept answer");
     assert!(result.messages.iter().all(|m| m.token_usage.is_none()));
+}
+
+/// `RecoveryContext` reads the structured `tool_error` flag rather than
+/// sniffing `"Error: "`: successful reads whose content starts with
+/// `"Error: "` still count, while legacy unflagged `"Error: "` results fail.
+#[test]
+fn recovery_context_uses_structured_tool_error_flag() {
+    let mut calls = Message::assistant("calls");
+    calls.tool_calls = Some(vec![
+        ToolCall {
+            id: "c-edit".to_string(),
+            name: "edit".to_string(),
+            arguments: serde_json::json!({"path": "src/a.rs"}),
+        },
+        ToolCall {
+            id: "c-read".to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::json!({"path": "/skills/demo/SKILL.md"}),
+        },
+        ToolCall {
+            id: "c-legacy".to_string(),
+            name: "edit".to_string(),
+            arguments: serde_json::json!({"path": "src/legacy.rs"}),
+        },
+    ]);
+    let build = |call_id: &str, tool_name: &str, output: crate::types::ToolOutput| {
+        crate::tools::executor::build_tool_result(
+            &crate::tools::executor::ToolResultParams {
+                call_id: call_id.to_string(),
+                tool_name: tool_name.to_string(),
+                message_id: MessageId::new(),
+                max_output_len: 4096,
+                self_manages_truncation: false,
+            },
+            &output,
+            0,
+            None,
+        )
+        .1
+    };
+    let ok_edit = build("c-edit", "edit", crate::types::ToolOutput::text("edited"));
+    let error_prefixed_success = build(
+        "c-read",
+        "read",
+        crate::types::ToolOutput::text("Error: handling guide"),
+    );
+    assert!(!ok_edit.is_tool_error());
+    assert!(!error_prefixed_success.is_tool_error());
+    let legacy_failure =
+        Message::tool_result(MessageId::default(), "c-legacy", "Error: old failure");
+    let messages = vec![
+        Arc::new(calls),
+        Arc::new(ok_edit),
+        Arc::new(error_prefixed_success),
+        Arc::new(legacy_failure),
+    ];
+
+    let recovery = RecoveryContext::extract(&messages);
+    assert_eq!(recovery.files, vec!["src/a.rs".to_string()]);
+    assert_eq!(
+        recovery.skills,
+        vec!["demo (/skills/demo/SKILL.md)".to_string()]
+    );
 }
