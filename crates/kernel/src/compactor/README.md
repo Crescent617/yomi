@@ -8,7 +8,7 @@ Compaction runs when estimated request input reaches the earliest of:
 
 ```text
 context_window × threshold_ratio
-context_window - safety_buffer - summary_prompt - minimum_summary_output
+context_window - safety_buffer - summary_prompt - minimum_summary_output - thinking_budget (Anthropic thinking only)
 ```
 
 The default ratio is `0.9`. The reserve threshold is applied only when the context window can fit it; smaller windows keep the ratio trigger and rely on request budgeting to return an explicit insufficient-context error. The window here is the session's **effective** context window: a per-session override (settings 袋，见 docs/design/session-context-window.md) replaces the model's configured value at model-resolution time. Token accounting uses the same estimator as request output budgeting:
@@ -30,7 +30,7 @@ The continuation message places deterministic handoff lists extracted by the ker
 
 The first summary attempt uses the complete history to preserve prompt-cache reuse. If the provider explicitly reports a context-window overflow, full compaction retries up to three times, removing the oldest 20% of complete user-led conversation rounds each time (the first user message is not pinned, so abandoned early goals can be shed). Retries append an explicit truncation note to the summary prompt so the model does not invent the missing beginning or treat stale goals as active. This emergency trimming only affects the summary request; stored history is replaced only after a valid summary succeeds.
 
-The summary request passes the session's `ModelConfig` unchanged through `resolve_request_config`, preserving the configured output limit and thinking settings (only clamped to the remaining context window minus the safety buffer).
+The summary request passes the session's `ModelConfig` unchanged through `resolve_request_config`, preserving the configured output limit and thinking settings (only clamped to the remaining context window minus the safety buffer). When Anthropic extended thinking is enabled, `summary_reserve` also reserves `thinking.budget_tokens` so the first untrimmed attempt has room for both thinking and the summary. If remaining context clamps the output budget and causes `MaxTokens` or an undersized thinking budget, compaction treats it as context overflow and retries after trimming the oldest rounds.
 
 ## Micro-compaction
 

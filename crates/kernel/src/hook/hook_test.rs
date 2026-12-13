@@ -788,7 +788,7 @@ async fn session_notify_cancels_in_flight_hook_and_skips_rest() {
         POINT_POST_TOOL_USE,
         "sess_cancel",
         data.path(),
-        &serde_json::json!({}),
+        || serde_json::json!({}),
         Some(&cancel),
     )
     .await;
@@ -927,22 +927,43 @@ fn post_tool_use_and_pre_compact_wire_shape() {
         session_id: "sess_1".to_string(),
         cwd: "/work".to_string(),
         hook_event_name: POINT_POST_TOOL_USE,
+        tool_call_id: "call_1".to_string(),
         tool_name: "web_search".to_string(),
         tool_input: serde_json::json!({"query": "rust"}),
         tool_output_preview: "HEAD...".to_string(),
         is_error: false,
         duration_ms: 42,
         truncated: true,
+        full_output_path: Some("/data/spill.txt".to_string()),
     })
     .unwrap();
     assert_eq!(post["v"], 1);
     assert_eq!(post["hook_event_name"], "post_tool_use");
+    assert_eq!(post["tool_call_id"], "call_1");
     assert_eq!(post["tool_name"], "web_search");
     assert_eq!(post["tool_input"]["query"], "rust");
     assert_eq!(post["tool_output_preview"], "HEAD...");
     assert_eq!(post["is_error"], false);
     assert_eq!(post["duration_ms"], 42);
     assert_eq!(post["truncated"], true);
+    assert_eq!(post["full_output_path"], "/data/spill.txt");
+
+    let no_spill = serde_json::to_value(PostToolUseInput {
+        v: crate::utils::env::SPAWN_CONTRACT_VERSION,
+        session_id: "sess_1".to_string(),
+        cwd: "/work".to_string(),
+        hook_event_name: POINT_POST_TOOL_USE,
+        tool_call_id: "call_2".to_string(),
+        tool_name: "read".to_string(),
+        tool_input: serde_json::json!({}),
+        tool_output_preview: "ok".to_string(),
+        is_error: false,
+        duration_ms: 1,
+        truncated: false,
+        full_output_path: None,
+    })
+    .unwrap();
+    assert!(no_spill.get("full_output_path").is_none());
 
     let pre = serde_json::to_value(PreCompactInput {
         v: crate::utils::env::SPAWN_CONTRACT_VERSION,
@@ -983,19 +1004,21 @@ async fn run_session_notify_delivers_payload_and_fails_open() {
         session_id: "sess_nt".to_string(),
         cwd: work.path().to_string_lossy().into_owned(),
         hook_event_name: POINT_POST_TOOL_USE,
+        tool_call_id: "call_grep".to_string(),
         tool_name: "grep".to_string(),
         tool_input: serde_json::json!({"pattern": "foo"}),
         tool_output_preview: "foo.rs:1:foo".to_string(),
         is_error: false,
         duration_ms: 7,
         truncated: false,
+        full_output_path: None,
     };
     run_session_notify(
         data.path(),
         POINT_POST_TOOL_USE,
         "sess_nt",
         work.path(),
-        &payload,
+        || payload,
         None,
     )
     .await;

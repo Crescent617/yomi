@@ -249,7 +249,7 @@ impl Provider for OpenAIProvider {
             let truncated = body_json.replace(|c: char| c.is_ascii() && c.is_control(), "");
             tracing::debug!(
                 "OpenAI request with image: {}",
-                &truncated[..truncated.len().min(500)]
+                truncated.chars().take(500).collect::<String>()
             );
         }
 
@@ -273,7 +273,7 @@ impl Provider for OpenAIProvider {
             let status = response.status();
             let headers = response.headers().clone();
             let text = response.text().await.unwrap_or_default();
-            if text.to_ascii_lowercase().contains("reasoning") {
+            if super::is_unsupported_reasoning_param(&text) {
                 // Non-reasoning models (e.g. gpt-4o) reject `reasoning_effort`.
                 tracing::debug!("OpenAI endpoint rejected reasoning_effort; retrying without it");
                 request_body.reasoning_effort = None;

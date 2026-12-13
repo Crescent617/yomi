@@ -312,6 +312,7 @@ impl Agent {
             event,
             message,
             truncated: false,
+            spill_path: None,
         }
     }
 
@@ -371,6 +372,7 @@ impl Agent {
             event,
             message,
             truncated: false,
+            spill_path: None,
         }
     }
 
@@ -512,9 +514,8 @@ impl Agent {
         results: &mut HashMap<String, ToolExecutionResult>,
         cancelled_for: Option<&BTreeMap<String, MessageId>>,
     ) {
-        let fire_hooks = !self.cancel_token.is_cancelled()
-            && crate::hook::has_hooks(&self.data_dir, crate::hook::POINT_POST_TOOL_USE).await;
-        let mut hook_payloads = Vec::new();
+        let fire_hooks = !self.cancel_token.is_cancelled();
+        let mut hook_calls = Vec::new();
         for call in approved {
             let result = match results.remove(&call.id) {
                 Some(result) => result,
@@ -530,14 +531,14 @@ impl Agent {
             };
             log_tool_result(&result);
             if fire_hooks {
-                hook_payloads.push(self.post_tool_use_payload(call, &result));
+                hook_calls.push((call, self.post_tool_use_preview(&result)));
             }
             self.emit(Event::Tool(result.event));
             self.push_message(result.message);
         }
 
         let cancel = self.create_runtime_token();
-        for payload in &hook_payloads {
+        for (call, preview) in hook_calls {
             if cancel.is_cancelled() {
                 break;
             }
@@ -546,18 +547,27 @@ impl Agent {
                 crate::hook::POINT_POST_TOOL_USE,
                 self.session_id.as_str(),
                 &self.working_dir,
-                payload,
+                || crate::hook::PostToolUseInput {
+                    v: crate::utils::env::SPAWN_CONTRACT_VERSION,
+                    session_id: self.session_id.0.to_string(),
+                    cwd: self.working_dir.to_string_lossy().into_owned(),
+                    hook_event_name: crate::hook::POINT_POST_TOOL_USE,
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.name.clone(),
+                    tool_input: call.arguments.clone(),
+                    tool_output_preview: preview.output,
+                    is_error: preview.is_error,
+                    duration_ms: preview.duration_ms,
+                    truncated: preview.truncated,
+                    full_output_path: preview.full_output_path,
+                },
                 Some(&cancel),
             )
             .await;
         }
     }
 
-    fn post_tool_use_payload(
-        &self,
-        call: &ToolCall,
-        result: &ToolExecutionResult,
-    ) -> crate::hook::PostToolUseInput {
+    fn post_tool_use_preview(&self, result: &ToolExecutionResult) -> PostToolUsePreview {
         let (duration_ms, is_error) = match &result.event {
             ToolEvent::End {
                 elapsed_ms,
@@ -565,24 +575,22 @@ impl Agent {
                 ..
             } => (*elapsed_ms, *is_error),
             other => {
-                tracing::error!("tool call {} missing End event: {other:?}", call.id);
+                tracing::error!("tool result missing End event: {other:?}");
                 (0, true)
             }
         };
-        crate::hook::PostToolUseInput {
-            v: crate::utils::env::SPAWN_CONTRACT_VERSION,
-            session_id: self.session_id.0.to_string(),
-            cwd: self.working_dir.to_string_lossy().into_owned(),
-            hook_event_name: crate::hook::POINT_POST_TOOL_USE,
-            tool_name: call.name.clone(),
-            tool_input: call.arguments.clone(),
-            tool_output_preview: Self::extract_preview(
+        PostToolUsePreview {
+            output: Self::extract_preview(
                 &result.message.content,
                 crate::hook::TOOL_OUTPUT_PREVIEW_CHARS,
             ),
             is_error,
             duration_ms,
             truncated: result.truncated,
+            full_output_path: result
+                .spill_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
         }
     }
 
@@ -643,6 +651,16 @@ fn assign_message_ids(calls: &[ToolCall]) -> BTreeMap<String, MessageId> {
         .collect()
 }
 
+/// Result-derived fields for `post_tool_use`, collected before `result` is split
+/// into event + message so `tool_input` is only cloned if a hook actually runs.
+struct PostToolUsePreview {
+    output: String,
+    is_error: bool,
+    duration_ms: u64,
+    truncated: bool,
+    full_output_path: Option<String>,
+}
+
 /// All parameters needed to execute one tool, bundled so the closure that
 /// moves into `JoinSet::spawn` doesn't capture many individual values.
 struct RunSingleToolParams {
@@ -697,6 +715,7 @@ async fn execute_call_guarded(p: RunSingleToolParams) -> ToolExecutionResult {
                 message,
                 event,
                 truncated: false,
+                spill_path: None,
             }
         }
     }
@@ -751,6 +770,7 @@ async fn run_single_tool(p: RunSingleToolParams) -> ToolExecutionResult {
         message,
         event,
         truncated,
+        spill_path,
     }
 }
 

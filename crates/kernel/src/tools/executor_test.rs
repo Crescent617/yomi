@@ -339,6 +339,47 @@ async fn spill_write_failure_falls_back_to_plain_truncation() {
         spill.is_none(),
         "open failure must not expose a partial path"
     );
+    let mut tmp_name = blocked.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    assert!(
+        !std::path::Path::new(&tmp_name).exists(),
+        "failed rename must clean up the temporary spill file"
+    );
+}
+
+#[test]
+fn multi_block_without_spill_respects_total_budget() {
+    let output = ToolOutput {
+        contents: vec![
+            ToolOutputBlock::Text {
+                text: format!("FIRST{}", "a".repeat(600)),
+            },
+            ToolOutputBlock::Image {
+                url: "data:image/png;base64,AAAA".into(),
+                mime_type: Some("image/png".into()),
+            },
+            ToolOutputBlock::Text {
+                text: format!("{}SECOND", "b".repeat(600)),
+            },
+        ],
+        is_error: false,
+    };
+    let (_, msg) = build_tool_result(
+        "call-multi",
+        "screenshot",
+        &output,
+        0,
+        MessageId::new(),
+        1_000,
+        None,
+    );
+    assert_eq!(msg.content.len(), 2, "one text block + one image block");
+    let text = message_text(&msg);
+    assert!(text.len() <= 1_000, "{} bytes", text.len());
+    assert!(text.starts_with("FIRST"));
+    assert!(text.ends_with("SECOND"));
+    assert!(text.contains(TRUNCATION_MESSAGE));
+    assert!(matches!(msg.content[1], ContentBlock::ImageUrl { .. }));
 }
 
 #[tokio::test]

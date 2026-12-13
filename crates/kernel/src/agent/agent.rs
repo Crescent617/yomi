@@ -767,7 +767,7 @@ impl Agent {
         Self::extract_preview(content, 50)
     }
 
-    /// 首个文本块的单行预览：换行压平后按字符截断（UTF-8 安全）。
+    /// 首个文本块的单行预览：先按字符截断再压平换行（UTF-8 安全，免全量拷贝）。
     fn extract_preview(content: &[crate::types::ContentBlock], max_chars: usize) -> String {
         let text = content
             .iter()
@@ -777,10 +777,8 @@ impl Agent {
             })
             .unwrap_or("(no text)");
 
-        // Replace all line endings with spaces to ensure single-line summary
-        let text = text.replace(['\n', '\r'], " ");
-
-        crate::utils::strs::truncate_by_chars(&text, max_chars, "...")
+        let truncated = crate::utils::strs::truncate_by_chars(text, max_chars, "...");
+        truncated.replace(['\n', '\r'], " ")
     }
 
     /// Start a new turn if not already in one.
@@ -1133,7 +1131,10 @@ impl Agent {
         let (provider, model_config) = self.resolve_model().await?;
 
         // 1. Check and run compaction if needed (at the very beginning)
-        if self.maybe_compact_messages(&provider, &model_config).await {
+        if self
+            .maybe_compact_messages(&provider, &model_config)
+            .await?
+        {
             tracing::info!("performed auto-compaction before streaming");
         }
 
@@ -1397,7 +1398,8 @@ impl Agent {
     /// `pre_compact` 通知钩子（fail-open，同步 await）：在改写历史前给
     /// 脚本一次把任务状态落盘兜底的机会。token 与阈值口径与
     /// `Compactor::should_compact` 一致（provider 视角的净化历史）。
-    /// 无钩子目录或空会话（仅 System/Internal）直接跳过。
+    /// 空会话（仅 System/Internal）直接跳过；无钩子时由 `run_session_notify`
+    /// 在锁内扫目录后跳过负载构造。
     async fn run_pre_compact_hook(
         &self,
         trigger: &'static str,
@@ -1409,30 +1411,30 @@ impl Agent {
         if !messages
             .iter()
             .any(|m| !matches!(m.role, Role::System | Role::Internal))
-            || !crate::hook::has_hooks(&self.data_dir, crate::hook::POINT_PRE_COMPACT).await
         {
             return;
         }
-        let provider_messages = MessageBuffer::sanitized_model_messages(&messages);
-        let payload = crate::hook::PreCompactInput {
-            v: crate::utils::env::SPAWN_CONTRACT_VERSION,
-            session_id: self.session_id.0.to_string(),
-            cwd: self.working_dir.to_string_lossy().into_owned(),
-            hook_event_name: crate::hook::POINT_PRE_COMPACT,
-            trigger,
-            estimated_tokens: crate::compactor::Compactor::calculate_tokens(
-                &provider_messages,
-                tools,
-                model_config,
-            ),
-            threshold: compactor.threshold(model_config.context_window),
-        };
         crate::hook::run_session_notify(
             &self.data_dir,
             crate::hook::POINT_PRE_COMPACT,
             self.session_id.as_str(),
             &self.working_dir,
-            &payload,
+            || {
+                let provider_messages = MessageBuffer::sanitized_model_messages(&messages);
+                crate::hook::PreCompactInput {
+                    v: crate::utils::env::SPAWN_CONTRACT_VERSION,
+                    session_id: self.session_id.0.to_string(),
+                    cwd: self.working_dir.to_string_lossy().into_owned(),
+                    hook_event_name: crate::hook::POINT_PRE_COMPACT,
+                    trigger,
+                    estimated_tokens: crate::compactor::Compactor::calculate_tokens(
+                        &provider_messages,
+                        tools,
+                        model_config,
+                    ),
+                    threshold: compactor.threshold(model_config),
+                }
+            },
             Some(&self.create_runtime_token()),
         )
         .await;
@@ -1502,12 +1504,17 @@ impl Agent {
             }
             Err(CompactionError::Cancelled) => {
                 tracing::info!("compaction cancelled");
-                if self.cancel_token.take_for_shutdown() {
-                    self.mark_interrupted("daemon shutdown", true).await;
-                    self.note_stopped_shutdown();
-                } else {
-                    self.mark_interrupted("cancelled", false).await;
-                    self.note_operation_cancelled("compaction");
+                // During an active turn, `handle_cancel` records the marker
+                // and shutdown attribution once; standalone `/compact` in
+                // Idle has no turn wind-down and handles it here.
+                if self.current_turn.is_none() {
+                    if self.cancel_token.take_for_shutdown() {
+                        self.mark_interrupted("daemon shutdown", true).await;
+                        self.note_stopped_shutdown();
+                    } else {
+                        self.mark_interrupted("cancelled", false).await;
+                        self.note_operation_cancelled("compaction");
+                    }
                 }
                 Err("Compaction was cancelled".to_string())
             }
@@ -1601,22 +1608,23 @@ impl Agent {
         true
     }
 
-    /// Check and run compaction if needed
-    /// Returns true if compaction occurred (including full compaction)
+    /// Check and run compaction if needed.
+    /// Returns `Ok(true)` if compaction occurred, or `Err(Cancelled)` so an
+    /// active turn unwinds through `handle_cancel` without sending a request.
     async fn maybe_compact_messages(
         &mut self,
         provider: &Arc<dyn crate::provider::Provider>,
         model_config: &crate::provider::ModelConfig,
-    ) -> bool {
+    ) -> Result<bool, AgentError> {
         let Some(compactor) = self.shared.compactor.as_ref() else {
-            return false; // No compactor configured, skip
+            return Ok(false); // No compactor configured, skip
         };
         let tools = self.tool_registry.definitions();
         // Pre-check so quiet turns do not flash Compacting state; auto_compact
         // re-evaluates the threshold and then honors the micro-compaction
         // config before falling back to a full summary.
         if !compactor.should_compact(self.message_buffer.messages(), &tools, model_config) {
-            return false;
+            return Ok(false);
         }
         let old_count = self.message_buffer.len();
         let prev_state = self.begin_compaction();
@@ -1636,10 +1644,13 @@ impl Agent {
             .handle_compaction_result(result, old_count, model_config)
             .await
         {
-            Ok(_) => true,
+            Ok(_) => Ok(true),
+            Err(_) if self.cancel_token.is_cancelled() => {
+                Err(AgentError::Cancelled("compaction".into()))
+            }
             Err(e) => {
                 tracing::warn!("auto-compaction failed: {}", e);
-                false
+                Ok(false)
             }
         }
     }
@@ -1766,6 +1777,9 @@ impl Agent {
                         "streaming input exceeded the provider context window; forcing compaction"
                     );
                     if let Err(compaction_error) = self.force_full_compact("auto").await {
+                        if self.cancel_token.is_cancelled() {
+                            return Err(AgentError::Cancelled("compaction".into()));
+                        }
                         return self
                             .fail_agent(
                                 "Context overflow recovery compaction failed",

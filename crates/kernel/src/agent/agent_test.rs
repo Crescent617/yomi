@@ -2621,7 +2621,10 @@ async fn pre_compact_hook_fires_before_auto_compaction() {
         hook_output: data_dir.path().join("pre_compact.json"),
     });
 
-    let compacted = agent.maybe_compact_messages(&provider, &model_config).await;
+    let compacted = agent
+        .maybe_compact_messages(&provider, &model_config)
+        .await
+        .unwrap();
     assert!(compacted, "failing pre_compact hook must fail open");
 
     let raw = tokio::fs::read_to_string(data_dir.path().join("pre_compact.json"))
@@ -2632,7 +2635,7 @@ async fn pre_compact_hook_fires_before_auto_compaction() {
     assert_eq!(payload["trigger"], "auto");
     assert_eq!(
         payload["threshold"].as_u64().unwrap(),
-        u64::from(Compactor::new(0.5, 0, 5).threshold(30_000))
+        u64::from(Compactor::new(0.5, 0, 5).threshold(&model_config))
     );
     assert!(
         payload["estimated_tokens"].as_u64().unwrap() >= payload["threshold"].as_u64().unwrap()
@@ -2774,7 +2777,10 @@ async fn pre_compact_manual_payload_threshold_gate_and_cancel() {
     };
     let provider: Arc<dyn Provider> = Arc::new(UnusedProvider);
 
-    assert!(!agent.maybe_compact_messages(&provider, &model_config).await);
+    assert!(!agent
+        .maybe_compact_messages(&provider, &model_config)
+        .await
+        .unwrap());
     assert!(!data_dir.path().join("pre_manual.json").exists());
 
     // Empty session (system prompt only) skips `pre_compact`.
@@ -2818,4 +2824,262 @@ async fn pre_compact_manual_payload_threshold_gate_and_cancel() {
     let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(payload["trigger"], "manual");
     assert!(payload["estimated_tokens"].as_u64().unwrap() < 4_400);
+}
+
+/// 活跃 turn 中 `pre_compact` 在途取消（用户 `/stop` 与 daemon shutdown）：
+/// 必须直接返回 `AgentError::Cancelled` 交给 `handle_cancel` 单点收尾——
+/// 不发摘要/主循环请求、不提前消费 shutdown 归因、只写一条中断标记。
+#[cfg(unix)]
+#[tokio::test]
+async fn pre_compact_cancel_during_auto_compaction_unwinds_once() {
+    use crate::agent::{Agent, AgentError, AgentShared, AgentSpawnArgs, AgentState};
+    use crate::compactor::Compactor;
+    use crate::event::StopReason;
+    use crate::provider::ModelConfig;
+    use crate::types::{Message, Role, SessionId};
+    use std::collections::BTreeMap;
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    for shutdown in [false, true] {
+        let http_calls = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::clone(&http_calls);
+        tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                accepted.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let hook_dir = data_dir.path().join("hooks/pre_compact");
+        std::fs::create_dir_all(&hook_dir).unwrap();
+        let hook = hook_dir.join("10-slow");
+        {
+            let mut f = std::fs::File::create(&hook).unwrap();
+            writeln!(f, "#!/bin/sh\ntouch \"$YOMI_DATA_DIR/started\"\nsleep 5\n").unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let model_config = ModelConfig {
+            name: "test".to_string(),
+            model_id: "stub".to_string(),
+            endpoint: format!("http://{addr}"),
+            api_key: "stub".to_string(),
+            context_window: 30_000,
+            ..Default::default()
+        };
+        let mut models = BTreeMap::new();
+        models.insert("test".to_string(), model_config);
+        let shared = Arc::new(AgentShared::with_data_dir(
+            crate::config::test_store(Arc::new(models), "test"),
+            None,
+            Some(Compactor::new(0.5, 0, 5)),
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+            data_dir.path().to_path_buf(),
+        ));
+        let working_dir = tempfile::tempdir().unwrap();
+        let args = AgentSpawnArgs {
+            base_prompt: "test".to_string(),
+            skills: Vec::new(),
+            history: vec![Arc::new(Message::user("x".repeat(60_000)))],
+            session_id: SessionId::new().to_string(),
+            parent_session_id: None,
+            max_iterations: 5,
+            tool_loop_guard: crate::agent::LoopGuard::default(),
+            working_dir: working_dir.path().to_path_buf(),
+            cancel_token: None,
+            tool_flags: crate::tools::ToolFlags::new(false),
+            tool_blocklist: Vec::new(),
+            max_tool_output_length: 1024,
+            mailbox: Arc::new(crate::comms::Mailbox::new()),
+            input_bus: None,
+            ext_tools: Vec::new(),
+        };
+        let mut agent = Agent::new(&shared, args).await;
+        agent.start_turn_if_needed().await;
+        agent.context.transition_to(AgentState::Streaming);
+
+        let cancel = agent.cancel_token.clone();
+        let started = data_dir.path().join("started");
+        let watcher = tokio::spawn(async move {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if shutdown {
+                cancel.cancel_for_shutdown();
+            } else {
+                cancel.cancel();
+            }
+        });
+
+        let result = agent.handle_streaming().await;
+        watcher.await.unwrap();
+        assert!(
+            matches!(result, Err(AgentError::Cancelled(_))),
+            "shutdown={shutdown}: expected Cancelled, got {result:?}"
+        );
+        assert_eq!(
+            http_calls.load(Ordering::SeqCst),
+            0,
+            "shutdown={shutdown}: cancelled pre_compact must not send any provider request"
+        );
+        assert!(
+            agent.last_stop_reason.is_none(),
+            "shutdown={shutdown}: stop reason must be recorded by handle_cancel, not early"
+        );
+
+        agent.handle_cancel("compaction").await.unwrap();
+        let expected_reason = if shutdown {
+            StopReason::Shutdown
+        } else {
+            StopReason::Cancelled {
+                operation: Some("compaction".to_string()),
+            }
+        };
+        assert_eq!(agent.last_stop_reason, Some(expected_reason));
+        let markers: Vec<String> = agent
+            .message_buffer
+            .messages()
+            .iter()
+            .filter(|m| m.role == Role::User && m.text_content().starts_with("[interrupted:"))
+            .map(|m| m.text_content())
+            .collect();
+        let expected_marker = if shutdown {
+            "[interrupted: daemon shutdown]"
+        } else {
+            "[interrupted: cancelled]"
+        };
+        assert_eq!(markers, vec![expected_marker], "shutdown={shutdown}");
+    }
+}
+
+/// 上下文溢出恢复期间 `pre_compact` 被 `/stop` 取消：返回 `Cancelled` 而非
+/// `fail_agent` 的不可恢复错误，不记 `StopReason::Failed`。
+#[cfg(unix)]
+#[tokio::test]
+async fn pre_compact_cancel_during_overflow_recovery_is_not_failed() {
+    use crate::agent::{Agent, AgentError, AgentShared, AgentSpawnArgs, AgentState};
+    use crate::compactor::Compactor;
+    use crate::event::StopReason;
+    use crate::provider::ModelConfig;
+    use crate::types::{Message, SessionId};
+    use std::collections::BTreeMap;
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Stub OpenAI endpoint rejecting the first request with context_length_exceeded.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let body = r#"{"error":{"code":"context_length_exceeded","message":"prompt is too long"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let hook_dir = data_dir.path().join("hooks/pre_compact");
+    std::fs::create_dir_all(&hook_dir).unwrap();
+    let hook = hook_dir.join("10-slow");
+    {
+        let mut f = std::fs::File::create(&hook).unwrap();
+        writeln!(f, "#!/bin/sh\ntouch \"$YOMI_DATA_DIR/started\"\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut models = BTreeMap::new();
+    models.insert(
+        "test".to_string(),
+        ModelConfig {
+            name: "test".to_string(),
+            model_id: "stub-model".to_string(),
+            endpoint: format!("http://{addr}"),
+            api_key: "stub-key".to_string(),
+            context_window: 100_000,
+            ..Default::default()
+        },
+    );
+    let shared = Arc::new(AgentShared::with_data_dir(
+        crate::config::test_store(Arc::new(models), "test"),
+        None,
+        Some(Compactor::new(0.9, 0, 5)),
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        data_dir.path().to_path_buf(),
+    ));
+    let working_dir = tempfile::tempdir().unwrap();
+    let args = AgentSpawnArgs {
+        base_prompt: "test".to_string(),
+        skills: Vec::new(),
+        history: vec![Arc::new(Message::user("short request"))],
+        session_id: SessionId::new().to_string(),
+        parent_session_id: None,
+        max_iterations: 5,
+        tool_loop_guard: crate::agent::LoopGuard::default(),
+        working_dir: working_dir.path().to_path_buf(),
+        cancel_token: None,
+        tool_flags: crate::tools::ToolFlags::new(false),
+        tool_blocklist: Vec::new(),
+        max_tool_output_length: 1024,
+        mailbox: Arc::new(crate::comms::Mailbox::new()),
+        input_bus: None,
+        ext_tools: Vec::new(),
+    };
+    let mut agent = Agent::new(&shared, args).await;
+    agent.start_turn_if_needed().await;
+    agent.context.transition_to(AgentState::Streaming);
+
+    let cancel = agent.cancel_token.clone();
+    let started = data_dir.path().join("started");
+    let watcher = tokio::spawn(async move {
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+    });
+
+    let result = agent.handle_streaming_with_retry().await;
+    watcher.await.unwrap();
+    assert!(
+        matches!(result, Err(AgentError::Cancelled(_))),
+        "user cancel during overflow recovery must be Cancelled, got {result:?}"
+    );
+    assert!(
+        !matches!(agent.last_stop_reason, Some(StopReason::Failed { .. })),
+        "user cancel must not be recorded as failure: {:?}",
+        agent.last_stop_reason
+    );
 }

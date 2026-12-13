@@ -234,3 +234,99 @@ fn reasoning_effort_explicit_none_wins_over_disabled() {
         Some("none".to_string())
     );
 }
+
+#[test]
+fn anthropic_thinking_budget_clamped_by_context_is_overflow() {
+    use crate::config::ModelProvider;
+    use crate::provider::ThinkingConfig;
+
+    let messages = vec![Arc::new(Message::user("x".repeat(56_000)))];
+    let mut model_config = ModelConfig {
+        provider: ModelProvider::Anthropic,
+        context_window: 20_000,
+        max_tokens: None, // default 8,192 > 2,048 budget; only context clamps it
+        thinking: ThinkingConfig {
+            enabled: true,
+            budget_tokens: 2_048,
+            effort: None,
+        },
+        ..Default::default()
+    };
+    let err = resolve_request_config(&messages, &[], &model_config)
+        .expect_err("remaining output is smaller than thinking budget");
+    assert!(
+        err.is_context_overflow(),
+        "context-clamped thinking budget must allow trim-and-retry: {err}"
+    );
+
+    // Static misconfiguration: explicit max_tokens <= budget_tokens even with
+    // an empty history is not fixable by trimming.
+    model_config.max_tokens = Some(2_048);
+    let err = resolve_request_config(&[], &[], &model_config)
+        .expect_err("explicit max_tokens equal to thinking budget is invalid");
+    assert!(!err.is_context_overflow(), "{err}");
+}
+
+#[test]
+fn unsupported_reasoning_param_ignores_invalid_values_and_other_params() {
+    use crate::provider::is_unsupported_reasoning_param;
+
+    assert!(is_unsupported_reasoning_param(
+        r#"{"error":{"message":"Unrecognized request argument supplied: reasoning_effort"}}"#
+    ));
+    assert!(is_unsupported_reasoning_param(
+        r#"{"error":{"param":"reasoning","code":"unsupported_parameter","message":"Unsupported parameter"}}"#
+    ));
+    // Invalid enum value (e.g. "none" on o1): dropping the field would
+    // silently re-enable server-default reasoning, so do not retry.
+    assert!(!is_unsupported_reasoning_param(
+        r#"{"error":{"param":"reasoning_effort","code":"unsupported_value","message":"Unsupported value: 'reasoning_effort' does not support 'none'"}}"#
+    ));
+    // Unrelated parameter whose message mentions reasoning.
+    assert!(!is_unsupported_reasoning_param(
+        r#"{"error":{"param":"temperature","message":"temperature is unsupported for reasoning models"}}"#
+    ));
+    assert!(!is_unsupported_reasoning_param(
+        r#"{"error":{"message":"prompt is too long for this reasoning model"}}"#
+    ));
+}
+
+#[test]
+fn http_error_truncates_multibyte_body_without_panic() {
+    let body = "错".repeat(200); // 600 bytes; byte 200 lands mid-character
+    let err = http_error(
+        reqwest::StatusCode::BAD_REQUEST,
+        &body,
+        &reqwest::header::HeaderMap::new(),
+    );
+    assert!(matches!(err, ProviderError::Http(_)));
+}
+
+#[test]
+fn http_error_classifies_context_overflow_bodies() {
+    let openai_400 = r#"{"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 128000 tokens"}}"#;
+    let err = http_error(
+        reqwest::StatusCode::BAD_REQUEST,
+        openai_400,
+        &reqwest::header::HeaderMap::new(),
+    );
+    assert!(err.is_context_overflow(), "{err}");
+    assert!(!err.is_retryable());
+
+    let anthropic_400 = r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 213501 tokens > 200000 maximum"}}"#;
+    let err = http_error(
+        reqwest::StatusCode::BAD_REQUEST,
+        anthropic_400,
+        &reqwest::header::HeaderMap::new(),
+    );
+    assert!(err.is_context_overflow(), "{err}");
+
+    let other_400 = r#"{"error":{"code":"invalid_api_key","message":"bad key"}}"#;
+    let err = http_error(
+        reqwest::StatusCode::BAD_REQUEST,
+        other_400,
+        &reqwest::header::HeaderMap::new(),
+    );
+    assert!(matches!(err, ProviderError::Http(_)));
+    assert!(!err.is_context_overflow());
+}

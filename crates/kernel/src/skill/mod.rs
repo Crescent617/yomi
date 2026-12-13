@@ -68,7 +68,7 @@ pub fn session_skill_folders(
 }
 
 /// Skill files are any `*SKILL.md` (e.g. `SKILL.md`, `debugging/SKILL.md`).
-fn is_skill_file(path: &Path) -> bool {
+pub(crate) fn is_skill_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("")

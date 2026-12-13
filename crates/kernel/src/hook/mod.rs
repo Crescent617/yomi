@@ -158,14 +158,18 @@ pub struct PostToolUseInput {
     pub session_id: String,
     pub cwd: String,
     pub hook_event_name: &'static str,
+    pub tool_call_id: String,
     pub tool_name: String,
     pub tool_input: serde_json::Value,
-    /// 首个文本块的单行预览（截 2000 字符）。
+    /// 首个文本块的单行预览（截 2000 字符，不含中段落盘提示）。
     pub tool_output_preview: String,
     pub is_error: bool,
     pub duration_ms: u64,
     /// 通用输出超 `max_tool_output_length` 被截断（`read`/`shell` 不置位）。
     pub truncated: bool,
+    /// 超限输出全文落盘路径（仅落盘成功时存在）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_output_path: Option<String>,
 }
 
 /// `pre_compact` stdin 负载。
@@ -514,11 +518,81 @@ pub async fn run_session_point_with_cancel(
             return;
         }
     };
+    run_hooks_locked(
+        point,
+        &hooks,
+        payload,
+        working_dir,
+        data_dir,
+        session_id,
+        cancel,
+    )
+    .await;
+}
+
+/// 序列化并运行会话级通知点（fail-open）。持会话锁扫到可执行钩子后才调用
+/// `make_payload` 构造负载，无钩子或空目录零拷贝跳过；列目录失败打 warn。
+pub async fn run_session_notify<T, F>(
+    data_dir: &Path,
+    point: &str,
+    session_id: &str,
+    working_dir: &Path,
+    make_payload: F,
+    cancel: Option<&CancellationToken>,
+) where
+    T: serde::Serialize,
+    F: FnOnce() -> T,
+{
+    let chain_lock = session_chain_lock(session_id);
+    let _chain = match cancel {
+        Some(c) => tokio::select! {
+            biased;
+            () = c.cancelled() => return,
+            guard = chain_lock.lock() => guard,
+        },
+        None => chain_lock.lock().await,
+    };
+    let hooks = match list_hooks(&point_dir(data_dir, point), point).await {
+        Ok(h) => h,
+        Err(e) => {
+            warn!(point, error = %e, "session hook: failed to list hooks, skipping");
+            return;
+        }
+    };
     if hooks.is_empty() {
         return;
     }
+    let payload = match serde_json::to_vec(&make_payload()) {
+        Ok(json) => json,
+        Err(e) => {
+            warn!(point, error = %e, "session hook: payload serialize failed, skipping");
+            return;
+        }
+    };
+    run_hooks_locked(
+        point,
+        &hooks,
+        &payload,
+        working_dir,
+        data_dir,
+        session_id,
+        cancel,
+    )
+    .await;
+}
+
+/// 调用方须已持有该 session 的链锁并确认 `hooks` 非空。
+async fn run_hooks_locked(
+    point: &str,
+    hooks: &[(String, PathBuf)],
+    payload: &[u8],
+    working_dir: &Path,
+    data_dir: &Path,
+    session_id: &str,
+    cancel: Option<&CancellationToken>,
+) {
     debug!(point, count = hooks.len(), "session hook: running");
-    for (name, hook) in &hooks {
+    for (name, hook) in hooks {
         let keep_going = run_one_notify_hook(
             name,
             hook,
@@ -534,34 +608,6 @@ pub async fn run_session_point_with_cancel(
         if !keep_going {
             break;
         }
-    }
-}
-
-/// 通知点目录是否存在；供构造大 payload 前快速跳过，实扫以锁内 `list_hooks` 为准。
-pub async fn has_hooks(data_dir: &Path, point: &str) -> bool {
-    tokio::fs::try_exists(point_dir(data_dir, point))
-        .await
-        .unwrap_or(false)
-}
-
-/// 序列化并运行会话级通知点（fail-open）。
-pub async fn run_session_notify<T: serde::Serialize>(
-    data_dir: &Path,
-    point: &str,
-    session_id: &str,
-    working_dir: &Path,
-    payload: &T,
-    cancel: Option<&CancellationToken>,
-) {
-    if !has_hooks(data_dir, point).await {
-        return;
-    }
-    match serde_json::to_vec(payload) {
-        Ok(json) => {
-            run_session_point_with_cancel(data_dir, point, session_id, working_dir, &json, cancel)
-                .await;
-        }
-        Err(e) => warn!(point, error = %e, "session hook: payload serialize failed, skipping"),
     }
 }
 

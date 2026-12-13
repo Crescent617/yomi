@@ -146,9 +146,9 @@ stdin（单行 JSON，契约只增不改）：
 ```json
 // post_tool_use
 {"v":1,"session_id":"sess_…","cwd":"/work/dir","hook_event_name":"post_tool_use",
- "tool_name":"web_search","tool_input":{"query":"rust"},
- "tool_output_preview":"HEAD…Full output: /path…","is_error":false,
- "duration_ms":123,"truncated":true}
+ "tool_call_id":"call_…","tool_name":"web_search","tool_input":{"query":"rust"},
+ "tool_output_preview":"HEAD…","is_error":false,"duration_ms":123,
+ "truncated":true,"full_output_path":"/data/run/tool_outputs/sess_…/call_…-msg_….txt"}
 // pre_compact
 {"v":1,"session_id":"sess_…","cwd":"/work/dir","hook_event_name":"pre_compact",
  "trigger":"auto","estimated_tokens":180000,"threshold":179200}
@@ -157,9 +157,10 @@ stdin（单行 JSON，契约只增不改）：
 - **异步落盘**：结果写内存缓冲后即触发 `post_tool_use`，落盘经 bus 异步进行；`yomi session cat` 可能暂读不到本条结果，审计请以 stdin payload 为准。
 - **取消批次**：取消前已完成并写入历史的结果也不补发 `post_tool_use`。
 - **`tool_output_preview`**：首个文本块的单行预览（换行压平，截 2000 字符）。
-- **`truncated`**：通用输出超 `max_tool_output_length` 被截断。落盘成功时结果附 `Full output: <path>`；写盘失败仅保留头尾、无路径。`read`/`shell` 自管分页与日志，不置位。
+- **`truncated` / `full_output_path`**：通用输出超 `max_tool_output_length` 被截断时 `truncated=true`。落盘成功时附带 `full_output_path`（全文文件，0600），上下文中的结果附 `Full output: <path>`；写盘失败仅保留头尾、无 `full_output_path`。`read`/`shell` 自管分页与日志，不置位。
 - **`trigger`**：`auto`（阈值触发或上下文溢出恢复）/ `manual`（`/compact`）。
 - **`estimated_tokens` / `threshold`**：与压缩判定同口径（provider 视角净化后的历史 + 工具定义估算值，以及最早触发的阈值）。
+- **回连边界**：钩子在会话锁内同步执行，可回连 `yomi session cat` / `session send` 等非阻塞命令；不要对本会话同步执行 `yomi session wait` 或 `session rewind`，否则会白等至 30s 超时后 fail-open。
 
 ## daemon 生命周期 hook
 
