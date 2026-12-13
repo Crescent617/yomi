@@ -104,7 +104,17 @@ describe("cron tool rendering", () => {
 });
 
 describe("agent tool rendering", () => {
-  test("shows template and async metadata", () => {
+  test("shows template and sync metadata", () => {
+    expect(
+      extraMeta(
+        "agent",
+        JSON.stringify({
+          description: "review code",
+          template: "reviewer",
+          wait_for_completion: true,
+        }),
+      ),
+    ).toBe("reviewer · sync");
     expect(
       extraMeta(
         "agent",
@@ -114,7 +124,7 @@ describe("agent tool rendering", () => {
           wait_for_completion: false,
         }),
       ),
-    ).toBe("reviewer · async");
+    ).toBe("reviewer");
     expect(extraMeta("agent", JSON.stringify({ description: "do work" }))).toBe(
       "",
     );

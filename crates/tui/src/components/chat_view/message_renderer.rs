@@ -1277,9 +1277,9 @@ fn tool_header_summary(tool_name: &str, args: Option<&str>) -> ToolHeaderSummary
             if value
                 .as_ref()
                 .and_then(|v| v["wait_for_completion"].as_bool())
-                == Some(false)
+                == Some(true)
             {
-                metadata.push("async".to_string());
+                metadata.push("sync".to_string());
             }
         }
         ToolKind::PostMessage => {
