@@ -2517,3 +2517,305 @@ async fn retry_budget_exhaustion_fails_the_turn() {
         "failure must name the budget, got: {stop_reason}"
     );
 }
+
+/// `pre_compact` 在阈值判定通过、进入 `Compacting` 后同步触发，携带
+/// provider 视角的 `estimated_tokens` 与 `threshold`；hook 非零退出
+/// fail-open，不阻断后续压缩与历史改写。
+#[cfg(unix)]
+#[tokio::test]
+async fn pre_compact_hook_fires_before_auto_compaction() {
+    use crate::agent::{Agent, AgentShared, AgentSpawnArgs};
+    use crate::compactor::Compactor;
+    use crate::provider::{ModelConfig, ModelStream, Provider, ProviderError};
+    use crate::types::{Message, SessionId, ToolDefinition};
+    use async_trait::async_trait;
+    use std::collections::BTreeMap;
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct SummaryProvider {
+        hook_output: std::path::PathBuf,
+    }
+
+    #[async_trait]
+    impl Provider for SummaryProvider {
+        async fn stream(
+            &self,
+            _messages: &[Arc<Message>],
+            _tools: &[Arc<ToolDefinition>],
+            _config: &ModelConfig,
+        ) -> Result<ModelStream, ProviderError> {
+            assert!(
+                self.hook_output.exists(),
+                "pre_compact must fire before summary generation rewrites history"
+            );
+            Ok(Box::pin(futures::stream::iter(vec![
+                Ok(crate::provider::ModelStreamItem::Chunk(
+                    crate::event::ContentChunk::Text("Summary: compacted".to_string()),
+                )),
+                Ok(crate::provider::ModelStreamItem::ResponseMeta {
+                    response_id: Some("r1".to_string()),
+                    finish_reason: Some(FinishReason::Stop),
+                }),
+                Ok(crate::provider::ModelStreamItem::Complete),
+            ])))
+        }
+
+        fn name(&self) -> &str {
+            "summary-stub"
+        }
+    }
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let hook_dir = data_dir.path().join("hooks").join("pre_compact");
+    std::fs::create_dir_all(&hook_dir).unwrap();
+    let hook = hook_dir.join("10-record");
+    {
+        let mut f = std::fs::File::create(&hook).unwrap();
+        writeln!(
+            f,
+            "#!/bin/sh\ncat > \"$YOMI_DATA_DIR/pre_compact.json\"\nexit 3\n"
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let shared = Arc::new(AgentShared::with_data_dir(
+        crate::config::test_store(Arc::new(BTreeMap::new()), "test"),
+        None,
+        Some(Compactor::new(0.5, 0, 5, 2_048)),
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        data_dir.path().to_path_buf(),
+    ));
+    let working_dir = tempfile::tempdir().unwrap();
+    let args = AgentSpawnArgs {
+        base_prompt: "test".to_string(),
+        skills: Vec::new(),
+        history: vec![Arc::new(Message::user("x".repeat(60_000)))],
+        session_id: SessionId::new().to_string(),
+        parent_session_id: None,
+        max_iterations: 1,
+        tool_loop_guard: crate::agent::LoopGuard::default(),
+        working_dir: working_dir.path().to_path_buf(),
+        cancel_token: None,
+        tool_flags: crate::tools::ToolFlags::new(false),
+        tool_blocklist: Vec::new(),
+        max_tool_output_length: 1024,
+        mailbox: Arc::new(crate::comms::Mailbox::new()),
+        input_bus: None,
+        ext_tools: Vec::new(),
+    };
+    let mut agent = Agent::new(&shared, args).await;
+    let model_config = ModelConfig {
+        context_window: 30_000,
+        ..Default::default()
+    };
+    let provider: Arc<dyn Provider> = Arc::new(SummaryProvider {
+        hook_output: data_dir.path().join("pre_compact.json"),
+    });
+
+    let compacted = agent.maybe_compact_messages(&provider, &model_config).await;
+    assert!(compacted, "failing pre_compact hook must fail open");
+
+    let raw = tokio::fs::read_to_string(data_dir.path().join("pre_compact.json"))
+        .await
+        .expect("pre_compact hook ran");
+    let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(payload["hook_event_name"], "pre_compact");
+    assert_eq!(payload["trigger"], "auto");
+    assert_eq!(
+        payload["threshold"].as_u64().unwrap(),
+        u64::from(Compactor::new(0.5, 0, 5, 2_048).threshold(30_000))
+    );
+    assert!(
+        payload["estimated_tokens"].as_u64().unwrap() >= payload["threshold"].as_u64().unwrap()
+    );
+    assert!(agent
+        .message_buffer
+        .messages()
+        .iter()
+        .any(|m| m.text_content().contains("Summary: compacted")));
+}
+
+/// 未达阈值不触发 `pre_compact`；空会话跳过；手动 `/compact` 经真实入口
+/// `AgentInput::Compact` 即使未达阈值也带 `trigger="manual"` 触发；钩子在途
+/// 时可被取消立即中断。
+#[cfg(unix)]
+#[tokio::test]
+async fn pre_compact_manual_payload_threshold_gate_and_cancel() {
+    use crate::agent::{Agent, AgentInput, AgentShared, AgentSpawnArgs};
+    use crate::compactor::Compactor;
+    use crate::provider::{ModelConfig, ModelStream, Provider, ProviderError};
+    use crate::types::{Message, SessionId, ToolDefinition};
+    use async_trait::async_trait;
+    use std::collections::BTreeMap;
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Debug)]
+    struct UnusedProvider;
+
+    #[async_trait]
+    impl Provider for UnusedProvider {
+        async fn stream(
+            &self,
+            _messages: &[Arc<Message>],
+            _tools: &[Arc<ToolDefinition>],
+            _config: &ModelConfig,
+        ) -> Result<ModelStream, ProviderError> {
+            unreachable!("below-threshold auto compact must not call provider")
+        }
+
+        fn name(&self) -> &str {
+            "unused"
+        }
+    }
+
+    // Stub OpenAI endpoint answering manual `/compact` with one summary block.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let body = concat!(
+                    "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"<summary>manual summary</summary>\"},\"finish_reason\":null}]}\n\n",
+                    "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                );
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let mut models = BTreeMap::new();
+    models.insert(
+        "test".to_string(),
+        ModelConfig {
+            name: "test".to_string(),
+            model_id: "stub-model".to_string(),
+            endpoint: format!("http://{addr}"),
+            api_key: "stub-key".to_string(),
+            context_window: 30_000,
+            ..Default::default()
+        },
+    );
+    let compactor = Compactor::new(0.5, 0, 5, 2_048);
+    let data_dir = tempfile::tempdir().unwrap();
+    let hook_dir = data_dir.path().join("hooks").join("pre_compact");
+    std::fs::create_dir_all(&hook_dir).unwrap();
+    let hook = hook_dir.join("10-record");
+    {
+        let mut f = std::fs::File::create(&hook).unwrap();
+        writeln!(f, "#!/bin/sh\ncat > \"$YOMI_DATA_DIR/pre_manual.json\"\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let shared = Arc::new(AgentShared::with_data_dir(
+        crate::config::test_store(Arc::new(models), "test"),
+        None,
+        Some(compactor.clone()),
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        data_dir.path().to_path_buf(),
+    ));
+    let working_dir = tempfile::tempdir().unwrap();
+    let spawn_args = |history| AgentSpawnArgs {
+        base_prompt: "test".to_string(),
+        skills: Vec::new(),
+        history,
+        session_id: SessionId::new().to_string(),
+        parent_session_id: None,
+        max_iterations: 1,
+        tool_loop_guard: crate::agent::LoopGuard::default(),
+        working_dir: working_dir.path().to_path_buf(),
+        cancel_token: None,
+        tool_flags: crate::tools::ToolFlags::new(false),
+        tool_blocklist: Vec::new(),
+        max_tool_output_length: 1024,
+        mailbox: Arc::new(crate::comms::Mailbox::new()),
+        input_bus: None,
+        ext_tools: Vec::new(),
+    };
+    let mut agent = Agent::new(&shared, spawn_args(vec![Arc::new(Message::user("short"))])).await;
+    let model_config = ModelConfig {
+        context_window: 30_000,
+        ..Default::default()
+    };
+    let provider: Arc<dyn Provider> = Arc::new(UnusedProvider);
+
+    assert!(!agent.maybe_compact_messages(&provider, &model_config).await);
+    assert!(!data_dir.path().join("pre_manual.json").exists());
+
+    // Empty session (system prompt only) skips `pre_compact`.
+    let empty_agent = Agent::new(
+        &shared,
+        spawn_args(vec![Arc::new(Message::system("system prompt"))]),
+    )
+    .await;
+    empty_agent
+        .run_pre_compact_hook("manual", &compactor, &[], &model_config)
+        .await;
+    assert!(
+        !data_dir.path().join("pre_manual.json").exists(),
+        "empty session must not fire pre_compact"
+    );
+
+    // In-flight hook honours cancellation.
+    let slow_hook = hook_dir.join("20-slow");
+    {
+        let mut f = std::fs::File::create(&slow_hook).unwrap();
+        writeln!(f, "#!/bin/sh\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&slow_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let cancel = agent.cancel_token.clone();
+    let watcher = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel.cancel();
+    });
+    let t0 = Instant::now();
+    let _ = agent.handle_input(AgentInput::Compact).await;
+    watcher.await.unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    // Manual `/compact` through the real input entry fires with trigger="manual".
+    agent.cancel_token.force_reset();
+    std::fs::remove_file(hook_dir.join("20-slow")).unwrap();
+    agent.handle_input(AgentInput::Compact).await.unwrap();
+    let raw = tokio::fs::read_to_string(data_dir.path().join("pre_manual.json"))
+        .await
+        .unwrap();
+    let payload: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(payload["trigger"], "manual");
+    assert!(payload["estimated_tokens"].as_u64().unwrap() < 4_400);
+}

@@ -37,6 +37,8 @@ tools 同约定——伴生文件放进自己包里，`dirname "$0"` 即得；st
 | 事件 | 触发 | 语义 |
 |---|---|---|
 | `pre_tool_use` | 每次工具调用前 | **闸门**：可否决（exit 2） |
+| `post_tool_use` | 工具结果写入消息缓冲后（按调用序） | 通知：审计、自动检查与证据收集 |
+| `pre_compact` | 进入 `Compacting` 后、改写历史前 | 通知：压缩前落盘兜底 |
 | `turn_start` | agent 锚定一条 user 消息开工时 | 通知：turn 生命周期开始 |
 | `turn_end` | turn 关闭时（含取消/失败/rewind） | 通知：turn 生命周期结束 |
 | `daemon_up` | daemon 服务就绪**后**（socket 已在服务） | 通知：随 yomi 启动其他进程 |
@@ -123,6 +125,29 @@ CLI；要常驻进程就在脚本里放后台（`nohup … &`），脚本本身�
 有副作用的 hook 自行幂等（at-least-once）。示例：
 `examples/hooks/pre_tool_use/10-guard-rm`。
 
+### post_tool_use 与 pre_compact
+
+两个点都是通知型：无否决语义，单条 30s 硬顶，故障 fail-open 只记 warn
+日志，与 `turn_start`/`turn_end` 等会话通知点共用一把锁串行执行。
+`/stop` 或 daemon 关停时跳过未开始的脚本并终止在跑脚本。
+
+- `post_tool_use`：每个已执行工具的结果写入内存消息缓冲后触发；一批结果全部入缓冲后，按调用顺序逐个 await（不是池内完成顺序）。落盘经 bus 异步进行，`yomi session cat` 可能暂读不到本条结果，审计请以 stdin payload 为准。被 `pre_tool_use` 否决或权限拒绝的调用未执行，不触发；取消批次（含取消前已完成的结果）不触发。不支持改写工具输出。
+- `pre_compact`：判定需要压缩、进入 `Compacting` 之后，实际改写历史
+  之前同步 await；`trigger` 为 `auto`（阈值触发或上下文溢出恢复）或
+  `manual`（`/compact`）。空会话（仅 System/Internal）不触发。
+
+```json
+// post_tool_use（tool_output_preview 为首个文本块单行预览，截 2000 字符；
+// truncated 表示通用工具输出超过 max_tool_output_length 被截断；落盘成功时
+// 结果附 Full output: 全文路径，写盘失败回退头尾截断无路径；read/shell 自管不置位）
+{"v":1,"session_id":"sess_…","cwd":"/work/dir","hook_event_name":"post_tool_use",
+ "tool_name":"web_search","tool_input":{"query":"rust"},"tool_output_preview":"HEAD…Full output: /path…",
+ "is_error":false,"duration_ms":123,"truncated":true}
+// pre_compact
+{"v":1,"session_id":"sess_…","cwd":"/work/dir","hook_event_name":"pre_compact",
+ "trigger":"auto","estimated_tokens":180000,"threshold":179200}
+```
+
 ## tool：自定义工具
 
 `<data_dir>/tools/<名>/` 一个目录就是一只工具：
@@ -157,7 +182,8 @@ stdin 单行 JSON：
  "tool_name":"stock_quote","args":{"symbol":"600519"}}
 ```
 
-**返回**：`exit 0` → stdout 即工具结果（长度按 shell 工具同口径截断）；
+**返回**：`exit 0` → stdout 即工具结果（超过 `max_tool_output_length` 时先把全文
+落盘到 `<data_dir>/run/tool_outputs/`，上下文保留头尾并附 `Full output:` 路径）；
 非零/超时/spawn 失败 → stderr（截 2000 字符，前缀 `[ext:<名>]`）作为
 tool error 喂回 agent。示例：`examples/tools/stock_quote/`（python，
 20 行，无 SDK）。
