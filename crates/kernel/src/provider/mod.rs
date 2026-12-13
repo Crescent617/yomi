@@ -50,10 +50,8 @@ pub fn resolve_request_config(
         )));
     }
 
-    let resolved_max_tokens = config
-        .max_tokens
-        .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
-        .min(available_output);
+    let requested_max_tokens = config.max_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
+    let resolved_max_tokens = requested_max_tokens.min(available_output);
     if resolved_max_tokens == 0 {
         return Err(ProviderError::Config(
             "Resolved max_tokens must be greater than 0".to_string(),
@@ -63,6 +61,14 @@ pub fn resolve_request_config(
         && config.thinking.enabled
         && config.thinking.budget_tokens >= resolved_max_tokens
     {
+        if resolved_max_tokens < requested_max_tokens {
+            // Remaining context clamped the output budget below the thinking
+            // budget; trimming history frees output room, so report overflow.
+            return Err(ProviderError::Config(format!(
+                "Insufficient context for Anthropic thinking budget ({}) and output: available_output={available_output}",
+                config.thinking.budget_tokens
+            )));
+        }
         return Err(ProviderError::Config(format!(
             "Anthropic thinking budget ({}) must be smaller than resolved max_tokens ({resolved_max_tokens})",
             config.thinking.budget_tokens
@@ -189,6 +195,40 @@ pub(crate) fn reasoning_effort(thinking: &ThinkingConfig) -> Option<String> {
         .or_else(|| thinking.enabled.then(|| "medium".to_string()))
 }
 
+/// Whether a 400 body says the `reasoning` / `reasoning_effort` parameter itself
+/// is unrecognized (as on gpt-4o), rather than an invalid value (e.g. `"none"`
+/// on o1) or an unrelated parameter error — dropping the field on the latter
+/// would silently re-enable server-default reasoning.
+pub(crate) fn is_unsupported_reasoning_param(body: &str) -> bool {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(error) = value.get("error") {
+            if let Some(param) = error.get("param").and_then(|p| p.as_str()) {
+                if !matches!(param, "reasoning" | "reasoning_effort") {
+                    return false;
+                }
+            }
+            if let Some(code) = error.get("code").and_then(|c| c.as_str()) {
+                if matches!(code, "unsupported_parameter" | "unknown_parameter") {
+                    return true;
+                }
+            }
+            return error
+                .get("message")
+                .and_then(|m| m.as_str())
+                .is_some_and(is_unrecognized_param_message);
+        }
+    }
+    is_unrecognized_param_message(body)
+}
+
+fn is_unrecognized_param_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("reasoning")
+        && (lower.contains("unrecognized request argument")
+            || lower.contains("unknown parameter")
+            || lower.contains("unsupported parameter"))
+}
+
 impl Default for ThinkingConfig {
     fn default() -> Self {
         Self {
@@ -293,6 +333,8 @@ pub(crate) fn parse_retry_after(
 }
 
 /// Build an HTTP provider error from a non-2xx response (UTF-8-safe log truncation).
+/// Context-window rejections (HTTP 400/413) become `ProviderError::Api` so
+/// `is_context_overflow()` can drive compaction trim-and-retry.
 pub(crate) fn http_error(
     status: reqwest::StatusCode,
     body: &str,
@@ -305,6 +347,31 @@ pub(crate) fn http_error(
         ""
     };
     tracing::error!("Provider API error: {status} - {truncated}{suffix}");
+
+    if status == reqwest::StatusCode::BAD_REQUEST
+        || status == reqwest::StatusCode::PAYLOAD_TOO_LARGE
+    {
+        let parsed = serde_json::from_str::<serde_json::Value>(body).ok();
+        let error = parsed.as_ref().and_then(|v| v.get("error"));
+        let code = error
+            .and_then(|e| e.get("code").or_else(|| e.get("type")))
+            .and_then(|c| c.as_str())
+            .map(str::to_string);
+        let message = error
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .unwrap_or(body)
+            .to_string();
+        let candidate = ProviderError::Api {
+            code,
+            message,
+            retryable: false,
+        };
+        if candidate.is_context_overflow() {
+            return candidate;
+        }
+    }
+
     ProviderError::Http(HttpError::new(status.as_u16(), parse_retry_after(headers)))
 }
 

@@ -157,8 +157,9 @@ async fn exec_timeout_is_error() {
     assert!(text_of(&out).contains("timed out"));
 }
 
-/// `SpawnTool::exec` returns full stdout; spilling + truncation is handled
-/// centrally by the executor (`run_single_tool`) so the middle isn't lost.
+/// `SpawnTool::exec` returns captured stdout without truncating to the tool
+/// budget (spawn capture keeps head+tail up to 64 KB); budget truncation and
+/// spilling are handled centrally by the executor (`run_single_tool`).
 #[tokio::test]
 async fn exec_stdout_is_not_pre_truncated() {
     let dir = tempfile::TempDir::new().unwrap();

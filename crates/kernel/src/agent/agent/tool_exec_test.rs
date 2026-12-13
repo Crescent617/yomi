@@ -1150,6 +1150,9 @@ async fn post_tool_use_fires_in_call_order_and_skips_denied() {
     );
 
     let mut agent = spawn_agent_with_data_dir(data_dir.path().to_path_buf()).await;
+    // Exercise the production 16 KB budget so the 2,000-char preview cannot
+    // reach the middle `Full output:` notice; the path must come from the field.
+    agent.max_tool_output_length = crate::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH;
     // Keep the hook's cwd alive for the duration of the test.
     let work = tempfile::tempdir().unwrap();
     agent.working_dir = work.path().to_path_buf();
@@ -1167,7 +1170,7 @@ async fn post_tool_use_fires_in_call_order_and_skips_denied() {
         run: Box::new(|| {
             Box::pin(async {
                 tokio::time::sleep(Duration::from_millis(10)).await;
-                ToolOutput::text(format!("HEAD{}TAIL", "x".repeat(3_000)))
+                ToolOutput::text(format!("HEAD{}TAIL", "x".repeat(20_000)))
             })
         }),
     });
@@ -1190,16 +1193,31 @@ async fn post_tool_use_fires_in_call_order_and_skips_denied() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(events.len(), 2, "denied call must not fire post_tool_use");
+    assert_eq!(events[0]["tool_call_id"], "call-slow");
     assert_eq!(events[0]["tool_name"], "probe_slow");
     assert_eq!(events[0]["tool_output_preview"], "slow ok");
     assert_eq!(events[0]["is_error"], false);
     assert_eq!(events[0]["truncated"], false);
+    assert!(events[0].get("full_output_path").is_none());
+    assert_eq!(events[1]["tool_call_id"], "call-fast");
     assert_eq!(events[1]["tool_name"], "probe_fast");
     let preview = events[1]["tool_output_preview"].as_str().unwrap();
     assert!(preview.starts_with("HEAD"), "{preview}");
-    assert!(preview.ends_with("TAIL"), "{preview}");
-    assert!(preview.contains("Full output:"), "{preview}");
+    assert!(preview.ends_with("..."), "{preview}");
+    assert!(!preview.contains("Full output:"), "{preview}");
     assert_eq!(events[1]["truncated"], true);
+    let spill_path = events[1]["full_output_path"]
+        .as_str()
+        .expect("spilled path must be present in payload");
+    assert_eq!(
+        std::fs::read_to_string(spill_path).unwrap(),
+        format!("HEAD{}TAIL", "x".repeat(20_000))
+    );
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(spill_path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
     assert_eq!(
         tool_result_ids(&agent),
         ["call-blocked", "call-slow", "call-fast"]

@@ -999,14 +999,22 @@ async fn test_full_compact_rejects_empty_summary() {
 #[test]
 fn test_threshold_triggers_with_25k_remaining_for_200k_context() {
     let compactor = Compactor::new(0.9, 0, 5);
+    let model_config = ModelConfig {
+        context_window: 200_000,
+        ..Default::default()
+    };
 
-    assert_eq!(compactor.threshold(200_000), 174_400);
+    assert_eq!(compactor.threshold(&model_config), 174_400);
 }
 
 #[test]
 fn test_threshold_reserves_summary_context() {
     let compactor = Compactor::new(0.9, 0, 5);
-    let threshold = compactor.threshold(32_768);
+    let model_config = ModelConfig {
+        context_window: 32_768,
+        ..Default::default()
+    };
+    let threshold = compactor.threshold(&model_config);
     let prompt_tokens = crate::utils::tokens::estimate_tokens(SUMMARY_PROMPT) as u32;
 
     assert!(
@@ -1018,7 +1026,11 @@ fn test_threshold_reserves_summary_context() {
 #[test]
 fn test_threshold_does_not_collapse_for_small_context() {
     let compactor = Compactor::new(0.9, 0, 5);
-    assert_eq!(compactor.threshold(4_000), 3_600);
+    let model_config = ModelConfig {
+        context_window: 4_000,
+        ..Default::default()
+    };
+    assert_eq!(compactor.threshold(&model_config), 3_600);
 }
 
 /// Compaction passes the session's `ModelConfig` through `resolve_request_config`
@@ -1112,4 +1124,324 @@ async fn summary_preserves_session_model_config() {
             assert_eq!(seen[0].thinking, thinking);
         }
     }
+}
+
+/// Anthropic thinking is passed through unchanged, and `summary_reserve`
+/// accounts for `budget_tokens` so the first untrimmed attempt fits both
+/// thinking and the visible summary on a small 16k window.
+#[tokio::test]
+async fn anthropic_thinking_reserve_fits_first_summary_attempt() {
+    use crate::config::ModelProvider;
+    use crate::provider::ThinkingConfig;
+
+    let compactor = Compactor::new(0.9, 0, 5);
+    let model_config = ModelConfig {
+        provider: ModelProvider::Anthropic,
+        context_window: 16_384,
+        max_tokens: None,
+        thinking: ThinkingConfig {
+            enabled: true,
+            budget_tokens: 2_048,
+            effort: None,
+        },
+        ..Default::default()
+    };
+    let seed = vec![
+        Arc::new(Message::system("sys")),
+        Arc::new(Message::user("seed")),
+    ];
+    let base_tokens = Compactor::calculate_tokens(&seed, &[], &model_config);
+    let pad_bytes = (compactor
+        .threshold(&model_config)
+        .saturating_sub(base_tokens) as usize)
+        * 4
+        + 64;
+    let history = vec![
+        Arc::new(Message::system("sys")),
+        Arc::new(Message::user("x".repeat(pad_bytes))),
+    ];
+    assert!(compactor.should_compact(&history, &[], &model_config));
+
+    let mut probe = history.clone();
+    probe.push(Arc::new(Message::user(SUMMARY_PROMPT)));
+    let resolved = crate::provider::resolve_request_config(&probe, &[], &model_config)
+        .expect("thinking reserve must leave room for the first untrimmed attempt");
+    assert!(resolved.max_tokens.unwrap() > 2_048);
+    assert!(resolved.thinking.enabled);
+
+    #[derive(Debug)]
+    struct CountingProvider {
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl Provider for CountingProvider {
+        async fn stream(
+            &self,
+            _messages: &[Arc<Message>],
+            _tools: &[Arc<ToolDefinition>],
+            _config: &ModelConfig,
+        ) -> Result<ModelStream, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamItem::Chunk(crate::event::ContentChunk::Text(
+                    "summary".to_string(),
+                ))),
+                Ok(ModelStreamItem::ResponseMeta {
+                    response_id: Some("r1".to_string()),
+                    finish_reason: Some(crate::types::FinishReason::Stop),
+                }),
+                Ok(ModelStreamItem::Complete),
+            ])))
+        }
+        fn name(&self) -> &'static str {
+            "counting"
+        }
+    }
+
+    let provider = Arc::new(CountingProvider {
+        calls: AtomicUsize::new(0),
+    });
+    compactor
+        .auto_compact(&history, &[], provider.clone(), &model_config, None)
+        .await
+        .expect("auto compact succeeds")
+        .expect("compaction ran");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+}
+
+/// Build 4 user-led rounds whose estimated size leaves `0 < available_output <= 2048`
+/// in a 10k context window, so the first summary attempt is context-clamped.
+fn clamped_four_round_history() -> Vec<Arc<Message>> {
+    let mut history = vec![Arc::new(Message::system("sys"))];
+    for i in 0..4 {
+        history.push(Arc::new(Message::user(format!(
+            "round {i}: {}",
+            "u".repeat(2_000)
+        ))));
+        history.push(Arc::new(Message::assistant(format!(
+            "answer {i}: {}",
+            "a".repeat(2_000)
+        ))));
+    }
+    history
+}
+
+#[tokio::test]
+async fn anthropic_clamped_thinking_budget_triggers_trim_retry() {
+    use crate::config::ModelProvider;
+    use crate::provider::ThinkingConfig;
+
+    let history = clamped_four_round_history();
+    let input_tokens = Compactor::calculate_tokens(&history, &[], &ModelConfig::default());
+    assert!(
+        (3_800..5_900).contains(&input_tokens),
+        "fixture should leave 0 < available_output <= 2048, got {input_tokens}"
+    );
+
+    let provider: Arc<dyn Provider> = Arc::new(FixedStreamProvider {
+        items: vec![
+            ModelStreamItem::Chunk(crate::event::ContentChunk::Text("summary".to_string())),
+            ModelStreamItem::ResponseMeta {
+                response_id: Some("r1".to_string()),
+                finish_reason: Some(crate::types::FinishReason::Stop),
+            },
+            ModelStreamItem::Complete,
+        ],
+    });
+    let model_config = ModelConfig {
+        provider: ModelProvider::Anthropic,
+        context_window: 10_000,
+        max_tokens: None,
+        thinking: ThinkingConfig {
+            enabled: true,
+            budget_tokens: 2_048,
+            effort: None,
+        },
+        ..Default::default()
+    };
+
+    let result = Compactor::new(0.9, 0, 5)
+        .full_compact(&history, &[], provider, &model_config, None)
+        .await
+        .expect("clamped thinking budget must trim oldest rounds and retry");
+    assert!(result.messages[0].text_content().contains("summary"));
+}
+
+#[tokio::test]
+async fn clamped_max_tokens_finish_reason_triggers_trim_retry() {
+    use crate::config::ModelProvider;
+
+    #[derive(Debug)]
+    struct MaxTokensThenStopProvider {
+        seen_counts: Mutex<Vec<usize>>,
+        seen_prompts: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl Provider for MaxTokensThenStopProvider {
+        async fn stream(
+            &self,
+            messages: &[Arc<Message>],
+            _tools: &[Arc<ToolDefinition>],
+            _config: &ModelConfig,
+        ) -> Result<ModelStream, ProviderError> {
+            let call = self.seen_counts.lock().unwrap().len();
+            self.seen_counts.lock().unwrap().push(messages.len());
+            self.seen_prompts.lock().unwrap().push(
+                messages
+                    .last()
+                    .map_or_else(String::new, |m| m.text_content()),
+            );
+            let finish = if call == 0 {
+                crate::types::FinishReason::MaxTokens
+            } else {
+                crate::types::FinishReason::Stop
+            };
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamItem::Chunk(crate::event::ContentChunk::Text(
+                    "summary".to_string(),
+                ))),
+                Ok(ModelStreamItem::ResponseMeta {
+                    response_id: Some(format!("r{call}")),
+                    finish_reason: Some(finish),
+                }),
+                Ok(ModelStreamItem::Complete),
+            ])))
+        }
+        fn name(&self) -> &'static str {
+            "max-tokens-then-stop"
+        }
+    }
+
+    let history = clamped_four_round_history();
+    let provider = Arc::new(MaxTokensThenStopProvider {
+        seen_counts: Mutex::new(Vec::new()),
+        seen_prompts: Mutex::new(Vec::new()),
+    });
+    let model_config = ModelConfig {
+        provider: ModelProvider::OpenAI,
+        context_window: 10_000,
+        max_tokens: Some(8_192),
+        ..Default::default()
+    };
+
+    Compactor::new(0.9, 0, 5)
+        .full_compact(&history, &[], provider.clone(), &model_config, None)
+        .await
+        .expect("context-clamped MaxTokens must trim and retry");
+
+    let counts = provider.seen_counts.lock().unwrap();
+    assert_eq!(counts.len(), 2, "expected one trim retry");
+    assert!(counts[1] < counts[0]);
+    let prompts = provider.seen_prompts.lock().unwrap();
+    assert!(prompts[0].ends_with(SUMMARY_PROMPT));
+    assert!(prompts[1].ends_with(TRUNCATED_HISTORY_NOTE));
+}
+
+#[tokio::test]
+async fn unclamped_max_tokens_finish_reason_fails_without_retry() {
+    #[derive(Debug)]
+    struct AlwaysMaxTokensProvider {
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl Provider for AlwaysMaxTokensProvider {
+        async fn stream(
+            &self,
+            _messages: &[Arc<Message>],
+            _tools: &[Arc<ToolDefinition>],
+            _config: &ModelConfig,
+        ) -> Result<ModelStream, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamItem::Chunk(crate::event::ContentChunk::Text(
+                    "partial".to_string(),
+                ))),
+                Ok(ModelStreamItem::ResponseMeta {
+                    response_id: Some("r1".to_string()),
+                    finish_reason: Some(crate::types::FinishReason::MaxTokens),
+                }),
+                Ok(ModelStreamItem::Complete),
+            ])))
+        }
+        fn name(&self) -> &'static str {
+            "always-max-tokens"
+        }
+    }
+
+    let provider = Arc::new(AlwaysMaxTokensProvider {
+        calls: AtomicUsize::new(0),
+    });
+    let model_config = ModelConfig {
+        context_window: 100_000,
+        max_tokens: Some(64),
+        ..Default::default()
+    };
+    let err = Compactor::new(0.9, 0, 5)
+        .full_compact(
+            &clamped_four_round_history(),
+            &[],
+            provider.clone(),
+            &model_config,
+            None,
+        )
+        .await
+        .expect_err("unclamped MaxTokens cannot be fixed by trimming");
+    assert!(err.to_string().contains("MaxTokens"), "{err}");
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn recent_suffix_uses_sanitized_history_and_clears_usage() {
+    let provider: Arc<dyn Provider> = Arc::new(FixedStreamProvider {
+        items: vec![
+            ModelStreamItem::Chunk(crate::event::ContentChunk::Text("summary".to_string())),
+            ModelStreamItem::ResponseMeta {
+                response_id: Some("r1".to_string()),
+                finish_reason: Some(crate::types::FinishReason::Stop),
+            },
+            ModelStreamItem::Complete,
+        ],
+    });
+    let mut dangling = Message::assistant("");
+    dangling.tool_calls = Some(vec![ToolCall {
+        id: "dangling".to_string(),
+        name: "read".to_string(),
+        arguments: serde_json::json!({}),
+    }]);
+    let empty = Message {
+        role: Role::Assistant,
+        content: vec![],
+        ..Default::default()
+    };
+    let orphan_tool = Arc::new(Message::tool_result(
+        MessageId::default(),
+        "orphan",
+        "orphan result",
+    ));
+    let mut final_answer = Message::assistant("kept answer");
+    final_answer.token_usage = Some(MessageTokenUsage {
+        prompt_tokens: 50,
+        completion_tokens: 5,
+        total_tokens: 55,
+    });
+    let history = vec![
+        Arc::new(Message::system("sys")),
+        Arc::new(Message::user("old task")),
+        Arc::new(Message::assistant("old answer")),
+        Arc::new(Message::user("recent task")),
+        Arc::new(dangling),
+        Arc::new(empty),
+        orphan_tool,
+        Arc::new(final_answer),
+    ];
+
+    let result = Compactor::new(0.9, 2, 5)
+        .full_compact(&history, &[], provider, &ModelConfig::default(), None)
+        .await
+        .expect("full compact succeeds");
+
+    assert_eq!(result.messages.len(), 3);
+    assert_eq!(result.messages[1].text_content(), "recent task");
+    assert_eq!(result.messages[2].text_content(), "kept answer");
+    assert!(result.messages.iter().all(|m| m.token_usage.is_none()));
 }

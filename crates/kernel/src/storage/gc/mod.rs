@@ -404,14 +404,12 @@ impl GarbageCollector {
             .iter()
             .map(|id| crate::tools::executor::sanitize_path_component(id, 128))
             .collect();
+        let spill_base = crate::tools::executor::tool_outputs_dir(self.storage.data_dir());
         for (base, live_names) in [
             (self.checkpoints_dir(), live),
-            (
-                crate::tools::executor::tool_outputs_dir(self.storage.data_dir()),
-                &live_spill_dirs,
-            ),
+            (spill_base.clone(), &live_spill_dirs),
         ] {
-            if let Ok(mut entries) = tokio::fs::read_dir(base).await {
+            if let Ok(mut entries) = tokio::fs::read_dir(&base).await {
                 while let Ok(Some(entry)) = entries.next_entry().await {
                     let path = entry.path();
                     if !path.is_dir() {
@@ -421,6 +419,20 @@ impl GarbageCollector {
                         continue;
                     };
                     if live_names.contains(name) {
+                        // Cancelled spill writes may leave `<name>.txt.tmp` behind.
+                        if base == spill_base {
+                            if let Ok(mut files) = tokio::fs::read_dir(&path).await {
+                                while let Ok(Some(file)) = files.next_entry().await {
+                                    let file_path = file.path();
+                                    if file_path.is_file()
+                                        && file_path.extension().is_some_and(|e| e == "tmp")
+                                        && is_stale(&file_path, TMP_STALE_SECS).await
+                                    {
+                                        self.orphan_file(file_path, report).await;
+                                    }
+                                }
+                            }
+                        }
                         continue;
                     }
                     self.execute(

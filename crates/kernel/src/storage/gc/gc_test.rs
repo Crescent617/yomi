@@ -425,6 +425,18 @@ async fn test_gc_orphan_sweep() {
     tokio::fs::write(live_spill.join("call-1.txt"), b"live")
         .await
         .unwrap();
+    // Stale spill `.tmp` from a cancelled write is swept even for live sessions;
+    // fresh `.tmp` and completed `.txt` survive.
+    let live_stale_tmp = live_spill.join("call-2.txt.tmp");
+    tokio::fs::write(&live_stale_tmp, b"partial").await.unwrap();
+    let f = std::fs::File::options()
+        .write(true)
+        .open(&live_stale_tmp)
+        .unwrap();
+    f.set_modified(old_time).unwrap();
+    drop(f);
+    let live_fresh_tmp = live_spill.join("call-3.txt.tmp");
+    tokio::fs::write(&live_fresh_tmp, b"writing").await.unwrap();
 
     let report = storage
         .gc()
@@ -436,7 +448,7 @@ async fn test_gc_orphan_sweep() {
         .await
         .unwrap();
 
-    assert_eq!(report.orphan_files_deleted, 5); // msg + todo + cp dir + spill dir + stale tmp
+    assert_eq!(report.orphan_files_deleted, 6); // msg + todo + cp dir + spill dir + 2 stale tmp
     assert!(!orphan_msg.exists());
     assert!(!orphan_todo.exists());
     assert!(!orphan_cp.exists());
@@ -445,9 +457,11 @@ async fn test_gc_orphan_sweep() {
     assert!(fresh_tmp.exists(), "fresh .tmp must survive");
     assert!(live_msg.exists(), "live session file must survive");
     assert!(
-        live_spill.exists(),
+        live_spill.join("call-1.txt").exists(),
         "live session tool outputs must survive"
     );
+    assert!(!live_stale_tmp.exists(), "stale spill .tmp must be swept");
+    assert!(live_fresh_tmp.exists(), "in-flight spill .tmp must survive");
 }
 
 #[tokio::test]

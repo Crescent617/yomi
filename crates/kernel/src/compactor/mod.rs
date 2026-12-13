@@ -150,11 +150,7 @@ impl RecoveryContext {
 /// skills are not listed in `# Skills`). Non-skill reads return `None`.
 fn skill_label_from_read(path: &str) -> Option<String> {
     let p = std::path::Path::new(path);
-    if !p
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|name| name.ends_with(crate::skill::SKILL_FILENAME))
-    {
+    if !crate::skill::is_skill_file(p) {
         return None;
     }
     match p
@@ -248,21 +244,10 @@ fn trim_oldest_context_rounds(messages: &[Arc<Message>]) -> Option<Vec<Arc<Messa
     let drop_count = (rounds.len() * CONTEXT_OVERFLOW_TRIM_PERCENT / 100).max(1);
     let keep_from = drop_count.min(rounds.len() - 1);
     let mut trimmed = system;
+    // Every retained round starts with `Role::User` (only `rounds[0]` could
+    // start otherwise, and `keep_from >= 1` always skips it).
     trimmed.extend(rounds.into_iter().skip(keep_from).flatten());
     clear_stale_token_usage(&mut trimmed);
-
-    let first_non_system = trimmed.iter().find(|message| message.role != Role::System);
-    if first_non_system.is_some_and(|message| message.role != Role::User) {
-        trimmed.insert(
-            trimmed
-                .iter()
-                .position(|message| message.role != Role::System)
-                .unwrap_or(trimmed.len()),
-            Arc::new(Message::user(
-                "[Earlier conversation was truncated for compaction retry.]",
-            )),
-        );
-    }
     Some(trimmed)
 }
 
@@ -306,24 +291,36 @@ impl Compactor {
         }
     }
 
-    fn summary_reserve(&self) -> u32 {
+    fn summary_reserve(&self, model_config: &ModelConfig) -> u32 {
+        // Anthropic requires `max_tokens > thinking.budget_tokens`; reserve the
+        // thinking budget alongside the visible summary so the first untrimmed
+        // summary request still fits both.
+        let thinking_reserve = if model_config.provider == crate::config::ModelProvider::Anthropic
+            && model_config.thinking.enabled
+        {
+            model_config.thinking.budget_tokens
+        } else {
+            0
+        };
         CONTEXT_SAFETY_BUFFER_TOKENS
             .saturating_add(crate::utils::tokens::estimate_tokens(SUMMARY_PROMPT) as u32)
             .saturating_add(MIN_SUMMARY_OUTPUT_TOKENS)
+            .saturating_add(thinking_reserve)
     }
 
     /// The fixed remaining-token and summary reserves are applied only when the
     /// context window can fit them. Smaller windows retain the ratio policy and
     /// let request budgeting report insufficient context explicitly.
     #[allow(clippy::cast_precision_loss)]
-    pub fn threshold(&self, context_window: u32) -> u32 {
+    pub fn threshold(&self, model_config: &ModelConfig) -> u32 {
+        let context_window = model_config.context_window;
         let ratio_threshold = (context_window as f32 * self.threshold_ratio) as u32;
         let remaining_tokens_threshold = context_window
             .checked_sub(DEFAULT_COMPACTION_REMAINING_TOKENS)
             .filter(|&threshold| threshold > 0)
             .unwrap_or(u32::MAX);
         let summary_threshold = context_window
-            .checked_sub(self.summary_reserve())
+            .checked_sub(self.summary_reserve(model_config))
             .filter(|&threshold| threshold > 0)
             .unwrap_or(u32::MAX);
 
@@ -358,7 +355,7 @@ impl Compactor {
     ) -> bool {
         let provider_messages = crate::agent::MessageBuffer::sanitized_model_messages(messages);
         let estimated_tokens = Self::calculate_tokens(&provider_messages, tools, model_config);
-        let threshold = self.threshold(model_config.context_window);
+        let threshold = self.threshold(model_config);
         let should_compact = estimated_tokens >= threshold;
         if should_compact {
             tracing::info!(
@@ -367,7 +364,7 @@ impl Compactor {
                 context_window = model_config.context_window,
                 threshold_ratio = self.threshold_ratio,
                 remaining_tokens_reserve = DEFAULT_COMPACTION_REMAINING_TOKENS,
-                summary_reserve = self.summary_reserve(),
+                summary_reserve = self.summary_reserve(model_config),
                 "auto-compaction threshold reached"
             );
         }
@@ -435,14 +432,17 @@ impl Compactor {
     ) -> Result<CompactionResult, CompactionError> {
         // System messages stay in the summary request for prompt-cache sharing,
         // but are not returned because Agent::apply_compacted_messages preserves
-        // the original system prompt separately.
-        let non_system: Vec<_> = messages
+        // the original system prompt separately. Both the summary input and the
+        // retained suffix come from the same sanitized provider-facing view.
+        let mut summary_input = crate::agent::MessageBuffer::sanitized_model_messages(messages);
+        let mut non_system: Vec<_> = summary_input
             .iter()
-            .filter(|message| !matches!(message.role, Role::System | Role::Internal))
+            .filter(|message| message.role != Role::System)
             .cloned()
             .collect();
 
         if non_system.len() <= self.keep_recent_messages {
+            clear_stale_token_usage(&mut non_system);
             return Ok(CompactionResult::new(
                 non_system,
                 crate::provider::TokenUsage::default(),
@@ -463,7 +463,6 @@ impl Compactor {
             }
         }
         let recent = non_system[recent_start..].to_vec();
-        let mut summary_input = crate::agent::MessageBuffer::sanitized_model_messages(messages);
         // Extract before overflow trimming; sanitized batches exclude dangling calls.
         let recovery = RecoveryContext::extract(&summary_input);
 
@@ -573,6 +572,7 @@ impl Compactor {
 }
 
 /// Generate summary using API call.
+/// `messages` must already be sanitized via `MessageBuffer::sanitized_model_messages`.
 /// Returns (summary, `token_usage`) or Err if cancelled or API fails.
 #[allow(clippy::semicolon_if_nothing_returned)]
 async fn generate_summary(
@@ -583,14 +583,10 @@ async fn generate_summary(
     history_truncated: bool,
     cancel_token: Option<CancellationToken>,
 ) -> Result<(String, crate::provider::TokenUsage), CompactionError> {
-    use crate::agent::MessageBuffer;
-
-    let messages = MessageBuffer::sanitized_model_messages(messages);
-
     // Reuse the normal conversation system prompt and history so the compactor
     // request can share the provider's prompt cache prefix. Compact-specific
     // instructions are appended as the final user message.
-    let mut summary_messages = messages;
+    let mut summary_messages = messages.to_vec();
     let prompt = if history_truncated {
         format!("{SUMMARY_PROMPT}{TRUNCATED_HISTORY_NOTE}")
     } else {
@@ -603,6 +599,10 @@ async fn generate_summary(
     let summary_config =
         crate::provider::resolve_request_config(&summary_messages, tools, model_config)
             .map_err(CompactionError::from)?;
+    let output_clamped = summary_config.max_tokens.unwrap_or_default()
+        < model_config
+            .max_tokens
+            .unwrap_or(crate::provider::DEFAULT_MAX_OUTPUT_TOKENS);
 
     // Spawn provider request in a separate task to allow cancellation
     let summary_messages_clone = summary_messages;
@@ -684,6 +684,13 @@ async fn generate_summary(
         }
     }
     if finish_reason != Some(FinishReason::Stop) {
+        if finish_reason == Some(FinishReason::MaxTokens) && output_clamped {
+            // Trimming oldest rounds frees remaining context so the next
+            // attempt gets a larger output budget without touching model config.
+            return Err(CompactionError::ContextOverflow(
+                "Summary output truncated at context-clamped max_tokens".to_string(),
+            ));
+        }
         return Err(CompactionError::Api(format!(
             "Summary generation did not finish normally: {finish_reason:?}"
         )));

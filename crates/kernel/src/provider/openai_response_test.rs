@@ -942,3 +942,154 @@ fn test_convert_tool_output_image_only_uses_parts() {
         other => panic!("expected FunctionCallOutput Parts, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn responses_reasoning_retry_and_temperature_gating() {
+    use crate::provider::{ModelConfig, ThinkingConfig};
+    use futures::StreamExt as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = Arc::clone(&calls);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let calls = Arc::clone(&calls_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let header_end = loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+                    {
+                        break pos;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                let content_length: usize = headers
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                while buf.len() - header_end < content_length {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let body: serde_json::Value =
+                    serde_json::from_slice(&buf[header_end..header_end + content_length]).unwrap();
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let (status, content_type, resp_body) = match n {
+                    0 => {
+                        assert_eq!(body["reasoning"]["effort"], "none");
+                        assert!(body["reasoning"].get("summary").is_none());
+                        assert_eq!(body["temperature"], 0.4);
+                        (
+                            "400 Bad Request",
+                            "application/json",
+                            r#"{"error":{"message":"Unrecognized request argument supplied: reasoning"}}"#.to_string(),
+                        )
+                    }
+                    1 => {
+                        assert!(body.get("reasoning").is_none());
+                        assert_eq!(body["temperature"], 0.4);
+                        (
+                            "200 OK",
+                            "text/event-stream",
+                            concat!(
+                                "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"ok\"}\n\n",
+                                "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}\n\n",
+                            )
+                            .to_string(),
+                        )
+                    }
+                    2 => {
+                        assert_eq!(body["reasoning"]["effort"], "high");
+                        assert_eq!(body["reasoning"]["summary"], "auto");
+                        assert!(body.get("temperature").is_none());
+                        (
+                            "400 Bad Request",
+                            "application/json",
+                            r#"{"error":{"param":"reasoning","code":"unsupported_value","message":"Unsupported value: 'high'"}}"#.to_string(),
+                        )
+                    }
+                    other => panic!("unexpected call {other}"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let provider = OpenAIResponseProvider::new().unwrap();
+    let base = ModelConfig {
+        model_id: "stub".to_string(),
+        endpoint: format!("http://{addr}"),
+        api_key: "k".to_string(),
+        max_tokens: Some(512),
+        temperature: Some(0.4),
+        ..Default::default()
+    };
+    let messages = vec![user_msg("hi")];
+
+    // Disabled thinking with explicit "none" keeps temperature and drops summary;
+    // unrecognized reasoning field retries once without it.
+    let mut stream = provider
+        .stream(
+            &messages,
+            &[],
+            &ModelConfig {
+                thinking: ThinkingConfig {
+                    enabled: false,
+                    budget_tokens: 0,
+                    effort: Some("none".to_string()),
+                },
+                ..base.clone()
+            },
+        )
+        .await
+        .unwrap();
+    let mut text = String::new();
+    while let Some(item) = stream.next().await {
+        if let crate::provider::ModelStreamItem::Chunk(crate::event::ContentChunk::Text(t)) =
+            item.unwrap()
+        {
+            text.push_str(&t);
+        }
+    }
+    assert_eq!(text, "ok");
+
+    // Invalid reasoning value must NOT be retried (would silently re-enable reasoning).
+    let err = provider
+        .stream(
+            &messages,
+            &[],
+            &ModelConfig {
+                thinking: ThinkingConfig {
+                    enabled: true,
+                    budget_tokens: 0,
+                    effort: Some("high".to_string()),
+                },
+                ..base
+            },
+        )
+        .await
+        .err()
+        .expect("invalid reasoning value must fail");
+    assert!(matches!(err, crate::provider::ProviderError::Http(_)));
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}

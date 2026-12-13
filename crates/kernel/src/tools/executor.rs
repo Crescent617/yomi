@@ -14,6 +14,8 @@ pub struct ToolExecutionResult {
     /// Generic output exceeded `max_tool_output_length` and was truncated
     /// (`read`/`shell` self-truncate and are not flagged).
     pub truncated: bool,
+    /// Spill file holding the full output when `truncated` and the write succeeded.
+    pub spill_path: Option<PathBuf>,
 }
 
 /// Check if a tool handles its own truncation.
@@ -46,8 +48,9 @@ pub(crate) fn tool_outputs_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("run").join("tool_outputs")
 }
 
-/// Spill oversized output before truncation. Returns `None` on write failure
-/// so the caller falls back to lossy truncation without exposing a partial file.
+/// Spill oversized output before truncation via `<name>.tmp` + atomic rename.
+/// Returns `None` on write failure so the caller falls back to lossy truncation
+/// without exposing a partial file.
 pub async fn spill_tool_output(
     data_dir: &Path,
     session_id: &str,
@@ -64,15 +67,22 @@ pub async fn spill_tool_output(
         return None;
     }
     let path = dir.join(spill_file_name(call_id, message_id));
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp_path = PathBuf::from(tmp_name);
     // 0600: spilled output can carry sensitive content.
-    let write_result = match crate::utils::spawn::open_log_file(&path).await {
+    let write_result = match crate::utils::spawn::open_log_file(&tmp_path).await {
         Ok(mut file) => {
             use tokio::io::AsyncWriteExt as _;
-            file.write_all(full_text.as_bytes()).await
+            match file.write_all(full_text.as_bytes()).await {
+                Ok(()) => tokio::fs::rename(&tmp_path, &path).await,
+                Err(e) => Err(e),
+            }
         }
         Err(e) => Err(e),
     };
     if let Err(e) = write_result {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
         tracing::warn!("Failed to spill tool output to {}: {e}", path.display());
         return None;
     }
@@ -88,7 +98,7 @@ fn spill_file_name(call_id: &str, message_id: &MessageId) -> String {
     )
 }
 
-/// Sanitize a provider-supplied ID into a filename component capped at `max` chars.
+/// Sanitize an ID into a single filename component capped at `max` ASCII chars.
 pub(crate) fn sanitize_path_component(raw: &str, max: usize) -> String {
     let cleaned: String = raw
         .chars()
@@ -109,8 +119,8 @@ pub(crate) fn sanitize_path_component(raw: &str, max: usize) -> String {
 }
 
 /// Truncate tool output blocks, skipping tools that manage truncation themselves.
-/// When `spill_path` is set, the combined text (already on disk in full) is
-/// truncated once against the total budget instead of per block.
+/// Generic text blocks are combined and truncated once against the total budget
+/// (attaching `Full output:` when spilled), keeping image blocks in place.
 fn truncate_blocks(
     blocks: &[crate::types::ToolOutputBlock],
     tool_name: &str,
@@ -120,36 +130,30 @@ fn truncate_blocks(
     if tool_handles_truncation(tool_name) {
         return blocks.to_vec();
     }
-    if let Some(path) = spill_path {
-        let notice = format!(
-            "\n\n[Output truncated due to limit. Full output: {}]",
-            path.display()
-        );
-        let text = truncate_keep_edges(&content_blocks_to_text(blocks), max_len, &notice);
-        let mut out = Vec::with_capacity(blocks.len());
-        let mut text_emitted = false;
-        for block in blocks {
-            match block {
-                crate::types::ToolOutputBlock::Text { .. } => {
-                    if !text_emitted {
-                        out.push(crate::types::ToolOutputBlock::Text { text: text.clone() });
-                        text_emitted = true;
-                    }
+    let notice = spill_path.map_or_else(
+        || TRUNCATION_MESSAGE.to_string(),
+        |path| {
+            format!(
+                "\n\n[Output truncated due to limit. Full output: {}]",
+                path.display()
+            )
+        },
+    );
+    let text = truncate_keep_edges(&content_blocks_to_text(blocks), max_len, &notice);
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut text_emitted = false;
+    for block in blocks {
+        match block {
+            crate::types::ToolOutputBlock::Text { .. } => {
+                if !text_emitted {
+                    out.push(crate::types::ToolOutputBlock::Text { text: text.clone() });
+                    text_emitted = true;
                 }
-                image @ crate::types::ToolOutputBlock::Image { .. } => out.push(image.clone()),
             }
+            image @ crate::types::ToolOutputBlock::Image { .. } => out.push(image.clone()),
         }
-        return out;
     }
-    blocks
-        .iter()
-        .map(|block| match block {
-            crate::types::ToolOutputBlock::Text { text } => crate::types::ToolOutputBlock::Text {
-                text: truncate_keep_edges(text, max_len, TRUNCATION_MESSAGE),
-            },
-            image @ crate::types::ToolOutputBlock::Image { .. } => image.clone(),
-        })
-        .collect()
+    out
 }
 
 /// Convert `ToolOutputBlock`s to `ContentBlock`s for the message.

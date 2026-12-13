@@ -186,17 +186,19 @@ impl Provider for OpenAIResponseProvider {
             config.thinking.enabled
         );
 
-        let reasoning = super::reasoning_effort(&config.thinking).map(|effort| ReasoningParam {
+        let effort = super::reasoning_effort(&config.thinking);
+        // Reasoning models reject `temperature` whenever an active reasoning
+        // effort is sent; explicit `effort = "none"` disables reasoning.
+        let reasoning_active = effort.as_deref().is_some_and(|e| e != "none");
+        let reasoning = effort.map(|effort| ReasoningParam {
             effort,
-            summary: "auto".to_string(),
+            summary: reasoning_active.then_some("auto"),
         });
 
-        // Reasoning models reject the temperature parameter (400).
-        // Drop it silently when thinking is enabled.
-        let temperature = if config.thinking.enabled {
+        let temperature = if reasoning_active {
             if config.temperature.is_some() {
                 tracing::debug!(
-                    "Dropping temperature for reasoning model {} (thinking enabled)",
+                    "Dropping temperature for reasoning model {} (reasoning active)",
                     config.model_id
                 );
             }
@@ -246,7 +248,7 @@ impl Provider for OpenAIResponseProvider {
             let status = response.status();
             let headers = response.headers().clone();
             let text = response.text().await.unwrap_or_default();
-            if text.to_ascii_lowercase().contains("reasoning") {
+            if super::is_unsupported_reasoning_param(&text) {
                 // Older / non-reasoning models reject `reasoning`.
                 tracing::debug!("Responses endpoint rejected reasoning; retrying without it");
                 request_body.reasoning = None;
@@ -742,7 +744,8 @@ struct ResponsesRequest {
 #[derive(Debug, Serialize)]
 struct ReasoningParam {
     effort: String,
-    summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
