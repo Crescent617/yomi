@@ -7,6 +7,7 @@
 //! - `sessions/todos/{id}.json`
 //! - `sessions/goals/{id}.json`
 //! - `checkpoints/{id}/` (self-contained directory)
+//! - `run/tool_outputs/{id}/` (spilled oversized tool outputs)
 //! - `assets/{hash}.{ext}` (content-addressed files shared by message histories)
 //!
 //! The `token_usage` table is deliberately **never touched**: usage data is a
@@ -99,6 +100,9 @@ pub struct GcReport {
     pub files_deleted: u64,
     /// Checkpoint directories deleted
     pub checkpoint_dirs_deleted: u64,
+    /// Spilled tool-output directories deleted (`run/tool_outputs/{id}/`)
+    #[serde(default)]
+    pub tool_output_dirs_deleted: u64,
     /// Channel mapping rows deleted
     pub channel_mappings_deleted: u64,
     /// Orphan files deleted during the sweep (incl. stale `.tmp`)
@@ -123,6 +127,8 @@ enum CountAs {
     SessionFile,
     /// A victim session's checkpoint directory (`checkpoint_dirs_deleted`).
     CheckpointDir,
+    /// A victim session's spilled tool-output directory (`tool_output_dirs_deleted`).
+    ToolOutputDir,
     /// An orphan file or checkpoint directory (`orphan_files_deleted`).
     Orphan,
     /// An unreferenced asset file (`assets_deleted`).
@@ -151,6 +157,7 @@ fn counter_mut(report: &mut GcReport, count_as: CountAs) -> &mut u64 {
     match count_as {
         CountAs::SessionFile => &mut report.files_deleted,
         CountAs::CheckpointDir => &mut report.checkpoint_dirs_deleted,
+        CountAs::ToolOutputDir => &mut report.tool_output_dirs_deleted,
         CountAs::Orphan => &mut report.orphan_files_deleted,
         CountAs::Asset => &mut report.assets_deleted,
     }
@@ -300,6 +307,19 @@ impl GarbageCollector {
                 )
                 .await;
             }
+            let spill_dir = crate::tools::executor::tool_outputs_dir(self.storage.data_dir()).join(
+                crate::tools::executor::sanitize_path_component(id.as_str(), 128),
+            );
+            if spill_dir.is_dir() {
+                self.execute(
+                    SweepAction::Dir {
+                        path: spill_dir,
+                        count_as: CountAs::ToolOutputDir,
+                    },
+                    report,
+                )
+                .await;
+            }
         }
     }
 
@@ -378,27 +398,52 @@ impl GarbageCollector {
             }
         }
 
-        // Orphan checkpoint directories
-        if let Ok(mut entries) = tokio::fs::read_dir(self.checkpoints_dir()).await {
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
+        // Orphan per-session directories (checkpoints, spilled tool outputs).
+        // Spill dirs use the same sanitized session-id mapping as the writer.
+        let live_spill_dirs: HashSet<String> = live
+            .iter()
+            .map(|id| crate::tools::executor::sanitize_path_component(id, 128))
+            .collect();
+        let spill_base = crate::tools::executor::tool_outputs_dir(self.storage.data_dir());
+        for (base, live_names) in [
+            (self.checkpoints_dir(), live),
+            (spill_base.clone(), &live_spill_dirs),
+        ] {
+            if let Ok(mut entries) = tokio::fs::read_dir(&base).await {
+                while let Ok(Some(entry)) = entries.next_entry().await {
+                    let path = entry.path();
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if live_names.contains(name) {
+                        // Cancelled spill writes may leave `<name>.txt.tmp` behind.
+                        if base == spill_base {
+                            if let Ok(mut files) = tokio::fs::read_dir(&path).await {
+                                while let Ok(Some(file)) = files.next_entry().await {
+                                    let file_path = file.path();
+                                    if file_path.is_file()
+                                        && file_path.extension().is_some_and(|e| e == "tmp")
+                                        && is_stale(&file_path, TMP_STALE_SECS).await
+                                    {
+                                        self.orphan_file(file_path, report).await;
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    self.execute(
+                        SweepAction::Dir {
+                            path,
+                            count_as: CountAs::Orphan,
+                        },
+                        report,
+                    )
+                    .await;
                 }
-                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if live.contains(name) {
-                    continue;
-                }
-                self.execute(
-                    SweepAction::Dir {
-                        path,
-                        count_as: CountAs::Orphan,
-                    },
-                    report,
-                )
-                .await;
             }
         }
     }

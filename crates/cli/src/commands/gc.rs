@@ -2,7 +2,8 @@
 //!
 //! Removes all resources associated with sessions whose `updated_at` is older
 //! than the cutoff: sqlite rows (sessions, channel mappings), message history,
-//! todos, file states, checkpoint directories and unreferenced assets. Also sweeps
+//! todos, file states, checkpoint directories, spilled tool-output directories
+//! (`run/tool_outputs/{id}/`) and unreferenced assets. Also sweeps
 //! orphan files left behind by past bugs or interrupted writes.
 //!
 //! The `token_usage` table is never touched.
@@ -99,6 +100,7 @@ fn print_report(report: &GcReport, days: i64) {
     println!("yomi gc{mode} — sessions older than {days} days\n");
 
     if report.sessions.is_empty()
+        && report.tool_output_dirs_deleted == 0
         && report.orphan_files_deleted == 0
         && report.assets_deleted == 0
         && report.cache_entries_deleted == 0
@@ -119,6 +121,12 @@ fn print_report(report: &GcReport, days: i64) {
     }
     println!("  data files    {:>6}", report.files_deleted);
     println!("  checkpoints   {:>6} dirs", report.checkpoint_dirs_deleted);
+    if report.tool_output_dirs_deleted > 0 {
+        println!(
+            "  tool outputs  {:>6} dirs",
+            report.tool_output_dirs_deleted
+        );
+    }
     if report.channel_mappings_deleted > 0 {
         println!(
             "  channel maps  {:>6} rows",

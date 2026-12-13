@@ -23,6 +23,11 @@ pub const INTERRUPTED_META_KEY: &str = "interrupted";
 /// cancellation apart from a genuine tool error.
 pub const TOOL_CANCELLED_META_KEY: &str = "tool_cancelled";
 
+/// Metadata flag on a `Role::Tool` message recording whether execution failed
+/// (`"true"`/`"false"`, written by `tools::executor::build_tool_result`): lets
+/// consumers check failure structurally instead of sniffing `"Error: "`.
+pub const TOOL_ERROR_META_KEY: &str = "tool_error";
+
 /// Metadata flag on agent-injected turn-internal user messages: the
 /// loop-guard warning (`Agent::finish_tool_batch`) and the auto-continue
 /// "continue" after `MaxTokens`. Mid-turn artifacts that stay transparent
@@ -587,6 +592,23 @@ impl Message {
             .filter_map(|block| block.as_text())
             .collect::<Vec<_>>()
             .join("")
+    }
+
+    /// Whether this tool result represents a failed call. Reads the structured
+    /// `tool_error` flag, falling back to the `"Error: "` prefix only for
+    /// transcripts persisted before the flag existed.
+    pub fn is_tool_error(&self) -> bool {
+        if self.role != Role::Tool {
+            return false;
+        }
+        match self
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get(TOOL_ERROR_META_KEY))
+        {
+            Some(flag) => flag == "true",
+            None => self.text_content().starts_with("Error: "),
+        }
     }
 
     /// Get thinking content if any

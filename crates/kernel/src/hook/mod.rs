@@ -1,6 +1,6 @@
 //! hook/ — 文件系统 hook（Gate 端口 `pre_tool_use`、turn 生命周期通知点
-//! `turn_start`/`turn_end` + daemon 生命周期通知点
-//! `daemon_up`/`daemon_down` 的脚本形态）。
+//! `turn_start`/`turn_end`、工具与压缩通知点 `post_tool_use`/`pre_compact`
+//! + daemon 生命周期通知点 `daemon_up`/`daemon_down` 的脚本形态）。
 //!
 //! 目录即注册表，零配置文件：`<data_dir>/hooks/<point>/` 下的条目按
 //! **条目名**字典序串行执行——条目为带执行位的裸文件，或含带执行位
@@ -84,6 +84,14 @@ pub(crate) const POINT_DAEMON_DOWN: &str = "daemon_down";
 pub(crate) const POINT_TURN_START: &str = "turn_start";
 pub(crate) const POINT_TURN_END: &str = "turn_end";
 
+/// 工具结果写入消息缓冲后触发（按调用序，可取消，无否决）。
+pub(crate) const POINT_POST_TOOL_USE: &str = "post_tool_use";
+/// 进入 `Compacting` 后、改写历史前触发（可取消，无否决）。
+pub(crate) const POINT_PRE_COMPACT: &str = "pre_compact";
+
+/// `post_tool_use` 的 `tool_output_preview` 字符上限。
+pub(crate) const TOOL_OUTPUT_PREVIEW_CHARS: usize = 2_000;
+
 /// 子进程注入的 hook point 标识（值 = 目录名）。
 pub(crate) const YOMI_HOOK_EVENT: &str = crate::env_name!("HOOK_EVENT");
 
@@ -141,6 +149,49 @@ pub struct TurnEndInput {
     pub iterations: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// `post_tool_use` stdin 负载。
+#[derive(Debug, serde::Serialize)]
+pub struct PostToolUseInput {
+    pub v: u32,
+    pub session_id: String,
+    pub cwd: String,
+    pub hook_event_name: &'static str,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub tool_input: serde_json::Value,
+    /// 首个文本块的单行预览（截 2000 字符，不含中段落盘提示）。
+    pub tool_output_preview: String,
+    pub is_error: bool,
+    pub duration_ms: u64,
+    /// 通用输出超 `max_tool_output_length` 被截断（`read`/`shell` 不置位）。
+    pub truncated: bool,
+    /// 超限输出全文落盘路径（仅落盘成功时存在）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub full_output_path: Option<String>,
+}
+
+/// `pre_compact` 触发来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactTrigger {
+    /// 阈值触发或上下文溢出恢复。
+    Auto,
+    /// 手动 `/compact`。
+    Manual,
+}
+
+/// `pre_compact` stdin 负载。
+#[derive(Debug, serde::Serialize)]
+pub struct PreCompactInput {
+    pub v: u32,
+    pub session_id: String,
+    pub cwd: String,
+    pub hook_event_name: &'static str,
+    pub trigger: CompactTrigger,
+    pub estimated_tokens: u32,
+    pub threshold: u32,
 }
 
 /// 单个 tool call 的裁决结果。
@@ -423,6 +474,7 @@ pub async fn run_daemon_point(data_dir: &Path, point: &str) {
             data_dir,
             None,
             HOOK_TIMEOUT,
+            None,
         )
         .await;
     }
@@ -447,8 +499,68 @@ pub async fn run_session_point(
     working_dir: &Path,
     payload: &[u8],
 ) {
+    run_session_point_with_cancel(data_dir, point, session_id, working_dir, payload, None).await;
+}
+
+/// 可取消的会话通知点：`cancel` 生效时不再等锁或启动后续脚本，并终止在跑进程树。
+pub async fn run_session_point_with_cancel(
+    data_dir: &Path,
+    point: &str,
+    session_id: &str,
+    working_dir: &Path,
+    payload: &[u8],
+    cancel: Option<&CancellationToken>,
+) {
     let chain_lock = session_chain_lock(session_id);
-    let _chain = chain_lock.lock().await;
+    let _chain = match cancel {
+        Some(c) => tokio::select! {
+            biased;
+            () = c.cancelled() => return,
+            guard = chain_lock.lock() => guard,
+        },
+        None => chain_lock.lock().await,
+    };
+    let hooks = match list_hooks(&point_dir(data_dir, point), point).await {
+        Ok(h) => h,
+        Err(e) => {
+            warn!(point, error = %e, "session hook: failed to list hooks, skipping");
+            return;
+        }
+    };
+    run_hooks_locked(
+        point,
+        &hooks,
+        payload,
+        working_dir,
+        data_dir,
+        session_id,
+        cancel,
+    )
+    .await;
+}
+
+/// 序列化并运行会话级通知点（fail-open）。持会话锁扫到可执行钩子后才调用
+/// `make_payload` 构造负载，无钩子或空目录零拷贝跳过；列目录失败打 warn。
+pub async fn run_session_notify<T, F>(
+    data_dir: &Path,
+    point: &str,
+    session_id: &str,
+    working_dir: &Path,
+    make_payload: F,
+    cancel: Option<&CancellationToken>,
+) where
+    T: serde::Serialize,
+    F: FnOnce() -> T,
+{
+    let chain_lock = session_chain_lock(session_id);
+    let _chain = match cancel {
+        Some(c) => tokio::select! {
+            biased;
+            () = c.cancelled() => return,
+            guard = chain_lock.lock() => guard,
+        },
+        None => chain_lock.lock().await,
+    };
     let hooks = match list_hooks(&point_dir(data_dir, point), point).await {
         Ok(h) => h,
         Err(e) => {
@@ -459,9 +571,38 @@ pub async fn run_session_point(
     if hooks.is_empty() {
         return;
     }
+    let payload = match serde_json::to_vec(&make_payload()) {
+        Ok(json) => json,
+        Err(e) => {
+            warn!(point, error = %e, "session hook: payload serialize failed, skipping");
+            return;
+        }
+    };
+    run_hooks_locked(
+        point,
+        &hooks,
+        &payload,
+        working_dir,
+        data_dir,
+        session_id,
+        cancel,
+    )
+    .await;
+}
+
+/// 调用方须已持有该 session 的链锁并确认 `hooks` 非空。
+async fn run_hooks_locked(
+    point: &str,
+    hooks: &[(String, PathBuf)],
+    payload: &[u8],
+    working_dir: &Path,
+    data_dir: &Path,
+    session_id: &str,
+    cancel: Option<&CancellationToken>,
+) {
     debug!(point, count = hooks.len(), "session hook: running");
-    for (name, hook) in &hooks {
-        run_one_notify_hook(
+    for (name, hook) in hooks {
+        let keep_going = run_one_notify_hook(
             name,
             hook,
             payload,
@@ -470,8 +611,12 @@ pub async fn run_session_point(
             data_dir,
             Some(session_id),
             HOOK_TIMEOUT,
+            cancel,
         )
         .await;
+        if !keep_going {
+            break;
+        }
     }
 }
 
@@ -491,6 +636,7 @@ fn session_chain_lock(session_id: &str) -> std::sync::Arc<tokio::sync::Mutex<()>
 
 /// 执行单个通知型 hook：结果只留痕（warn/debug），不反馈给任何调用方。
 /// `session_id = None` 即 daemon 语义（`YOMI_SESSION_ID` 显式移除）。
+/// 返回 `false` 表示被 `cancel` 打断，调用方应停止后续脚本。
 #[allow(clippy::too_many_arguments)]
 async fn run_one_notify_hook(
     name: &str,
@@ -501,7 +647,11 @@ async fn run_one_notify_hook(
     data_dir: &Path,
     session_id: Option<&str>,
     timeout: Duration,
-) {
+    cancel: Option<&CancellationToken>,
+) -> bool {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return false;
+    }
     let state_dir = data_dir.join("state").join(DIR_NAME).join(point).join(name);
     crate::utils::env::ensure_state_dir("hook", name, &state_dir).await;
     let mut cmd = tokio::process::Command::new(path);
@@ -516,19 +666,23 @@ async fn run_one_notify_hook(
         &mut cmd,
         Some(stdin_json),
         timeout,
-        None,
+        cancel,
     )
     .await
     {
         Ok(c) => c,
         Err(e) => {
             warn!(hook = %path.display(), point, error = %e, "notify hook: engine failed");
-            return;
+            return true;
         }
     };
+    if captured.cancelled {
+        debug!(hook = %path.display(), point, "notify hook: cancelled");
+        return false;
+    }
     if captured.timed_out {
         warn!(hook = %path.display(), point, timeout_ms = timeout.as_millis(), "notify hook: timed out (killed)");
-        return;
+        return true;
     }
     match captured.exit_code {
         Some(0) => debug!(hook = %path.display(), point, "notify hook: ok"),
@@ -537,6 +691,7 @@ async fn run_one_notify_hook(
             warn!(hook = %path.display(), point, exit_code = ?other, stderr = %stderr.trim(), "notify hook: failed (ignored)");
         }
     }
+    true
 }
 
 #[cfg(all(test, unix))]

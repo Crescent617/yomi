@@ -22,7 +22,7 @@
           "type": "integer"
         },
         "max_tool_output_length": {
-          "description": "Maximum tool output length in bytes (default `40_000`)",
+          "description": "Maximum tool output length in bytes (default `16_000`)",
           "format": "uint",
           "minimum": 0,
           "type": "integer"
@@ -189,12 +189,6 @@
         "micro_compact_enabled": {
           "description": "Whether client-side micro-compaction is enabled",
           "type": "boolean"
-        },
-        "summary_max_tokens": {
-          "description": "Max tokens for summary",
-          "format": "uint32",
-          "minimum": 0,
-          "type": "integer"
         },
         "threshold_ratio": {
           "description": "Ratio (0.0–1.0) of the context window at which compaction is triggered",
@@ -469,7 +463,7 @@
           "type": "integer"
         },
         "effort": {
-          "description": "Reasoning effort / output quality level (low/medium/high)\nUsed for `OpenAI` `reasoning_effort` and `Anthropic` `output_config.effort`",
+          "description": "Reasoning effort / output quality level (`low`/`medium`/`high`, plus OpenAI `none`/`minimal`).\nSent whenever set (even with `enabled = false`, e.g. OpenAI `\"none\"` to disable\nserver-default reasoning); when `None`, defaults to `\"medium\"` only if `enabled`.",
           "type": [
             "string",
             "null"

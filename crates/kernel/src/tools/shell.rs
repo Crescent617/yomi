@@ -139,6 +139,10 @@ impl Tool for ShellTool {
         SHELL_TOOL_NAME
     }
 
+    fn self_manages_truncation(&self) -> bool {
+        true
+    }
+
     fn desc(&self) -> &str {
         DESC.as_str()
     }

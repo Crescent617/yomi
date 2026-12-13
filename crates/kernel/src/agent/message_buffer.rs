@@ -362,10 +362,13 @@ fn close_open_batch(
             }
             _ => {
                 let (_, message) = crate::tools::executor::build_cancelled_result(
-                    &call.id,
-                    &call.name,
-                    MessageId::new(),
-                    max_tool_output_length,
+                    crate::tools::executor::ToolResultParams {
+                        call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        message_id: MessageId::new(),
+                        max_output_len: max_tool_output_length,
+                        self_manages_truncation: false,
+                    },
                 );
                 out.push(Arc::new(message.clone()));
                 synthesized.push(message);

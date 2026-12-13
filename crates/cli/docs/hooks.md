@@ -7,7 +7,7 @@
 ## 目录布局
 
 ```
-$YOMI_DATA_DIR/hooks/pre_tool_use/   # gate 点（另有 turn_start/turn_end 与 daemon_up/daemon_down 通知点，见末节）
+$YOMI_DATA_DIR/hooks/pre_tool_use/   # gate 点（另有 post_tool_use/pre_compact/turn_start/turn_end 与 daemon_up/daemon_down 通知点，见后文）
 ├── 10-guard                         # 带执行位即生效（裸文件形态）
 ├── 15-pkg/                          # 目录形态：内含带执行位的 run 即生效，
 │   ├── run                          #   伴生文件放同目录（dirname "$0" 即包目录）
@@ -128,6 +128,39 @@ CLI）与 `YOMI_EVENT`（= 触发点名），`YOMI_HOOK_EVENT` 不注入。
 （checkpoint + `turn_end` hook 链）之后发射——headless `yomi run`
 看到 `Stopped` 即退出，顺序反了 hook 会被进程退出截断；事件消费者
 看到的"结束"= 真正全部结束。示例：`examples/hooks/turn_end/10-audit`。
+
+## 工具与压缩通知 hook
+
+通知型点，无否决语义：退出码只记 warn 日志，fail-open，不中断后续脚本；
+单条 30s 硬顶；与 `turn_start`/`turn_end` 等会话通知点共用一把锁串行执行。
+仅本节两个点响应取消：`/stop` 或 daemon 关停时终止在跑脚本并跳过后续脚本
+（`turn_start`/`turn_end` 收尾不取消）。
+
+| 点 | 触发 | 说明 |
+|---|---|---|
+| `post_tool_use` | 一批已执行工具的结果写入内存消息缓冲后 | 按调用顺序逐个 await（非池内完成顺序）；否决/权限拒绝与取消批次不触发；不能改写输出 |
+| `pre_compact` | 进入 `Compacting` 后、改写历史前 | 同步 await；空会话（仅 System/Internal）不触发 |
+
+stdin（单行 JSON，契约只增不改）：
+
+```json
+// post_tool_use
+{"v":1,"session_id":"sess_…","cwd":"/work/dir","hook_event_name":"post_tool_use",
+ "tool_call_id":"call_…","tool_name":"web_search","tool_input":{"query":"rust"},
+ "tool_output_preview":"HEAD…","is_error":false,"duration_ms":123,
+ "truncated":true,"full_output_path":"/data/run/tool_outputs/sess_…/call_…-msg_….txt"}
+// pre_compact
+{"v":1,"session_id":"sess_…","cwd":"/work/dir","hook_event_name":"pre_compact",
+ "trigger":"auto","estimated_tokens":180000,"threshold":179200}
+```
+
+- **异步落盘**：结果写内存缓冲后即触发 `post_tool_use`，落盘经 bus 异步进行；`yomi session cat` 可能暂读不到本条结果，审计请以 stdin payload 为准。
+- **取消批次**：取消前已完成并写入历史的结果也不补发 `post_tool_use`。
+- **`tool_output_preview`**：首个文本块的单行预览（换行压平，截 2000 字符）。
+- **`truncated` / `full_output_path`**：通用输出超 `max_tool_output_length` 被截断时 `truncated=true`。落盘成功时附带 `full_output_path`（全文文件，0600），上下文中的结果附 `Full output: <path>`；写盘失败仅保留头尾、无 `full_output_path`。`read`/`shell` 自管分页与日志，不置位。
+- **`trigger`**：`auto`（阈值触发或上下文溢出恢复）/ `manual`（`/compact`）。
+- **`estimated_tokens` / `threshold`**：与压缩判定同口径（provider 视角净化后的历史 + 工具定义估算值，以及最早触发的阈值）。
+- **回连边界**：钩子在会话锁内同步执行，可回连 `yomi session cat` / `session send` 等非阻塞命令；不要对本会话同步执行 `yomi session wait` 或 `session rewind`，否则会白等至 30s 超时后 fail-open。
 
 ## daemon 生命周期 hook
 

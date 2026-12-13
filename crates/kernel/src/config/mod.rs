@@ -74,7 +74,7 @@ pub mod env_names {
     pub const GC_AUTO: &str = env_name!("GC_AUTO");
     /// Tool blocklist (comma-separated regex patterns)
     pub const TOOL_BLOCKLIST: &str = env_name!("TOOL_BLOCKLIST");
-    /// Maximum tool output length in bytes (default `40_000`)
+    /// Maximum tool output length in bytes (default `16_000`)
     pub const MAX_TOOL_OUTPUT_LENGTH: &str = env_name!("MAX_TOOL_OUTPUT_LENGTH");
     /// Path to a configuration file to use instead of the default
     pub const CONFIG: &str = env_name!("CONFIG");
@@ -546,12 +546,6 @@ impl Config {
                 compactor.threshold_ratio
             )));
         }
-        if compactor.summary_max_tokens == 0 {
-            return Err(KernelError::config(
-                "agent.compactor.summary_max_tokens must be greater than 0",
-            ));
-        }
-
         if self.gc.retention_days < 1 {
             return Err(KernelError::config(format!(
                 "gc.retention_days must be at least 1, got {}",
