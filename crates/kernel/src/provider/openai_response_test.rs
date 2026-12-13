@@ -781,14 +781,7 @@ fn test_assembler_semantic_error_is_not_retryable() {
         .unwrap_err();
 
     assert!(!err.is_retryable());
-    assert!(matches!(
-        err,
-        ProviderError::Api {
-            code: Some(ref code),
-            retryable: false,
-            ..
-        } if code == "context_length_exceeded"
-    ));
+    assert!(matches!(err, ProviderError::ContextOverflow(_)));
 }
 
 #[test]
@@ -854,14 +847,7 @@ fn test_assembler_wrapped_context_error_is_normalized() {
 
     assert!(err.is_context_overflow());
     assert!(!err.is_retryable());
-    assert!(matches!(
-        err,
-        ProviderError::Api {
-            code: Some(ref code),
-            retryable: false,
-            ..
-        } if code == "context_length_exceeded"
-    ));
+    assert!(matches!(err, ProviderError::ContextOverflow(_)));
 }
 
 #[test]
@@ -874,14 +860,7 @@ fn test_assembler_typed_wrapped_context_error_is_normalized() {
         .unwrap_err();
 
     assert!(err.is_context_overflow());
-    assert!(matches!(
-        err,
-        ProviderError::Api {
-            code: Some(ref code),
-            retryable: false,
-            ..
-        } if code == "input_too_long"
-    ));
+    assert!(matches!(err, ProviderError::ContextOverflow(_)));
 }
 
 #[test]

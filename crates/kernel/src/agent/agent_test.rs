@@ -459,7 +459,9 @@ async fn force_full_compact_emits_event_bracket_on_early_failure() {
     let mut subscriber = event_bus.subscribe(session_id.clone());
     let mut agent = Agent::new(&shared, args).await;
 
-    let result = agent.force_full_compact("manual").await;
+    let result = agent
+        .force_full_compact(crate::hook::CompactTrigger::Manual)
+        .await;
     assert!(result.is_err(), "no models configured — must fail");
 
     // Drain until Compacted shows up, collecting the compact event flow.
@@ -561,7 +563,7 @@ async fn compaction_result_emits_compacted_outcome() {
     let ok = agent
         .handle_compaction_result(Ok(None), 0, &model_config)
         .await;
-    assert_eq!(ok.as_deref(), Ok("No compaction needed"));
+    assert!(matches!(ok, Ok(ref s) if s == "No compaction needed"));
     assert_eq!(
         next_compacted(&mut subscriber).await,
         ("No compaction needed".to_string(), false)
@@ -571,7 +573,10 @@ async fn compaction_result_emits_compacted_outcome() {
     let cancelled = agent
         .handle_compaction_result(Err(CompactionError::Cancelled), 0, &model_config)
         .await;
-    assert!(matches!(cancelled.as_deref(), Err(e) if e == "Compaction was cancelled"));
+    assert!(matches!(
+        cancelled,
+        Err(crate::agent::agent::CompactError::Cancelled)
+    ));
     assert_eq!(
         next_compacted(&mut subscriber).await,
         ("Compaction was cancelled".to_string(), true)
@@ -585,7 +590,9 @@ async fn compaction_result_emits_compacted_outcome() {
             &model_config,
         )
         .await;
-    assert!(matches!(failed.as_deref(), Err(e) if e.contains("boom")));
+    assert!(
+        matches!(failed, Err(crate::agent::agent::CompactError::Failed(ref e)) if e.contains("boom"))
+    );
     let (summary, is_error) = next_compacted(&mut subscriber).await;
     assert!(is_error);
     assert!(summary.contains("boom"), "summary: {summary}");
@@ -2790,7 +2797,12 @@ async fn pre_compact_manual_payload_threshold_gate_and_cancel() {
     )
     .await;
     empty_agent
-        .run_pre_compact_hook("manual", &compactor, &[], &model_config)
+        .run_pre_compact_hook(
+            crate::hook::CompactTrigger::Manual,
+            &compactor,
+            &[],
+            &model_config,
+        )
         .await;
     assert!(
         !data_dir.path().join("pre_manual.json").exists(),

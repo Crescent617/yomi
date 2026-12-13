@@ -186,10 +186,10 @@ impl Provider for OpenAIResponseProvider {
             config.thinking.enabled
         );
 
-        let effort = super::reasoning_effort(&config.thinking);
+        let effort = config.thinking.reasoning_effort();
         // Reasoning models reject `temperature` whenever an active reasoning
         // effort is sent; explicit `effort = "none"` disables reasoning.
-        let reasoning_active = effort.as_deref().is_some_and(|e| e != "none");
+        let reasoning_active = config.thinking.is_reasoning_active();
         let reasoning = effort.map(|effort| ReasoningParam {
             effort,
             summary: reasoning_active.then_some("auto"),
@@ -248,7 +248,7 @@ impl Provider for OpenAIResponseProvider {
             let status = response.status();
             let headers = response.headers().clone();
             let text = response.text().await.unwrap_or_default();
-            if super::is_unsupported_reasoning_param(&text) {
+            if super::is_unsupported_param(&text, &["reasoning", "reasoning_effort"]) {
                 // Older / non-reasoning models reject `reasoning`.
                 tracing::debug!("Responses endpoint rejected reasoning; retrying without it");
                 request_body.reasoning = None;
@@ -425,15 +425,11 @@ impl ResponseAssembler {
             .and_then(Value::as_str)
             .unwrap_or(outer_message)
             .to_string();
-        if code.is_none() && !ProviderError::Parse(message.clone()).is_context_overflow() {
+        if code.is_none() && !super::is_context_overflow_rejection(None, &message) {
             return None;
         }
-        let retryable = Self::is_transient_error_code(code.as_deref());
-        Some(ProviderError::Api {
-            code,
-            message,
-            retryable,
-        })
+        let retryable = super::is_transient_api_code(code.as_deref());
+        Some(ProviderError::from_api_rejection(code, message, retryable))
     }
 
     /// Process one SSE event's data payload.
@@ -580,17 +576,13 @@ impl ResponseAssembler {
                     .map(|e| e.message)
                     .or(event.message)
                     .unwrap_or_else(|| "unknown error".to_string());
-                let retryable = Self::is_transient_error_code(code.as_deref());
+                let retryable = super::is_transient_api_code(code.as_deref());
                 tracing::error!(
                     "OpenAI Responses API stream error: code={:?}, message={}",
                     code,
                     message
                 );
-                return Err(ProviderError::Api {
-                    code,
-                    message,
-                    retryable,
-                });
+                return Err(ProviderError::from_api_rejection(code, message, retryable));
             }
             // Known-but-ignored lifecycle events: response.in_progress,
             // response.output_text.done, response.content_part.*,
@@ -636,22 +628,6 @@ impl ResponseAssembler {
             name,
             arguments,
         }))
-    }
-
-    fn is_transient_error_code(code: Option<&str>) -> bool {
-        matches!(
-            code,
-            Some(
-                "server_error"
-                    | "internal_server_error"
-                    | "rate_limit_exceeded"
-                    | "rate_limited"
-                    | "overloaded"
-                    | "service_unavailable"
-                    | "temporarily_unavailable"
-                    | "timeout"
-            )
-        )
     }
 
     fn unexpected_end(end: &str) -> ProviderError {

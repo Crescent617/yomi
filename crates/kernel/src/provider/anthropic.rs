@@ -1,8 +1,8 @@
 //! Implementation of the `Provider` trait for Anthropic's API
 use crate::event::ContentChunk;
 use crate::provider::{
-    root_cause_message, HttpError, ModelConfig, ModelStream, ModelStreamItem, Provider,
-    ProviderError, ToolCallRequest,
+    root_cause_message, ModelConfig, ModelStream, ModelStreamItem, Provider, ProviderError,
+    ToolCallRequest,
 };
 use crate::types::{ContentBlock, FinishReason, Message, Result, Role, ToolDefinition};
 use async_trait::async_trait;
@@ -308,13 +308,9 @@ impl Provider for AnthropicProvider {
 
         if !response.status().is_success() {
             let status = response.status();
-            let retry_after = super::parse_retry_after(response.headers());
+            let headers = response.headers().clone();
             let text = response.text().await.unwrap_or_default();
-            tracing::error!("Anthropic API error: {} - {}", status, text);
-            return Err(ProviderError::Http(HttpError::new(
-                status.as_u16(),
-                retry_after,
-            )));
+            return Err(super::http_error(status, &text, &headers));
         }
 
         tracing::debug!("Anthropic API response received, starting stream processing");
@@ -594,10 +590,12 @@ impl AnthropicStreamState {
                 items.push(ModelStreamItem::Complete);
             }
             AnthropicStreamEvent::Error { error } => {
-                return Err(ProviderError::Request(format!(
-                    "Anthropic API error: {}",
-                    error.message
-                )));
+                let retryable = super::is_transient_api_code(Some(&error.kind));
+                return Err(ProviderError::from_api_rejection(
+                    Some(error.kind),
+                    error.message,
+                    retryable,
+                ));
             }
         }
 
@@ -786,7 +784,7 @@ struct AnthropicUsage {
 #[derive(Debug, Deserialize)]
 struct AnthropicError {
     #[serde(rename = "type")]
-    _type_: String,
+    kind: String,
     #[serde(rename = "message")]
     message: String,
 }

@@ -1,6 +1,6 @@
 use crate::event::ToolEvent;
 use crate::tools::helper::truncate::{truncate_keep_edges, TRUNCATION_MESSAGE};
-use crate::tools::{Tool, ToolExecCtx, READ_TOOL_NAME, SHELL_TOOL_NAME};
+use crate::tools::{Tool, ToolExecCtx};
 use crate::types::{ContentBlock, Message, MessageId, Role, ToolOutput};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,22 +12,77 @@ pub struct ToolExecutionResult {
     pub message: Message,
     pub event: ToolEvent,
     /// Generic output exceeded `max_tool_output_length` and was truncated
-    /// (`read`/`shell` self-truncate and are not flagged).
+    /// (self-managed tools are not flagged).
     pub truncated: bool,
     /// Spill file holding the full output when `truncated` and the write succeeded.
     pub spill_path: Option<PathBuf>,
 }
 
-/// Check if a tool handles its own truncation.
-fn tool_handles_truncation(tool_name: &str) -> bool {
-    tool_name == READ_TOOL_NAME || tool_name == SHELL_TOOL_NAME
+/// Identity and output-budget policy for one tool call's result.
+pub struct ToolResultParams {
+    pub call_id: String,
+    pub tool_name: String,
+    pub message_id: MessageId,
+    pub max_output_len: usize,
+    pub self_manages_truncation: bool,
+}
+
+impl ToolExecutionResult {
+    /// Finalize a raw `ToolOutput`: spill oversized generic output, then build
+    /// the `End` event and persisted `Tool` message in one place.
+    pub async fn from_output(
+        params: ToolResultParams,
+        output: ToolOutput,
+        elapsed_ms: u64,
+        spill: Option<(&Path, &str)>,
+    ) -> Self {
+        let truncated =
+            !params.self_manages_truncation && output_exceeds_limit(&output, params.max_output_len);
+        let spill_path = match (truncated, spill) {
+            (true, Some((data_dir, session_id))) => {
+                spill_tool_output(
+                    data_dir,
+                    session_id,
+                    &params.call_id,
+                    &params.message_id,
+                    &full_output_text(&output),
+                )
+                .await
+            }
+            _ => None,
+        };
+        let (event, mut message) =
+            build_tool_result(&params, &output, elapsed_ms, spill_path.as_deref());
+        // Recompress over-cap inline images so the persisted context stays
+        // within provider image limits; runs on the blocking pool.
+        crate::utils::image::normalize_image_blocks(&mut message.content).await;
+        Self {
+            tool_call_id: params.call_id,
+            message_id: params.message_id,
+            message,
+            event,
+            truncated,
+            spill_path,
+        }
+    }
+
+    /// Wrap a kernel-generated short output (denied, panicked, unknown tool)
+    /// that never spills.
+    pub fn from_short_output(params: ToolResultParams, output: &ToolOutput) -> Self {
+        let (event, message) = build_tool_result(&params, output, 0, None);
+        Self {
+            tool_call_id: params.call_id,
+            message_id: params.message_id,
+            message,
+            event,
+            truncated: false,
+            spill_path: None,
+        }
+    }
 }
 
 /// Whether generic output exceeds `max_len` without allocating the full text.
-pub fn generic_output_exceeds_limit(tool_name: &str, output: &ToolOutput, max_len: usize) -> bool {
-    if tool_handles_truncation(tool_name) {
-        return false;
-    }
+fn output_exceeds_limit(output: &ToolOutput, max_len: usize) -> bool {
     let len = if output.success() {
         output
             .contents
@@ -118,19 +173,8 @@ pub(crate) fn sanitize_path_component(raw: &str, max: usize) -> String {
     }
 }
 
-/// Truncate tool output blocks, skipping tools that manage truncation themselves.
-/// Generic text blocks are combined and truncated once against the total budget
-/// (attaching `Full output:` when spilled), keeping image blocks in place.
-fn truncate_blocks(
-    blocks: &[crate::types::ToolOutputBlock],
-    tool_name: &str,
-    max_len: usize,
-    spill_path: Option<&Path>,
-) -> Vec<crate::types::ToolOutputBlock> {
-    if tool_handles_truncation(tool_name) {
-        return blocks.to_vec();
-    }
-    let notice = spill_path.map_or_else(
+fn truncation_notice(spill_path: Option<&Path>) -> String {
+    spill_path.map_or_else(
         || TRUNCATION_MESSAGE.to_string(),
         |path| {
             format!(
@@ -138,8 +182,22 @@ fn truncate_blocks(
                 path.display()
             )
         },
+    )
+}
+
+/// Truncate tool output blocks unless the tool manages truncation itself.
+/// Generic text blocks are combined and truncated once against the total budget
+/// (attaching `Full output:` when spilled), keeping image blocks in place.
+fn truncate_blocks(
+    blocks: &[crate::types::ToolOutputBlock],
+    max_len: usize,
+    spill_path: Option<&Path>,
+) -> Vec<crate::types::ToolOutputBlock> {
+    let text = truncate_keep_edges(
+        &content_blocks_to_text(blocks),
+        max_len,
+        &truncation_notice(spill_path),
     );
-    let text = truncate_keep_edges(&content_blocks_to_text(blocks), max_len, &notice);
     let mut out = Vec::with_capacity(blocks.len());
     let mut text_emitted = false;
     for block in blocks {
@@ -180,39 +238,32 @@ fn to_content_blocks(blocks: &[crate::types::ToolOutputBlock]) -> Vec<ContentBlo
 
 /// Build the `ToolEvent::End` + `Role::Tool` message pair from a raw `ToolOutput`,
 /// applying head+tail truncation and attaching `Full output:` when spilled.
-pub fn build_tool_result(
-    call_id: &str,
-    tool_name: &str,
+/// Every message records `tool_error` (`"true"`/`"false"`) so consumers never
+/// have to sniff `"Error: "` on newly persisted results.
+pub(crate) fn build_tool_result(
+    params: &ToolResultParams,
     output: &ToolOutput,
     elapsed_ms: u64,
-    message_id: MessageId,
-    max_tool_output_length: usize,
     spill_path: Option<&Path>,
 ) -> (ToolEvent, Message) {
+    let max_len = params.max_output_len;
     let (blocks, content, is_error) = if output.success() {
-        let truncated = truncate_blocks(
-            &output.contents,
-            tool_name,
-            max_tool_output_length,
-            spill_path,
-        );
+        let truncated = if params.self_manages_truncation {
+            output.contents.clone()
+        } else {
+            truncate_blocks(&output.contents, max_len, spill_path)
+        };
         let content = to_content_blocks(&truncated);
         (truncated, content, false)
     } else {
-        // `read`/`shell` format errors (including footers such as
-        // `Log file: <path>`) within `max_tool_output_length` themselves;
+        // Self-managed tools format errors (including footers such as
+        // `Log file: <path>`) within `max_len` themselves;
         // prepending `Error: ` must not head-truncate that footer away.
         let full_err = full_output_text(output);
-        let text = if tool_handles_truncation(tool_name) {
+        let text = if params.self_manages_truncation {
             full_err
-        } else if let Some(path) = spill_path {
-            let notice = format!(
-                "\n\n[Output truncated due to limit. Full output: {}]",
-                path.display()
-            );
-            truncate_keep_edges(&full_err, max_tool_output_length, &notice)
         } else {
-            truncate_keep_edges(&full_err, max_tool_output_length, TRUNCATION_MESSAGE)
+            truncate_keep_edges(&full_err, max_len, &truncation_notice(spill_path))
         };
         let blocks = vec![crate::types::ToolOutputBlock::Text { text: text.clone() }];
         let content = vec![ContentBlock::Text { text }];
@@ -220,19 +271,23 @@ pub fn build_tool_result(
     };
 
     let event = ToolEvent::End {
-        message_id: message_id.clone(),
-        tool_id: call_id.to_string(),
-        tool_name: tool_name.to_string(),
+        message_id: params.message_id.clone(),
+        tool_id: params.call_id.clone(),
+        tool_name: params.tool_name.clone(),
         content_blocks: blocks,
         elapsed_ms,
         is_error,
     };
 
     let message = Message {
-        id: message_id,
+        id: params.message_id.clone(),
         role: Role::Tool,
         content,
-        tool_call_id: Some(call_id.to_string()),
+        tool_call_id: Some(params.call_id.clone()),
+        metadata: Some(std::collections::HashMap::from([(
+            crate::types::TOOL_ERROR_META_KEY.to_string(),
+            is_error.to_string(),
+        )])),
         ..Default::default()
     };
 
@@ -250,26 +305,16 @@ pub const CANCELLED_TOOL_OUTPUT_TEXT: &str = "Tool execution cancelled";
 /// UIs can tell a cancellation apart from a genuine tool error. Single
 /// source for both the abort site (`tool_exec`) and the respawn-side
 /// close-out (`MessageBuffer::close_dangling_tool_batches`).
-pub fn build_cancelled_result(
-    call_id: &str,
-    tool_name: &str,
-    message_id: MessageId,
-    max_tool_output_length: usize,
-) -> (ToolEvent, Message) {
+pub fn build_cancelled_result(params: ToolResultParams) -> (ToolEvent, Message) {
     let output = ToolOutput::error(CANCELLED_TOOL_OUTPUT_TEXT);
-    let (event, mut message) = build_tool_result(
-        call_id,
-        tool_name,
-        &output,
-        0,
-        message_id,
-        max_tool_output_length,
-        None,
-    );
-    message.metadata = Some(std::collections::HashMap::from([(
-        crate::types::TOOL_CANCELLED_META_KEY.to_string(),
-        "true".to_string(),
-    )]));
+    let (event, mut message) = build_tool_result(&params, &output, 0, None);
+    message
+        .metadata
+        .get_or_insert_with(Default::default)
+        .insert(
+            crate::types::TOOL_CANCELLED_META_KEY.to_string(),
+            "true".to_string(),
+        );
     (event, message)
 }
 

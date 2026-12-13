@@ -172,6 +172,16 @@ pub struct PostToolUseInput {
     pub full_output_path: Option<String>,
 }
 
+/// `pre_compact` 触发来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactTrigger {
+    /// 阈值触发或上下文溢出恢复。
+    Auto,
+    /// 手动 `/compact`。
+    Manual,
+}
+
 /// `pre_compact` stdin 负载。
 #[derive(Debug, serde::Serialize)]
 pub struct PreCompactInput {
@@ -179,8 +189,7 @@ pub struct PreCompactInput {
     pub session_id: String,
     pub cwd: String,
     pub hook_event_name: &'static str,
-    /// `auto`（阈值触发或上下文溢出恢复）/ `manual`（`/compact`）。
-    pub trigger: &'static str,
+    pub trigger: CompactTrigger,
     pub estimated_tokens: u32,
     pub threshold: u32,
 }

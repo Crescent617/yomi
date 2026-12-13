@@ -28,7 +28,7 @@ pub mod write;
 pub use helper::{DEFAULT_MAX_TOOL_OUTPUT_LENGTH, MAX_FILE_SIZE};
 
 // Re-export from executor directly
-pub use executor::{build_tool_result, ToolExecutionResult};
+pub use executor::ToolExecutionResult;
 
 pub use ask_user::{AskOption, AskQuestion, AskUserResponse, AskUserTool, ASK_USER_TOOL_NAME};
 pub use cron::{CronTool, CRON_TOOL_NAME};
@@ -153,6 +153,13 @@ pub trait Tool: Send + Sync {
     /// 走 `permission::resolver` 的内建名表。
     fn level(&self) -> Option<crate::permission::Level> {
         None
+    }
+
+    /// Whether the tool paginates/truncates its own output (including error
+    /// footers such as `shell`'s `Log file:`) within `ctx.max_tool_output_length`.
+    /// Self-managed tools are exempt from executor spill and re-truncation.
+    fn self_manages_truncation(&self) -> bool {
+        false
     }
 
     async fn exec(&self, args: Value, ctx: ToolExecCtx<'_>) -> Result<ToolOutput>;
