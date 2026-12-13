@@ -204,3 +204,33 @@ fn root_cause_message_drills_to_deepest_source() {
     let bare = Wrap("weird failure", None);
     assert_eq!(root_cause_message(&bare), "weird failure");
 }
+
+#[test]
+fn reasoning_effort_explicit_none_wins_over_disabled() {
+    use crate::provider::{reasoning_effort, ThinkingConfig};
+
+    assert_eq!(
+        reasoning_effort(&ThinkingConfig {
+            enabled: false,
+            effort: None,
+            ..Default::default()
+        }),
+        None
+    );
+    assert_eq!(
+        reasoning_effort(&ThinkingConfig {
+            enabled: true,
+            effort: None,
+            ..Default::default()
+        }),
+        Some("medium".to_string())
+    );
+    assert_eq!(
+        reasoning_effort(&ThinkingConfig {
+            enabled: false,
+            effort: Some("none".to_string()),
+            ..Default::default()
+        }),
+        Some("none".to_string())
+    );
+}

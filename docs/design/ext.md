@@ -90,7 +90,6 @@ $YOMI_DATA_DIR/
 | `tool` | `tools/<名>/` | manifest+run | agent 调用该名 | 1/名 | 0=成功（stdout=结果）；非零=tool error（stderr 回流 agent） | fail-closed 报错+warn | manifest，缺省 60，上限 600 |
 | `post_tool_use` | `hooks/post_tool_use/` | 裸文件或`<名>/run`目录，按条目名字典序 | 工具结果写入消息缓冲后（按调用序） | N 串行 | 忽略（通知型，无否决） | fail-silent warn | 30s 固定 |
 | `pre_compact` | `hooks/pre_compact/` | 裸文件或`<名>/run`目录，按条目名字典序 | 进入 `Compacting` 后、改写历史前 | N 串行 | 忽略（通知型，无否决） | fail-silent warn | 30s 固定 |
-| `session_end`（预留，不实现） | `hooks/session_end/` | 裸文件或`<名>/run`目录 | 会话结束（无常驻会话自然边界） | N 串行 | 事件定 | 事件定 | 事件定 |
 
 新增事件类型的全部工作：定表上一行 + kernel 加一处 dispatch 调用点。
 
@@ -139,7 +138,7 @@ at-least-once（有副作用自行幂等）。
 短路、多 call 间串行、exit 2 的 stderr 作否决原因回流、故障 fail-open、
 30s 固定超时。对 custom tool 的调用同样过闸（现行为不变，融合后只是
 同一管线显式化）。`post_tool_use` 与 `pre_compact` 已作为通知型点接入
-（契约见 `docs/EXTENSIONS.md`）；`session_end` 仍不实现。
+（契约见 `docs/EXTENSIONS.md`）。
 
 `daemon_up`/`daemon_down` 是首个通知型点（设计上的 Sink 端口落位）：
 无否决语义、退出码只留痕、不接取消（down 必须跑完）、stdin 精简契约

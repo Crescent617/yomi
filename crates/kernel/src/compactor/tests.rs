@@ -18,7 +18,7 @@ fn test_build_continuation_summary() {
     assert!(message.starts_with("This session is being continued"));
     assert!(message.contains("Summary: keep the current task"));
     assert!(message.contains("Resume the latest unfinished task directly"));
-    assert!(message.contains("Re-read files and reload skills"));
+    assert!(message.contains("Re-read files and SKILL.md files"));
     assert!(!message.contains("Previously loaded skills"));
     assert!(!message.contains("Recently modified files"));
 }
@@ -29,8 +29,8 @@ fn test_summary_prompt_requests_single_summary_with_evidence_and_next_step() {
     assert!(!SUMMARY_PROMPT.contains("<analysis>"));
     assert!(!SUMMARY_PROMPT.contains("</analysis>"));
     assert!(SUMMARY_PROMPT.contains("Record only facts directly supported"));
-    assert!(SUMMARY_PROMPT.contains("abandoned goals are historical context only"));
-    assert!(SUMMARY_PROMPT.contains("Required when unfinished work remains"));
+    assert!(SUMMARY_PROMPT.contains("never pending tasks or next steps"));
+    assert!(SUMMARY_PROMPT.contains("Required when unfinished work or verification"));
 }
 
 #[test]
@@ -1067,4 +1067,78 @@ fn test_threshold_reserves_summary_context() {
 fn test_threshold_does_not_collapse_for_small_context() {
     let compactor = Compactor::new(0.9, 0, 5, 8_192);
     assert_eq!(compactor.threshold(4_000), 3_600);
+}
+
+/// OpenAI reasoning models need explicit `effort="none"` so hidden reasoning
+/// does not eat `summary_max_tokens`; Anthropic rejects `"none"` and already
+/// disables thinking when `thinking`/`output_config` are omitted.
+#[tokio::test]
+async fn summary_thinking_effort_matches_provider_dialect() {
+    use crate::config::ModelProvider;
+    use crate::provider::ThinkingConfig;
+
+    #[derive(Debug)]
+    struct CaptureThinkingProvider {
+        seen: Mutex<Vec<ThinkingConfig>>,
+    }
+
+    #[async_trait]
+    impl Provider for CaptureThinkingProvider {
+        async fn stream(
+            &self,
+            _messages: &[Arc<Message>],
+            _tools: &[Arc<ToolDefinition>],
+            config: &ModelConfig,
+        ) -> Result<ModelStream, ProviderError> {
+            self.seen.lock().unwrap().push(config.thinking.clone());
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamItem::Chunk(crate::event::ContentChunk::Text(
+                    "summary".to_string(),
+                ))),
+                Ok(ModelStreamItem::ResponseMeta {
+                    response_id: Some("r1".to_string()),
+                    finish_reason: Some(crate::types::FinishReason::Stop),
+                }),
+                Ok(ModelStreamItem::Complete),
+            ])))
+        }
+
+        fn name(&self) -> &'static str {
+            "capture-thinking"
+        }
+    }
+
+    for (dialect, expected_effort) in [
+        (ModelProvider::OpenAI, Some("none".to_string())),
+        (ModelProvider::OpenAIResponse, Some("none".to_string())),
+        (ModelProvider::Anthropic, None),
+    ] {
+        let provider = Arc::new(CaptureThinkingProvider {
+            seen: Mutex::new(Vec::new()),
+        });
+        let model_config = ModelConfig {
+            provider: dialect,
+            context_window: 100_000,
+            thinking: ThinkingConfig {
+                enabled: true,
+                effort: Some("high".to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Compactor::default()
+            .full_compact(
+                &[Arc::new(Message::user("task"))],
+                &[],
+                provider.clone(),
+                &model_config,
+                None,
+            )
+            .await
+            .expect("summary succeeds");
+        let seen = provider.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert!(!seen[0].enabled);
+        assert_eq!(seen[0].effort, expected_effort, "{dialect:?}");
+    }
 }

@@ -1019,7 +1019,7 @@ impl Agent {
             }
             AgentInput::Compact => {
                 tracing::info!("received compact request");
-                let result = self.force_full_compact().await;
+                let result = self.force_full_compact("manual").await;
                 if let Err(e) = result {
                     tracing::warn!("force_full_compact failed: {}", e);
                 }
@@ -1343,15 +1343,8 @@ impl Agent {
         Ok(result)
     }
 
-    /// Force full compaction (skip micro-compaction).
-    pub async fn force_full_compact(&mut self) -> Result<String, String> {
-        self.force_full_compact_with_trigger("manual").await
-    }
-
-    async fn force_full_compact_with_trigger(
-        &mut self,
-        trigger: &'static str,
-    ) -> Result<String, String> {
+    /// Force full compaction (skip micro-compaction). `trigger` is `"manual"` or `"auto"`.
+    pub async fn force_full_compact(&mut self, trigger: &'static str) -> Result<String, String> {
         // Bracket the whole attempt (model resolution included) so every
         // manual compact — even one that fails up front — emits the event
         // pair status cards materialize and settle on. The agent state
@@ -1404,7 +1397,7 @@ impl Agent {
     /// `pre_compact` 通知钩子（fail-open，同步 await）：在改写历史前给
     /// 脚本一次把任务状态落盘兜底的机会。token 与阈值口径与
     /// `Compactor::should_compact` 一致（provider 视角的净化历史）。
-    /// 空会话（仅 System/Internal）直接跳过，避免空快照覆盖有效备份。
+    /// 无钩子目录或空会话（仅 System/Internal）直接跳过。
     async fn run_pre_compact_hook(
         &self,
         trigger: &'static str,
@@ -1416,6 +1409,7 @@ impl Agent {
         if !messages
             .iter()
             .any(|m| !matches!(m.role, Role::System | Role::Internal))
+            || !crate::hook::has_hooks(&self.data_dir, crate::hook::POINT_PRE_COMPACT).await
         {
             return;
         }
@@ -1771,9 +1765,7 @@ impl Agent {
                     tracing::warn!(
                         "streaming input exceeded the provider context window; forcing compaction"
                     );
-                    if let Err(compaction_error) =
-                        self.force_full_compact_with_trigger("auto").await
-                    {
+                    if let Err(compaction_error) = self.force_full_compact("auto").await {
                         return self
                             .fail_agent(
                                 "Context overflow recovery compaction failed",

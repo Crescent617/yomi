@@ -45,9 +45,8 @@
 
 use crate::event::{Event, StopReason, ToolEvent};
 use crate::tools::executor::{
-    build_tool_result, build_tool_result_with_spill, execute_single_tool,
-    generic_output_exceeds_limit, log_tool_result, spill_oversized_tool_output,
-    ToolExecutionResult,
+    build_tool_result, execute_single_tool, full_output_text, generic_output_exceeds_limit,
+    log_tool_result, spill_tool_output, ToolExecutionResult,
 };
 use crate::tools::{
     Tool, ToolExecCtx, CRON_TOOL_NAME, EDIT_TOOL_NAME, GLOB_TOOL_NAME, GREP_TOOL_NAME,
@@ -364,6 +363,7 @@ impl Agent {
             0,
             message_id.clone(),
             self.max_tool_output_length,
+            None,
         );
         ToolExecutionResult {
             tool_call_id: call_id.to_string(),
@@ -495,13 +495,10 @@ impl Agent {
         }
     }
 
-    /// Emit + buffer ALL results in memory in call order first (synchronous,
-    /// so a slow hook can never strand unpushed results on `/stop` or
-    /// shutdown; disk persistence is async via the bus), then await
-    /// `post_tool_use` hooks in call order (same session serialized,
-    /// cancellable). Denied calls never ran and do not fire it; a cancelled
-    /// batch fires no hooks at all (including calls that finished before
-    /// the cancel).
+    /// Emit + buffer all results in call order before awaiting `post_tool_use`
+    /// hooks (same session serialized, cancellable), so a slow hook cannot
+    /// strand unpushed results on `/stop`. Denied calls and cancelled batches
+    /// do not fire hooks.
     /// With `cancelled_for` (cancel path), calls without a real result get
     /// a synthesized cancelled result, interleaved with the real ones in
     /// call order: the assistant→tool chain stays complete, so `sanitize`
@@ -519,13 +516,12 @@ impl Agent {
             && crate::hook::has_hooks(&self.data_dir, crate::hook::POINT_POST_TOOL_USE).await;
         let mut hook_payloads = Vec::new();
         for call in approved {
-            let (result, executed) = match results.remove(&call.id) {
-                Some(result) => (result, true),
+            let result = match results.remove(&call.id) {
+                Some(result) => result,
                 None => match cancelled_for {
-                    Some(message_ids) => (
-                        self.build_cancelled_result(&call.id, &call.name, message_ids),
-                        false,
-                    ),
+                    Some(message_ids) => {
+                        self.build_cancelled_result(&call.id, &call.name, message_ids)
+                    }
                     None => {
                         tracing::error!("tool call {} produced no result", call.id);
                         continue;
@@ -533,33 +529,8 @@ impl Agent {
                 },
             };
             log_tool_result(&result);
-            if executed && fire_hooks {
-                let (duration_ms, is_error) = match &result.event {
-                    ToolEvent::End {
-                        elapsed_ms,
-                        is_error,
-                        ..
-                    } => (*elapsed_ms, *is_error),
-                    other => {
-                        tracing::error!("tool call {} missing End event: {other:?}", call.id);
-                        (0, true)
-                    }
-                };
-                hook_payloads.push(crate::hook::PostToolUseInput {
-                    v: crate::utils::env::SPAWN_CONTRACT_VERSION,
-                    session_id: self.session_id.0.to_string(),
-                    cwd: self.working_dir.to_string_lossy().into_owned(),
-                    hook_event_name: crate::hook::POINT_POST_TOOL_USE,
-                    tool_name: call.name.clone(),
-                    tool_input: call.arguments.clone(),
-                    tool_output_preview: Self::extract_preview(
-                        &result.message.content,
-                        crate::hook::TOOL_OUTPUT_PREVIEW_CHARS,
-                    ),
-                    is_error,
-                    duration_ms,
-                    truncated: result.truncated,
-                });
+            if fire_hooks {
+                hook_payloads.push(self.post_tool_use_payload(call, &result));
             }
             self.emit(Event::Tool(result.event));
             self.push_message(result.message);
@@ -579,6 +550,39 @@ impl Agent {
                 Some(&cancel),
             )
             .await;
+        }
+    }
+
+    fn post_tool_use_payload(
+        &self,
+        call: &ToolCall,
+        result: &ToolExecutionResult,
+    ) -> crate::hook::PostToolUseInput {
+        let (duration_ms, is_error) = match &result.event {
+            ToolEvent::End {
+                elapsed_ms,
+                is_error,
+                ..
+            } => (*elapsed_ms, *is_error),
+            other => {
+                tracing::error!("tool call {} missing End event: {other:?}", call.id);
+                (0, true)
+            }
+        };
+        crate::hook::PostToolUseInput {
+            v: crate::utils::env::SPAWN_CONTRACT_VERSION,
+            session_id: self.session_id.0.to_string(),
+            cwd: self.working_dir.to_string_lossy().into_owned(),
+            hook_event_name: crate::hook::POINT_POST_TOOL_USE,
+            tool_name: call.name.clone(),
+            tool_input: call.arguments.clone(),
+            tool_output_preview: Self::extract_preview(
+                &result.message.content,
+                crate::hook::TOOL_OUTPUT_PREVIEW_CHARS,
+            ),
+            is_error,
+            duration_ms,
+            truncated: result.truncated,
         }
     }
 
@@ -685,6 +689,7 @@ async fn execute_call_guarded(p: RunSingleToolParams) -> ToolExecutionResult {
                 0,
                 message_id.clone(),
                 max_len,
+                None,
             );
             ToolExecutionResult {
                 tool_call_id: call_id,
@@ -714,17 +719,19 @@ async fn run_single_tool(p: RunSingleToolParams) -> ToolExecutionResult {
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
     let truncated = generic_output_exceeds_limit(&p.call_name, &output, p.max_tool_output_length);
-    let spill_path = spill_oversized_tool_output(
-        &p.data_dir,
-        &p.session_id,
-        &p.call_id,
-        &p.message_id,
-        &p.call_name,
-        &output,
-        p.max_tool_output_length,
-    )
-    .await;
-    let (event, mut message) = build_tool_result_with_spill(
+    let spill_path = if truncated {
+        spill_tool_output(
+            &p.data_dir,
+            &p.session_id,
+            &p.call_id,
+            &p.message_id,
+            &full_output_text(&output),
+        )
+        .await
+    } else {
+        None
+    };
+    let (event, mut message) = build_tool_result(
         &p.call_id,
         &p.call_name,
         &output,

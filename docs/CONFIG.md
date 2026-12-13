@@ -78,7 +78,7 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 |---|---|---|
 | `enabled` | 启用 thinking | Claude / o 系列 |
 | `budget_tokens` | thinking token 预算 | Claude |
-| `effort` | `low` / `medium` / `high` | o 系列 |
+| `effort` | `low` / `medium` / `high`（OpenAI 另支持 `none` / `minimal`）；`enabled = false` 时显式设 `none` 可关闭 OpenAI 服务端默认推理（压缩摘要自动带 `none`，旧模型 400 拒绝时自动去掉重发） | o 系列 / Claude |
 
 > `openai_response` 在 `thinking.enabled = true` 时不发送 `temperature`（推理模型不支持）；其余 provider 原样发送。
 

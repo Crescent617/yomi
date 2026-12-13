@@ -182,7 +182,7 @@ async fn exec_stdout_is_not_pre_truncated() {
 /// 外挂 stdout 超限时由 executor 落盘完整文本，上下文保留头尾 + `Full output:`。
 #[tokio::test]
 async fn exec_oversized_stdout_spills_via_executor() {
-    use crate::tools::executor::{build_tool_result_with_spill, spill_oversized_tool_output};
+    use crate::tools::executor::{build_tool_result, full_output_text, spill_tool_output};
     use crate::types::{ContentBlock, MessageId};
 
     let dir = tempfile::TempDir::new().unwrap();
@@ -199,14 +199,12 @@ async fn exec_oversized_stdout_spills_via_executor() {
     let out = tools[0].exec(serde_json::json!({}), c).await.unwrap();
 
     let msg_id = MessageId::new();
-    let spill = spill_oversized_tool_output(
+    let spill = spill_tool_output(
         dir.path(),
         "sess_test",
         "call_1",
         &msg_id,
-        "chatty",
-        &out,
-        1000,
+        &full_output_text(&out),
     )
     .await
     .expect("oversized ext stdout spills");
@@ -215,8 +213,7 @@ async fn exec_oversized_stdout_spills_via_executor() {
     assert!(spilled.ends_with("TAIL"));
     assert_eq!(spilled.len(), 20 * 1024 + 8);
 
-    let (_, msg) =
-        build_tool_result_with_spill("call_1", "chatty", &out, 0, msg_id, 1000, Some(&spill));
+    let (_, msg) = build_tool_result("call_1", "chatty", &out, 0, msg_id, 1000, Some(&spill));
     let ContentBlock::Text { text } = &msg.content[0] else {
         panic!("expected text block");
     };

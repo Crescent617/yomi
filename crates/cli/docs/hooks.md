@@ -132,13 +132,14 @@ CLI）与 `YOMI_EVENT`（= 触发点名），`YOMI_HOOK_EVENT` 不注入。
 ## 工具与压缩通知 hook
 
 通知型点，无否决语义：退出码只记 warn 日志，fail-open，不中断后续脚本；
-单条 30s 硬顶；与 `turn_start`/`turn_end` 等会话通知点共用一把锁串行执行；
-`/stop` 或 daemon 关停时跳过未开始的脚本并终止在跑脚本。
+单条 30s 硬顶；与 `turn_start`/`turn_end` 等会话通知点共用一把锁串行执行。
+仅本节两个点响应取消：`/stop` 或 daemon 关停时终止在跑脚本并跳过后续脚本
+（`turn_start`/`turn_end` 收尾不取消）。
 
 | 点 | 触发 | 说明 |
 |---|---|---|
-| `post_tool_use` | 每个已执行工具的结果写入内存消息缓冲后 | 一批结果全部入缓冲后，按调用顺序逐个 await（非池内完成顺序）；落盘经 bus 异步进行，`yomi session cat` 可能暂读不到本条结果，审计请以 stdin payload 为准；被 `pre_tool_use` 否决或权限拒绝的调用不触发；取消批次（含取消前已完成的结果）不触发；不能改写工具输出 |
-| `pre_compact` | 判定需要压缩、进入 `Compacting` 后，改写历史前 | 同步 await；用于压缩前把任务状态或关键上下文落盘兜底；空会话（仅 System/Internal）不触发 |
+| `post_tool_use` | 一批已执行工具的结果写入内存消息缓冲后 | 按调用顺序逐个 await（非池内完成顺序）；否决/权限拒绝与取消批次不触发；不能改写输出 |
+| `pre_compact` | 进入 `Compacting` 后、改写历史前 | 同步 await；空会话（仅 System/Internal）不触发 |
 
 stdin（单行 JSON，契约只增不改）：
 
@@ -153,10 +154,12 @@ stdin（单行 JSON，契约只增不改）：
  "trigger":"auto","estimated_tokens":180000,"threshold":179200}
 ```
 
-- `tool_output_preview`：结果首个文本块的单行预览（换行压平，截 2000 字符）。
-- `truncated`：通用工具输出是否因超过 `max_tool_output_length` 被截断。落盘成功时工具结果附 `Full output: <path>` 全文路径；写盘失败时回退头尾截断、无全文路径。`read`/`shell` 自管分页与日志，不置位。
-- `trigger`：`auto`（阈值触发或上下文溢出恢复）/ `manual`（`/compact`）。
-- `estimated_tokens` / `threshold`：与压缩判定同口径（provider 视角净化后的历史 + 工具定义估算值，以及最早触发的阈值）。
+- **异步落盘**：结果写内存缓冲后即触发 `post_tool_use`，落盘经 bus 异步进行；`yomi session cat` 可能暂读不到本条结果，审计请以 stdin payload 为准。
+- **取消批次**：取消前已完成并写入历史的结果也不补发 `post_tool_use`。
+- **`tool_output_preview`**：首个文本块的单行预览（换行压平，截 2000 字符）。
+- **`truncated`**：通用输出超 `max_tool_output_length` 被截断。落盘成功时结果附 `Full output: <path>`；写盘失败仅保留头尾、无路径。`read`/`shell` 自管分页与日志，不置位。
+- **`trigger`**：`auto`（阈值触发或上下文溢出恢复）/ `manual`（`/compact`）。
+- **`estimated_tokens` / `threshold`**：与压缩判定同口径（provider 视角净化后的历史 + 工具定义估算值，以及最早触发的阈值）。
 
 ## daemon 生命周期 hook
 
