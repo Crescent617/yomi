@@ -17,7 +17,6 @@ pub mod post_message;
 pub mod read;
 pub mod reminder;
 pub mod shell;
-pub mod skill_load;
 pub mod sleep;
 pub mod subagent;
 pub mod todo;
@@ -40,7 +39,6 @@ pub use post_message::{PostMessageTool, POST_MESSAGE_TOOL_NAME};
 pub use read::{ReadTool, READ_TOOL_NAME};
 pub use reminder::{ReminderTool, REMINDER_TOOL_NAME};
 pub use shell::{ShellTool, ShellToolCtx, SHELL_TOOL_NAME};
-pub use skill_load::{SkillTool, SKILL_FILENAME, SKILL_TOOL_NAME};
 pub use sleep::{SleepTool, SLEEP_TOOL_NAME};
 pub use subagent::{SubagentTool, SUBAGENT_TOOL_NAME};
 pub use todo::{TodoTool, TODO_TOOL_NAME};
@@ -107,7 +105,7 @@ impl<'a> ToolExecCtx<'a> {
             session_id: session_id.into(),
             message_id: crate::types::MessageId::default(),
             turn: None,
-            max_tool_output_length: 40_000,
+            max_tool_output_length: crate::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
         }
     }
 

@@ -144,17 +144,11 @@ impl Tool for SpawnTool {
                 let collected =
                     crate::utils::image_marker::collect_image_markers(&stdout, &ctx.working_dir)
                         .await;
-                let budget = ctx.max_tool_output_length;
-                let text = if collected.text.len() > budget {
-                    crate::tools::helper::truncate::truncate_keep_edges(
-                        &collected.text,
-                        budget,
-                        "\n... [truncated] ...\n",
-                    )
-                } else {
-                    collected.text
-                };
-                let mut contents = vec![crate::types::ToolOutputBlock::Text { text }];
+                // Truncation + full-output spill is centralized in the tool
+                // executor so oversized ext output is preserved on disk too.
+                let mut contents = vec![crate::types::ToolOutputBlock::Text {
+                    text: collected.text,
+                }];
                 contents.extend(collected.images);
                 Ok(ToolOutput {
                     contents,

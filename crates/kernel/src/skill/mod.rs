@@ -13,7 +13,7 @@ pub struct Skill {
     pub name: String,
     pub description: String,
     /// Frontmatter `disable-model-invocation: true`: excluded from the
-    /// prompt index, still loadable by name/path.
+    /// prompt index, still loadable by path.
     #[serde(default)]
     pub disable_model_invocation: bool,
     pub source_path: PathBuf,
@@ -38,11 +38,14 @@ pub struct SkillScanner {
 /// Directory (relative to a session's working directory) scanned for workspace skills.
 pub const WORKSPACE_SKILLS_DIR: &str = ".agents/skills";
 
+/// Skill entry filename inside a skill directory (`<name>/SKILL.md`).
+pub const SKILL_FILENAME: &str = "SKILL.md";
+
 /// Default scan depth below a skill root (`Config::skill_scan_depth`): only
 /// the top level is indexed (`foo/SKILL.md`). Nested SKILL.md files
 /// (`suite/child/SKILL.md`) stay out of the index unless a deeper scan depth
 /// is configured — by default a suite's top-level SKILL.md routes to its
-/// children, which load on demand via the `skill` tool or `read`.
+/// children, which load on demand via `read`.
 pub const DEFAULT_SKILL_SCAN_DEPTH: usize = 1;
 
 /// Resolve the workspace skills directory for `cwd`, if it exists.
@@ -69,7 +72,7 @@ fn is_skill_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("")
-        .ends_with("SKILL.md")
+        .ends_with(SKILL_FILENAME)
 }
 
 impl SkillScanner {
@@ -293,63 +296,9 @@ impl SkillScanner {
             components.join(":")
         }
     }
-
-    /// Find a skill file by name, searching folders from highest to lowest
-    /// precedence (last folder first — same layering convention as
-    /// [`crate::skill::SkillLoader`]).
-    pub async fn find_skill_file(&self, name: &str) -> Option<PathBuf> {
-        for folder in self.folders.iter().rev() {
-            if let Some(path) = Self::resolve_skill_path(folder, name).await {
-                return Some(path);
-            }
-        }
-        None
-    }
-
-    /// Resolve skill path by name: folder/{name}/SKILL.md
-    /// e.g., "debugging" -> folder/debugging/SKILL.md
-    /// e.g., "superpowers:writing" -> folder/superpowers/writing/SKILL.md
-    async fn resolve_skill_path(folder: &Path, name: &str) -> Option<PathBuf> {
-        let parts: Vec<&str> = name.split(':').collect();
-        // Reject path traversal, empty components, and platform separators
-        if parts
-            .iter()
-            .any(|p| p.is_empty() || *p == "." || *p == ".." || p.contains('/') || p.contains('\\'))
-        {
-            return None;
-        }
-        let skill_path = folder
-            .join(parts.iter().collect::<std::path::PathBuf>())
-            .join("SKILL.md");
-
-        // Ensure the constructed path stays under the skill folder
-        if !skill_path.starts_with(folder) {
-            return None;
-        }
-
-        if tokio::fs::try_exists(&skill_path).await.unwrap_or(false) {
-            let canonical = tokio::fs::canonicalize(&skill_path).await.ok()?;
-            let canonical_folder = tokio::fs::canonicalize(folder).await.ok()?;
-            canonical
-                .starts_with(&canonical_folder)
-                .then_some(canonical)
-        } else {
-            None
-        }
-    }
-
-    /// Read skill file content asynchronously
-    pub async fn read_skill_content(path: &Path) -> Result<String> {
-        tokio::fs::read_to_string(path).await.map_err(|e| {
-            KernelError::skill(format!(
-                "Failed to read skill file: {}: {e}",
-                path.display()
-            ))
-        })
-    }
 }
 
-/// Drop skills marked `disable-model-invocation` (loadable by name/path,
+/// Drop skills marked `disable-model-invocation` (loadable by path,
 /// never indexed). Apply after the final merge so a later layer can disable
 /// a same-named earlier one.
 pub fn drop_manual_skills(skills: &mut Vec<Arc<Skill>>) {

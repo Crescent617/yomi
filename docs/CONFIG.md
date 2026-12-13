@@ -94,7 +94,7 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 | `enable_subagent` | boolean | 允许 spawn 子 agent | `true` |
 | `system_prompt` | string | 自定义系统提示模板（Jinja2：`{{name}}`、`{{builtin_sp}}`、`{% if is_watch_mode %}` 等，见 `yomi doc config`） | 内置 |
 | `tool_blocklist` | string[] | 工具禁用列表（正则） | `[]` |
-| `max_tool_output_length` | integer | 最大工具输出（字节） | `40000` |
+| `max_tool_output_length` | integer | 最大工具输出（字节），超限先落盘再保留头尾（`read`/`shell` 自管分页与日志） | `16000` |
 
 **`[agent.compactor]` — 上下文压缩（新起的 run 用新值，进行中的 run 不变）：**
 
@@ -259,7 +259,7 @@ cron 主动投递）；没有卡片与表情回应，运行进度只用「正在
 | `YOMI_ENABLE_SUB_AGENTS` | 启用子 agent | `true` |
 | `YOMI_CONTEXT_WINDOW` | 上下文窗口 | `131072` |
 | `YOMI_COMPACTOR_RATIO` | 压缩阈值比例 | `0.9` |
-| `YOMI_MAX_TOOL_OUTPUT_LENGTH` | 最大工具输出（字节） | `40000` |
+| `YOMI_MAX_TOOL_OUTPUT_LENGTH` | 最大工具输出（字节） | `16000` |
 | `YOMI_MAX_CHECKPOINTS` | 最大检查点数 | `5` |
 | `YOMI_TOOL_BLOCKLIST` | 工具禁用列表（逗号分隔正则） | — |
 | `YOMI_DEFAULT_MODEL` | 默认模型标识名 | — |

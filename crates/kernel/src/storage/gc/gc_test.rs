@@ -59,6 +59,12 @@ async fn create_full_session_with_id(storage: &StorageSet, id: &SessionId, old: 
     tokio::fs::write(cp_dir.join("manifest.json"), b"{}")
         .await
         .unwrap();
+    // spilled tool outputs dir
+    let spill_dir = data_dir.join("run").join("tool_outputs").join(&*id.0);
+    tokio::fs::create_dir_all(&spill_dir).await.unwrap();
+    tokio::fs::write(spill_dir.join("call-1.txt"), b"full output")
+        .await
+        .unwrap();
     // channel mapping
     storage
         .channel_store()
@@ -90,6 +96,11 @@ fn session_paths(storage: &StorageSet, id: &SessionId) -> Vec<std::path::PathBuf
         sessions_dir.join("goals").join(format!("{}.json", id.0)),
         sessions_dir.join("rules").join(format!("{}.md", id.0)),
         storage.data_dir().join("checkpoints").join(&*id.0),
+        storage
+            .data_dir()
+            .join("run")
+            .join("tool_outputs")
+            .join(&*id.0),
     ]
 }
 
@@ -125,6 +136,7 @@ async fn test_gc_full_pipeline() {
     assert_eq!(report.sessions[0].0, old_id.0);
     assert_eq!(report.files_deleted, 4);
     assert_eq!(report.checkpoint_dirs_deleted, 1);
+    assert_eq!(report.tool_output_dirs_deleted, 1);
     assert_eq!(report.channel_mappings_deleted, 1);
     assert!(report.bytes_reclaimed > 0);
     assert!(report.errors.is_empty());
@@ -230,6 +242,7 @@ async fn test_gc_dry_run_deletes_nothing() {
     assert_eq!(report.sessions.len(), 1);
     assert_eq!(report.files_deleted, 4);
     assert_eq!(report.checkpoint_dirs_deleted, 1);
+    assert_eq!(report.tool_output_dirs_deleted, 1);
     assert!(report.bytes_reclaimed > 0);
 
     // Nothing actually deleted
@@ -370,6 +383,16 @@ async fn test_gc_orphan_sweep() {
     tokio::fs::write(orphan_cp.join("manifest.json"), b"{}")
         .await
         .unwrap();
+    // Orphan spilled tool-output dir
+    let orphan_spill = storage
+        .data_dir()
+        .join("run")
+        .join("tool_outputs")
+        .join("dead-session");
+    tokio::fs::create_dir_all(&orphan_spill).await.unwrap();
+    tokio::fs::write(orphan_spill.join("call-1.txt"), b"spilled")
+        .await
+        .unwrap();
     // Stale .tmp (mtime in the past)
     let stale_tmp = sessions_dir.join("leftover.tmp");
     tokio::fs::write(&stale_tmp, b"x").await.unwrap();
@@ -393,6 +416,15 @@ async fn test_gc_orphan_sweep() {
         .unwrap();
     let live_msg = sessions_dir.join(format!("{}.jsonl", live_id.0));
     tokio::fs::write(&live_msg, b"{}\n").await.unwrap();
+    let live_spill = storage
+        .data_dir()
+        .join("run")
+        .join("tool_outputs")
+        .join(&*live_id.0);
+    tokio::fs::create_dir_all(&live_spill).await.unwrap();
+    tokio::fs::write(live_spill.join("call-1.txt"), b"live")
+        .await
+        .unwrap();
 
     let report = storage
         .gc()
@@ -404,13 +436,18 @@ async fn test_gc_orphan_sweep() {
         .await
         .unwrap();
 
-    assert_eq!(report.orphan_files_deleted, 4); // msg + todo + cp dir + stale tmp
+    assert_eq!(report.orphan_files_deleted, 5); // msg + todo + cp dir + spill dir + stale tmp
     assert!(!orphan_msg.exists());
     assert!(!orphan_todo.exists());
     assert!(!orphan_cp.exists());
+    assert!(!orphan_spill.exists());
     assert!(!stale_tmp.exists());
     assert!(fresh_tmp.exists(), "fresh .tmp must survive");
     assert!(live_msg.exists(), "live session file must survive");
+    assert!(
+        live_spill.exists(),
+        "live session tool outputs must survive"
+    );
 }
 
 #[tokio::test]
@@ -499,6 +536,7 @@ async fn test_purge_sessions_ignores_age_and_pin() {
     assert_eq!(report.sessions.len(), 1);
     assert_eq!(report.files_deleted, 4);
     assert_eq!(report.checkpoint_dirs_deleted, 1);
+    assert_eq!(report.tool_output_dirs_deleted, 1);
     assert_eq!(report.channel_mappings_deleted, 1);
     assert!(report.errors.is_empty());
 
