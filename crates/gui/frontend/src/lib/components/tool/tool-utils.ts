@@ -223,7 +223,7 @@ export function extraMeta(tool_name: string, args: string): string {
     }
   } else if (name === "agent") {
     if (parsed.template) extras.push(firstText(parsed.template));
-    if (parsed.wait_for_completion === false) extras.push("async");
+    if (parsed.wait_for_completion === true) extras.push("sync");
   } else if (name === "postmessage" && parsed.title) {
     extras.push(firstText(parsed.title));
   } else if (name === "reminder" && parsed.delay_seconds != null) {

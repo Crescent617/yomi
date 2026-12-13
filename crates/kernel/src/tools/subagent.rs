@@ -311,8 +311,8 @@ impl Tool for SubagentTool {
 - Work that can be parallelized — call this tool multiple times in one response to launch independent subagents concurrently
 
 ## Execution Mode
-- Use `wait_for_completion: true` when you need to wait for this execution to finish before continuing. You can still use the returned agent ID with `post_message` for later follow-up.
-- Use `wait_for_completion: false` for background or concurrent collaboration. You can continue working while the agent runs; the agent receives your ID so it can proactively contact you with `post_message`.
+- Defaults to async (`wait_for_completion: false`): returns an agent ID immediately; result is delivered on completion. Coordinate via `post_message`.
+- Pass `wait_for_completion: true` only when you must wait for the result.
 
 ## When NOT to Use
 - Read a specific file → use read tool
@@ -349,8 +349,8 @@ Brief the agent like a smart colleague who just walked in — it has no context.
                 },
                 "wait_for_completion": {
                     "type": "boolean",
-                    "description": "Whether you wait for this execution to finish before continuing. Use true when you need the result before continuing; the returned agent ID remains available for later post_message follow-up. Use false for background or concurrent collaboration so you can continue working while the agent runs and both agents can communicate with post_message.",
-                    "default": true
+                    "description": "Wait for the subagent to finish before returning (default: false)",
+                    "default": false
                 },
                 "template": {
                     "type": "string",
@@ -372,7 +372,7 @@ Brief the agent like a smart colleague who just walked in — it has no context.
             .ok_or_else(|| KernelError::tool("Missing 'prompt' argument"))?
             .to_string();
 
-        let wait = args["wait_for_completion"].as_bool().unwrap_or(true);
+        let wait = args["wait_for_completion"].as_bool().unwrap_or(false);
         let mode = if wait {
             SubAgentMode::Sync
         } else {

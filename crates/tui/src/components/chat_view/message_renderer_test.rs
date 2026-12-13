@@ -193,17 +193,24 @@ fn cron_metadata_summarizes_args() {
 }
 
 #[test]
-fn agent_metadata_shows_template_and_async() {
+fn agent_metadata_shows_template_and_sync() {
     let summary = super::tool_header_summary(
         "agent",
-        Some(r#"{"description":"review code","template":"reviewer","wait_for_completion":false}"#),
+        Some(r#"{"description":"review code","template":"reviewer","wait_for_completion":true}"#),
     );
     assert_eq!(summary.label, "Agent");
     assert_eq!(summary.target.as_deref(), Some("review code"));
-    assert_eq!(summary.metadata.as_deref(), Some("reviewer · async"));
+    assert_eq!(summary.metadata.as_deref(), Some("reviewer · sync"));
 
-    let plain = super::tool_header_summary("agent", Some(r#"{"description":"do work"}"#));
-    assert_eq!(plain.metadata, None);
+    let async_default =
+        super::tool_header_summary("agent", Some(r#"{"description":"review code"}"#));
+    assert_eq!(async_default.metadata, None);
+
+    let async_explicit = super::tool_header_summary(
+        "agent",
+        Some(r#"{"description":"do work","wait_for_completion":false}"#),
+    );
+    assert_eq!(async_explicit.metadata, None);
 }
 
 #[test]

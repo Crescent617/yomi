@@ -34,19 +34,81 @@ async fn schema_does_not_accept_agent_id() {
         schema["required"],
         serde_json::json!(["description", "prompt"])
     );
-    assert!(tool
-        .desc()
-        .contains("background or concurrent collaboration"));
+    assert!(tool.desc().contains("Defaults to async"));
     assert!(tool.desc().contains("`wait_for_completion: false`"));
-    assert!(tool
-        .desc()
-        .contains("You can continue working while the agent runs"));
-    assert!(tool
-        .desc()
-        .contains("returned agent ID with `post_message`"));
-    assert!(schema["properties"]["wait_for_completion"]["description"]
-        .as_str()
-        .is_some_and(|description| description.contains("Whether you wait")));
+    assert!(tool.desc().contains("`post_message`"));
+    assert!(tool.desc().contains("`wait_for_completion: true`"));
+    assert_eq!(
+        schema["properties"]["wait_for_completion"]["default"],
+        serde_json::json!(false)
+    );
+}
+
+#[tokio::test]
+async fn omitted_wait_for_completion_defaults_to_async() {
+    let (f, parent_id) = template_fixture(None).await;
+    let mut input_subscriber = f.input_bus.subscribe_all();
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        f.tool.exec(
+            serde_json::json!({
+                "description": "default async",
+                "prompt": "do the thing",
+            }),
+            crate::tools::ToolExecCtx {
+                cancel_token: Some(cancel),
+                ..ToolExecCtx::new("call_1", ".", parent_id.as_str())
+            },
+        ),
+    )
+    .await
+    .expect("omitted wait_for_completion must not block")
+    .unwrap();
+
+    assert!(output_text(&out).contains("spawned in background"));
+
+    let (subagent_id, input) =
+        tokio::time::timeout(std::time::Duration::from_secs(3), input_subscriber.recv())
+            .await
+            .expect("task steer must be published")
+            .unwrap();
+    let crate::agent::AgentInput::Steer(blocks) = input else {
+        panic!("expected task steer");
+    };
+    let prompt: String = blocks.iter().filter_map(|b| b.as_text()).collect();
+    assert!(prompt.contains("You are running asynchronously"));
+    assert!(prompt.contains(parent_id.as_str()));
+
+    f.event_bus
+        .publish(
+            subagent_id.clone(),
+            crate::event::Envelope::new(
+                subagent_id.clone(),
+                crate::event::Event::Agent(crate::event::AgentEvent::Lifecycle {
+                    state: crate::event::AgentStatus::Stopped {
+                        reason: crate::event::StopReason::Completed {
+                            finish_reason: None,
+                        },
+                        origin: None,
+                    },
+                }),
+            ),
+        )
+        .unwrap();
+
+    let (target, input) =
+        tokio::time::timeout(std::time::Duration::from_secs(3), input_subscriber.recv())
+            .await
+            .expect("completion steer must be published")
+            .unwrap();
+    assert_eq!(target, parent_id);
+    let crate::agent::AgentInput::Steer(blocks) = input else {
+        panic!("expected completion steer");
+    };
+    let text: String = blocks.iter().filter_map(|b| b.as_text()).collect();
+    assert!(text.contains("completed"), "{text}");
 }
 
 #[tokio::test]
