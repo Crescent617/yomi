@@ -37,7 +37,7 @@ pub struct AgentConfig {
     pub tool_blocklist: Vec<String>,
     /// Compactor configuration for context management
     pub compactor: Compactor,
-    /// Maximum tool output length in bytes (default `40_000`)
+    /// Maximum tool output length in bytes (default `16_000`)
     pub max_tool_output_length: usize,
     /// Enable the cron tool for agents. Plumbed from `[features] cron_tool`
     /// in `build_agent_config`; not settable via the `[agent]` section.
@@ -126,7 +126,7 @@ impl AgentSpawnArgs {
             cancel_token: None,
             tool_flags: crate::tools::ToolFlags::new(true),
             tool_blocklist: Vec::new(),
-            max_tool_output_length: 40_000,
+            max_tool_output_length: crate::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
             input_bus: None,
             mailbox: mailbox.into(),
             ext_tools: Vec::new(),
@@ -229,7 +229,7 @@ impl Default for AgentConfig {
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             tool_blocklist: Vec::new(),
             compactor: Compactor::default(),
-            max_tool_output_length: 40_000,
+            max_tool_output_length: crate::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
             enable_cron_tool: false,
             enable_todo_tool: false,
             enable_attachments: true,
@@ -385,7 +385,7 @@ pub struct AgentShared {
     pub usage_store: Option<Arc<dyn crate::storage::UsageStore>>,
     /// Shared permission state for all agents in a session
     pub permission_state: Option<crate::permission::PermissionState>,
-    /// Skill 目录（低→高优先级）：spawn 装配的输入，也供 `skill_load` 工具按名解析
+    /// Skill 目录（低→高优先级）：spawn 装配的输入，供按名查找技能
     pub skill_folders: Vec<std::path::PathBuf>,
     /// Skill 热加载协调器：每次 spawn 按目录现场扫描，同目录并发扫描单飞合并
     pub skill_loader: crate::skill::SkillLoader,

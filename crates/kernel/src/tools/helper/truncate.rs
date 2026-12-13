@@ -4,8 +4,8 @@
 
 use crate::utils::strs;
 
-/// Default maximum tool output length shared across tools (40 KB)
-pub const DEFAULT_MAX_TOOL_OUTPUT_LENGTH: usize = 40_000;
+/// Default maximum tool output length shared across tools (16 KB)
+pub const DEFAULT_MAX_TOOL_OUTPUT_LENGTH: usize = 16_000;
 
 /// Default truncation message
 pub const TRUNCATION_MESSAGE: &str = "\n\n[Output truncated due to limit]";

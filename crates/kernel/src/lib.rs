@@ -72,8 +72,7 @@ pub use storage::{
     StorageSet,
 };
 pub use tools::{
-    EditTool, GlobTool, GrepTool, PostMessageTool, ReadTool, ShellTool, SkillTool, SubagentTool,
-    WriteTool,
+    EditTool, GlobTool, GrepTool, PostMessageTool, ReadTool, ShellTool, SubagentTool, WriteTool,
 };
 pub use tools::{Tool, ToolRegistry};
 pub use types::*;
