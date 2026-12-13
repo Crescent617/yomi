@@ -9,6 +9,7 @@ EVIDENCE AND INTENT RULES:
 - Keep file paths, commands, function names, and error codes verbatim. Do not reproduce large files.
 - Prioritize the latest user intent: if goals changed mid-session, treat only the latest active goal and still-binding constraints as current; abandoned goals and their sub-requirements (such as tests for an abandoned refactor) are historical context, never pending tasks or next steps (do not propose reverting abandoned edits unless the user asked).
 - State the last action or tool failure and its key error accurately; never invent missing details.
+- Write the summary in the user's primary language (section 0a), keeping code identifiers, paths, commands, and verbatim quotes unchanged.
 
 Return exactly one <summary> block and nothing outside it, using these sections:
 0. Conversation Environment
