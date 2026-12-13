@@ -11,11 +11,340 @@ use std::sync::{
 
 #[test]
 fn test_build_continuation_summary() {
-    let message = build_continuation_summary("Summary: keep the current task");
+    let message = build_continuation_summary(
+        "Summary: keep the current task",
+        &RecoveryContext::default(),
+    );
     assert!(message.starts_with("This session is being continued"));
     assert!(message.contains("Summary: keep the current task"));
     assert!(message.contains("Resume the latest unfinished task directly"));
     assert!(message.contains("Re-read files and reload skills"));
+    assert!(!message.contains("Previously loaded skills"));
+    assert!(!message.contains("Recently modified files"));
+}
+
+#[test]
+fn test_summary_prompt_requests_single_summary_with_evidence_and_next_step() {
+    assert!(SUMMARY_PROMPT.contains("exactly one <summary> block"));
+    assert!(!SUMMARY_PROMPT.contains("<analysis>"));
+    assert!(!SUMMARY_PROMPT.contains("</analysis>"));
+    assert!(SUMMARY_PROMPT.contains("Record only facts directly supported"));
+    assert!(SUMMARY_PROMPT.contains("abandoned goals are historical context only"));
+    assert!(SUMMARY_PROMPT.contains("Required when unfinished work remains"));
+}
+
+#[test]
+fn test_recovery_context_extracts_recent_successful_skills_and_files() {
+    let mut old_calls = Message::assistant("old work");
+    old_calls.tool_calls = Some(vec![
+        ToolCall {
+            id: "call-skill-old".to_string(),
+            name: "skill".to_string(),
+            arguments: serde_json::json!({"name": "med-writing"}),
+        },
+        ToolCall {
+            id: "call-edit-old".to_string(),
+            name: "edit".to_string(),
+            arguments: serde_json::json!({"path": "src/old.rs"}),
+        },
+    ]);
+    let mut recent_calls = Message::assistant("recent work");
+    recent_calls.tool_calls = Some(vec![
+        ToolCall {
+            id: "call-skill-path".to_string(),
+            name: "skill".to_string(),
+            arguments: serde_json::json!({"name": "ignored", "path": "/skills/yomi-dev/SKILL.md"}),
+        },
+        ToolCall {
+            id: "call-skill-dup".to_string(),
+            name: "skill".to_string(),
+            arguments: serde_json::json!({"name": "med-writing"}),
+        },
+        ToolCall {
+            id: "call-skill-failed".to_string(),
+            name: "skill".to_string(),
+            arguments: serde_json::json!({"name": "missing-skill"}),
+        },
+        ToolCall {
+            id: "call-edit-failed".to_string(),
+            name: "edit".to_string(),
+            arguments: serde_json::json!({"path": "src/rejected.rs"}),
+        },
+        ToolCall {
+            id: "call-write".to_string(),
+            name: "write".to_string(),
+            arguments: serde_json::json!({"file_path": "src/new.rs"}),
+        },
+        ToolCall {
+            id: "call-edit-dup".to_string(),
+            name: "edit".to_string(),
+            arguments: serde_json::json!({"path": "src/old.rs"}),
+        },
+    ]);
+    let messages = vec![
+        Arc::new(old_calls),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "call-skill-old",
+            "ok",
+        )),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "call-edit-old",
+            "ok",
+        )),
+        Arc::new(recent_calls),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "call-skill-path",
+            "ok",
+        )),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "call-skill-dup",
+            "ok",
+        )),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "call-skill-failed",
+            "Error: not found",
+        )),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "call-edit-failed",
+            "Error: no match",
+        )),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "call-write",
+            "ok",
+        )),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "call-edit-dup",
+            "ok",
+        )),
+    ];
+
+    let recovery = RecoveryContext::extract(&messages);
+    assert_eq!(
+        recovery.skills,
+        vec!["med-writing", "/skills/yomi-dev/SKILL.md"]
+    );
+    assert_eq!(recovery.files, vec!["src/old.rs", "src/new.rs"]);
+
+    let message = build_continuation_summary("Summary: x", &recovery);
+    assert!(message.contains(
+        "Previously loaded skills (re-read SKILL.md at the given path or its `# Skills` index entry if still relevant): `med-writing`, `/skills/yomi-dev/SKILL.md`"
+    ));
+    assert!(message
+        .contains("Recently modified files (re-read before editing): `src/old.rs`, `src/new.rs`"));
+}
+
+/// yomi loads skills via `read` on `*SKILL.md` (the `skill` tool is not
+/// registered); those reads must enter the handoff with a readable path,
+/// while ordinary file reads and failed skill reads stay out.
+#[test]
+fn test_recovery_context_extracts_skills_loaded_via_read() {
+    let mut calls = Message::assistant("loading skills via read");
+    calls.tool_calls = Some(vec![
+        ToolCall {
+            id: "call-read-skill".to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::json!({"path": "/home/u/.agents/skills/coding-guideline/SKILL.md"}),
+        },
+        ToolCall {
+            id: "call-read-nested".to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::json!({"path": "/home/u/.agents/skills/suite/child/SKILL.md"}),
+        },
+        ToolCall {
+            id: "call-read-code".to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::json!({"path": "src/main.rs"}),
+        },
+        ToolCall {
+            id: "call-read-missing".to_string(),
+            name: "read".to_string(),
+            arguments: serde_json::json!({"path": "/home/u/.agents/skills/gone/SKILL.md"}),
+        },
+    ]);
+    let messages = vec![
+        Arc::new(calls),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "call-read-skill",
+            "---\nname: coding-guideline",
+        )),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "call-read-nested",
+            "child body",
+        )),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "call-read-code",
+            "fn main() {}",
+        )),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "call-read-missing",
+            "Error: not found",
+        )),
+    ];
+
+    let recovery = RecoveryContext::extract(&messages);
+    assert_eq!(
+        recovery.skills,
+        vec![
+            "child (/home/u/.agents/skills/suite/child/SKILL.md)",
+            "coding-guideline (/home/u/.agents/skills/coding-guideline/SKILL.md)",
+        ]
+    );
+    assert!(recovery.files.is_empty());
+    let handoff = build_continuation_summary("Summary: x", &recovery);
+    assert!(handoff.contains("re-read SKILL.md"));
+}
+
+#[test]
+fn test_recovery_context_caps_items_at_ten() {
+    let mut assistant = Message::assistant("many edits");
+    assistant.tool_calls = Some(
+        (0..15)
+            .map(|i| ToolCall {
+                id: format!("call-{i}"),
+                name: "edit".to_string(),
+                arguments: serde_json::json!({"path": format!("src/f{i}.rs")}),
+            })
+            .collect(),
+    );
+    let mut messages = vec![Arc::new(assistant)];
+    for i in 0..15 {
+        messages.push(Arc::new(Message::tool_result(
+            MessageId::default(),
+            format!("call-{i}"),
+            "ok",
+        )));
+    }
+    let recovery = RecoveryContext::extract(&messages);
+    assert_eq!(recovery.files.len(), MAX_RECOVERY_ITEMS);
+    assert_eq!(recovery.files[0], "src/f14.rs");
+    assert_eq!(recovery.files[9], "src/f5.rs");
+}
+
+#[test]
+fn test_recovery_context_excludes_permission_denied() {
+    let mut assistant = Message::assistant("denied edit");
+    assistant.tool_calls = Some(vec![ToolCall {
+        id: "call-denied".to_string(),
+        name: "write".to_string(),
+        arguments: serde_json::json!({"file_path": "src/secret.rs"}),
+    }]);
+    let messages = vec![
+        Arc::new(assistant),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "call-denied",
+            "Error: Permission denied: write tool (level: Dangerous) was not approved by user",
+        )),
+    ];
+    assert!(RecoveryContext::extract(&messages).files.is_empty());
+}
+
+#[test]
+fn test_recovery_context_excludes_dangling_calls_and_pairs_reused_ids_per_batch() {
+    let mut failed = Message::assistant("first attempt");
+    failed.tool_calls = Some(vec![ToolCall {
+        id: "call_1".to_string(),
+        name: "edit".to_string(),
+        arguments: serde_json::json!({"path": "src/retried.rs"}),
+    }]);
+    let mut succeeded = Message::assistant("retry with reused provider id");
+    succeeded.tool_calls = Some(vec![ToolCall {
+        id: "call_1".to_string(),
+        name: "edit".to_string(),
+        arguments: serde_json::json!({"path": "src/retried.rs"}),
+    }]);
+    let mut dangling = Message::assistant("crashed before dispatch");
+    dangling.tool_calls = Some(vec![ToolCall {
+        id: "call_dangling".to_string(),
+        name: "write".to_string(),
+        arguments: serde_json::json!({"file_path": "src/never_written.rs"}),
+    }]);
+    let messages = vec![
+        Arc::new(failed),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "call_1",
+            "Error: old_str not found",
+        )),
+        Arc::new(succeeded),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "call_1",
+            "edited ok",
+        )),
+        Arc::new(dangling),
+    ];
+    let recovery = RecoveryContext::extract(&messages);
+    assert_eq!(recovery.files, vec!["src/retried.rs"]);
+}
+
+#[test]
+fn test_trim_oldest_context_rounds_single_round_returns_none() {
+    let messages = vec![
+        Arc::new(Message::system("system")),
+        Arc::new(Message::user("only round")),
+        Arc::new(Message::assistant("answer")),
+    ];
+    assert!(trim_oldest_context_rounds(&messages).is_none());
+}
+
+#[tokio::test]
+async fn test_overflow_trimmed_round_still_contributes_to_handoff() {
+    let provider = Arc::new(OverflowThenSuccessProvider {
+        calls: AtomicUsize::new(0),
+        message_counts: Mutex::new(Vec::new()),
+        tool_counts: Mutex::new(Vec::new()),
+        last_prompts: Mutex::new(Vec::new()),
+    });
+    let mut first = Message::assistant("load skill in first round");
+    first.tool_calls = Some(vec![ToolCall {
+        id: "call-first-skill".to_string(),
+        name: "skill".to_string(),
+        arguments: serde_json::json!({"name": "yomi-dev"}),
+    }]);
+    let mut messages = vec![
+        Arc::new(Message::system("system")),
+        Arc::new(Message::user("old goal")),
+        Arc::new(first),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "call-first-skill",
+            "ok",
+        )),
+    ];
+    for i in 0..6 {
+        messages.push(Arc::new(Message::user(format!("new goal {i}"))));
+        messages.push(Arc::new(Message::assistant(format!("reply {i}"))));
+    }
+
+    let result = Compactor::default()
+        .full_compact(
+            &messages,
+            &[],
+            provider.clone(),
+            &ModelConfig::default(),
+            None,
+        )
+        .await
+        .expect("overflow retry should succeed");
+
+    let captured = provider.last_prompts.lock().expect("last prompts lock");
+    assert!(!captured[1].contains("old goal"));
+    assert!(result.messages[0].text_content().contains(
+        "Previously loaded skills (re-read SKILL.md at the given path or its `# Skills` index entry if still relevant): `yomi-dev`"
+    ));
 }
 
 #[test]
@@ -386,6 +715,7 @@ struct OverflowThenSuccessProvider {
     calls: AtomicUsize,
     message_counts: Mutex<Vec<usize>>,
     tool_counts: Mutex<Vec<usize>>,
+    last_prompts: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -404,6 +734,11 @@ impl Provider for OverflowThenSuccessProvider {
             .lock()
             .expect("tool counts lock")
             .push(tools.len());
+        self.last_prompts.lock().expect("last prompts lock").push(
+            messages
+                .last()
+                .map_or_else(String::new, |m| m.text_content()),
+        );
         if self.calls.fetch_add(1, Ordering::Relaxed) == 0 {
             return Err(ProviderError::Api {
                 code: Some("context_length_exceeded".to_string()),
@@ -434,6 +769,7 @@ async fn test_full_compact_trims_oldest_round_after_context_overflow() {
         calls: AtomicUsize::new(0),
         message_counts: Mutex::new(Vec::new()),
         tool_counts: Mutex::new(Vec::new()),
+        last_prompts: Mutex::new(Vec::new()),
     });
     let messages = vec![
         Arc::new(Message::system("system")),
@@ -459,6 +795,10 @@ async fn test_full_compact_trims_oldest_round_after_context_overflow() {
     assert!(counts[1] < counts[0]);
     assert_eq!(result.messages.len(), 1);
     assert!(result.messages[0].text_content().contains("summary"));
+    let prompts = provider.last_prompts.lock().expect("last prompts lock");
+    assert_eq!(prompts[0], SUMMARY_PROMPT);
+    assert!(prompts[1].starts_with(SUMMARY_PROMPT));
+    assert!(prompts[1].contains(TRUNCATED_HISTORY_NOTE));
 }
 
 #[tokio::test]
@@ -467,6 +807,7 @@ async fn test_full_compact_drops_tools_on_overflow_retry() {
         calls: AtomicUsize::new(0),
         message_counts: Mutex::new(Vec::new()),
         tool_counts: Mutex::new(Vec::new()),
+        last_prompts: Mutex::new(Vec::new()),
     });
     let tools = vec![Arc::new(ToolDefinition {
         name: "read".to_string(),

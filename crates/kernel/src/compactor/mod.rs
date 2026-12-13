@@ -32,6 +32,149 @@ const MAX_CONTEXT_OVERFLOW_RETRIES: usize = 3;
 const CONTEXT_OVERFLOW_TRIM_PERCENT: usize = 20;
 /// Summary prompt for full compaction
 const SUMMARY_PROMPT: &str = include_str!("summary_prompt.txt");
+/// Appended to the summary prompt on overflow retries after trimming history.
+const TRUNCATED_HISTORY_NOTE: &str = "\n\n[Note: The oldest portion of the conversation was truncated to fit the context window. Do not infer or reconstruct the missing beginning; summarize only from the available history and prioritize the latest user intent.]";
+/// Maximum number of recently loaded skills / modified files listed in the handoff.
+const MAX_RECOVERY_ITEMS: usize = 10;
+
+/// Deterministic handoff hints extracted from history so post-compaction
+/// recovery does not rely on the summarizer remembering them.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RecoveryContext {
+    skills: Vec<String>,
+    files: Vec<String>,
+}
+
+impl RecoveryContext {
+    /// Collect recently loaded skills and modified files (most recent first).
+    /// Only calls with a matching successful tool result in the same batch
+    /// are included, so rejected writes and dangling calls never enter the
+    /// handoff list.
+    fn extract(messages: &[Arc<Message>]) -> Self {
+        let mut skills = Vec::new();
+        let mut files = Vec::new();
+        for (idx, message) in messages.iter().enumerate().rev() {
+            if message.role != Role::Assistant {
+                continue;
+            }
+            let Some(calls) = &message.tool_calls else {
+                continue;
+            };
+            // Callers pass sanitized history, where a valid tool-call batch
+            // is immediately followed by its results. Match within this
+            // batch so a `call_id` reused in a later turn is not excluded
+            // by an earlier turn's failure.
+            let batch_end = (idx + 1 + calls.len()).min(messages.len());
+            let results = &messages[idx + 1..batch_end];
+            for call in calls.iter().rev() {
+                let succeeded = results.iter().any(|result| {
+                    result.role == Role::Tool
+                        && result.tool_call_id.as_deref() == Some(call.id.as_str())
+                        && !result.text_content().starts_with("Error: ")
+                });
+                if !succeeded {
+                    continue;
+                }
+                match call.name.as_str() {
+                    "skill" => {
+                        // Removed `skill` tool (pre-removal transcripts only);
+                        // skills now load via `read` on `*SKILL.md`.
+                        let target = call.arguments["path"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| call.arguments["name"].as_str().filter(|s| !s.is_empty()));
+                        if let Some(target) = target {
+                            push_unique_capped(&mut skills, target.to_string());
+                        }
+                    }
+                    "read" => {
+                        // yomi loads skills by reading SKILL.md from the
+                        // `# Skills` index.
+                        if let Some(label) = call.arguments["path"]
+                            .as_str()
+                            .and_then(skill_label_from_read)
+                        {
+                            push_unique_capped(&mut skills, label);
+                        }
+                    }
+                    "edit" => {
+                        if let Some(path) =
+                            call.arguments["path"].as_str().filter(|s| !s.is_empty())
+                        {
+                            push_unique_capped(&mut files, path.to_string());
+                        }
+                    }
+                    "write" => {
+                        if let Some(path) = call.arguments["file_path"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                        {
+                            push_unique_capped(&mut files, path.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Self { skills, files }
+    }
+
+    fn append_handoff(&self, out: &mut String) {
+        if !self.skills.is_empty() {
+            out.push_str(
+                "\n\nPreviously loaded skills (re-read SKILL.md at the given path or its `# Skills` index entry if still relevant): ",
+            );
+            out.push_str(
+                &self
+                    .skills
+                    .iter()
+                    .map(|s| format!("`{s}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+        if !self.files.is_empty() {
+            out.push_str("\n\nRecently modified files (re-read before editing): ");
+            out.push_str(
+                &self
+                    .files
+                    .iter()
+                    .map(|s| format!("`{s}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+    }
+}
+
+/// Label a `read` of `*SKILL.md` as `<dir-name> (<path>)` so the handoff
+/// carries both the index name and a directly readable path (nested suite
+/// skills are not listed in `# Skills`). Non-skill reads return `None`.
+fn skill_label_from_read(path: &str) -> Option<String> {
+    let p = std::path::Path::new(path);
+    if !p
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|name| name.ends_with(crate::skill::SKILL_FILENAME))
+    {
+        return None;
+    }
+    match p
+        .parent()
+        .and_then(|dir| dir.file_name())
+        .and_then(|s| s.to_str())
+    {
+        Some(dir) if !dir.is_empty() => Some(format!("{dir} ({path})")),
+        Some(_) | None => Some(path.to_string()),
+    }
+}
+
+fn push_unique_capped(items: &mut Vec<String>, item: String) {
+    let item = item.replace(['\r', '\n'], " ");
+    if items.len() < MAX_RECOVERY_ITEMS && !items.contains(&item) {
+        items.push(item);
+    }
+}
 
 /// Compaction result containing compacted messages and token usage
 #[derive(Debug, Clone)]
@@ -327,8 +470,13 @@ impl Compactor {
             }
         }
         let recent = non_system[recent_start..].to_vec();
+        let summary_input = crate::agent::MessageBuffer::sanitized_model_messages(messages);
+        // Extract from the untrimmed sanitized history so overflow retries
+        // never lose recently loaded skills or modified files, and dangling
+        // tool calls without results never count as executed.
+        let recovery = RecoveryContext::extract(&summary_input);
 
-        let mut summary_input = crate::agent::MessageBuffer::sanitized_model_messages(messages);
+        let mut summary_input = summary_input;
         let mut overflow_retries = 0;
         let (summary_text, token_usage) = loop {
             // Overflow retries already broke the shared prompt-cache prefix, so
@@ -341,6 +489,7 @@ impl Compactor {
                 Arc::clone(&provider),
                 model_config,
                 self.summary_max_tokens,
+                overflow_retries > 0,
                 cancel_token.clone(),
             )
             .await
@@ -369,7 +518,7 @@ impl Compactor {
         // Store a continuation instruction with the durable summary so the next
         // normal turn resumes the unfinished task instead of acknowledging the
         // compaction event.
-        let summary = Message::user(build_continuation_summary(&summary_text));
+        let summary = Message::user(build_continuation_summary(&summary_text, &recovery));
         // Reconstruct: summary + recent (system_msgs NOT included)
         let mut result: Vec<Arc<Message>> =
             std::iter::once(Arc::new(summary)).chain(recent).collect();
@@ -443,6 +592,7 @@ async fn generate_summary(
     provider: Arc<dyn Provider>,
     model_config: &ModelConfig,
     summary_max_tokens: u32,
+    history_truncated: bool,
     cancel_token: Option<CancellationToken>,
 ) -> Result<(String, crate::provider::TokenUsage), CompactionError> {
     use crate::agent::MessageBuffer;
@@ -453,7 +603,12 @@ async fn generate_summary(
     // request can share the provider's prompt cache prefix. Compact-specific
     // instructions are appended as the final user message.
     let mut summary_messages = messages;
-    summary_messages.push(Arc::new(Message::user(SUMMARY_PROMPT)));
+    let prompt = if history_truncated {
+        format!("{SUMMARY_PROMPT}{TRUNCATED_HISTORY_NOTE}")
+    } else {
+        SUMMARY_PROMPT.to_string()
+    };
+    summary_messages.push(Arc::new(Message::user(prompt)));
 
     let summary_config = crate::provider::resolve_request_config(
         &summary_messages,
@@ -560,15 +715,17 @@ async fn generate_summary(
 }
 
 /// Build the user-facing continuation message stored after compaction.
-fn build_continuation_summary(summary: &str) -> String {
-    format!(
-        "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n{summary}\n\nContinue the conversation from where it left off without asking the user to repeat information already included here. Resume the latest unfinished task directly. Re-read files and reload skills mentioned in the summary before relying on their contents. Do not acknowledge this summary, do not recap the conversation, and do not preface the response with phrases such as \"I'll continue\"."
-    )
+fn build_continuation_summary(summary: &str, recovery: &RecoveryContext) -> String {
+    let mut out = format!(
+        "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n{summary}\n\nContinue the conversation from where it left off without asking the user to repeat information already included here. Resume the latest unfinished task directly. Re-read files and reload skills mentioned in the summary or handoff lists below before relying on their contents. Do not acknowledge this summary, do not recap the conversation, and do not preface the response with phrases such as \"I'll continue\"."
+    );
+    recovery.append_handoff(&mut out);
+    out
 }
 
-/// Extract the durable summary from the model's XML response and discard the
-/// private drafting block. When the model omits the optional XML wrappers, keep
-/// the text rather than losing a potentially useful summary.
+/// Extract the durable summary from the model's XML response. If a model still
+/// emits a legacy `<analysis>` block out of habit, discard it; when the model
+/// omits XML wrappers entirely, keep the plain text.
 fn parse_summary_xml(raw: &str) -> Result<String, CompactionError> {
     if let Some(summary_start) = raw.find("<summary>") {
         let content_start = summary_start + "<summary>".len();
