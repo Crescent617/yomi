@@ -2585,7 +2585,7 @@ async fn pre_compact_hook_fires_before_auto_compaction() {
     let shared = Arc::new(AgentShared::with_data_dir(
         crate::config::test_store(Arc::new(BTreeMap::new()), "test"),
         None,
-        Some(Compactor::new(0.5, 0, 5, 2_048)),
+        Some(Compactor::new(0.5, 0, 5)),
         None,
         None,
         None,
@@ -2632,7 +2632,7 @@ async fn pre_compact_hook_fires_before_auto_compaction() {
     assert_eq!(payload["trigger"], "auto");
     assert_eq!(
         payload["threshold"].as_u64().unwrap(),
-        u64::from(Compactor::new(0.5, 0, 5, 2_048).threshold(30_000))
+        u64::from(Compactor::new(0.5, 0, 5).threshold(30_000))
     );
     assert!(
         payload["estimated_tokens"].as_u64().unwrap() >= payload["threshold"].as_u64().unwrap()
@@ -2726,7 +2726,7 @@ async fn pre_compact_manual_payload_threshold_gate_and_cancel() {
             ..Default::default()
         },
     );
-    let compactor = Compactor::new(0.5, 0, 5, 2_048);
+    let compactor = Compactor::new(0.5, 0, 5);
     let data_dir = tempfile::tempdir().unwrap();
     let hook_dir = data_dir.path().join("hooks").join("pre_compact");
     std::fs::create_dir_all(&hook_dir).unwrap();

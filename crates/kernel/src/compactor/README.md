@@ -30,7 +30,7 @@ The continuation message places deterministic handoff lists extracted by the ker
 
 The first summary attempt uses the complete history to preserve prompt-cache reuse. If the provider explicitly reports a context-window overflow, full compaction retries up to three times, removing the oldest 20% of complete user-led conversation rounds each time (the first user message is not pinned, so abandoned early goals can be shed). Retries append an explicit truncation note to the summary prompt so the model does not invent the missing beginning or treat stale goals as active. This emergency trimming only affects the summary request; stored history is replaced only after a valid summary succeeds.
 
-The summary request disables extended thinking and uses the configured `summary_max_tokens` subject to the normal remaining-context calculation and safety buffer.
+The summary request passes the session's `ModelConfig` unchanged through `resolve_request_config`, preserving the configured output limit and thinking settings (only clamped to the remaining context window minus the safety buffer).
 
 ## Micro-compaction
 

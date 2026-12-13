@@ -546,12 +546,6 @@ impl Config {
                 compactor.threshold_ratio
             )));
         }
-        if compactor.summary_max_tokens == 0 {
-            return Err(KernelError::config(
-                "agent.compactor.summary_max_tokens must be greater than 0",
-            ));
-        }
-
         if self.gc.retention_days < 1 {
             return Err(KernelError::config(format!(
                 "gc.retention_days must be at least 1, got {}",

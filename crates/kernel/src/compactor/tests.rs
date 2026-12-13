@@ -465,7 +465,7 @@ fn test_compactor_defaults_split_recent_windows() {
 
 #[test]
 fn test_micro_compact_uses_tool_result_window_only() {
-    let compactor = Compactor::new(0.5, 99, 0, 1000);
+    let compactor = Compactor::new(0.5, 99, 0);
     let messages = vec![Arc::new(Message::tool_result(
         MessageId::default(),
         "call",
@@ -484,7 +484,7 @@ fn test_micro_compact_uses_tool_result_window_only() {
 
 #[test]
 fn test_micro_compact_clears_stale_usage_baseline() {
-    let compactor = Compactor::new(0.5, 0, 1, 1000);
+    let compactor = Compactor::new(0.5, 0, 1);
     let mut assistant = Message::assistant("response");
     assistant.token_usage = Some(MessageTokenUsage {
         prompt_tokens: 100,
@@ -512,7 +512,7 @@ fn test_micro_compact_clears_stale_usage_baseline() {
 fn test_micro_compact() {
     use std::sync::Arc;
 
-    let compactor = Compactor::new(0.5, 0, 2, 1000); // threshold=100, preserve tool results in last 2 messages
+    let compactor = Compactor::new(0.5, 0, 2); // threshold=100, preserve tool results in last 2 messages
     let messages: Vec<Arc<Message>> = vec![
         Arc::new(Message::user("Task 1")),
         Arc::new(Message::tool_result(
@@ -573,7 +573,7 @@ async fn test_auto_compact_honors_micro_compact_config() {
             "x".repeat(10_000),
         )),
     ];
-    let mut compactor = Compactor::new(0.9, 0, 0, 1_000);
+    let mut compactor = Compactor::new(0.9, 0, 0);
     compactor.micro_compact_enabled = true;
     let model_config = ModelConfig {
         context_window: 1_000,
@@ -591,37 +591,6 @@ async fn test_auto_compact_honors_micro_compact_config() {
         "[Old tool result content cleared]"
     );
     assert_eq!(result.token_usage, crate::provider::TokenUsage::default());
-}
-
-#[derive(Debug)]
-struct RecordingProvider {
-    max_tokens: Arc<Mutex<Option<u32>>>,
-}
-
-#[async_trait]
-impl Provider for RecordingProvider {
-    async fn stream(
-        &self,
-        _messages: &[Arc<Message>],
-        _tools: &[Arc<ToolDefinition>],
-        config: &ModelConfig,
-    ) -> Result<ModelStream, ProviderError> {
-        *self.max_tokens.lock().expect("max tokens lock") = config.max_tokens;
-        Ok(Box::pin(stream::iter(vec![
-            Ok(ModelStreamItem::Chunk(crate::event::ContentChunk::Text(
-                "summary".to_string(),
-            ))),
-            Ok(ModelStreamItem::ResponseMeta {
-                response_id: Some("summary-response".to_string()),
-                finish_reason: Some(crate::types::FinishReason::Stop),
-            }),
-            Ok(ModelStreamItem::Complete),
-        ])))
-    }
-
-    fn name(&self) -> &'static str {
-        "recording"
-    }
 }
 
 #[derive(Debug)]
@@ -901,7 +870,7 @@ async fn test_full_compact_recent_suffix_keeps_tool_batch_intact() {
         )),
     ];
 
-    let result = Compactor::new(0.5, 1, 5, 1_000)
+    let result = Compactor::new(0.5, 1, 5)
         .full_compact(&messages, &[], provider, &ModelConfig::default(), None)
         .await
         .expect("full compaction should succeed");
@@ -1027,33 +996,16 @@ async fn test_full_compact_rejects_empty_summary() {
     assert!(error.to_string().contains("empty summary"));
 }
 
-#[tokio::test]
-async fn test_full_compact_uses_configured_summary_max_tokens() {
-    let max_tokens = Arc::new(Mutex::new(None));
-    let provider: Arc<dyn Provider> = Arc::new(RecordingProvider {
-        max_tokens: Arc::clone(&max_tokens),
-    });
-    let compactor = Compactor::new(0.5, 0, 5, 1_234);
-    let messages = vec![Arc::new(Message::user("compact me"))];
-
-    compactor
-        .full_compact(&messages, &[], provider, &ModelConfig::default(), None)
-        .await
-        .expect("full compaction should succeed");
-
-    assert_eq!(*max_tokens.lock().expect("max tokens lock"), Some(1_234));
-}
-
 #[test]
 fn test_threshold_triggers_with_25k_remaining_for_200k_context() {
-    let compactor = Compactor::new(0.9, 0, 5, 8_192);
+    let compactor = Compactor::new(0.9, 0, 5);
 
     assert_eq!(compactor.threshold(200_000), 174_400);
 }
 
 #[test]
 fn test_threshold_reserves_summary_context() {
-    let compactor = Compactor::new(0.9, 0, 5, 8_192);
+    let compactor = Compactor::new(0.9, 0, 5);
     let threshold = compactor.threshold(32_768);
     let prompt_tokens = crate::utils::tokens::estimate_tokens(SUMMARY_PROMPT) as u32;
 
@@ -1065,32 +1017,32 @@ fn test_threshold_reserves_summary_context() {
 
 #[test]
 fn test_threshold_does_not_collapse_for_small_context() {
-    let compactor = Compactor::new(0.9, 0, 5, 8_192);
+    let compactor = Compactor::new(0.9, 0, 5);
     assert_eq!(compactor.threshold(4_000), 3_600);
 }
 
-/// OpenAI reasoning models need explicit `effort="none"` so hidden reasoning
-/// does not eat `summary_max_tokens`; Anthropic rejects `"none"` and already
-/// disables thinking when `thinking`/`output_config` are omitted.
+/// Compaction passes the session's `ModelConfig` through `resolve_request_config`
+/// unchanged for every provider dialect: no overriding `max_tokens`, disabling
+/// thinking, or injecting `effort`.
 #[tokio::test]
-async fn summary_thinking_effort_matches_provider_dialect() {
+async fn summary_preserves_session_model_config() {
     use crate::config::ModelProvider;
     use crate::provider::ThinkingConfig;
 
     #[derive(Debug)]
-    struct CaptureThinkingProvider {
-        seen: Mutex<Vec<ThinkingConfig>>,
+    struct CaptureConfigProvider {
+        seen: Mutex<Vec<ModelConfig>>,
     }
 
     #[async_trait]
-    impl Provider for CaptureThinkingProvider {
+    impl Provider for CaptureConfigProvider {
         async fn stream(
             &self,
             _messages: &[Arc<Message>],
             _tools: &[Arc<ToolDefinition>],
             config: &ModelConfig,
         ) -> Result<ModelStream, ProviderError> {
-            self.seen.lock().unwrap().push(config.thinking.clone());
+            self.seen.lock().unwrap().push(config.clone());
             Ok(Box::pin(stream::iter(vec![
                 Ok(ModelStreamItem::Chunk(crate::event::ContentChunk::Text(
                     "summary".to_string(),
@@ -1104,41 +1056,60 @@ async fn summary_thinking_effort_matches_provider_dialect() {
         }
 
         fn name(&self) -> &'static str {
-            "capture-thinking"
+            "capture-config"
         }
     }
 
-    for (dialect, expected_effort) in [
-        (ModelProvider::OpenAI, Some("none".to_string())),
-        (ModelProvider::OpenAIResponse, Some("none".to_string())),
-        (ModelProvider::Anthropic, None),
+    let messages = vec![
+        Arc::new(Message::system("system prompt")),
+        Arc::new(Message::user("task")),
+    ];
+    let mut expected_messages = messages.clone();
+    expected_messages.push(Arc::new(Message::user(SUMMARY_PROMPT)));
+
+    for dialect in [
+        ModelProvider::OpenAI,
+        ModelProvider::OpenAIResponse,
+        ModelProvider::Anthropic,
     ] {
-        let provider = Arc::new(CaptureThinkingProvider {
-            seen: Mutex::new(Vec::new()),
-        });
-        let model_config = ModelConfig {
-            provider: dialect,
-            context_window: 100_000,
-            thinking: ThinkingConfig {
+        for thinking in [
+            ThinkingConfig {
                 enabled: true,
+                budget_tokens: 2_048,
                 effort: Some("high".to_string()),
-                ..Default::default()
             },
-            ..Default::default()
-        };
-        Compactor::default()
-            .full_compact(
-                &[Arc::new(Message::user("task"))],
-                &[],
-                provider.clone(),
-                &model_config,
-                None,
-            )
-            .await
-            .expect("summary succeeds");
-        let seen = provider.seen.lock().unwrap();
-        assert_eq!(seen.len(), 1);
-        assert!(!seen[0].enabled);
-        assert_eq!(seen[0].effort, expected_effort, "{dialect:?}");
+            ThinkingConfig {
+                enabled: false,
+                budget_tokens: 0,
+                effort: Some("none".to_string()),
+            },
+            ThinkingConfig::default(),
+        ] {
+            let provider = Arc::new(CaptureConfigProvider {
+                seen: Mutex::new(Vec::new()),
+            });
+            let model_config = ModelConfig {
+                provider: dialect,
+                context_window: 100_000,
+                max_tokens: Some(16_384),
+                temperature: Some(0.3),
+                thinking: thinking.clone(),
+                ..Default::default()
+            };
+            Compactor::default()
+                .full_compact(&messages, &[], provider.clone(), &model_config, None)
+                .await
+                .expect("summary succeeds");
+
+            let expected =
+                crate::provider::resolve_request_config(&expected_messages, &[], &model_config)
+                    .expect("valid request config");
+            let seen = provider.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0], expected, "{dialect:?} {thinking:?}");
+            assert_eq!(seen[0].max_tokens, Some(16_384));
+            assert_eq!(seen[0].temperature, Some(0.3));
+            assert_eq!(seen[0].thinking, thinking);
+        }
     }
 }
