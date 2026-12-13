@@ -650,7 +650,7 @@
           </div>
         {:else}
           <div
-            class="grid gap-3 grid-cols-[repeat(auto-fill,minmax(17rem,1fr))]"
+            class="grid items-start gap-3 grid-cols-[repeat(auto-fill,minmax(17rem,1fr))]"
           >
             {#each visible as summary (summary.task.id)}
               <TaskCard

@@ -96,12 +96,14 @@ export function shortId(id: string): string {
   return tail.length > 6 ? `…${tail.slice(-6)}` : tail;
 }
 
+/** 压成单行：折叠换行与连续空白。 */
+export function inlineText(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
 /** 压成一行预览：去掉 markdown 标题记号与换行。 */
 export function preview(text: string): string {
-  return text
-    .replace(/^#+\s*/gm, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  return inlineText(text.replace(/^#+\s*/gm, ""));
 }
 
 /** 卡片/行上那句「最近发生了什么」。 */

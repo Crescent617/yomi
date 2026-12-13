@@ -39,6 +39,7 @@ import * as CommandPalette from "../components/ui/CommandPalette.svelte";
 import * as ExtensionsPanel from "../components/extensions/ExtensionsPanel.svelte";
 import * as DirectoryPicker from "../components/ui/DirectoryPicker.svelte";
 import * as directoryPicker from "../fs/directoryPicker.svelte";
+import * as TasksPanel from "../components/tasks/TasksPanel.svelte";
 
 export const api = {
   svelte,
@@ -69,6 +70,7 @@ export const api = {
   ExtensionsPanel,
   DirectoryPicker,
   directoryPicker,
+  TasksPanel,
 };
 
 (window as unknown as { __e2e: typeof api }).__e2e = api;

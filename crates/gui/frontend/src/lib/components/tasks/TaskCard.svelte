@@ -3,6 +3,7 @@
   import type { TaskSummary } from "../../api";
   import {
     accent,
+    inlineText,
     lastLine,
     outcomeMissing,
     lastTouched,
@@ -38,7 +39,7 @@
   <button
     type="button"
     onclick={() => onselect(task.id)}
-    class="w-full px-4 py-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+    class="block w-full px-4 py-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
   >
     <div class="flex items-center justify-between gap-2">
       <span
@@ -62,16 +63,18 @@
       >
     </div>
     <p class="mt-1.5 line-clamp-2 text-sm font-medium leading-snug">
-      {task.title}
+      {inlineText(task.title)}
     </p>
 
     {#if task.status === "blocked" && task.blocked_reason}
-      <p
+      <div
         class="mt-1.5 flex items-start gap-1.5 text-[11px] leading-snug text-warning"
       >
         <ShieldQuestion class="mt-px size-3.5 shrink-0" />
-        <span class="line-clamp-2">{task.blocked_reason}</span>
-      </p>
+        <p class="line-clamp-2 min-w-0 flex-1">
+          {inlineText(task.blocked_reason)}
+        </p>
+      </div>
     {:else if lastLine(summary)}
       <p
         class="mt-1.5 line-clamp-2 text-xs leading-relaxed text-muted-foreground"
