@@ -744,9 +744,76 @@ async fn session_point_timeout_kills_and_continues() {
         tmp.path(),
         Some("sess_t"),
         Duration::from_millis(200),
+        None,
     )
     .await;
     assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+/// 可取消通知点：在跑脚本被立即终止，后续脚本不再启动，会话锁随即释放。
+#[cfg(unix)]
+#[tokio::test]
+async fn session_notify_cancels_in_flight_hook_and_skips_rest() {
+    let data = tempdir();
+    let dir = point_dir(data.path(), POINT_POST_TOOL_USE);
+    std::fs::create_dir_all(&dir).unwrap();
+    let started = data.path().join("started");
+    let second_ran = data.path().join("second_ran");
+    write_script(
+        &dir,
+        "10-slow",
+        &format!("touch {}; sleep 5\n", started.display()),
+        true,
+    );
+    write_script(
+        &dir,
+        "20-next",
+        &format!("touch {}\n", second_ran.display()),
+        true,
+    );
+
+    let cancel = CancellationToken::new();
+    let watcher = {
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            cancel.cancel();
+        })
+    };
+    let t0 = std::time::Instant::now();
+    run_session_notify(
+        data.path(),
+        POINT_POST_TOOL_USE,
+        "sess_cancel",
+        data.path(),
+        &serde_json::json!({}),
+        Some(&cancel),
+    )
+    .await;
+    watcher.await.unwrap();
+
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "cancel must kill hook"
+    );
+    assert!(!second_ran.exists(), "remaining hooks skipped after cancel");
+    // 会话锁已释放：后续同 session 通知点可立即获取并跑完。
+    std::fs::remove_file(dir.join("10-slow")).unwrap();
+    tokio::time::timeout(
+        Duration::from_millis(500),
+        run_session_point(
+            data.path(),
+            POINT_POST_TOOL_USE,
+            "sess_cancel",
+            data.path(),
+            b"{}",
+        ),
+    )
+    .await
+    .expect("session lock released after cancel");
+    assert!(second_ran.exists());
 }
 
 /// `turn_end` payload 序列化契约：`error` 仅 failed 时出现（`skip_serializing_if`）。
@@ -848,5 +915,99 @@ async fn session_point_chains_serialize_per_session_only() {
     assert!(
         a_start < b_end && b_start < a_end,
         "different sessions must run concurrently: {text}"
+    );
+}
+
+// ── post_tool_use / pre_compact 通知点（契约与 fail-open）──────────────────
+
+#[test]
+fn post_tool_use_and_pre_compact_wire_shape() {
+    let post = serde_json::to_value(PostToolUseInput {
+        v: crate::utils::env::SPAWN_CONTRACT_VERSION,
+        session_id: "sess_1".to_string(),
+        cwd: "/work".to_string(),
+        hook_event_name: POINT_POST_TOOL_USE,
+        tool_name: "web_search".to_string(),
+        tool_input: serde_json::json!({"query": "rust"}),
+        tool_output_preview: "HEAD...".to_string(),
+        is_error: false,
+        duration_ms: 42,
+        truncated: true,
+    })
+    .unwrap();
+    assert_eq!(post["v"], 1);
+    assert_eq!(post["hook_event_name"], "post_tool_use");
+    assert_eq!(post["tool_name"], "web_search");
+    assert_eq!(post["tool_input"]["query"], "rust");
+    assert_eq!(post["tool_output_preview"], "HEAD...");
+    assert_eq!(post["is_error"], false);
+    assert_eq!(post["duration_ms"], 42);
+    assert_eq!(post["truncated"], true);
+
+    let pre = serde_json::to_value(PreCompactInput {
+        v: crate::utils::env::SPAWN_CONTRACT_VERSION,
+        session_id: "sess_1".to_string(),
+        cwd: "/work".to_string(),
+        hook_event_name: POINT_PRE_COMPACT,
+        trigger: "auto",
+        estimated_tokens: 180_000,
+        threshold: 179_200,
+    })
+    .unwrap();
+    assert_eq!(pre["v"], 1);
+    assert_eq!(pre["hook_event_name"], "pre_compact");
+    assert_eq!(pre["trigger"], "auto");
+    assert_eq!(pre["estimated_tokens"], 180_000);
+    assert_eq!(pre["threshold"], 179_200);
+}
+
+/// 新通知点走同一 `run_session_point` 语义：前一条故障不短路，stdin
+/// JSON 原样送达，`YOMI_EVENT` 为触发点名。
+#[cfg(unix)]
+#[tokio::test]
+async fn run_session_notify_delivers_payload_and_fails_open() {
+    let data = tempdir();
+    let work = tempdir();
+    let dir = point_dir(data.path(), POINT_POST_TOOL_USE);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_script(&dir, "05-boom", "echo nope >&2; exit 3\n", true);
+    write_script(
+        &dir,
+        "10-record",
+        "cat > \"$YOMI_STATE_DIR/stdin.json\"; printf '%s' \"$YOMI_EVENT\" > \"$YOMI_STATE_DIR/event\"\n",
+        true,
+    );
+
+    let payload = PostToolUseInput {
+        v: crate::utils::env::SPAWN_CONTRACT_VERSION,
+        session_id: "sess_nt".to_string(),
+        cwd: work.path().to_string_lossy().into_owned(),
+        hook_event_name: POINT_POST_TOOL_USE,
+        tool_name: "grep".to_string(),
+        tool_input: serde_json::json!({"pattern": "foo"}),
+        tool_output_preview: "foo.rs:1:foo".to_string(),
+        is_error: false,
+        duration_ms: 7,
+        truncated: false,
+    };
+    run_session_notify(
+        data.path(),
+        POINT_POST_TOOL_USE,
+        "sess_nt",
+        work.path(),
+        &payload,
+        None,
+    )
+    .await;
+
+    let state = data.path().join("state/hooks/post_tool_use/10-record");
+    let got: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state.join("stdin.json")).unwrap()).unwrap();
+    assert_eq!(got["hook_event_name"], "post_tool_use");
+    assert_eq!(got["tool_name"], "grep");
+    assert_eq!(got["tool_input"]["pattern"], "foo");
+    assert_eq!(
+        std::fs::read_to_string(state.join("event")).unwrap(),
+        "post_tool_use"
     );
 }

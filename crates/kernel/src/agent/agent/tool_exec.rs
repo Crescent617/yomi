@@ -16,8 +16,9 @@
 //!             ├─ pool tasks spawned for the slow tools
 //!             ├─ inline tools run in issue order
 //!             ├─ results buffered as they complete
-//!             └─ emitted + persisted in CALL order once the batch settles
-//!             on cancel: abort all, drain what finished, then persist a
+//!             └─ all results emitted + buffered in CALL order once the
+//!                batch settles, then `post_tool_use` awaited per call
+//!             on cancel: abort all, drain what finished, then buffer a
 //!             synthesized cancelled result for every call that never did —
 //!             the assistant→tool chain stays complete, so `sanitize` keeps
 //!             the batch in context
@@ -44,11 +45,13 @@
 
 use crate::event::{Event, StopReason, ToolEvent};
 use crate::tools::executor::{
-    build_tool_result, execute_single_tool, log_tool_result, ToolExecutionResult,
+    build_tool_result, build_tool_result_with_spill, execute_single_tool,
+    generic_output_exceeds_limit, log_tool_result, spill_oversized_tool_output,
+    ToolExecutionResult,
 };
 use crate::tools::{
     Tool, ToolExecCtx, CRON_TOOL_NAME, EDIT_TOOL_NAME, GLOB_TOOL_NAME, GREP_TOOL_NAME,
-    READ_TOOL_NAME, REMINDER_TOOL_NAME, SKILL_TOOL_NAME, TODO_TOOL_NAME, WRITE_TOOL_NAME,
+    READ_TOOL_NAME, REMINDER_TOOL_NAME, TODO_TOOL_NAME, WRITE_TOOL_NAME,
 };
 use crate::types::{Message, MessageId, Role, ToolCall};
 use futures::FutureExt;
@@ -77,7 +80,6 @@ const INLINE_TOOL_NAMES: &[&str] = &[
     GLOB_TOOL_NAME,
     TODO_TOOL_NAME,
     REMINDER_TOOL_NAME,
-    SKILL_TOOL_NAME,
 ];
 
 /// Whether a call runs inline (in issue order) instead of in the pool.
@@ -310,6 +312,7 @@ impl Agent {
             message_id,
             event,
             message,
+            truncated: false,
         }
     }
 
@@ -367,6 +370,7 @@ impl Agent {
             message_id,
             event,
             message,
+            truncated: false,
         }
     }
 
@@ -427,7 +431,13 @@ impl Agent {
             }
         }
 
-        self.persist_batch_in_order(&approved, &mut results, None);
+        self.persist_batch_in_order(&approved, &mut results, None)
+            .await;
+        // All results are already buffered; a cancel during `post_tool_use`
+        // must unwind through `handle_cancel`, not re-enter `Streaming`.
+        if self.cancel_token.is_cancelled() {
+            return Err(AgentError::Cancelled("tool execution".into()));
+        }
         Ok(())
     }
 
@@ -450,7 +460,8 @@ impl Agent {
         // On the daemon-shutdown path these bus-published messages may be
         // lost with the conductor — the direct-written interruption marker
         // remains the guaranteed record.
-        self.persist_batch_in_order(approved, results, Some(message_ids));
+        self.persist_batch_in_order(approved, results, Some(message_ids))
+            .await;
         AgentError::Cancelled("tool execution".into())
     }
 
@@ -477,33 +488,44 @@ impl Agent {
             message_id: message_ids[&call.id].clone(),
             cancel_token: cancel_token.clone(),
             working_dir: self.working_dir.clone(),
+            data_dir: self.shared.data_dir.clone(),
             session_id: self.session_id.0.to_string(),
             turn: self.current_turn.clone(),
             max_tool_output_length: self.max_tool_output_length,
         }
     }
 
-    /// Emit + persist buffered results in call order. With `cancelled_for`
-    /// (cancel path), calls without a real result get a synthesized
-    /// cancelled result, interleaved with the real ones in call order:
-    /// the assistant→tool chain stays complete, so `sanitize` keeps the
-    /// batch in the provider-facing context and the model sees what it
-    /// attempted and where it was interrupted. Without `cancelled_for` a
-    /// missing result is a bug and is logged (the batch then has a
-    /// dangling call — `sanitize` strips it).
-    fn persist_batch_in_order(
+    /// Emit + buffer ALL results in memory in call order first (synchronous,
+    /// so a slow hook can never strand unpushed results on `/stop` or
+    /// shutdown; disk persistence is async via the bus), then await
+    /// `post_tool_use` hooks in call order (same session serialized,
+    /// cancellable). Denied calls never ran and do not fire it; a cancelled
+    /// batch fires no hooks at all (including calls that finished before
+    /// the cancel).
+    /// With `cancelled_for` (cancel path), calls without a real result get
+    /// a synthesized cancelled result, interleaved with the real ones in
+    /// call order: the assistant→tool chain stays complete, so `sanitize`
+    /// keeps the batch in the provider-facing context and the model sees
+    /// what it attempted and where it was interrupted. Without
+    /// `cancelled_for` a missing result is a bug and is logged (the batch
+    /// then has a dangling call — `sanitize` strips it).
+    async fn persist_batch_in_order(
         &mut self,
         approved: &[ToolCall],
         results: &mut HashMap<String, ToolExecutionResult>,
         cancelled_for: Option<&BTreeMap<String, MessageId>>,
     ) {
+        let fire_hooks = !self.cancel_token.is_cancelled()
+            && crate::hook::has_hooks(&self.data_dir, crate::hook::POINT_POST_TOOL_USE).await;
+        let mut hook_payloads = Vec::new();
         for call in approved {
-            let result = match results.remove(&call.id) {
-                Some(result) => result,
+            let (result, executed) = match results.remove(&call.id) {
+                Some(result) => (result, true),
                 None => match cancelled_for {
-                    Some(message_ids) => {
-                        self.build_cancelled_result(&call.id, &call.name, message_ids)
-                    }
+                    Some(message_ids) => (
+                        self.build_cancelled_result(&call.id, &call.name, message_ids),
+                        false,
+                    ),
                     None => {
                         tracing::error!("tool call {} produced no result", call.id);
                         continue;
@@ -511,8 +533,52 @@ impl Agent {
                 },
             };
             log_tool_result(&result);
+            if executed && fire_hooks {
+                let (duration_ms, is_error) = match &result.event {
+                    ToolEvent::End {
+                        elapsed_ms,
+                        is_error,
+                        ..
+                    } => (*elapsed_ms, *is_error),
+                    other => {
+                        tracing::error!("tool call {} missing End event: {other:?}", call.id);
+                        (0, true)
+                    }
+                };
+                hook_payloads.push(crate::hook::PostToolUseInput {
+                    v: crate::utils::env::SPAWN_CONTRACT_VERSION,
+                    session_id: self.session_id.0.to_string(),
+                    cwd: self.working_dir.to_string_lossy().into_owned(),
+                    hook_event_name: crate::hook::POINT_POST_TOOL_USE,
+                    tool_name: call.name.clone(),
+                    tool_input: call.arguments.clone(),
+                    tool_output_preview: Self::extract_preview(
+                        &result.message.content,
+                        crate::hook::TOOL_OUTPUT_PREVIEW_CHARS,
+                    ),
+                    is_error,
+                    duration_ms,
+                    truncated: result.truncated,
+                });
+            }
             self.emit(Event::Tool(result.event));
             self.push_message(result.message);
+        }
+
+        let cancel = self.create_runtime_token();
+        for payload in &hook_payloads {
+            if cancel.is_cancelled() {
+                break;
+            }
+            crate::hook::run_session_notify(
+                &self.data_dir,
+                crate::hook::POINT_POST_TOOL_USE,
+                self.session_id.as_str(),
+                &self.working_dir,
+                payload,
+                Some(&cancel),
+            )
+            .await;
         }
     }
 
@@ -583,6 +649,7 @@ struct RunSingleToolParams {
     message_id: MessageId,
     cancel_token: tokio_util::sync::CancellationToken,
     working_dir: std::path::PathBuf,
+    data_dir: std::path::PathBuf,
     session_id: String,
     turn: Option<Arc<crate::agent::Turn>>,
     max_tool_output_length: usize,
@@ -624,6 +691,7 @@ async fn execute_call_guarded(p: RunSingleToolParams) -> ToolExecutionResult {
                 message_id,
                 message,
                 event,
+                truncated: false,
             }
         }
     }
@@ -633,7 +701,7 @@ async fn execute_call_guarded(p: RunSingleToolParams) -> ToolExecutionResult {
 async fn run_single_tool(p: RunSingleToolParams) -> ToolExecutionResult {
     let start = std::time::Instant::now();
 
-    let mut ctx = ToolExecCtx::new(&p.call_id, &p.working_dir, p.session_id)
+    let mut ctx = ToolExecCtx::new(&p.call_id, &p.working_dir, p.session_id.clone())
         .with_cancel_token(Some(p.cancel_token));
     ctx.message_id = p.message_id.clone();
     ctx.turn = p.turn;
@@ -645,13 +713,25 @@ async fn run_single_tool(p: RunSingleToolParams) -> ToolExecutionResult {
     };
 
     let elapsed_ms = start.elapsed().as_millis() as u64;
-    let (event, mut message) = build_tool_result(
+    let truncated = generic_output_exceeds_limit(&p.call_name, &output, p.max_tool_output_length);
+    let spill_path = spill_oversized_tool_output(
+        &p.data_dir,
+        &p.session_id,
+        &p.call_id,
+        &p.message_id,
+        &p.call_name,
+        &output,
+        p.max_tool_output_length,
+    )
+    .await;
+    let (event, mut message) = build_tool_result_with_spill(
         &p.call_id,
         &p.call_name,
         &output,
         elapsed_ms,
         p.message_id.clone(),
         p.max_tool_output_length,
+        spill_path.as_deref(),
     );
     // Recompress over-cap inline images (any tool, not just Read) so the
     // persisted context stays within provider image limits; runs on the
@@ -663,6 +743,7 @@ async fn run_single_tool(p: RunSingleToolParams) -> ToolExecutionResult {
         message_id: p.message_id,
         message,
         event,
+        truncated,
     }
 }
 

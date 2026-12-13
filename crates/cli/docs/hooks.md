@@ -7,7 +7,7 @@
 ## 目录布局
 
 ```
-$YOMI_DATA_DIR/hooks/pre_tool_use/   # gate 点（另有 turn_start/turn_end 与 daemon_up/daemon_down 通知点，见末节）
+$YOMI_DATA_DIR/hooks/pre_tool_use/   # gate 点（另有 post_tool_use/pre_compact/turn_start/turn_end 与 daemon_up/daemon_down 通知点，见后文）
 ├── 10-guard                         # 带执行位即生效（裸文件形态）
 ├── 15-pkg/                          # 目录形态：内含带执行位的 run 即生效，
 │   ├── run                          #   伴生文件放同目录（dirname "$0" 即包目录）
@@ -128,6 +128,35 @@ CLI）与 `YOMI_EVENT`（= 触发点名），`YOMI_HOOK_EVENT` 不注入。
 （checkpoint + `turn_end` hook 链）之后发射——headless `yomi run`
 看到 `Stopped` 即退出，顺序反了 hook 会被进程退出截断；事件消费者
 看到的"结束"= 真正全部结束。示例：`examples/hooks/turn_end/10-audit`。
+
+## 工具与压缩通知 hook
+
+通知型点，无否决语义：退出码只记 warn 日志，fail-open，不中断后续脚本；
+单条 30s 硬顶；与 `turn_start`/`turn_end` 等会话通知点共用一把锁串行执行；
+`/stop` 或 daemon 关停时跳过未开始的脚本并终止在跑脚本。
+
+| 点 | 触发 | 说明 |
+|---|---|---|
+| `post_tool_use` | 每个已执行工具的结果写入内存消息缓冲后 | 一批结果全部入缓冲后，按调用顺序逐个 await（非池内完成顺序）；落盘经 bus 异步进行，`yomi session cat` 可能暂读不到本条结果，审计请以 stdin payload 为准；被 `pre_tool_use` 否决或权限拒绝的调用不触发；取消批次（含取消前已完成的结果）不触发；不能改写工具输出 |
+| `pre_compact` | 判定需要压缩、进入 `Compacting` 后，改写历史前 | 同步 await；用于压缩前把任务状态或关键上下文落盘兜底；空会话（仅 System/Internal）不触发 |
+
+stdin（单行 JSON，契约只增不改）：
+
+```json
+// post_tool_use
+{"v":1,"session_id":"sess_…","cwd":"/work/dir","hook_event_name":"post_tool_use",
+ "tool_name":"web_search","tool_input":{"query":"rust"},
+ "tool_output_preview":"HEAD…Full output: /path…","is_error":false,
+ "duration_ms":123,"truncated":true}
+// pre_compact
+{"v":1,"session_id":"sess_…","cwd":"/work/dir","hook_event_name":"pre_compact",
+ "trigger":"auto","estimated_tokens":180000,"threshold":179200}
+```
+
+- `tool_output_preview`：结果首个文本块的单行预览（换行压平，截 2000 字符）。
+- `truncated`：通用工具输出是否因超过 `max_tool_output_length` 被截断。落盘成功时工具结果附 `Full output: <path>` 全文路径；写盘失败时回退头尾截断、无全文路径。`read`/`shell` 自管分页与日志，不置位。
+- `trigger`：`auto`（阈值触发或上下文溢出恢复）/ `manual`（`/compact`）。
+- `estimated_tokens` / `threshold`：与压缩判定同口径（provider 视角净化后的历史 + 工具定义估算值，以及最早触发的阈值）。
 
 ## daemon 生命周期 hook
 

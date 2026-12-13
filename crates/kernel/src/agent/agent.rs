@@ -1345,6 +1345,13 @@ impl Agent {
 
     /// Force full compaction (skip micro-compaction).
     pub async fn force_full_compact(&mut self) -> Result<String, String> {
+        self.force_full_compact_with_trigger("manual").await
+    }
+
+    async fn force_full_compact_with_trigger(
+        &mut self,
+        trigger: &'static str,
+    ) -> Result<String, String> {
         // Bracket the whole attempt (model resolution included) so every
         // manual compact — even one that fails up front — emits the event
         // pair status cards materialize and settle on. The agent state
@@ -1372,6 +1379,8 @@ impl Agent {
         };
         let old_count = self.message_buffer.len();
         let tools = self.tool_registry.definitions();
+        self.run_pre_compact_hook(trigger, compactor, &tools, &model_config)
+            .await;
 
         let result = compactor
             .full_compact(
@@ -1390,6 +1399,49 @@ impl Agent {
             .await;
         self.restore_compaction_state(prev_state);
         outcome
+    }
+
+    /// `pre_compact` 通知钩子（fail-open，同步 await）：在改写历史前给
+    /// 脚本一次把任务状态落盘兜底的机会。token 与阈值口径与
+    /// `Compactor::should_compact` 一致（provider 视角的净化历史）。
+    /// 空会话（仅 System/Internal）直接跳过，避免空快照覆盖有效备份。
+    async fn run_pre_compact_hook(
+        &self,
+        trigger: &'static str,
+        compactor: &crate::compactor::Compactor,
+        tools: &[Arc<crate::types::ToolDefinition>],
+        model_config: &crate::provider::ModelConfig,
+    ) {
+        let messages = self.message_buffer.messages();
+        if !messages
+            .iter()
+            .any(|m| !matches!(m.role, Role::System | Role::Internal))
+        {
+            return;
+        }
+        let provider_messages = MessageBuffer::sanitized_model_messages(&messages);
+        let payload = crate::hook::PreCompactInput {
+            v: crate::utils::env::SPAWN_CONTRACT_VERSION,
+            session_id: self.session_id.0.to_string(),
+            cwd: self.working_dir.to_string_lossy().into_owned(),
+            hook_event_name: crate::hook::POINT_PRE_COMPACT,
+            trigger,
+            estimated_tokens: crate::compactor::Compactor::calculate_tokens(
+                &provider_messages,
+                tools,
+                model_config,
+            ),
+            threshold: compactor.threshold(model_config.context_window),
+        };
+        crate::hook::run_session_notify(
+            &self.data_dir,
+            crate::hook::POINT_PRE_COMPACT,
+            self.session_id.as_str(),
+            &self.working_dir,
+            &payload,
+            Some(&self.create_runtime_token()),
+        )
+        .await;
     }
 
     /// Transition into `Compacting` and emit the start event; returns the state
@@ -1574,6 +1626,8 @@ impl Agent {
         }
         let old_count = self.message_buffer.len();
         let prev_state = self.begin_compaction();
+        self.run_pre_compact_hook("auto", compactor, &tools, model_config)
+            .await;
         let result = compactor
             .auto_compact(
                 self.message_buffer.messages(),
@@ -1717,7 +1771,9 @@ impl Agent {
                     tracing::warn!(
                         "streaming input exceeded the provider context window; forcing compaction"
                     );
-                    if let Err(compaction_error) = self.force_full_compact().await {
+                    if let Err(compaction_error) =
+                        self.force_full_compact_with_trigger("auto").await
+                    {
                         return self
                             .fail_agent(
                                 "Context overflow recovery compaction failed",
