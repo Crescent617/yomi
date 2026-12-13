@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import type { Task, TaskLog, TaskSummary } from "../../api";
 import {
   blockedOnLabel,
+  inlineText,
   lastLine,
   outcomeMissing,
+  preview,
   reasonLabel,
   turnNumber,
 } from "./format";
@@ -138,6 +140,23 @@ describe("reasonLabel", () => {
 
   it("不认识的标记原样给出，别猜", () => {
     expect(reasonLabel("some_new_reason")).toBe("some_new_reason");
+  });
+});
+
+describe("inlineText / preview", () => {
+  it("inlineText 把换行与连续空白压成单个空格", () => {
+    expect(inlineText("  第一行\n\n第二行\r\n  第三行\t")).toBe(
+      "第一行 第二行 第三行",
+    );
+    expect(inlineText("没有换行")).toBe("没有换行");
+    expect(inlineText(" \n\t ")).toBe("");
+  });
+
+  it("preview 去掉行首 markdown 标题记号并压成单行", () => {
+    expect(preview("## 结论\n\n- 第一项\n- 第二项")).toBe(
+      "结论 - 第一项 - 第二项",
+    );
+    expect(preview("修复 #123 的问题")).toBe("修复 #123 的问题");
   });
 });
 
