@@ -832,7 +832,7 @@ impl Conductor {
         }
 
         // 模板化 subagent：session 记录里的模板名在 spawn 时实时 resolve，
-        // base prompt 换成角色定义（model/skills/工具集全继承父 agent）。
+        // base prompt 换成角色定义（skills/工具集继承父 agent，model 缺省继承）。
         let template = if is_sub_agent {
             match session_info.as_ref().and_then(|i| i.template.as_deref()) {
                 Some(name) => {
