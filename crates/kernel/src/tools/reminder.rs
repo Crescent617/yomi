@@ -96,7 +96,7 @@ impl Tool for ReminderTool {
             let reminder = format!("Reminder (after {delay}s): {message_for_reminder}");
             if let Err(e) = input_bus.publish(
                 SessionId::from(session_id.clone()),
-                AgentInput::Steer(vec![ContentBlock::Text { text: reminder }]),
+                AgentInput::steer(vec![ContentBlock::Text { text: reminder }]),
             ) {
                 tracing::warn!("Failed to publish reminder: {}", e);
             }

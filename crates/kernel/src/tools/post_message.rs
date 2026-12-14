@@ -98,7 +98,7 @@ impl Tool for PostMessageTool {
 
         let text = format_message(&ctx.session_id, &args.title, &args.content);
         self.input_bus
-            .publish(target, AgentInput::Steer(vec![ContentBlock::Text { text }]))
+            .publish(target, AgentInput::steer(vec![ContentBlock::Text { text }]))
             .map_err(|error| KernelError::tool(format!("Failed to send message: {error}")))?;
 
         Ok(ToolOutput::text(format!(

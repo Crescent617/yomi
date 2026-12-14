@@ -46,8 +46,16 @@ pub enum AgentInput {
     /// Cancel current operation; the agent loop exits once the cancellation
     /// is observed (the next input respawns the agent with fresh context)
     Cancel,
-    /// Steer message injected before the next streaming turn
-    Steer(Vec<ContentBlock>),
+    /// Steer message injected before the next streaming turn.
+    /// `origin` 仅在空闲会话由该 steer 起新轮时生效（如人 / creator 评论的
+    /// 兜底开轮）；轮次进行中注入不覆盖当前轮 origin。
+    Steer {
+        content: Vec<ContentBlock>,
+        origin: Option<crate::types::InputOrigin>,
+    },
+    /// 按任务定向取消：只撤回该任务的排队/待注入信封；仅当在跑轮次属于该
+    /// 任务时停轮，保留同会话其他排队输入（区别于会话级 `Cancel`）。
+    CancelTask { task_id: crate::types::TaskId },
     /// Ephemeral side question payload (bus-side only): the conductor
     /// answers it directly off a read-only snapshot of public sources
     /// (see `kernel::btw`); the agent never sees this variant.
@@ -82,6 +90,16 @@ pub enum AgentInput {
         req_id: String,
         response: crate::tools::AskUserResponse,
     },
+}
+
+impl AgentInput {
+    /// 无来源标记的普通 steer（`post_message`、子代理回信、后台任务等）。
+    pub fn steer(content: Vec<ContentBlock>) -> Self {
+        Self::Steer {
+            content,
+            origin: None,
+        }
+    }
 }
 
 pub struct Agent {
@@ -120,9 +138,12 @@ pub struct Agent {
     /// 才发（见 `complete_turn_if_needed`），期间原因存这里（消费时
     /// take）。所有原因记录必须经 `note_stopped` 收口。
     last_stop_reason: Option<StopReason>,
-    /// 本 turn 触发输入的来源标记（`AgentInput::User` 的 `origin`），
+    /// 本 turn 触发输入的来源标记（`User` 或空闲 `Steer` 的 `origin`），
     /// 发射 `Stopped` 时原样带回（消费时 take）。交互输入为 `None`。
     turn_origin: Option<crate::types::InputOrigin>,
+    /// `turn_origin` 的实时镜像：Conductor 据此判断任务是否在跑、
+    /// 做按任务定向取消（`CancelTask`），避免误停同会话的下一轮。
+    turn_origin_tx: tokio::sync::watch::Sender<Option<crate::agent::ActiveTurn>>,
     /// 任务轮次的上报口：取走任务输入时记一条 `turn_started` 并拿回它的
     /// 序号（`None` = 没有任务系统）。记不成不阻塞本 turn。
     turn_tracker: Option<Arc<dyn crate::tasks::TurnTracker>>,
@@ -131,6 +152,7 @@ pub struct Agent {
 impl Agent {
     pub async fn new(shared: &Arc<AgentShared>, args: AgentSpawnArgs) -> Self {
         let turn_tracker = shared.turn_tracker.clone();
+        let (turn_origin_tx, _) = tokio::sync::watch::channel(None);
         let mailbox = args.mailbox;
         let cancel_token = args.cancel_token.clone().unwrap_or_default();
 
@@ -228,6 +250,7 @@ impl Agent {
             auto_continue_used: false,
             last_stop_reason: None,
             turn_origin: None,
+            turn_origin_tx,
             turn_tracker,
         }
     }
@@ -235,6 +258,28 @@ impl Agent {
     /// 实时状态订阅端（见 `AgentExecutionContext::subscribe`）。
     pub fn state_watch(&self) -> tokio::sync::watch::Receiver<AgentState> {
         self.context.subscribe()
+    }
+
+    /// 当前轮次的实时订阅端（见 `turn_origin_tx`）。
+    pub fn turn_origin_watch(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<crate::agent::ActiveTurn>> {
+        self.turn_origin_tx.subscribe()
+    }
+
+    fn set_turn_origin(&mut self, origin: Option<crate::types::InputOrigin>) {
+        let active = origin.clone().map(|origin| {
+            // 回写 turn_seq 时保留原开轮时间，「跑了多久」不跳变。
+            let claimed_at = self
+                .turn_origin_tx
+                .borrow()
+                .as_ref()
+                .filter(|prev| prev.origin.same_source(&origin))
+                .map_or_else(chrono::Utc::now, |prev| prev.claimed_at);
+            crate::agent::ActiveTurn { origin, claimed_at }
+        });
+        self.turn_origin_tx.send_replace(active);
+        self.turn_origin = origin;
     }
 
     /// Emit an event through the event sink.
@@ -335,18 +380,23 @@ impl Agent {
                             break;
                         }
                         self.context.reset_iteration();
-                        // steer 插队
-                        let steers = self.mailbox.try_pull_steer(20).await;
+                        // 先同步认领 origin 再 emit，消除 CancelTask 竞态窗口。
+                        let (steers, origin) = self.mailbox.try_pull_steer(20).await;
                         if !steers.is_empty() {
+                            let proceed = self.track_turn_start(origin).await;
                             self.emit_mailbox_changed().await;
+                            if !proceed {
+                                continue;
+                            }
                             self.inject_user_message(steers, true).await?;
                             continue; // inject_user_message already transitioned to Streaming
                         }
                         // 取一条普通消息
                         match self.mailbox.try_pull(1).await.into_iter().next() {
                             Some(input) => {
+                                let result = self.handle_input(input).await;
                                 self.emit_mailbox_changed().await;
-                                self.handle_input(input).await
+                                result
                             }
                             None => {
                                 tokio::select! {
@@ -376,8 +426,11 @@ impl Agent {
                         self.emit(Event::Agent(AgentEvent::Lifecycle {
                             state: AgentStatus::Running,
                         }));
-                        // steer 插队
-                        let steers = self.mailbox.try_pull_steer(20).await;
+                        // 运行中只注入无来源或同任务的 steer，异任务留待空闲起轮。
+                        let (steers, _) = self
+                            .mailbox
+                            .try_pull_turn_steer(20, self.turn_origin.as_ref())
+                            .await;
                         if steers.is_empty() {
                             self.handle_streaming_with_retry().await
                         } else {
@@ -703,7 +756,8 @@ impl Agent {
     /// （与 `last_stop_reason` 同规约）：下一个不由 `User` 输入触发的
     /// turn（`/continue`、恢复重跑等）不得继承上一个 turn 的来源。
     fn emit_lifecycle_stopped(&mut self, reason: StopReason) {
-        let origin = self.turn_origin.take();
+        let origin = self.turn_origin.clone();
+        self.set_turn_origin(None);
         self.emit(Event::Agent(AgentEvent::Lifecycle {
             state: AgentStatus::Stopped { reason, origin },
         }));
@@ -976,43 +1030,59 @@ impl Agent {
         Ok((provider, model_config))
     }
 
+    /// 开轮时登记任务轮次（`User` 与带任务来源的空闲 `Steer` 共用）：
+    /// 先同步 `turn_origin`（输入已离开 mailbox，`CancelTask` 据此认领在跑
+    /// 轮次），再记 `turn_started` 并把序号写回 origin。
+    /// 返回 `false` 表示任务已结案，调用方应丢弃该输入、不再执行。
+    async fn track_turn_start(&mut self, mut origin: Option<crate::types::InputOrigin>) -> bool {
+        self.auto_continue_used = false;
+        let task_id = match &origin {
+            Some(crate::types::InputOrigin::Task { task_id, .. }) => Some(*task_id),
+            _ => None,
+        };
+        self.set_turn_origin(origin.clone());
+        if let (Some(task_id), Some(tracker)) = (task_id, &self.turn_tracker) {
+            let started = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tracker.turn_started(&task_id, &self.session_id),
+            )
+            .await;
+            let seq = match started {
+                Ok(crate::tasks::TurnStart::Closed) => {
+                    // 结案与入队并发时信箱可能没撤到：已结案任务不执行。
+                    self.set_turn_origin(None);
+                    return false;
+                }
+                Ok(crate::tasks::TurnStart::Started(seq)) => seq,
+                Err(_) => {
+                    tracing::warn!(task = %task_id, "turn start was not recorded");
+                    None
+                }
+            };
+            if let (Some(seq), Some(crate::types::InputOrigin::Task { turn_seq, .. })) =
+                (seq, origin.as_mut())
+            {
+                *turn_seq = Some(seq);
+                self.set_turn_origin(origin);
+            }
+        }
+        true
+    }
+
     async fn handle_input(&mut self, input: AgentInput) -> Result<(), AgentError> {
         match input {
             AgentInput::User { content, origin } => {
-                self.auto_continue_used = false;
-                // 来源标记随本 turn 走：终态事件带回给异步发起方对账。
-                // 任务输入同时在「取走输入」这一刻记一条 `turn_started`（不是
-                // spawn 时——会话已有活跃 agent 时不会 spawn），并把这一轮的
-                // 序号写回来源标记：收尾事件带回它，`turn_ended` 才认得出
-                // 关的是哪一轮。
-                let mut origin = origin;
-                let task_id = match &origin {
-                    Some(crate::types::InputOrigin::Task { task_id, .. }) => Some(*task_id),
-                    _ => None,
-                };
-                if let (Some(task_id), Some(tracker)) = (task_id, &self.turn_tracker) {
-                    // 记账失败不该把这一轮拖住：没有序号就不认领轮次，结算器
-                    // 宁可跳过也不猜，悬空的那一轮由启动对账收拾。
-                    let seq = tokio::time::timeout(
-                        std::time::Duration::from_secs(2),
-                        tracker.turn_started(&task_id, &self.session_id),
-                    )
-                    .await
-                    .ok()
-                    .flatten();
-                    if seq.is_none() {
-                        tracing::warn!(task = %task_id, "turn start was not recorded");
-                    }
-                    if let (Some(seq), Some(crate::types::InputOrigin::Task { turn_seq, .. })) =
-                        (seq, origin.as_mut())
-                    {
-                        *turn_seq = Some(seq);
-                    }
+                if !self.track_turn_start(origin).await {
+                    return Ok(());
                 }
-                self.turn_origin = origin;
+                // 来源标记随本 turn 走：终态事件带回给异步发起方对账。
                 self.inject_user_message(content, false).await
             }
-            AgentInput::Steer(blocks) => self.inject_user_message(blocks, true).await,
+            AgentInput::Steer { content, .. } => self.inject_user_message(content, true).await,
+            AgentInput::CancelTask { .. } => {
+                // 由 Conductor 处理（mailbox 撤回 + 按在跑轮次取消），到不了 agent。
+                Ok(())
+            }
             AgentInput::Btw { .. } => {
                 // 旁问由 conductor 直接应答（只读快照旁路，不经 agent
                 // 输入流）——本臂结构性不可达，防御性 warn 不 panic。

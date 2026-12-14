@@ -247,7 +247,7 @@ graph TD
 "取消到底取消什么"的现行承诺（改动取消语义时同步更新本节）：
 
 - **run 与旁问属会话**：`AgentInput::Cancel`（Esc / 通道 /stop / RPC 同路径）取消当前 run + abort 在飞旁问 + 清 mailbox。
-- **人给任务结案 = 停掉那一轮**：人写的 `yomi task status done|cancelled` 会向**那一轮所在的会话**（`turn_started` 记着的那个）发同一条 `AgentInput::Cancel`；agent 在轮内自己声明结局则不停（它正要正常结束）。
+- **非执行方给任务结案 = 定向取消该任务**：人、creator 或第三方 agent 写的 `yomi task status done|cancelled` 会向内存中正在跑该任务的会话、mailbox 里还有该任务未消费信封的会话，以及当前绑定会话发 `AgentInput::CancelTask { task_id }`：只撤回该任务在 mailbox 里的排队信封，且仅在当前在跑轮次属于该任务时取消运行（保留同会话其他任务的排队项并继续执行，不中止旁问；已结案任务的迟到信封由 agent 直接丢弃）；执行方在轮内自己声明结局则不停（它正要正常结束）。路由细节见 `docs/design/task-communication.md`。
 - **subagent 树随父取消**：conductor spawn 子 agent 时，其 cancel token 派生自父 agent token（`child_token()`），父取消级联整棵子树；级联覆盖 spawn 时父仍在 active 的子——prepare 竞态窗口内幸存的子由 `subagent_claims` 回收 + conductor 孤儿转运兜底，答案不蒸发。
 - **后台 shell / 异步 subagent 属会话但不属 turn**：后台 = 活得比当前 turn 长，是有意设计；计数与展示走 `BgTaskTracker`。daemon 退出时：普通 shell 由 `kill_on_drop` 兜底，后台 shell 已脱离句柄（独立进程组），靠显式 `terminate_tree` / OS 回收兜底。
 - **sync shell 可以转后台**：前台等待上限 300s（`shell::FRONT_WAIT`），到点命令未死即登记进 `BgTaskTracker` 继续跑、结果以 Steer 送回——所以一次 sync 调用也可能活得比 turn 长。`timeout` 只表示命令寿命（sync 默认 3600s，background 不传则无限）。

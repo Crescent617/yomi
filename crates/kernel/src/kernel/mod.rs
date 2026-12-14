@@ -579,6 +579,7 @@ impl Kernel {
             notification_bus.clone(),
             intake.clone(),
         ));
+        tasks.set_runtime(Arc::clone(&conductor) as Arc<dyn crate::tasks::TaskRuntime>);
         let cron_store = if enable_cron {
             Some(storage.cron_store())
         } else {
@@ -1817,6 +1818,11 @@ impl Kernel {
         self.agent_shared.event_bus.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_input_bus(&self) -> &Arc<InputBus> {
+        &self.input_bus
+    }
+
     /// Send a continue command to trigger the agent from Idle to Streaming
     #[tracing::instrument(skip(self), fields(session_id = %session_id.0))]
     pub fn send_continue(&self, session_id: &SessionId) {
@@ -1838,7 +1844,7 @@ impl Kernel {
         crate::utils::image::normalize_image_blocks(&mut content).await;
         if let Err(e) = self
             .input_bus
-            .publish(session_id.clone(), AgentInput::Steer(content))
+            .publish(session_id.clone(), AgentInput::steer(content))
         {
             tracing::warn!("Failed to publish steer input: {}", e);
         }
@@ -1887,15 +1893,14 @@ impl Kernel {
             self.conductor.emit_mailbox_changed(session_id, &mb).await;
             return false;
         };
-        // 任务信封不参与提升：steer 不带来源标记，提升后这一轮结束不会
-        // 有 `Stopped` 带回 `task_id` 与轮次序号，账本里那条 `turn_started`
-        // 就收不了口（要等下次启动对账）。按原位置退回，让调用方改写。
+        // 任务信封不参与提升：提升会并入当前轮而非独立起轮，轮次账会对不上。
+        // 按原位置退回，让调用方改写。
         if matches!(origin, Some(crate::types::InputOrigin::Task { .. })) {
             mb.push_front(AgentInput::User { content, origin }).await;
             self.conductor.emit_mailbox_changed(session_id, &mb).await;
             return false;
         }
-        // 注意：提升为 steer 会丢弃 origin（steer 不带来源标记）。一条
+        // 注意：提升为普通 steer 会丢弃 origin（不带任务来源）。一条
         // 被提升的 cron 消息不再产生自己的回执——job 的 last_error 滞留
         // 到下一次运行。可接受：steer 提升是人对排队消息的显式干预。
         mb.push_steer(mark_user_steer(content)).await;
@@ -1951,23 +1956,22 @@ impl Kernel {
         self.tasks.counts().await
     }
 
-    /// 写一句评论。`author` 由调用方决定：CLI/agent 走 Human/Agent。
+    /// 写一句评论（路由见 `tasks::notify`）。
     pub async fn task_comment(
         &self,
         id: &crate::types::TaskId,
-        author: crate::storage::LogAuthor,
-        body: String,
+        input: crate::tasks::CommentInput,
     ) -> Result<crate::storage::Task> {
-        self.tasks.comment(id, author, &body).await
+        self.tasks.comment(id, input).await
     }
 
     pub async fn task_status(
         &self,
         id: &crate::types::TaskId,
         change: crate::tasks::StatusChange,
-        by: crate::storage::LogAuthor,
+        caller: crate::tasks::Caller,
     ) -> Result<crate::storage::Task> {
-        self.tasks.status(id, change, by).await
+        self.tasks.status(id, change, caller).await
     }
 
     /// 改标题 / 正文（不动状态、不投递）。
@@ -1975,18 +1979,18 @@ impl Kernel {
         &self,
         id: &crate::types::TaskId,
         edit: crate::tasks::TaskEdit,
-        by: crate::storage::LogAuthor,
+        caller: crate::tasks::Caller,
     ) -> Result<crate::storage::Task> {
-        self.tasks.update(id, edit, by).await
+        self.tasks.update(id, edit, caller).await
     }
 
     pub async fn task_assign(
         &self,
         id: &crate::types::TaskId,
         target: crate::tasks::AssignTarget,
-        by: crate::storage::LogAuthor,
+        caller: crate::tasks::Caller,
     ) -> Result<crate::storage::Task> {
-        self.tasks.assign(id, target, by).await
+        self.tasks.assign(id, target, caller).await
     }
 
     /// Feed the session-title path with a user message's own text.

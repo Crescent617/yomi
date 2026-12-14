@@ -1,28 +1,20 @@
 //! 账本的服务层：建任务、评论、改状态，全部经 [`TaskStore`] 落库。
 //!
-//! 投递语义：人写的评论会变成一条会话输入（`AgentInput::User`，来源
-//! `Task { task_id }`），agent 写的评论只记账、不投递。任务绑定的会话在
-//! 第一条需要投递的评论时创建，之后一直用它。
+//! 投递与通知路由在 [`super::notify`]：人/creator 的评论与重开投给 assignee，
+//! assignee 的评论与状态变化回报 creator，非执行方结案定向取消该任务。
 
+use super::notify::{CreatorNotice, Trigger};
 use super::TurnTracker;
-use crate::agent::AgentInput;
 use crate::comms::input_bus::InputBus;
 use crate::notification::{Notification, NotificationBus};
-use crate::permission::Level;
 use crate::storage::task::{
-    BlockedOn, LogAuthor, LogKind, Task, TaskActivity, TaskCounts, TaskFilter, TaskLog, TaskStatus,
-    TaskStore, TaskTemplate, MAX_SUBTASK_DEPTH,
+    BlockedOn, LogAuthor, LogKind, Task, TaskCounts, TaskFilter, TaskLog, TaskStatus, TaskStore,
+    TaskTemplate, MAX_SUBTASK_DEPTH,
 };
-use crate::storage::{NewSession, SessionStore};
-use crate::types::{
-    ContentBlock, InputOrigin, KernelError, ProjectId, Result, SessionId, SessionTasks, TaskId,
-};
+use crate::storage::SessionStore;
+use crate::types::{KernelError, ProjectId, Result, SessionId, SessionTasks, TaskId};
 use chrono::Utc;
-use std::fmt::Write as _;
 use std::sync::Arc;
-
-/// 信封里回带的最近评论条数。
-const ENVELOPE_COMMENTS: usize = 6;
 
 /// `show` 回带的日志条数上限；`log_truncated` 说明还有更早的没带。
 const DETAIL_LOG_WINDOW: usize = 200;
@@ -48,9 +40,21 @@ fn check_chars(what: &str, text: &str, max: usize) -> Result<()> {
     Ok(())
 }
 
-/// 历史评论在信封里占一行：多行文本会把列表的破折号打断。
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+/// 调用方身份：daemon 优先用 `session_id` 解析（属于本 daemon 即 agent，
+/// 失效会话按人处理）；未传会话时沿用旧客户端显式给的 `fallback_author`。
+#[derive(Debug, Clone, Default)]
+pub struct Caller {
+    pub session_id: Option<SessionId>,
+    pub fallback_author: Option<LogAuthor>,
+}
+
+impl Caller {
+    pub fn from_session(session_id: Option<SessionId>) -> Self {
+        Self {
+            session_id,
+            fallback_author: None,
+        }
+    }
 }
 
 /// 新建任务的入参。
@@ -64,9 +68,39 @@ pub struct NewTask {
     pub working_dir: Option<String>,
     /// 直接挂到已有会话（不建新会话）。
     pub session_id: Option<SessionId>,
+    /// 发起方（CLI 透传 `$YOMI_SESSION_ID`；daemon 校验存在才落库）。
+    pub caller: Caller,
     pub template: Option<TaskTemplate>,
     /// 建完立刻投给 agent（不等第一条评论）。
     pub start: bool,
+}
+
+/// 写评论的入参。
+#[derive(Debug, Clone)]
+pub struct CommentInput {
+    pub body: String,
+    pub caller: Caller,
+}
+
+impl CommentInput {
+    pub fn new(body: impl Into<String>, caller: Caller) -> Self {
+        Self {
+            body: body.into(),
+            caller,
+        }
+    }
+}
+
+impl From<&str> for CommentInput {
+    fn from(body: &str) -> Self {
+        Self::new(body, Caller::default())
+    }
+}
+
+impl From<String> for CommentInput {
+    fn from(body: String) -> Self {
+        Self::new(body, Caller::default())
+    }
 }
 
 /// 改标题 / 正文：两个都可省，但至少要给一个。
@@ -167,14 +201,15 @@ pub struct TaskSummary {
     pub task: Task,
     #[serde(default)]
     pub last: Option<TaskLog>,
-    /// 轮次状态：还在跑 = `Some(TurnStarted)`；跑过且没有开着的轮次 =
+    /// 最近一轮的历史账状态：未收口 = `Some(TurnStarted)`；已收口 =
     /// `Some(TurnEnded)`；从没跑过 = `None`。界面判断「跑过但没结案」看它，
-    /// 不能看 `last`（轮内 agent 可能刚写过评论）。
+    /// 不能看 `last`（轮内 agent 可能刚写过评论），也不能当「在跑」（看 `running`）。
     #[serde(default)]
     pub last_turn: Option<LogKind>,
-    /// 「正在做」= 有一轮开了没收口（按引用配对，不看最后一条日志）。
+    /// 「正在做」= 内存中有活跃 agent 持有该任务的轮次（[`super::TaskRuntime`]），
+    /// 重启后没有活跃 agent 即全为 `false`；落库的轮次日志只作历史账。
     pub running: bool,
-    /// 这一轮的开始时间，`running` 为真时才有：界面上的「跑了多久」用它。
+    /// 这一轮被 agent 认领的时间，`running` 为真时才有：界面上的「跑了多久」用它。
     #[serde(default)]
     pub running_since: Option<chrono::DateTime<Utc>>,
 }
@@ -212,18 +247,15 @@ impl TaskDetail {
     }
 }
 
-/// 触发这一轮投递的那条评论：正文进信封，`seq` 用来从历史里排掉重复。
-struct CommentTrigger<'a> {
-    seq: i64,
-    body: &'a str,
-}
-
 /// 任务服务。除构造外全部方法只经 [`TaskStore`] 落库：账本只有这一条写路径。
+/// 「在不在跑」查内存 [`super::TaskRuntime`]（由 `Conductor` 在装配后注入）。
 pub struct TaskService {
-    store: Arc<dyn TaskStore>,
-    sessions: Arc<dyn SessionStore>,
-    input_bus: Arc<InputBus>,
-    notifications: Arc<NotificationBus>,
+    pub(super) store: Arc<dyn TaskStore>,
+    pub(super) sessions: Arc<dyn SessionStore>,
+    pub(super) input_bus: Arc<InputBus>,
+    pub(super) notifications: Arc<NotificationBus>,
+    /// 弱引用：`Conductor → AgentShared → TurnTracker` 已强持本服务，强持会成环。
+    pub(super) runtime: std::sync::OnceLock<std::sync::Weak<dyn super::TaskRuntime>>,
 }
 
 impl TaskService {
@@ -238,7 +270,39 @@ impl TaskService {
             sessions,
             input_bus,
             notifications,
+            runtime: std::sync::OnceLock::new(),
         })
+    }
+
+    /// 注入实时执行状态查询口（`Conductor` 比 `TaskService` 晚建）。
+    pub fn set_runtime(&self, runtime: Arc<dyn super::TaskRuntime>) {
+        let _ = self.runtime.set(Arc::downgrade(&runtime));
+    }
+
+    pub(super) fn runtime(&self) -> Option<Arc<dyn super::TaskRuntime>> {
+        self.runtime.get().and_then(std::sync::Weak::upgrade)
+    }
+
+    /// 活跃轮次按任务分组（组内按认领时间升序）：一次内存快照供整页列表查表。
+    fn active_turns_by_task(
+        &self,
+    ) -> std::collections::HashMap<TaskId, Vec<(SessionId, chrono::DateTime<Utc>)>> {
+        let mut by_task: std::collections::HashMap<
+            TaskId,
+            Vec<(SessionId, chrono::DateTime<Utc>)>,
+        > = std::collections::HashMap::new();
+        if let Some(runtime) = self.runtime() {
+            for (task_id, session_id, since) in runtime.active_turns() {
+                by_task
+                    .entry(task_id)
+                    .or_default()
+                    .push((session_id, since));
+            }
+        }
+        for sessions in by_task.values_mut() {
+            sessions.sort_by_key(|(_, since)| *since);
+        }
+        by_task
     }
 
     // ── 读 ───────────────────────────────────────────────────────────────
@@ -247,36 +311,39 @@ impl TaskService {
         let tasks = self.store.list_tasks(filter).await?;
         let ids: Vec<TaskId> = tasks.iter().map(|task| task.id).collect();
         let mut activity = self.store.activity(&ids).await?;
+        let mut active = self.active_turns_by_task();
         Ok(tasks
             .into_iter()
-            .map(|task| match activity.remove(&task.id) {
-                Some(TaskActivity {
+            .map(|task| {
+                let active = active
+                    .remove(&task.id)
+                    .and_then(|sessions| sessions.into_iter().next());
+                let (running, running_since) = match active {
+                    Some((_, since)) => (true, Some(since)),
+                    None => (false, None),
+                };
+                let (last, last_turn) = activity
+                    .remove(&task.id)
+                    .map_or((None, None), |a| (Some(a.last), a.last_turn));
+                TaskSummary {
+                    task,
                     last,
                     last_turn,
                     running,
                     running_since,
-                }) => TaskSummary {
-                    task,
-                    last: Some(last),
-                    last_turn,
-                    running,
-                    running_since,
-                },
-                None => TaskSummary {
-                    task,
-                    last: None,
-                    last_turn: None,
-                    running: false,
-                    running_since: None,
-                },
+                }
             })
             .collect())
     }
 
-    /// 这个会话里正挂着未收口轮次的任务。`agent` 轮内用 `YOMI_SESSION_ID`
-    /// 回查，命令上就不必带 task id。
+    /// 这个会话当前正在执行的任务（内存活跃轮次）。`agent` 轮内用
+    /// `YOMI_SESSION_ID` 回查，命令上就不必带 task id。
     pub async fn running_tasks_of(&self, session_id: &SessionId) -> Result<Vec<TaskId>> {
-        self.store.running_tasks_of_session(session_id).await
+        Ok(self
+            .runtime()
+            .and_then(|r| r.running_task_of(session_id))
+            .into_iter()
+            .collect())
     }
 
     /// 各状态的条数（面板的 tab 计数与标题）。
@@ -299,7 +366,7 @@ impl TaskService {
             return Ok(None);
         }
         Ok(Some(SessionTasks {
-            running: self.store.running_tasks_of_session(session_id).await?,
+            running: self.running_tasks_of(session_id).await?,
             bound: self.store.tasks_bound_to_session(session_id).await?,
         }))
     }
@@ -317,7 +384,9 @@ impl TaskService {
             })
             .await?;
         let turns = self.store.turn_count(id).await?;
-        let running = self.store.open_turn(id).await?.is_some();
+        let running = self
+            .runtime()
+            .is_some_and(|r| r.active_turns().iter().any(|(tid, _, _)| tid == id));
         Ok(TaskDetail::of(task, log, children, turns, running))
     }
 
@@ -329,11 +398,13 @@ impl TaskService {
         }
         check_chars("title", &input.title, TITLE_MAX_CHARS)?;
         check_chars("body", &input.body, BODY_MAX_CHARS)?;
+        let caller = self.resolve_caller(input.caller).await?;
         let mut task = Task::new(input.title.trim(), input.body);
         task.source = input.source.unwrap_or_else(|| "cli".to_string());
         task.project_id = input.project_id;
         task.working_dir = input.working_dir;
         task.template = input.template;
+        task.creator_session_id = caller.actor;
         if let Some(session_id) = input.session_id {
             // 挂到已有会话要和 `assign` 一个口径：建的时候就查，别等到第一次
             // 投递才报「会话不存在」。
@@ -360,7 +431,7 @@ impl TaskService {
         task.id = self.store.insert_task(&task).await?;
         self.notify_changed(task.id);
         if input.start {
-            return self.deliver(&task, None).await.map_err(|e| {
+            return self.deliver(&task, None, false).await.map_err(|e| {
                 KernelError::Task(format!(
                     "task {} was created, but handing it to the agent failed: {e}",
                     task.id
@@ -370,33 +441,42 @@ impl TaskService {
         Ok(task)
     }
 
-    /// 写一句评论。人写的会顺带投给 agent（终态任务除外）；agent 写的只记账。
+    /// 写一句评论：人/creator 写的直接 `Steer` 给 assignee（同任务运行中
+    /// 纠偏当前轮，异任务或空闲起新轮；`blocked` 顺带解封），assignee 写的
+    /// 回报 creator，第三方 agent 写的只记账（终态只留字）。
     ///
     /// 投递失败时评论已经在账上——错误信息会说明这一点，免得调用方以为
     /// 整句丢了。
-    pub async fn comment(&self, id: &TaskId, author: LogAuthor, body: &str) -> Result<Task> {
-        let body = body.trim();
+    pub async fn comment(&self, id: &TaskId, input: impl Into<CommentInput>) -> Result<Task> {
+        let input = input.into();
+        let body = input.body.trim();
         if body.is_empty() {
             return Err(KernelError::Task("comment must not be empty".into()));
         }
         check_chars("comment", body, COMMENT_MAX_CHARS)?;
+        let caller = self.resolve_caller(input.caller).await?;
         let mut task = self.require_task(id).await?;
         if task.is_terminal() {
-            // 终态任务只留字：不唤醒、不改状态。
             self.store
-                .append_log(&TaskLog::comment(task.id, author, body))
+                .append_log(&TaskLog::comment(task.id, caller.author, body))
                 .await?;
             self.notify_changed(task.id);
             return Ok(task);
         }
 
-        // 人回答了一个阻塞中的任务：问题被答了，状态回到 open。评论与状态
-        // 变化是一次写入；任务恰在这一瞬被结案时退回「只记评论、不唤醒」。
-        let reopen = author == LogAuthor::Human && task.status == TaskStatus::Blocked;
+        let is_assignee = Self::is_assignee(&task, &caller);
+        let is_creator = caller.actor.is_some()
+            && (caller.actor == task.creator_session_id
+                || caller.session == task.creator_session_id);
+        let to_assignee = caller.author == LogAuthor::Human || (is_creator && !is_assignee);
+
+        // 人/creator 回答了一个阻塞中的任务：问题被答了，状态回到 open。
+        // 评论与状态变化是一次写入；恰在这一瞬被结案时退回「只记评论、不唤醒」。
+        let reopen = to_assignee && task.status == TaskStatus::Blocked;
         let seq = if reopen {
             task.set_status(TaskStatus::Open);
             let logs = [
-                TaskLog::comment(task.id, author, body),
+                TaskLog::comment(task.id, caller.author, body),
                 TaskLog::status(task.id, LogAuthor::System, TaskStatus::Open.as_str(), ""),
             ];
             match self.store.save_status(&task, &logs).await? {
@@ -404,7 +484,7 @@ impl TaskService {
                 None => {
                     let closed = self.require_task(id).await?;
                     self.store
-                        .append_log(&TaskLog::comment(closed.id, author, body))
+                        .append_log(&TaskLog::comment(closed.id, caller.author, body))
                         .await?;
                     self.notify_changed(closed.id);
                     return Ok(closed);
@@ -412,21 +492,32 @@ impl TaskService {
             }
         } else {
             self.store
-                .append_log(&TaskLog::comment(task.id, author, body))
+                .append_log(&TaskLog::comment(task.id, caller.author, body))
                 .await?
         };
-
-        if author == LogAuthor::Human {
-            return self
-                .deliver(&task, Some(CommentTrigger { seq, body }))
-                .await;
-        }
         self.notify_changed(task.id);
+
+        if to_assignee {
+            return self.deliver(&task, Some(Trigger { seq, body }), true).await;
+        }
+        if is_assignee {
+            self.notify_creator(
+                &task,
+                caller.actor.as_ref(),
+                CreatorNotice::Comment { body },
+            )
+            .await;
+        }
         Ok(task)
     }
 
     /// 改状态。`done` / `cancelled` 是不可逆的终态。
-    pub async fn status(&self, id: &TaskId, change: StatusChange, by: LogAuthor) -> Result<Task> {
+    ///
+    /// assignee 报 `done` / `blocked` 时回报 creator；非执行方报终态时定向
+    /// 取消该任务（不误伤同会话其他任务）；人/creator 直接 `open` 重开时
+    /// 向 assignee 投复工信封（未写 note 时带回上次阻塞原因）。
+    pub async fn status(&self, id: &TaskId, change: StatusChange, caller: Caller) -> Result<Task> {
+        let caller = self.resolve_caller(caller).await?;
         let mut task = self.require_task(id).await?;
         if task.is_terminal() {
             return Err(KernelError::Task(format!(
@@ -460,17 +551,20 @@ impl TaskService {
         };
         check_chars(what, &note, COMMENT_MAX_CHARS)?;
         let label = change.label();
+        // `set_status` 会清掉 `blocked_*`；无备注重开时信封要带回上次卡在哪。
+        let prior_block = (task.blocked_on, task.blocked_reason.clone());
         task.set_status(match change {
             StatusChange::Done { .. } => TaskStatus::Done,
             StatusChange::Cancelled { .. } => TaskStatus::Cancelled,
             StatusChange::Blocked { .. } => TaskStatus::Blocked,
             StatusChange::Open { .. } => TaskStatus::Open,
         });
+        let is_assignee = Self::is_assignee(&task, &caller);
+        let actor = Self::actor_label(caller.author, is_assignee);
+        let entry = TaskLog::status(task.id, caller.author, label.clone(), note.clone());
         // 「还没结案」是写入条件而不是先读后写的判断：并发下晚到的那次
         // （人结案、agent 同时报 blocked）不会把 `done` 翻回去。
-        let stopping = by == LogAuthor::Human && task.is_terminal();
-        let entry = TaskLog::status(task.id, by, label, note);
-        if self.store.save_status(&task, &[entry]).await?.is_none() {
+        let Some(seqs) = self.store.save_status(&task, &[entry]).await? else {
             // 写入没落地有两种原因：它刚被结案（并发），或者行根本不存在。
             // 后一种是调用方拿了个错的编号，别报成「刚被结案」。
             return match self.store.get_task(id).await? {
@@ -479,15 +573,57 @@ impl TaskService {
                 ))),
                 None => Err(KernelError::Task(format!("task {id} does not exist"))),
             };
-        }
+        };
 
-        // 只有人来结案才停那一轮：agent 在轮内自己声明 done 时，它的这一轮
-        // 正要正常结束，替它发 Cancel 会把结局改写成 cancelled。先落库再停：
-        // 停轮失败最多留下一轮在跑，账上不会出现「说结案了但没落库」。
-        if stopping {
-            self.stop_current_turn(&task).await;
-        }
+        // 先落库再通知：通知失败最多留下一轮在跑或漏一次提醒，账上不会
+        // 出现「说结案了但没落库」。执行方自己报 done 时它的轮次正要正常
+        // 结束，替它发取消会把结局改写成 cancelled。
         self.notify_changed(task.id);
+        if task.is_terminal() {
+            if !is_assignee {
+                self.cancel_task_turn(&task).await;
+            }
+            self.notify_creator(
+                &task,
+                caller.actor.as_ref(),
+                CreatorNotice::Status {
+                    label: &label,
+                    note: &note,
+                    actor,
+                },
+            )
+            .await;
+        } else {
+            match &change {
+                StatusChange::Blocked { .. } => {
+                    self.notify_creator(
+                        &task,
+                        caller.actor.as_ref(),
+                        CreatorNotice::Status {
+                            label: &label,
+                            note: &note,
+                            actor,
+                        },
+                    )
+                    .await;
+                }
+                StatusChange::Open { .. } if !is_assignee => {
+                    let (on, reason) = prior_block;
+                    let fallback = match (on, reason.as_deref().filter(|r| !r.trim().is_empty())) {
+                        (_, Some(reason)) => format!("继续处理。上次阻塞原因：{reason}"),
+                        (Some(on), None) => {
+                            format!("继续处理（上次阻塞于 {}，未注明原因）", on.as_str())
+                        }
+                        (None, None) => "继续处理。".to_string(),
+                    };
+                    let body = if note.is_empty() { &fallback } else { &note };
+                    return self
+                        .deliver(&task, Some(Trigger { seq: seqs[0], body }), false)
+                        .await;
+                }
+                _ => {}
+            }
+        }
         Ok(task)
     }
 
@@ -496,7 +632,8 @@ impl TaskService {
     /// 结案的任务也能改：改的是文档（标题写错了、验收条件补一句），不是历史。
     /// 改完记一条 `edit` 日志——时间线上看得见「什么时候改的」，任务也会因为
     /// 有新动静排到列表前面。
-    pub async fn update(&self, id: &TaskId, edit: TaskEdit, by: LogAuthor) -> Result<Task> {
+    pub async fn update(&self, id: &TaskId, edit: TaskEdit, caller: Caller) -> Result<Task> {
+        let caller = self.resolve_caller(caller).await?;
         let mut task = self.require_task(id).await?;
         let mut changed: Vec<&str> = Vec::new();
         if let Some(title) = edit.title {
@@ -521,7 +658,7 @@ impl TaskService {
             return Err(KernelError::Task("nothing to update".into()));
         }
         task.updated_at = Utc::now();
-        let entry = TaskLog::edit(task.id, by, changed.join(", "));
+        let entry = TaskLog::edit(task.id, caller.author, changed.join(", "));
         self.store.save_doc(&task, &[entry]).await?;
         self.notify_changed(task.id);
         // 只写了文档那几列：状态与绑定可能在这一瞬间被别处改过，回读一遍。
@@ -532,7 +669,8 @@ impl TaskService {
     ///
     /// 只改绑定，不投递：要不要跑由评论（或 `--start` 那种显式动作）决定，
     /// 免得「换个会话」顺手把活又派一遍。
-    pub async fn assign(&self, id: &TaskId, target: AssignTarget, by: LogAuthor) -> Result<Task> {
+    pub async fn assign(&self, id: &TaskId, target: AssignTarget, caller: Caller) -> Result<Task> {
+        let caller = self.resolve_caller(caller).await?;
         let mut task = self.require_task(id).await?;
         if task.is_terminal() {
             return Err(KernelError::Task(format!(
@@ -540,19 +678,19 @@ impl TaskService {
                 task.status.as_str()
             )));
         }
-        let (session_id, note) = match target {
+        let (session_id, note, created_new) = match target {
             AssignTarget::Session(session_id) => {
                 if self.sessions.get(&session_id).await?.is_none() {
                     return Err(KernelError::Task(format!(
                         "session {session_id} does not exist"
                     )));
                 }
-                (session_id, "换到已有会话")
+                (session_id, "换到已有会话", false)
             }
             AssignTarget::New => {
                 let template = task.template.clone().unwrap_or_default();
                 let session_id = self.create_session(&task, &template).await?;
-                (session_id, "按模板新建会话")
+                (session_id, "按模板新建会话", true)
             }
         };
         let previous = task.session_id.replace(session_id.clone());
@@ -561,8 +699,12 @@ impl TaskService {
             Some(previous) => format!("{note}（原 {previous}）"),
             None => format!("{note}（此前没有会话）"),
         };
-        let entry = TaskLog::assign(task.id, by, session_id, note);
-        if self.store.save_session(&task, &[entry]).await?.is_none() {
+        let entry = TaskLog::assign(task.id, caller.author, session_id.clone(), note);
+        let saved = self.store.save_session(&task, &[entry]).await;
+        if !matches!(saved, Ok(Some(_))) && created_new {
+            let _ = self.sessions.delete(&session_id).await;
+        }
+        if saved?.is_none() {
             // 写入没落地有两种原因：它刚被结案（并发），或者行根本不存在。
             // 后一种是调用方拿了个错的编号，别报成「刚被结案」。
             return match self.store.get_task(id).await? {
@@ -584,8 +726,8 @@ impl TaskService {
         task_id: &TaskId,
         session_id: &SessionId,
     ) -> Result<i64> {
-        // 结案那一刻排队的第二条输入仍可能被 agent 取走：别在 done 的任务上
-        // 记新的一轮，否则它会一直显示「在跑」。
+        // 结案那一刻排队的输入仍可能被 agent 取走：别在已结案的任务上
+        // 记新的一轮，否则历史账会多出一轮永远等不到结局的 `turn_started`。
         let task = self.require_task(task_id).await?;
         if task.is_terminal() {
             return Err(KernelError::Task(format!(
@@ -593,6 +735,10 @@ impl TaskService {
                 task.status.as_str()
             )));
         }
+        self.append_turn_started(task_id, session_id).await
+    }
+
+    async fn append_turn_started(&self, task_id: &TaskId, session_id: &SessionId) -> Result<i64> {
         let seq = self
             .store
             .append_log(&TaskLog::turn_started(*task_id, session_id.clone()))
@@ -640,193 +786,7 @@ impl TaskService {
 
     // ── 内部 ─────────────────────────────────────────────────────────────
 
-    /// 把任务投给它的会话。会话不存在就按模板建一个。返回重读过的任务
-    /// （首投会把新会话 id 写回去）。
-    async fn deliver(&self, task: &Task, trigger: Option<CommentTrigger<'_>>) -> Result<Task> {
-        let session_id = self.session_for(task).await?;
-        let text = self.envelope(task, trigger.as_ref()).await?;
-        self.input_bus
-            .publish(
-                session_id,
-                AgentInput::User {
-                    content: vec![ContentBlock::Text { text }],
-                    origin: Some(InputOrigin::Task {
-                        task_id: task.id,
-                        turn_seq: None,
-                    }),
-                },
-            )
-            .map_err(|e| match e {
-                tokio::sync::mpsc::error::TrySendError::Full(_) => KernelError::Task(
-                    "the note is saved, but the agent did not get it (its input queue is full)"
-                        .into(),
-                ),
-                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                    KernelError::Task("the note is saved, but the session is shutting down".into())
-                }
-            })?;
-        self.notify_changed(task.id);
-        self.require_task(&task.id).await
-    }
-
-    async fn session_for(&self, task: &Task) -> Result<SessionId> {
-        if let Some(sid) = &task.session_id {
-            if self.sessions.get(sid).await?.is_some() {
-                return Ok(sid.clone());
-            }
-            // 绑定的会话被回收了：任务不能因此永久投不出去，按模板另建一个，
-            // 并把这次改绑写进日志（人看详情时对得上）。
-        }
-        let template = task.template.clone().unwrap_or_default();
-        let session_id = self.create_session(task, &template).await?;
-        let mut updated = task.clone();
-        let previous = updated.session_id.replace(session_id.clone());
-        updated.updated_at = Utc::now();
-        // 首次投递只是把会话记下来；原来绑的会话没了才写一条 `assign`，
-        // 否则人看日志会发现绑定悄悄换了却不知为什么。
-        let logs: Vec<TaskLog> = previous
-            .map(|previous| {
-                TaskLog::assign(
-                    task.id,
-                    LogAuthor::System,
-                    session_id.clone(),
-                    format!("原会话 {previous} 已不在，按模板新建"),
-                )
-            })
-            .into_iter()
-            .collect();
-        // 会话被回收和「任务刚被人结案」可能撞在一起：写入带条件，别用一个
-        // 过时的整行把 done 覆盖回 open。
-        if self.store.save_session(&updated, &logs).await?.is_none() {
-            let _ = self.sessions.delete(&session_id).await;
-            return Err(KernelError::Task(format!(
-                "task {} was closed meanwhile; the note is saved but not delivered",
-                task.id
-            )));
-        }
-        Ok(session_id)
-    }
-
-    async fn create_session(&self, task: &Task, template: &TaskTemplate) -> Result<SessionId> {
-        let id = SessionId::new();
-        // 无人值守会话的唯一落点：审批等级不信调用方给的值，重算且下限
-        // caution（safe 阈值下 caution 级工具调用永远等不到批准，会卡死）。
-        let auto_approve_level = template
-            .auto_approve_level
-            .as_deref()
-            .and_then(|s| s.parse::<Level>().ok())
-            .unwrap_or(Level::Caution)
-            .max(Level::Caution)
-            .as_str()
-            .to_string();
-        self.sessions
-            .create(NewSession {
-                project_id: template
-                    .project_id
-                    .clone()
-                    .or_else(|| task.project_id.clone()),
-                working_dir: template
-                    .working_dir
-                    .clone()
-                    .or_else(|| task.working_dir.clone()),
-                auto_approve_level: Some(auto_approve_level),
-                model_key: template.model_key.clone(),
-                ..NewSession::new(id.clone())
-            })
-            .await?;
-        let title = format!("task · {}", task.title);
-        if let Err(e) = self.sessions.update_title(&id, &title).await {
-            let _ = self.sessions.delete(&id).await;
-            return Err(e);
-        }
-        Ok(id)
-    }
-
-    /// 结案时停掉这条任务正在跑的那一轮。
-    ///
-    /// 停的是**那一轮自己所在的会话**（`turn_started` 记着），不是任务当前
-    /// 绑定的会话：`assign` 换绑之后旧会话上的轮次也要停得掉。`Cancel` 是
-    /// 会话级的（见 `docs/ARCH.md`「取消与归属」），同会话里排队的别的输入
-    /// 会被一并清掉——这是既有的取消语义，不是这里新加的。
-    async fn stop_current_turn(&self, task: &Task) {
-        let open = match self.store.open_turn(&task.id).await {
-            Ok(open) => open,
-            Err(e) => {
-                tracing::warn!(task = %task.id, "cannot read the open turn: {e}");
-                return;
-            }
-        };
-        let Some(session_id) = open.and_then(|turn| turn.session_id) else {
-            return;
-        };
-        if self
-            .input_bus
-            .publish(session_id, AgentInput::Cancel)
-            .is_err()
-        {
-            tracing::warn!(task = %task.id, "task closed, but cancel could not be delivered");
-        }
-    }
-
-    /// 任务信封：正文 + 最近评论 + 收尾命令。
-    ///
-    /// agent 本来就熟悉 shell，命令直接给原文；它不需要带任务 id——身份
-    /// 由 `YOMI_SESSION_ID` 回查。
-    async fn envelope(&self, task: &Task, trigger: Option<&CommentTrigger<'_>>) -> Result<String> {
-        let log = self.store.list_log(&task.id, 50).await?;
-        let turns = self.store.turn_count(&task.id).await?;
-        let mut text = format!("[task #{}] {}\n", task.id, task.title);
-        let body = task.body.trim();
-        if !body.is_empty() {
-            text.push('\n');
-            text.push_str(body);
-            text.push('\n');
-        }
-        if let Some(trigger) = trigger {
-            let _ = write!(text, "\n这一轮的输入（人刚写的评论）：\n{}\n", trigger.body);
-        }
-
-        // trigger 已经在上面单独列了，按 seq 从历史里排掉——不能假设它是
-        // 「最新一条评论」：投递之前 agent 可能又写了一条。
-        let history: Vec<&TaskLog> = log
-            .iter()
-            .filter(|entry| entry.kind == LogKind::Comment && !entry.body.trim().is_empty())
-            .filter(|entry| trigger.is_none_or(|trigger| entry.seq != trigger.seq))
-            .take(ENVELOPE_COMMENTS)
-            .collect();
-        if !history.is_empty() {
-            text.push_str("\n更早的评论（旧 → 新）：\n");
-            for entry in history.iter().rev() {
-                let who = match entry.author {
-                    LogAuthor::Human => "人",
-                    LogAuthor::Agent => "agent",
-                    LogAuthor::System => "系统",
-                };
-                let _ = writeln!(
-                    text,
-                    "- {} {who}：{}",
-                    entry.created_at.format("%m-%d %H:%M"),
-                    one_line(entry.body.trim())
-                );
-            }
-        }
-        // 单独查最近一次收口：日志窗口有限，一轮里写了五十条评论时
-        // 在窗口里找会指到更早那一轮，agent 就照着错的结局说话。
-        if let Some(reason) = self.store.last_turn_end(&task.id).await? {
-            let _ = write!(
-                text,
-                "\n上一轮结束于：{}（轮次结局，不是任务结案）\n",
-                reason.as_deref().unwrap_or("unknown")
-            );
-        }
-        let _ = write!(
-            text,
-            "\n此前已跑 {turns} 轮。收尾必须声明结局；不声明，任务停在 open，日志里只留「一轮结束」（你自己 todo 清单里的步骤不算数）：\n  yomi task status done --note \"结论\"\n  yomi task status blocked --on human --reason \"卡在什么上\"   （--on 取 human / dependency / environment）\n\nnote 是人要读的结论，几行都可以；长材料写进文件，note 里给路径。\n"
-        );
-        Ok(text)
-    }
-
-    async fn require_task(&self, id: &TaskId) -> Result<Task> {
+    pub(super) async fn require_task(&self, id: &TaskId) -> Result<Task> {
         self.store
             .get_task(id)
             .await?
@@ -840,8 +800,8 @@ impl TaskService {
     }
 }
 
-/// [`TurnTracker`] 的面：agent 侧只拿到这个（记账失败降级为 `None`），
-/// 拿不到整个服务。
+/// [`TurnTracker`] 的面：agent 侧只拿到这个（已结案返回 `Closed`，存储
+/// 故障降级为不记序号），拿不到整个服务。
 impl TaskService {
     /// 供 agent 注入的旁路句柄。
     pub fn tracker(self: &Arc<Self>) -> Arc<dyn TurnTracker> {
@@ -851,12 +811,22 @@ impl TaskService {
 
 #[async_trait::async_trait]
 impl TurnTracker for TaskService {
-    async fn turn_started(&self, task_id: &TaskId, session_id: &SessionId) -> Option<i64> {
-        match self.record_turn_started(task_id, session_id).await {
-            Ok(seq) => Some(seq),
+    async fn turn_started(&self, task_id: &TaskId, session_id: &SessionId) -> super::TurnStart {
+        match self.require_task(task_id).await {
+            Ok(task) if task.is_terminal() => {
+                tracing::debug!("drop input for closed {task_id}");
+                super::TurnStart::Closed
+            }
+            Ok(_) => match self.append_turn_started(task_id, session_id).await {
+                Ok(seq) => super::TurnStart::Started(Some(seq)),
+                Err(e) => {
+                    tracing::warn!("failed to record turn start for {task_id}: {e}");
+                    super::TurnStart::Started(None)
+                }
+            },
             Err(e) => {
-                tracing::warn!("failed to record turn start for {task_id}: {e}");
-                None
+                tracing::warn!("cannot load {task_id} at turn start: {e}");
+                super::TurnStart::Started(None)
             }
         }
     }

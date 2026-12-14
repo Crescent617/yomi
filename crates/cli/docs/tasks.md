@@ -5,6 +5,9 @@
 一件事（task）加上它上面发生过的所有事（日志）。agent 和人用的是同一套命令，
 人也可以直接在 GUI 的 Tasks 面板里操作。
 
+怎么选工具：跨会话派活、需要跟踪进度与结局的事用 `task`；当前会话里拆出去
+做的临时子任务用 `agent` 工具；会话之间点对点捎话用 `post_message`。
+
 ## 状态与日志
 
 任务编号就是列表里那个 `#12`；命令里写 `12` 或 `#12` 都行。
@@ -12,8 +15,9 @@
 任务四态：`open` / `blocked` / `done` / `cancelled`。`done` / `cancelled`
 是终态；要重做就新建一条，body 里引用旧的。
 
-没有「进行中」这个状态：「正在做」= 有一轮开了还没收口。详情页的 `turns`
-是跑过多少轮。
+没有「进行中」这个状态：「正在做」（`running`）= 内存里有活跃 agent 正在
+跑这件事（重启后无活跃 agent 即为 `false`）；日志里的「一轮开始 / 一轮结束」
+只作轮次历史账。详情页的 `turns` 是跑过多少轮。
 
 日志是只追加的一条流，六种条目：
 
@@ -30,12 +34,12 @@
 
 ```bash
 yomi task create "…" [--body "目标、验收、约束"] [-d 工作目录]
-                    [--session sess_…] [--parent 编号] [--project id]
-                    [--source 标记] [--start]
+                    [--assignee sess_…] [--parent 编号] [--project id]
+                    [--source 标记] [--start] [--json]
 yomi task list [--status open|blocked|done|cancelled] [--active]
                [--session [sess_…]] [--limit 50]
 yomi task show <编号>                           # 状态、子任务、最近 200 条日志
-yomi task comment [<编号>] "一句话"              # 长文本用 --file note.md
+yomi task comment [<编号>] "一句话"             # 长文本用 --file note.md
 yomi task update <编号> [--title "…"] [--body "…"]      # 改标题/正文，不动状态
 yomi task status done|blocked|cancelled|open [<编号>] [--note/--on/--reason]
                                                  # open 只用于把 blocked 拉回来
@@ -44,16 +48,22 @@ yomi task assign <编号> --session [sess_…] | --new      # 换绑会话（不
 
 `-d/--dir` 决定任务会话在哪个目录跑（与 `yomi run` 同一个含义）；不给就用
 agent 的默认工作目录。`--start` 表示建完立刻交给 agent，不等第一条评论。
-`create` 不给 `--session` 就是先建一张没绑会话的卡：谁认领谁 `assign`
-（在会话里跑 `yomi task assign <编号> --session` 不带值，绑的就是自己这个
-会话）。
+`--assignee`（别名 `--session`）直接指定执行会话；不给就是先建一张没绑会话
+的卡，首次投递时自动新建，或由谁认领谁 `assign`（在会话里跑
+`yomi task assign <编号> --session` 不带值，绑的就是自己这个会话）。
 
-`--session` 只看一个会话挂着的事：给编号就是那个会话，不给值就是「我这个
-shell 的会话」——agent 的 shell 认 `YOMI_SESSION_ID`，人认当前目录最后用过
-的会话；`--active` 只列还没结案的。`assign` 的 `--session` 是同一个认定。
+`create` 默认输出一行 `#12  标题  (assignee: sess_…)`（未绑会话时为
+`(open — no assignee yet)`）；`--json` 输出完整任务 JSON（含 `id` 与
+`session_id`），方便派单脚本直接解析。agent 在会话里创建任务时，内核会把
+它的会话记为发起方（creator），见下文「投递」。
+
+`list --session` 只看一个会话挂着的事：给编号就是那个会话，不给值就是「我
+这个 shell 的会话」——agent 的 shell 认 `YOMI_SESSION_ID`，人认当前目录最后
+用过的会话；`--active` 只列还没结案的。`assign` 的 `--session` 是同一个认定。
 
 `status open` 只对阻塞中的任务有意义：它是「问题解决了，回到 open 继续」，
-不是把结案的任务翻回来。
+不是把结案的任务翻回来。人或发起方直接 `status open`（可带 `--note`）会向
+执行方投一条复工信封。
 
 `list` 按最近动静新 → 旧排（评论、轮次、状态变化都算动静），时刻相同的按编号
 倒序；默认最多 50 条，到量会说明还有更多。
@@ -70,36 +80,53 @@ shell 的会话」——agent 的 shell 认 `YOMI_SESSION_ID`，人认当前目�
 ## 轮内与轮外
 
 agent 在任务轮次里跑命令时，内核已经注入了 `YOMI_SESSION_ID`，
-`comment` / `status` 缺 task id 就用它回查「这个会话在说哪件事」：先看挂着
-未收口轮次的那件；轮次刚收口、agent 还在接着说时，退到本会话唯一挂着的
-那件。会话不在这个 daemon 里（比如脚本拿了别的环境的 `YOMI_SESSION_ID`）时
-按人处理，并且要求显式给 id。
+`comment` / `status` 缺 task id 就用它回查「这个会话在说哪件事」：先看当前
+正在跑的那件（内存活跃轮次）；轮次刚收口、agent 还在接着说时，退到本会话
+唯一挂着的那件。身份只看调用方：带着 `YOMI_SESSION_ID` 且本 daemon 认得该
+会话就是 agent（子代理归到父会话，归属、回报与取消都按父会话算），否则按人
+处理、要求显式给 id。
 
-身份只看**调用方是谁**：带着 `YOMI_SESSION_ID`、而且这个 daemon 认得那个
-会话，就是 agent 写的；否则算人。判据与取舍见 `docs/design/task-system.md`。
+信封里的示例命令固定带上任务编号（如 `yomi task status done 12 --note "…"`），
+避免同一会话挂多件任务时指代不清。轮内省略 id 仍然可用，同一会话挂着多件
+未结案任务时命令会列出候选、要求显式给 id。
 
 ```bash
 yomi task status done --note "三个文件都改完了，测试通过"
 ```
 
-信封只催状态流转，不催评论：结论写进 `--note`，它就是人要读的那段；中间的
-进展想要留痕再自己补 `yomi task comment`。
+结论写进 `--note`，它就是人要读的那段；需要向发起方提问或汇报进展时，用
+`yomi task comment <编号> "…"`。
 
 人和脚本在终端里操作，显式给 id：
 
 ```bash
 yomi task comment 7 "按 A 方案做，B 先不做"
+yomi task comment 7 "先停一下，改按 C 方案"
 yomi task status cancelled 7 --note "方向变了"
 ```
 
 ## 投递
 
-- 人写评论 = 记一笔 + 给任务的会话投一条消息。会话空闲就起一轮，正在跑就
-  排在下一轮。
-- agent 写评论只记账，不投递。
-- 终态任务的评论只留字，不唤醒。
-- 被阻塞（`blocked`）的任务，人一评论就自动回到 `open`——评论就是在回答它
-  卡住的那个问题。
+发起方（creator）是创建任务时的 agent 会话（人经 GUI / 终端创建则无发起方）；
+执行方（assignee）是任务绑定的会话。路由规则：
+
+- **人 / 发起方写评论** = 记一笔 + 直接 steer 执行方（带任务来源）：执行方
+  正在跑**同一件任务**时在下一步模型调用前注入当前轮纠偏（不中断在飞工具）；
+  正在跑**别的任务**或空闲时，留在 steer 队列等空闲为该任务独立起轮（照常
+  记轮次；同任务的连续评论可合并为一轮）。
+- **新派任务（`create --start`）与直接重开（`blocked` 任务 `status open`）**
+  = 记一笔 + 排队投给执行方（`User` + 任务来源）：空闲就起一轮，正在跑就
+  排进队列等下一轮，逐件独立开轮。
+- **执行方写评论** = 记一笔 + 通知发起方会话（不记任务轮次；发起方为空或等于
+  执行方时不发）。
+- **状态变化**（`done` / `cancelled` / `blocked`）= 记一笔 + 通知发起方（注明
+  操作者是执行方、人还是第三方 agent，附 `--note` / `--reason`；由发起方本人
+  操作时不再回发给它）。
+- **第三方 agent 写评论**只记账，不投递、不解封；点对点沟通请直接用
+  `post_message`。
+- **终态任务**的评论只留字，不唤醒、不改状态。
+- **被阻塞（`blocked`）的任务**，人或发起方一评论就自动回到 `open`——评论就是
+  在回答它卡住的那个问题。
 
 ## 收尾
 
@@ -115,8 +142,11 @@ agent 必须在轮内声明结局，否则任务停在 `open`，日志里只留�
 
 note 可以多行：`--note $'第一行\n第二行'`。它整段显示在任务详情里。
 
-人在终态之前都可以改状态；人把任务改成 `done` / `cancelled` 时会停掉正在跑的
-那一轮（agent 在轮内自己报 `done` 不停：它这一轮本来就要结束）。
+非执行方（人或发起方等）在终态之前都可以改状态；非执行方把任务改成
+`done` / `cancelled` 时，会撤回该任务在队列里还没跑的信封，并且只在当前正在
+跑的那一轮属于该任务时才停轮——同一会话里排队的其他任务不受影响（执行方在
+轮内自己报 `done` 不停：它这一轮本来就要结束）。从 `blocked` 直接 `open`
+重开且没写 `--note` 时，复工信封会自动带上上次的阻塞原因。
 
 daemon 重启或被杀会把没结束的轮次补一条「一轮结束（shutdown）」。
 

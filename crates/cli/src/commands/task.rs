@@ -16,7 +16,9 @@ use chrono::{DateTime, Datelike, Local, Utc};
 use comfy_table::Table;
 use kernel::client::{KernelApi, RemoteKernel, SessionTasks};
 use kernel::storage::{LogAuthor, LogKind, TaskFilter, TaskStatus};
-use kernel::tasks::{AssignTarget, NewTask, StatusChange, TaskDetail, TaskEdit, TaskSummary};
+use kernel::tasks::{
+    AssignTarget, Caller, CommentInput, NewTask, StatusChange, TaskDetail, TaskEdit, TaskSummary,
+};
 use kernel::types::{ProjectId, SessionId, TaskId};
 
 async fn connect() -> Result<RemoteKernel> {
@@ -68,25 +70,6 @@ fn parse_id(raw: &str) -> Result<TaskId> {
     })
 }
 
-/// 这条命令是不是某个 agent 的 shell 发出来的：它带着内核注入的
-/// `YOMI_SESSION_ID`，而且这个 daemon 认得那个会话。
-///
-/// 两个条件都要：别的 daemon 的 shell（例如拿隔离环境跑脚本）也带这个变量，
-/// 但它不是这个账本里的 agent。
-async fn agent_session(kernel: &RemoteKernel) -> Result<Option<SessionTasks>> {
-    let Ok(raw) = std::env::var(kernel::utils::env::YOMI_SESSION_ID) else {
-        return Ok(None);
-    };
-    if raw.trim().is_empty() {
-        return Ok(None);
-    }
-    let session = SessionId::from(raw.as_str());
-    kernel
-        .tasks_of_session(&session)
-        .await
-        .context("Failed to resolve the current task from $YOMI_SESSION_ID")
-}
-
 /// `--session` 不给值时认定的「当前会话」：agent 的 shell 带着内核注入的
 /// `YOMI_SESSION_ID`；人直接在终端敲命令时没有这个变量，退到这个目录最后用过
 /// 的会话（与 `sessions cat` 等命令同一套认定）。
@@ -108,27 +91,35 @@ async fn current_session(global: &GlobalArgs) -> Result<SessionId> {
     Ok(SessionId::from(id.as_str()))
 }
 
-/// 谁在写、写的是哪件事。
-///
-/// 身份看**调用方是谁**：内核给 agent 的 shell 注入 `YOMI_SESSION_ID`，人
-/// 直接在终端敲命令时没有这个变量。既不看「命令里给没给 id」（信封里印着
-/// 任务编号，agent 顺手带上时会被记成人，它自己的 `status done` 于是把这一
-/// 轮取消掉），也不看任务绑在哪个会话上（agent 把任务 `assign` 到别处之后，
-/// 它自己仍然算 agent）。
-async fn caller(kernel: &RemoteKernel, given: Option<&str>) -> Result<(TaskId, LogAuthor)> {
-    let tasks = agent_session(kernel).await?;
-    let author = if tasks.is_some() {
-        LogAuthor::Agent
-    } else {
-        LogAuthor::Human
+/// 内核给 agent 的 shell 注入的 `$YOMI_SESSION_ID`（原样透传给 daemon 校验）。
+fn caller_session_id() -> Option<SessionId> {
+    let raw = std::env::var(kernel::utils::env::YOMI_SESSION_ID).ok()?;
+    let raw = raw.trim();
+    (!raw.is_empty()).then(|| SessionId::from(raw))
+}
+
+fn caller() -> Caller {
+    Caller::from_session(caller_session_id())
+}
+
+/// 省略 task id 时回查本会话在跑或唯一绑定的任务（给了 id 就直接用，
+/// 身份由 daemon 校验 `caller_session_id`）。
+async fn resolve_task_id(kernel: &RemoteKernel, given: Option<&str>) -> Result<TaskId> {
+    if let Some(raw) = given {
+        return parse_id(raw);
+    }
+    let Some(session) = caller_session_id() else {
+        anyhow::bail!(
+            "no task id given and this shell is not an agent session; pass one (see `yomi task list`)"
+        );
     };
-    let id = match given {
-        Some(raw) => parse_id(raw)?,
-        None => pick_task(tasks.as_ref().ok_or_else(|| {
-            anyhow::anyhow!("no task id given and this shell is not an agent session; pass one (see `yomi task list`)")
-        })?)?,
-    };
-    Ok((id, author))
+    let tasks = kernel
+        .tasks_of_session(&session)
+        .await
+        .context("Failed to resolve the current task from $YOMI_SESSION_ID")?;
+    pick_task(tasks.as_ref().ok_or_else(|| {
+        anyhow::anyhow!("session {session} is not known to this daemon; pass a task id")
+    })?)
 }
 
 /// 不带编号时认定「说的是哪件事」：正在跑的那一件；轮次已经收口、agent
@@ -160,9 +151,10 @@ pub struct CreateArgs {
     pub body: Option<String>,
     pub parent: Option<String>,
     pub project: Option<String>,
-    pub session: Option<String>,
+    pub assignee: Option<String>,
     pub source: Option<String>,
     pub start: bool,
+    pub json: bool,
 }
 
 pub async fn create(global: &GlobalArgs, args: CreateArgs) -> Result<()> {
@@ -189,24 +181,21 @@ pub async fn create(global: &GlobalArgs, args: CreateArgs) -> Result<()> {
             },
             project_id: args.project.map(|id| ProjectId::from(id.as_str())),
             working_dir,
-            session_id: args.session.map(|id| SessionId::from(id.as_str())),
+            session_id: args.assignee.map(|id| SessionId::from(id.trim())),
+            caller: caller(),
             template: None,
             start: args.start,
         })
         .await
         .context("Failed to create the task")?;
-    // 一行说完：脚本与 agent 常拿第一列当编号，多打一行会打乱它们的解析。
-    let note = if args.start {
-        match &task.session_id {
-            Some(session) => format!("  (handed to {session})"),
-            None => "  (handed to a new session)".to_string(),
-        }
-    } else if task.session_id.is_none() {
-        // agent 自己看到的也是这一行：它的评论只记账、不投递，所以写清是
-        // 「人」的评论才会把任务交出去。
-        "  (open — a comment from a human hands it to the agent)".to_string()
-    } else {
-        String::new()
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&task)?);
+        return Ok(());
+    }
+    // 一行说完：脚本与 agent 常拿第一列当编号，assignee 放末尾。
+    let note = match &task.session_id {
+        Some(session) => format!("  (assignee: {session})"),
+        None => "  (open — no assignee yet)".to_string(),
     };
     println!("#{}  {}{note}", task.id, task.title);
     Ok(())
@@ -345,6 +334,9 @@ fn print_detail(detail: &TaskDetail) {
     if let Some(sid) = &task.session_id {
         println!("session  : {sid}");
     }
+    if let Some(creator) = &task.creator_session_id {
+        println!("creator  : {creator}");
+    }
     if let Some(parent) = task.parent_id {
         println!("parent   : #{parent}");
     }
@@ -460,14 +452,18 @@ pub async fn comment(_global: &GlobalArgs, rest: Vec<String>, file: Option<Strin
         (_, Some(_)) => anyhow::bail!("--file takes no text argument"),
         _ => anyhow::bail!("usage: yomi task comment [<task-id>] <text> | --file <path>"),
     };
-    let (task_id, author) = caller(&kernel, id).await?;
+    let task_id = resolve_task_id(&kernel, id).await?;
+    let input = CommentInput {
+        body: text.trim().to_string(),
+        caller: caller(),
+    };
     let task = kernel
-        .task_comment(&task_id, author, text.trim().to_string())
+        .task_comment(&task_id, input)
         .await
         .context("Failed to write the comment")?;
     println!("#{}  comment recorded ({})", task.id, task.status.as_str());
     if task.is_terminal() {
-        println!("(task is closed — the agent was not woken)");
+        println!("(task is closed — no notification sent)");
     }
     Ok(())
 }
@@ -483,10 +479,9 @@ pub async fn update(
         anyhow::bail!("nothing to update: pass --title and/or --body");
     }
     let kernel = connect().await?;
-    // 身份和 comment / status 一样看调用方：agent 在轮内改文档不该记成「人」。
-    let (task_id, author) = caller(&kernel, Some(&id)).await?;
+    let task_id = parse_id(&id)?;
     let task = kernel
-        .task_update(&task_id, TaskEdit { title, body }, author)
+        .task_update(&task_id, TaskEdit { title, body }, caller())
         .await
         .context("Failed to update the task")?;
     println!("#{}  {}", task.id, task.title);
@@ -515,9 +510,8 @@ pub async fn assign(
         }
         _ => anyhow::bail!("pass exactly one of --session [<sess_…>] / --new"),
     };
-    let (_id, author) = caller(&kernel, Some(&id)).await?;
     let task = kernel
-        .task_assign(&task_id, target, author)
+        .task_assign(&task_id, target, caller())
         .await
         .context("Failed to move the task")?;
     println!(
@@ -528,7 +522,7 @@ pub async fn assign(
             .as_ref()
             .map_or("-".to_string(), ToString::to_string)
     );
-    println!("(moved — a comment from a human hands it to the agent)");
+    println!("(moved — a comment from a human or the creator hands it to the agent)");
     Ok(())
 }
 
@@ -553,9 +547,9 @@ pub async fn status(
     }
     let change =
         StatusChange::parse(&status, note, on, reason).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let (task_id, author) = caller(&kernel, id.as_deref()).await?;
+    let task_id = resolve_task_id(&kernel, id.as_deref()).await?;
     let task = kernel
-        .task_status(&task_id, change, author)
+        .task_status(&task_id, change, caller())
         .await
         .context("Failed to change the task status")?;
     println!("#{}  {}", task.id, task.status.as_str());

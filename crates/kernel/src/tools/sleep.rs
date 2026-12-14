@@ -42,7 +42,7 @@ impl SleepTool {
 /// mailbox and handled after the sleep; `Cancel` still works via the cancel
 /// token.
 fn should_wake(input: &AgentInput) -> bool {
-    matches!(input, AgentInput::Steer(_))
+    matches!(input, AgentInput::Steer { .. })
 }
 
 #[async_trait]

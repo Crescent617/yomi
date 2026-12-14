@@ -75,7 +75,7 @@ async fn test_exec_publishes_steer_to_target_agent() {
     assert_eq!(session_id, SessionId::from("sub_123"));
     assert!(matches!(
         input,
-        AgentInput::Steer(content)
+        AgentInput::Steer { content, .. }
             if content == vec![ContentBlock::Text {
                 text: "[From Agent: parent_session] Review complete\nFound two issues.".to_string(),
             }]

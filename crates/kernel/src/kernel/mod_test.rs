@@ -851,60 +851,129 @@ async fn preview_system_prompt_matches_spawn() {
 
 // ── 关停前置：stop_active_runs ─────────────────────────────────────
 
-/// 挂起 mock LLM：SSE 回首个 chunk 后保持连接不再写——agent 停在
-/// Streaming，直到 cancel 把流断开。返回监听地址。
-async fn hanging_llm_server() -> std::net::SocketAddr {
+const SSE_READ_TOOL_CALL: &str = concat!(
+    "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"stub\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"/nonexistent-yomi-test\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+    "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"stub\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+    "data: [DONE]\n\n"
+);
+const SSE_OK: &str = "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"stub\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"stub\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+const SSE_HANG_CHUNK: &str = "data: {\"id\":\"hang\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"stub\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"...\"},\"finish_reason\":null}]}\n\n";
+
+/// 脚本化 mock LLM：读完请求后调 `respond(第几次请求, 请求体)`；返回
+/// `Some(sse)` 写回并关闭，`None` 写首个 chunk 后挂起直到客户端断开。
+/// 返回监听地址、请求计数与请求体列表（供断言 steer 是否进入本轮）。
+/// 拦住首个模型请求的响应，让测试能在「首轮已在跑、下一步尚未发出」时注入 steer。
+#[derive(Default)]
+struct FirstRequestGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+async fn scripted_llm_server(
+    respond: impl FnMut(usize, &str) -> Option<&'static str> + Send + 'static,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    scripted_llm_server_gated(respond, None).await
+}
+
+async fn scripted_llm_server_gated(
+    respond: impl FnMut(usize, &str) -> Option<&'static str> + Send + 'static,
+    gate: Option<std::sync::Arc<FirstRequestGate>>,
+) -> (
+    std::net::SocketAddr,
+    std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                // 读完整请求（headers + body），避免客户端早夭。
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 8192];
-                let header_end = loop {
-                    let n = sock.read(&mut chunk).await.unwrap_or(0);
-                    if n == 0 {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let respond = Arc::new(Mutex::new(respond));
+    tokio::spawn({
+        let calls = Arc::clone(&calls);
+        let bodies = Arc::clone(&bodies);
+        async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let calls = Arc::clone(&calls);
+                let bodies = Arc::clone(&bodies);
+                let respond = Arc::clone(&respond);
+                let gate = gate.clone();
+                tokio::spawn(async move {
+                    // 读完整请求（headers + body），避免客户端早夭。
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let header_end = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) =
+                            buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+                        {
+                            break pos;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_length: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    while buf.len() - header_end < content_length {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let request_body = String::from_utf8_lossy(&buf[header_end..]).to_string();
+                    let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                    bodies.lock().unwrap().push(request_body.clone());
+                    if n == 1 {
+                        if let Some(g) = &gate {
+                            g.entered.notify_one();
+                            g.release.notified().await;
+                        }
+                    }
+                    let next = (respond.lock().unwrap())(n, &request_body);
+                    let Some(sse) = next else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n{SSE_HANG_CHUNK}"
+                        );
+                        if sock.write_all(resp.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        // 挂起：等客户端断开（cancel 后 agent drop 流），永不写 finish。
+                        let mut sink = [0u8; 64];
+                        let _ = sock.read(&mut sink).await;
                         return;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
-                    {
-                        break pos;
-                    }
-                };
-                let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
-                let content_length: usize = headers
-                    .lines()
-                    .find_map(|l| {
-                        l.to_ascii_lowercase()
-                            .strip_prefix("content-length:")
-                            .and_then(|v| v.trim().parse().ok())
-                    })
-                    .unwrap_or(0);
-                while buf.len() - header_end < content_length {
-                    let n = sock.read(&mut chunk).await.unwrap_or(0);
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                }
-                let body = "data: {\"id\":\"hang\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"stub\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"...\"},\"finish_reason\":null}]}\n\n";
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n{body}"
-                );
-                if sock.write_all(resp.as_bytes()).await.is_err() {
-                    return;
-                }
-                // 挂起：等客户端断开（cancel 后 agent drop 流），永不写 finish。
-                let mut sink = [0u8; 64];
-                let _ = sock.read(&mut sink).await;
-            });
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n{sse}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
         }
     });
-    addr
+    (addr, calls, bodies)
+}
+
+/// 挂起 mock LLM：SSE 回首个 chunk 后保持连接不再写——agent 停在
+/// Streaming，直到 cancel 把流断开。返回监听地址。
+async fn hanging_llm_server() -> std::net::SocketAddr {
+    scripted_llm_server(|_, _| None).await.0
 }
 
 /// 关停前置：在跑的 run 按 /stop 同路径停完、终态事件投递后 `stop()`
@@ -1387,6 +1456,727 @@ async fn session_title_is_generated_only_while_missing() {
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(title().await.as_deref(), Some("用户改名"));
     assert_eq!(bodies.lock().unwrap().len(), calls_after_first);
+
+    kernel.stop().await;
+}
+
+/// 同会话连派三件任务：取消排队的 #2 不停在跑的 #1；再取消在跑的 #1，
+/// 只停 #1 那一轮并接着跑 #3，#2 的排队信封已被撤回、不会复活。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_task_preserves_other_queued_tasks_and_running_turn() {
+    use crate::provider::ModelConfig;
+    use crate::tasks::{NewTask, StatusChange};
+
+    let addr = hanging_llm_server().await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut config = crate::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        ..Default::default()
+    };
+    config.models.clear();
+    config.models.push(ModelConfig {
+        name: "stub".to_string(),
+        model_id: "stub".to_string(),
+        endpoint: format!("http://{addr}"),
+        api_key: "stub".to_string(),
+        context_window: 128_000,
+        ..ModelConfig::default()
+    });
+    config.agent.default_model = "stub".to_string();
+    config.finalize();
+
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
+    kernel.start();
+
+    let sid = kernel
+        .create_session(super::CreateSessionInput {
+            origin: crate::storage::SessionOrigin::User,
+            project_id: None,
+            working_dir: Some(tmp.path().to_path_buf()),
+            auto_approve_level: None,
+            tool_blocklist: Vec::new(),
+            model_key: None,
+            context_window: None,
+        })
+        .await
+        .unwrap();
+
+    let create_started = |title: &str| {
+        let kernel = &kernel;
+        let sid = sid.clone();
+        let title = title.to_string();
+        async move {
+            kernel
+                .task_create(NewTask {
+                    title,
+                    session_id: Some(sid),
+                    start: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let queue_len = |kernel: &crate::Kernel, sid: &crate::types::SessionId| {
+        let mb = kernel.conductor.mailbox(sid).expect("mailbox exists");
+        async move { mb.snapshot().await.queue.len() }
+    };
+
+    let t1 = create_started("任务一").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !kernel.tasks().show(&t1.id).await.unwrap().running {
+        assert!(std::time::Instant::now() < deadline, "t1 never started");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let t2 = create_started("任务二").await;
+    let t3 = create_started("任务三").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while queue_len(&kernel, &sid).await != 2 {
+        assert!(std::time::Instant::now() < deadline, "t2/t3 not queued");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // 取消尚未开轮的 #2：只撤回它的排队信封，#1 照跑、#3 保留。
+    kernel
+        .task_status(
+            &t2.id,
+            StatusChange::Cancelled { note: None },
+            crate::tasks::Caller::default(),
+        )
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while queue_len(&kernel, &sid).await != 1 {
+        assert!(std::time::Instant::now() < deadline, "t2 not retracted");
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(kernel.tasks().show(&t1.id).await.unwrap().running);
+    assert!(kernel.conductor.is_running(&sid));
+    // 给错误的会话级取消留出传播窗口：#1 不得被 #2 的取消连带停掉。
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let d1 = kernel.tasks().show(&t1.id).await.unwrap();
+    assert!(d1.running, "取消排队的 #2 不得误停在跑的 #1");
+    assert!(
+        !d1.log
+            .iter()
+            .any(|e| e.kind == crate::storage::LogKind::TurnEnded),
+        "#1 在取消 #2 后不应出现 turn_ended"
+    );
+
+    // 取消在跑的 #1：停掉 #1 的挂起轮次，respawn 后接着跑 #3。
+    kernel
+        .task_status(
+            &t1.id,
+            StatusChange::Cancelled { note: None },
+            crate::tasks::Caller::default(),
+        )
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !kernel.tasks().show(&t3.id).await.unwrap().running {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "t3 never started after t1 cancel"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let d1 = kernel.tasks().show(&t1.id).await.unwrap();
+    assert!(!d1.running);
+    assert!(d1.log.iter().any(|e| {
+        e.kind == crate::storage::LogKind::TurnEnded && e.reason.as_deref() == Some("cancelled")
+    }));
+    let d2 = kernel.tasks().show(&t2.id).await.unwrap();
+    assert_eq!(d2.turns, 0, "撤回的 #2 不该再开轮");
+    assert!(kernel.tasks().show(&t3.id).await.unwrap().running);
+
+    kernel.stop().await;
+}
+
+/// 任务在 S1 排队未开轮时被 `assign` 换绑到 S2：非执行方结案仍要清掉
+/// S1 mailbox 里残留的信封，且不影响 S1 正在跑的其他任务。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_reassigned_task_retracts_queued_envelope_in_old_session() {
+    use crate::provider::ModelConfig;
+    use crate::tasks::{AssignTarget, NewTask, StatusChange};
+
+    let addr = hanging_llm_server().await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut config = crate::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        ..Default::default()
+    };
+    config.models.clear();
+    config.models.push(ModelConfig {
+        name: "stub".to_string(),
+        model_id: "stub".to_string(),
+        endpoint: format!("http://{addr}"),
+        api_key: "stub".to_string(),
+        context_window: 128_000,
+        ..ModelConfig::default()
+    });
+    config.agent.default_model = "stub".to_string();
+    config.finalize();
+
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
+    kernel.start();
+    let s1 = kernel
+        .create_session(super::CreateSessionInput {
+            origin: crate::storage::SessionOrigin::User,
+            project_id: None,
+            working_dir: Some(tmp.path().to_path_buf()),
+            auto_approve_level: None,
+            tool_blocklist: Vec::new(),
+            model_key: None,
+            context_window: None,
+        })
+        .await
+        .unwrap();
+    let s2 = kernel
+        .create_session(super::CreateSessionInput {
+            origin: crate::storage::SessionOrigin::User,
+            project_id: None,
+            working_dir: Some(tmp.path().to_path_buf()),
+            auto_approve_level: None,
+            tool_blocklist: Vec::new(),
+            model_key: None,
+            context_window: None,
+        })
+        .await
+        .unwrap();
+
+    let busy = kernel
+        .task_create(NewTask {
+            title: "S1 在跑".into(),
+            session_id: Some(s1.clone()),
+            start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !kernel.tasks().show(&busy.id).await.unwrap().running {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "busy task never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    let moved = kernel
+        .task_create(NewTask {
+            title: "待换绑".into(),
+            session_id: Some(s1.clone()),
+            start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mb1 = kernel.conductor.mailbox(&s1).expect("S1 mailbox");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while mb1.snapshot().await.queue.len() != 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "moved task not queued"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(mb1.has_task(moved.id).await);
+
+    kernel
+        .task_assign(
+            &moved.id,
+            AssignTarget::Session(s2.clone()),
+            crate::tasks::Caller::default(),
+        )
+        .await
+        .unwrap();
+    assert!(mb1.has_task(moved.id).await, "换绑不投递，旧会话信封仍在");
+
+    kernel
+        .task_status(
+            &moved.id,
+            StatusChange::Cancelled { note: None },
+            crate::tasks::Caller::default(),
+        )
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while mb1.has_task(moved.id).await {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "old session queued envelope not retracted"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(kernel.tasks().show(&busy.id).await.unwrap().running);
+    assert_eq!(kernel.tasks().show(&moved.id).await.unwrap().turns, 0);
+
+    kernel.stop().await;
+}
+
+/// 立即回 "ok" 并结束 SSE 的 mock LLM。
+async fn completing_llm_server() -> std::net::SocketAddr {
+    scripted_llm_server(|_, _| Some(SSE_OK)).await.0
+}
+
+/// 会话空闲时收到带任务来源的 `Steer`（人 / creator 评论兜底）：
+/// 拉起一轮普通回合，照常记 `turn_started` / `turn_ended(completed)`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn idle_task_steer_records_a_full_turn() {
+    use crate::agent::AgentInput;
+    use crate::provider::ModelConfig;
+    use crate::tasks::NewTask;
+    use crate::types::InputOrigin;
+
+    let addr = completing_llm_server().await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut config = crate::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        ..Default::default()
+    };
+    config.models.clear();
+    config.models.push(ModelConfig {
+        name: "stub".to_string(),
+        model_id: "stub".to_string(),
+        endpoint: format!("http://{addr}"),
+        api_key: "stub".to_string(),
+        context_window: 128_000,
+        ..ModelConfig::default()
+    });
+    config.agent.default_model = "stub".to_string();
+    config.finalize();
+
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
+    kernel.start();
+
+    let sid = kernel
+        .create_session(super::CreateSessionInput {
+            origin: crate::storage::SessionOrigin::User,
+            project_id: None,
+            working_dir: Some(tmp.path().to_path_buf()),
+            auto_approve_level: None,
+            tool_blocklist: Vec::new(),
+            model_key: None,
+            context_window: None,
+        })
+        .await
+        .unwrap();
+    let task = kernel
+        .task_create(NewTask {
+            title: "闲时纠偏".into(),
+            session_id: Some(sid.clone()),
+            start: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    kernel
+        .input_bus
+        .publish(
+            sid.clone(),
+            AgentInput::Steer {
+                content: vec![ContentBlock::Text {
+                    text: "空闲兜底开轮".into(),
+                }],
+                origin: Some(InputOrigin::Task {
+                    task_id: task.id,
+                    turn_seq: None,
+                }),
+            },
+        )
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let detail = kernel.tasks().show(&task.id).await.unwrap();
+        if detail.turns == 1 && !detail.running {
+            assert!(detail.log.iter().any(|e| {
+                e.kind == crate::storage::LogKind::TurnEnded
+                    && e.reason.as_deref() == Some("completed")
+            }));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "steer turn not settled"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    kernel.stop().await;
+}
+
+/// 库里有未收口的 `turn_started` 但内存没有活跃 agent（如 daemon 重启后）：
+/// `running` 只认 `Conductor` 的活跃轮次，不把历史账当成「在跑」。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dangling_db_turn_does_not_mark_task_running() {
+    use crate::provider::ModelConfig;
+    use crate::storage::TaskFilter;
+    use crate::tasks::NewTask;
+
+    let addr = completing_llm_server().await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut config = crate::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        ..Default::default()
+    };
+    config.models.clear();
+    config.models.push(ModelConfig {
+        name: "stub".to_string(),
+        model_id: "stub".to_string(),
+        endpoint: format!("http://{addr}"),
+        api_key: "stub".to_string(),
+        context_window: 128_000,
+        ..ModelConfig::default()
+    });
+    config.agent.default_model = "stub".to_string();
+    config.finalize();
+
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
+    kernel.start();
+    let sid = kernel
+        .create_session(super::CreateSessionInput {
+            origin: crate::storage::SessionOrigin::User,
+            project_id: None,
+            working_dir: Some(tmp.path().to_path_buf()),
+            auto_approve_level: None,
+            tool_blocklist: Vec::new(),
+            model_key: None,
+            context_window: None,
+        })
+        .await
+        .unwrap();
+    let task = kernel
+        .task_create(NewTask {
+            title: "悬空轮次".into(),
+            session_id: Some(sid.clone()),
+            start: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    kernel
+        .tasks()
+        .record_turn_started(&task.id, &sid)
+        .await
+        .unwrap();
+
+    let detail = kernel.tasks().show(&task.id).await.unwrap();
+    assert_eq!(detail.turns, 1, "历史账已记一轮");
+    assert!(
+        !detail.running,
+        "无活跃 agent 时未收口的 turn_started 不算在跑"
+    );
+    let list = kernel.tasks().list(&TaskFilter::default()).await.unwrap();
+    assert!(!list.iter().find(|r| r.task.id == task.id).unwrap().running);
+    assert!(kernel
+        .tasks()
+        .current(&sid)
+        .await
+        .unwrap()
+        .unwrap()
+        .running
+        .is_empty());
+
+    kernel.stop().await;
+}
+
+/// 任务 #1 在跑时收到同任务的 `Steer`（运行中评论纠偏当前轮）：
+/// 并入 #1 的下一次模型调用，不另起轮，收尾仍关 #1 且 `turns == 1`。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mid_turn_same_task_steer_injects_into_running_turn() {
+    use crate::agent::AgentInput;
+    use crate::event::{AgentEvent, AgentStatus, Event};
+    use crate::provider::ModelConfig;
+    use crate::storage::LogKind;
+    use crate::tasks::NewTask;
+    use crate::types::InputOrigin;
+    use std::sync::atomic::Ordering;
+
+    let gate = std::sync::Arc::new(FirstRequestGate::default());
+    let (addr, calls, bodies) = scripted_llm_server_gated(
+        |n, _| match n {
+            1 => Some(SSE_READ_TOOL_CALL),
+            _ => Some(SSE_OK),
+        },
+        Some(std::sync::Arc::clone(&gate)),
+    )
+    .await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut config = crate::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        ..Default::default()
+    };
+    config.models.clear();
+    config.models.push(ModelConfig {
+        name: "stub".to_string(),
+        model_id: "stub".to_string(),
+        endpoint: format!("http://{addr}"),
+        api_key: "stub".to_string(),
+        context_window: 128_000,
+        ..ModelConfig::default()
+    });
+    config.agent.default_model = "stub".to_string();
+    config.finalize();
+
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
+    kernel.start();
+    let mut events = kernel.event_bus().unwrap().subscribe_all();
+    let sid = kernel
+        .create_session(super::CreateSessionInput {
+            origin: crate::storage::SessionOrigin::User,
+            project_id: None,
+            working_dir: Some(tmp.path().to_path_buf()),
+            auto_approve_level: None,
+            tool_blocklist: Vec::new(),
+            model_key: None,
+            context_window: None,
+        })
+        .await
+        .unwrap();
+    let t1 = kernel
+        .task_create(NewTask {
+            title: "在跑".into(),
+            session_id: Some(sid.clone()),
+            start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // 首个请求在飞 = #1 已在跑且下一轮 steer 检查尚未发生。
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified())
+        .await
+        .expect("first request in flight");
+    kernel
+        .input_bus
+        .publish(
+            sid.clone(),
+            AgentInput::Steer {
+                content: vec![ContentBlock::Text {
+                    text: "同任务纠偏标记".into(),
+                }],
+                origin: Some(InputOrigin::Task {
+                    task_id: t1.id,
+                    turn_seq: None,
+                }),
+            },
+        )
+        .unwrap();
+    let mb = kernel.conductor.mailbox(&sid).expect("mailbox exists");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while mb.lens().await.0 == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("steer enqueued");
+    gate.release.notify_one();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!remaining.is_zero(), "t1 Stopped not observed");
+        if let Ok(Some((_, envelope))) = tokio::time::timeout(remaining, events.recv()).await {
+            if let Event::Agent(AgentEvent::Lifecycle {
+                state:
+                    AgentStatus::Stopped {
+                        origin: Some(InputOrigin::Task { task_id, turn_seq }),
+                        ..
+                    },
+            }) = envelope.event
+            {
+                assert_eq!(task_id, t1.id);
+                assert!(turn_seq.is_some(), "在跑轮次的 turn_seq 不应被 steer 清掉");
+                break;
+            }
+        }
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        bodies.lock().unwrap()[1].contains("同任务纠偏标记"),
+        "同任务评论应进入当前轮的第二次模型调用"
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let d1 = kernel.tasks().show(&t1.id).await.unwrap();
+        if d1.log.iter().any(|e| e.kind == LogKind::TurnEnded) {
+            assert_eq!(d1.turns, 1);
+            assert!(d1.log.iter().any(|e| {
+                e.kind == LogKind::TurnEnded && e.reason.as_deref() == Some("completed")
+            }));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "t1 turn_ended not recorded"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    kernel.stop().await;
+}
+
+/// 任务 #1 在跑时收到同会话任务 #2 的 `Steer`（异任务评论）：
+/// 不并入 #1 的当前轮；等 #1 收口后空闲起 #2 自己的一轮，各记各的轮次账。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mid_turn_cross_task_steer_waits_for_own_turn() {
+    use crate::agent::AgentInput;
+    use crate::event::{AgentEvent, AgentStatus, Event};
+    use crate::provider::ModelConfig;
+    use crate::storage::LogKind;
+    use crate::tasks::NewTask;
+    use crate::types::InputOrigin;
+    use std::sync::atomic::Ordering;
+
+    let gate = std::sync::Arc::new(FirstRequestGate::default());
+    let (addr, calls, bodies) = scripted_llm_server_gated(
+        |n, _| match n {
+            1 => Some(SSE_READ_TOOL_CALL),
+            _ => Some(SSE_OK),
+        },
+        Some(std::sync::Arc::clone(&gate)),
+    )
+    .await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut config = crate::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        ..Default::default()
+    };
+    config.models.clear();
+    config.models.push(ModelConfig {
+        name: "stub".to_string(),
+        model_id: "stub".to_string(),
+        endpoint: format!("http://{addr}"),
+        api_key: "stub".to_string(),
+        context_window: 128_000,
+        ..ModelConfig::default()
+    });
+    config.agent.default_model = "stub".to_string();
+    config.finalize();
+
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
+    kernel.start();
+    let mut events = kernel.event_bus().unwrap().subscribe_all();
+    let sid = kernel
+        .create_session(super::CreateSessionInput {
+            origin: crate::storage::SessionOrigin::User,
+            project_id: None,
+            working_dir: Some(tmp.path().to_path_buf()),
+            auto_approve_level: None,
+            tool_blocklist: Vec::new(),
+            model_key: None,
+            context_window: None,
+        })
+        .await
+        .unwrap();
+    let t1 = kernel
+        .task_create(NewTask {
+            title: "在跑".into(),
+            session_id: Some(sid.clone()),
+            start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let t2 = kernel
+        .task_create(NewTask {
+            title: "待办".into(),
+            session_id: Some(sid.clone()),
+            start: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified())
+        .await
+        .expect("first request in flight");
+    kernel
+        .input_bus
+        .publish(
+            sid.clone(),
+            AgentInput::Steer {
+                content: vec![ContentBlock::Text {
+                    text: "异任务评论标记".into(),
+                }],
+                origin: Some(InputOrigin::Task {
+                    task_id: t2.id,
+                    turn_seq: None,
+                }),
+            },
+        )
+        .unwrap();
+    let mb = kernel.conductor.mailbox(&sid).expect("mailbox exists");
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while mb.lens().await.0 == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("steer enqueued");
+    gate.release.notify_one();
+
+    let mut stopped_tasks = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while stopped_tasks.len() < 2 {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "both tasks should stop, got {stopped_tasks:?}"
+        );
+        if let Ok(Some((_, envelope))) = tokio::time::timeout(remaining, events.recv()).await {
+            if let Event::Agent(AgentEvent::Lifecycle {
+                state:
+                    AgentStatus::Stopped {
+                        origin: Some(InputOrigin::Task { task_id, .. }),
+                        ..
+                    },
+            }) = envelope.event
+            {
+                stopped_tasks.push(task_id);
+            }
+        }
+    }
+    assert_eq!(stopped_tasks, vec![t1.id, t2.id]);
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    {
+        let bodies = bodies.lock().unwrap();
+        assert!(
+            !bodies[1].contains("异任务评论标记"),
+            "#2 的评论不得被吞进 #1 的当前轮"
+        );
+        assert!(
+            bodies[2].contains("异任务评论标记"),
+            "#1 收口后应为 #2 独立起轮并携带其评论"
+        );
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let d1 = kernel.tasks().show(&t1.id).await.unwrap();
+        let d2 = kernel.tasks().show(&t2.id).await.unwrap();
+        let ended = |d: &crate::tasks::TaskDetail| {
+            d.log
+                .iter()
+                .any(|e| e.kind == LogKind::TurnEnded && e.reason.as_deref() == Some("completed"))
+        };
+        if ended(&d1) && ended(&d2) {
+            assert_eq!(d1.turns, 1);
+            assert_eq!(d2.turns, 1, "异任务评论必须给 #2 记下自己的一轮");
+            assert!(!d1.running && !d2.running);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "both turns should settle"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
 
     kernel.stop().await;
 }

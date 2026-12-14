@@ -284,6 +284,14 @@ pub enum AgentState {
     WindingDown,
 }
 
+/// 当前持有轮次的实时镜像（供 `Conductor` 判断任务是否在跑）。
+/// 出队即同步认领、`Stopped` 发射时同步清空，不经事件循环。
+#[derive(Debug, Clone)]
+pub struct ActiveTurn {
+    pub origin: crate::types::InputOrigin,
+    pub claimed_at: chrono::DateTime<chrono::Utc>,
+}
+
 impl AgentState {
     pub const fn as_str(&self) -> &'static str {
         match self {

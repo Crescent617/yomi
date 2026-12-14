@@ -11,16 +11,24 @@
 # 凭证）——本套件需要真实模型调用，没有凭证会大面积超时。
 #
 # 需要：target/debug/yomi（先 `cargo build -p cli`）。
-# 用法：evals/task-ledger-e2e.sh    （约 10 分钟，含 8 次真实模型调用）
+# 用法：evals/task-ledger-e2e.sh    （约 12 分钟，十余次真实模型调用）
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 YOMI="${YOMI:-$ROOT/target/debug/yomi}"
 [ -x "$YOMI" ] || { echo "build CLI first: cargo build -p cli"; exit 2; }
+YOMI="$(cd "$(dirname "$YOMI")" && pwd)/$(basename "$YOMI")"
 
 # ── 0. 隔离环境 ──
-# 从 yomi 会话里跑时进程环境自带 YOMI_DATA_DIR/YOMI_SOCKET，必须显式覆盖。
+# 从 yomi 会话里跑时进程环境自带 YOMI_*，必须显式覆盖/剥离，避免场景 1–10
+# 把外层会话误当调用方身份。
+unset YOMI_SESSION_ID
 E2E="$(mktemp -d /tmp/yomi-task-e2e.XXXXXX)"
+# agent 的 shell 工具继承 daemon 的 PATH：把被测二进制放到最前，避免落到
+# 系统里已安装的旧版 yomi（旧版不带 caller_session_id，测的就不是本代码）。
+mkdir -p "$E2E/bin"
+ln -sf "$YOMI" "$E2E/bin/yomi"
+export PATH="$E2E/bin:$PATH"
 DATA="$E2E/data"; mkdir -p "$DATA"
 SOCK="$E2E/daemon.sock"
 REAL_CONFIG="$HOME/.yomi/config.toml"
@@ -51,6 +59,7 @@ field_of()  { show "$1" | awk -F': *' -v key="$2" '{k=$1; gsub(/ +$/,"",k); if (
 show_has()  { local out; out=$(show "$1"); [[ $out == *"$2"* ]]; }
 log_has()   { local out; out=$(log_of "$1"); [[ $out == *"$2"* ]]; }
 blocked_has() { local out; out=$("$YOMI" task list --status blocked 2>/dev/null); [[ $out == *"$1"* ]]; }
+session_has() { local out; out=$("$YOMI" session cat --session "$1" 2>/dev/null); [[ $out == *"$2"* ]]; }
 
 wait_for() { # wait_for <描述> <超时秒> <命令>
   local desc=$1 timeout=$2; shift 2
@@ -63,10 +72,11 @@ wait_for() { # wait_for <描述> <超时秒> <命令>
 }
 
 HELP=$("$YOMI" task create --help 2>&1)
-[[ $HELP == *"--start"* ]] || { echo "stale binary (no task create --start): cargo build -p cli"; exit 2; }
+[[ $HELP == *"--start"* && $HELP == *"--assignee"* && $HELP == *"--json"* ]] \
+  || { echo "stale binary (need task create --start/--assignee/--json): cargo build -p cli"; exit 2; }
 
 test_daemon_pids() { # 只认本目录 data_dir 的那个 daemon，别碰生产
-  pgrep -f "target/debug/yomi daemon start" 2>/dev/null | while read -r p; do
+  pgrep -f "daemon start" 2>/dev/null | while read -r p; do
     ps eww -p "$p" 2>/dev/null | grep -q "YOMI_DATA_DIR=$DATA" && echo "$p"
   done
 }
@@ -150,7 +160,7 @@ wait_for "日志出现 turn ended (cancelled)" 60 "log_has $T5 'turn ended (canc
 
 echo "== 场景 6：assign 换绑会话（不投递）"
 T6=$("$YOMI" task create "E2E-6 换绑" --body "占位，不会被派发。" | awk 'NR==1 {print $1}' | tr -d '#')
-SID=$("$YOMI" session list 2>/dev/null | awk '/^sess_/ {print $1; exit}')
+SID=$("$YOMI" session list 2>/dev/null | awk '$1 ~ /^sess_/ {print $1; exit}')
 if [ -n "$T6" ] && [ -n "$SID" ]; then
   "$YOMI" task assign "$T6" --session "$SID" >/dev/null && ok "assign 到已有会话" || bad "assign"
   log_has "$T6" "assigned" && ok "日志记了改绑" || bad "改绑日志"
@@ -186,27 +196,39 @@ if [ -n "$T7" ]; then
   [ "$(status_of "$T7")" = open ] && ok "任务仍 open（没被误关）" || bad "任务状态 ($(status_of "$T7"))"
 fi
 
-echo "== 场景 8：连发两条评论，开轮与收口必须配对"
+echo "== 场景 8：连发两条评论（直接 steer），开轮与收口必须配对"
 T8=$("$YOMI" task create "E2E-8 连发" --body "每次收到消息都只回一句话，不要调用任何工具，也不要改任务状态。" --start | awk '{print $1}' | tr -d '#')
+S8=$(field_of "$T8" session)
 sleep 1
 "$YOMI" task comment "$T8" "第二条：再回一句话就行。" >/dev/null
 "$YOMI" task comment "$T8" "第三条：同样只回一句话。" >/dev/null
-# 队列排空后：开轮数 = 收口数，且没有半截的轮次
+# 评论走 steer：可能并入当前轮或合并起一轮，不保证一条评论一轮；
+# 不变量是两条都送达、开轮数 = 收口数、排空后不留半截轮次。
 pairs=0
 for i in $(seq 1 60); do
   L=$(log_of "$T8")
   started=$(echo "$L" | grep -c 'turn started')
   ended=$(echo "$L" | grep -c 'turn ended')
-  if [ "$started" -ge 2 ] && [ "$started" = "$ended" ]; then pairs=$((pairs+1)); else pairs=0; fi
+  if [ "$started" -ge 1 ] && [ "$started" = "$ended" ] && session_has "$S8" "第三条"; then
+    pairs=$((pairs+1))
+  else
+    pairs=0
+  fi
   [ "$pairs" -ge 3 ] && break
   sleep 2
 done
 L=$(log_of "$T8")
 started=$(echo "$L" | grep -c 'turn started')
 ended=$(echo "$L" | grep -c 'turn ended')
-[ "$started" -ge 2 ] && ok "跑了两轮以上（${started}）" || bad "只跑了 ${started} 轮"
+session_has "$S8" "第二条" && session_has "$S8" "第三条" && ok "两条 steer 评论都送达会话" || bad "评论未全部送达"
+[ "$started" -ge 1 ] && ok "至少跑了一轮（${started}）" || bad "没有开轮"
 [ "$started" = "$ended" ] && ok "开轮与收口配对（${started}/${ended}）" || bad "开轮 ${started} / 收口 ${ended} 不配对"
 show_has "$T8" "(running)" && bad "队列排空后仍显示在跑" || ok "队列排空后不在跑"
+
+# 确定性的空闲兜底：会话已空闲时人评论，必须独立起一轮并配对收口。
+BEFORE8=$(turns_of "$T8")
+"$YOMI" task comment "$T8" "第四条：空闲时再回一句话。" >/dev/null
+wait_for "空闲时人评论兜底起新轮并收口（轮次 +1）" 90 "[ \"\$(turns_of $T8)\" = \"$((BEFORE8+1))\" ] && [ \"\$(log_of $T8 | grep -c 'turn ended')\" = \"$((BEFORE8+1))\" ] && ! show_has $T8 '(running)'"
 
 echo "== 场景 9：改标题与正文（不动状态、不投递）"
 T9=$("$YOMI" task create "E2E-9 旧标题" --body "旧正文" | awk '{print $1}' | tr -d '#')
@@ -230,6 +252,73 @@ ERR=$("$YOMI" task create "$LONG_TITLE" 2>&1 >/dev/null; )
 ERR=$("$YOMI" task update "$T9" --body "$LONG_BODY" 2>&1 >/dev/null; )
 [[ $ERR == *"limit 800"* ]] && ok "超长正文报错并给出上限" || bad "超长正文（$ERR）"
 [ "$(field_of "$T9" status)" = open ] && ok "被拒的改动没落库" || bad "被拒的改动改了状态"
+
+echo "== 场景 11：creator 派单（--assignee / --json）+ 同会话多任务取消隔离 + 评论回报 creator"
+S1=$(field_of "$T1" session)
+J11A=$(YOMI_SESSION_ID="$S1" "$YOMI" task create "E2E-11a 多任务甲" --body "用 shell 运行 sleep 60，跑完再声明 done，不要提前结束。" --start --json)
+T11A=$(echo "$J11A" | sed -n 's/.*"id": \([0-9][0-9]*\).*/\1/p' | head -1)
+S2=$(echo "$J11A" | sed -n 's/.*"session_id": "\(sess_[^"]*\)".*/\1/p' | head -1)
+if [ -n "$T11A" ] && [ -n "$S2" ]; then
+  ok "--json 返回任务编号与 assignee 会话"
+else
+  bad "--json 解析（T11A=$T11A S2=$S2）"
+  echo "结果：PASS=${PASS} FAIL=${FAIL}"
+  exit 1
+fi
+[ -n "$S1" ] && [ "$(field_of "$T11A" creator)" = "$S1" ] && ok "agent 创建记下发起了 creator" || bad "creator 落库 ($(field_of "$T11A" creator))"
+
+OUT11B=$(YOMI_SESSION_ID="$S1" "$YOMI" task create "E2E-11b 多任务乙" --body "按顺序做两件事：1) 运行 \`yomi task comment \"乙有疑问\"\`；2) 运行 \`yomi task status done --note \"乙完成\"\`。不要做别的。" --assignee "$S2" --start)
+T11B=$(echo "$OUT11B" | awk '{print $1}' | tr -d '#')
+[[ $OUT11B == *"(assignee: $S2)"* ]] && ok "默认输出末尾带 assignee id" || bad "默认输出带 assignee ($OUT11B)"
+
+wait_for "甲开跑" 90 "log_has $T11A 'turn started' && show_has $T11A '(running)'"
+"$YOMI" task status cancelled "$T11A" --note "取消甲" >/dev/null && ok "取消在跑的甲" || bad "取消甲"
+wait_for "甲轮次按 cancelled 收口" 60 "log_has $T11A 'turn ended (cancelled)'"
+wait_for "同会话排队的乙不受影响、照常跑完" 180 "[ \"\$(status_of $T11B)\" = done ]"
+[ "$(status_of "$T11A")" = cancelled ] && [ "$(turns_of "$T11A")" = 1 ] && ok "甲未复活、未多跑" || bad "甲状态异常 ($(status_of "$T11A") / $(turns_of "$T11A"))"
+wait_for "乙评论经 Steer 送达 creator 会话" 90 "session_has '$S1' '乙有疑问'"
+
+echo "== 场景 12：creator 评论直接纠偏执行方当前轮"
+# steer 在下一步模型调用前注入：让执行方反复跑短命令，下一次迭代即吃到纠偏。
+T12=$(YOMI_SESSION_ID="$S1" "$YOMI" task create "E2E-12 运行中纠偏" --assignee "$S2" --body "用 shell 运行 sleep 3，跑完一次再单独发起下一次 sleep 3（不要合并成一条命令），连续跑满 20 次后才能用 CLI 声明 done。" --start | awk '{print $1}' | tr -d '#')
+wait_for "12 进入运行中" 90 "log_has $T12 'turn started' && show_has $T12 '(running)'"
+sleep 3
+if [ "$(status_of "$T12")" = open ] && show_has "$T12" "(running)"; then
+  ok "12 评论前仍在跑首轮"
+else
+  bad "12 评论前首轮已提前结束，无法验证运行中纠偏"
+fi
+YOMI_SESSION_ID="$S1" "$YOMI" task comment "$T12" "停止循环，直接运行 yomi task status done --note \"已纠偏\"" >/dev/null \
+  && ok "发送 creator 评论" || bad "发送 creator 评论"
+wait_for "纠偏后不等 20 次循环即完成" 90 "[ \"\$(status_of $T12)\" = done ]"
+log_has "$T12" "status → done  已纠偏" && ok "纠偏指令进入当前轮并生效" || bad "纠偏 note 落账"
+wait_for "12 唯一一轮按 completed 收口" 60 "log_has $T12 'turn ended (completed)' && ! show_has $T12 '(running)'"
+[ "$(turns_of "$T12")" = 1 ] && ok "纠偏并入当前轮，未另起第二轮" || bad "纠偏另起了轮次 ($(turns_of "$T12"))"
+
+echo "== 场景 13：执行方在跑甲时收到乙的评论，乙不被吞进甲当前轮、随后独立起轮"
+T13B=$(YOMI_SESSION_ID="$S1" "$YOMI" task create "E2E-13b 待办乙" --assignee "$S2" --body "只回一句话，然后用 CLI 声明 done（--note 写「乙独立跑完」）。" | awk '{print $1}' | tr -d '#')
+T13A=$(YOMI_SESSION_ID="$S1" "$YOMI" task create "E2E-13a 在跑甲" --assignee "$S2" --body "用 shell 运行 sleep 3，跑完一次再单独发起下一次 sleep 3，连续跑满 5 次后用一句话回答「甲收到」。不要调用任何 yomi task 命令。" --start | awk '{print $1}' | tr -d '#')
+wait_for "13a 进入运行中" 90 "log_has $T13A 'turn started' && show_has $T13A '(running)'"
+YOMI_SESSION_ID="$S1" "$YOMI" task comment "$T13B" "现在轮到乙了。" >/dev/null \
+  && ok "13a 运行中评论 13b" || bad "13a 运行中评论 13b"
+wait_for "13b 在 13a 收口后独立跑完并声明 done" 180 "[ \"\$(status_of $T13B)\" = done ]"
+wait_for "13b 唯一一轮按 completed 收口" 60 "log_has $T13B 'turn ended (completed)' && ! show_has $T13B '(running)'"
+[ "$(turns_of "$T13B")" = 1 ] && ok "13b 拿到自己的一轮（未被吞进 13a）" || bad "13b 轮次数异常 ($(turns_of "$T13B"))"
+[ "$(turns_of "$T13A")" = 1 ] && ok "13a 也恰好一轮" || bad "13a 轮次数异常 ($(turns_of "$T13A"))"
+
+echo "== 场景 14：blocked 无备注重开带回阻塞原因 + creator 回报带操作者"
+T14=$(YOMI_SESSION_ID="$S1" "$YOMI" task create "E2E-14 无备注重开" --assignee "$S2" --body "第一步：运行 yomi task status blocked --on environment --reason \"缺网关凭证X\"，然后结束本轮。之后若收到复工信封，按信封「这一轮的输入」处理，直接用 CLI 声明 done（--note 写「已继续」），不要做别的。" --start | awk '{print $1}' | tr -d '#')
+wait_for "14 报阻塞且 creator 收到带操作者的回报" 150 "[ \"\$(status_of $T14)\" = blocked:environment ] && session_has $S1 '执行方：状态 → blocked:environment'"
+wait_for "14 首轮收口" 60 "log_has $T14 'turn ended (completed)' && ! show_has $T14 '(running)'"
+if session_has "$S2" '继续处理。上次阻塞原因：缺网关凭证X'; then
+  bad "14 前置：首轮不应出现重开触发语"
+else
+  ok "14 首轮不含重开触发语"
+fi
+"$YOMI" task status open "$T14" >/dev/null && ok "14 无备注 status open" || bad "14 status open"
+wait_for "复工信封带回上次阻塞原因" 60 "session_has $S2 '继续处理。上次阻塞原因：缺网关凭证X'"
+wait_for "14 据阻塞上下文继续并完成（第二轮）" 150 "[ \"\$(status_of $T14)\" = done ] && [ \"\$(turns_of $T14)\" = 2 ]"
+wait_for "creator 收到执行方 done 回报" 60 "session_has $S1 '执行方：状态 → done'"
 
 echo
 echo "结果：PASS=${PASS} FAIL=${FAIL}"

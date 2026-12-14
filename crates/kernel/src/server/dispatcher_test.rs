@@ -839,9 +839,18 @@ async fn test_task_wire_round_trip() {
     assert!(detail.children.is_empty());
     assert_eq!(detail.turns, 0);
 
-    // agent 写的评论只记账。
+    // agent 写的评论只记账（旧客户端只传 author、未传 caller_session_id）。
     let commented = client
-        .task_comment(&task.id, LogAuthor::Agent, "跑完一半".into())
+        .task_comment(
+            &task.id,
+            crate::tasks::CommentInput {
+                body: "跑完一半".into(),
+                caller: crate::tasks::Caller {
+                    session_id: None,
+                    fallback_author: Some(LogAuthor::Agent),
+                },
+            },
+        )
         .await
         .unwrap();
     assert_eq!(commented.status, crate::storage::TaskStatus::Open);
@@ -852,7 +861,10 @@ async fn test_task_wire_round_trip() {
             StatusChange::Done {
                 note: Some("好了".into()),
             },
-            LogAuthor::Human,
+            crate::tasks::Caller {
+                session_id: None,
+                fallback_author: Some(LogAuthor::Human),
+            },
         )
         .await
         .unwrap();
@@ -868,6 +880,110 @@ async fn test_task_wire_round_trip() {
         client.tasks_of_session(&SessionId::new()).await.unwrap(),
         None
     );
+
+    shutdown.cancel();
+}
+
+/// 新客户端经 wire 传 `caller_session_id`：creator 落库、assignee
+/// 评论路由到 creator、creator 评论直接带任务 origin `Steer` 给 assignee、
+/// `update` 也按会话记为 agent。
+#[tokio::test]
+async fn test_task_caller_wire_round_trip() {
+    use crate::agent::AgentInput;
+    use crate::kernel::CreateSessionInput;
+    use crate::storage::{LogAuthor, SessionOrigin};
+    use crate::tasks::{Caller, CommentInput, NewTask, TaskEdit};
+    use crate::types::InputOrigin;
+
+    let (client, kernel, _tmp, shutdown) = setup_with_restart_tx(None).await;
+    async fn new_session(client: &RemoteKernel) -> SessionId {
+        client
+            .create_session(CreateSessionInput {
+                origin: SessionOrigin::User,
+                project_id: None,
+                working_dir: None,
+                auto_approve_level: None,
+                tool_blocklist: Vec::new(),
+                model_key: None,
+                context_window: None,
+            })
+            .await
+            .unwrap()
+    }
+    let creator = new_session(&client).await;
+    let assignee = new_session(&client).await;
+    let mut rx = kernel.test_input_bus().subscribe_all();
+    async fn recv_input(
+        rx: &mut crate::comms::input_bus::InputBusSubscriber,
+    ) -> (SessionId, crate::agent::AgentInput) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("input published within 2s")
+            .expect("input bus open")
+    }
+
+    let task = client
+        .task_create(NewTask {
+            title: "派单".into(),
+            session_id: Some(assignee.clone()),
+            caller: Caller::from_session(Some(creator.clone())),
+            start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(task.creator_session_id.as_ref(), Some(&creator));
+    let (sid, input) = recv_input(&mut rx).await;
+    assert_eq!(sid, assignee);
+    assert!(matches!(input, AgentInput::User { .. }));
+
+    client
+        .task_comment(
+            &task.id,
+            CommentInput {
+                body: "请确认口径".into(),
+                caller: Caller::from_session(Some(assignee.clone())),
+            },
+        )
+        .await
+        .unwrap();
+    let (sid, input) = recv_input(&mut rx).await;
+    assert_eq!(sid, creator);
+    assert!(matches!(input, AgentInput::Steer { origin: None, .. }));
+
+    client
+        .task_comment(
+            &task.id,
+            CommentInput {
+                body: "用 mock".into(),
+                caller: Caller::from_session(Some(creator.clone())),
+            },
+        )
+        .await
+        .unwrap();
+    let (sid, input) = recv_input(&mut rx).await;
+    assert_eq!(sid, assignee);
+    assert!(matches!(
+        input,
+        AgentInput::Steer {
+            origin: Some(InputOrigin::Task { task_id, .. }),
+            ..
+        } if task_id == task.id
+    ));
+
+    client
+        .task_update(
+            &task.id,
+            TaskEdit {
+                title: Some("新标题".into()),
+                body: None,
+            },
+            Caller::from_session(Some(creator)),
+        )
+        .await
+        .unwrap();
+    let detail = client.task_show(&task.id).await.unwrap();
+    assert_eq!(detail.log[0].author, LogAuthor::Agent);
 
     shutdown.cancel();
 }

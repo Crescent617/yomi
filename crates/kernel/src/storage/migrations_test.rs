@@ -455,3 +455,36 @@ async fn migration_30_adds_the_task_ledger_without_touching_other_tables() {
     // 重跑一次不炸（视图是 DROP IF EXISTS 后重建的）。
     run_migrations(&pool).await.unwrap();
 }
+
+#[tokio::test]
+async fn migration_31_adds_creator_session_id_preserving_existing_tasks() {
+    let pool = create_test_pool().await;
+    run_migrations(&pool).await.unwrap();
+
+    // 回到 v30：去掉 v31 的列与迁移记录，插一条存量任务再升级。
+    sqlx::query("ALTER TABLE tasks DROP COLUMN creator_session_id")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM _schema_migrations WHERE version = 31")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO tasks (title, status, source, created_at, updated_at) \
+         VALUES ('旧任务', 'open', 'cli', '2026-12-14T00:00:00Z', '2026-12-14T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    run_migrations(&pool).await.unwrap();
+
+    assert_eq!(get_current_version(&pool).await.unwrap(), 31);
+    let creator: Option<String> =
+        sqlx::query_scalar("SELECT creator_session_id FROM tasks WHERE title = '旧任务'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(creator, None, "存量任务的 creator 为空（按人创建处理）");
+}

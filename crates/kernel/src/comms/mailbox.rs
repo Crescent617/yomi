@@ -4,7 +4,7 @@ use tokio::sync::Mutex;
 use tokio::sync::Notify;
 
 use crate::agent::AgentInput;
-use crate::types::{ContentBlock, MailboxItemId};
+use crate::types::{ContentBlock, InputOrigin, MailboxItemId, TaskId};
 
 /// 与 Agent 1:1 绑定的收件箱：steer 高优先级，在 Streaming 前批量消费；
 /// normal 普通消息，Idle 时逐条消费。旁问（btw）不经这里——它由
@@ -31,6 +31,21 @@ impl MailboxEntry {
             input,
         }
     }
+}
+
+/// steer 拉取时机：空闲起新轮，或并入正在跑的一轮。
+#[derive(Clone, Copy)]
+enum SteerMode<'a> {
+    StartTurn,
+    DuringTurn(Option<&'a InputOrigin>),
+}
+
+fn is_task_input(input: &AgentInput, task_id: TaskId) -> bool {
+    let origin = match input {
+        AgentInput::User { origin, .. } | AgentInput::Steer { origin, .. } => origin,
+        _ => return false,
+    };
+    matches!(origin, Some(InputOrigin::Task { task_id: tid, .. }) if *tid == task_id)
 }
 
 /// 管理面暴露的条目类别：steer（优先队列）/ queue（normal 里的用户消息）。
@@ -114,7 +129,11 @@ impl Mailbox {
     }
 
     pub async fn push(&self, input: AgentInput) {
-        self.normal.lock().await.push_back(MailboxEntry::new(input));
+        if matches!(input, AgentInput::Steer { .. }) {
+            self.steer.lock().await.push_back(MailboxEntry::new(input));
+        } else {
+            self.normal.lock().await.push_back(MailboxEntry::new(input));
+        }
         self.notify.notify_one();
     }
 
@@ -129,34 +148,76 @@ impl Mailbox {
     }
 
     pub async fn push_steer(&self, content: Vec<ContentBlock>) {
-        self.steer
-            .lock()
-            .await
-            .push_back(MailboxEntry::new(AgentInput::Steer(content)));
-        self.notify.notify_one();
+        self.push(AgentInput::steer(content)).await;
     }
 
-    /// Consume up to `count` queued steer messages and separate each message with a blank line.
-    pub async fn try_pull_steer(&self, count: usize) -> Vec<ContentBlock> {
-        let mut q = self.steer.lock().await;
-        let n = count.min(q.len());
-        let messages: Vec<_> = q.drain(..n).collect();
-        let mut merged = Vec::new();
+    /// 空闲起轮：批量消费与首条同来源的连续 steer，合并文本并带回该来源。
+    /// 不同任务的评论各自留待后续轮次，避免合并后丢掉任务来源与轮次账。
+    pub async fn try_pull_steer(&self, count: usize) -> (Vec<ContentBlock>, Option<InputOrigin>) {
+        self.pull_steer(count, SteerMode::StartTurn).await
+    }
 
-        for (index, entry) in messages.into_iter().enumerate() {
-            let AgentInput::Steer(message) = entry.input else {
+    /// 轮次进行中：只消费无来源的 steer，以及与当前轮同任务的 steer；
+    /// 其他任务的 steer 留在队列里，等空闲时独立起轮。
+    pub async fn try_pull_turn_steer(
+        &self,
+        count: usize,
+        current: Option<&InputOrigin>,
+    ) -> (Vec<ContentBlock>, Option<InputOrigin>) {
+        self.pull_steer(count, SteerMode::DuringTurn(current)).await
+    }
+
+    async fn pull_steer(
+        &self,
+        count: usize,
+        mode: SteerMode<'_>,
+    ) -> (Vec<ContentBlock>, Option<InputOrigin>) {
+        let mut q = self.steer.lock().await;
+        let mut batch_origin: Option<Option<InputOrigin>> = None;
+        let mut merged = Vec::new();
+        let mut origin = None;
+        let mut taken = 0;
+
+        for entry in q.iter() {
+            if taken >= count {
+                break;
+            }
+            let AgentInput::Steer {
+                content: message,
+                origin: entry_origin,
+            } = &entry.input
+            else {
                 debug_assert!(false, "steer queue holds only Steer inputs");
-                continue;
+                break;
             };
-            if index > 0 {
+            let accepted = match (mode, &batch_origin) {
+                (SteerMode::StartTurn, None) => true,
+                (SteerMode::StartTurn, Some(batch)) => match (batch, entry_origin) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.same_source(b),
+                    _ => false,
+                },
+                (SteerMode::DuringTurn(current), _) => entry_origin
+                    .as_ref()
+                    .is_none_or(|o| current.is_some_and(|c| c.same_source(o))),
+            };
+            if !accepted {
+                break;
+            }
+            if batch_origin.is_none() {
+                batch_origin = Some(entry_origin.clone());
+                origin.clone_from(entry_origin);
+            }
+            if taken > 0 {
                 merged.push(ContentBlock::Text {
                     text: "\n\n".to_string(),
                 });
             }
-            merged.extend(message);
+            merged.extend(message.iter().cloned());
+            taken += 1;
         }
-
-        merged
+        q.drain(..taken);
+        (merged, origin)
     }
 
     /// 批量消费 normal，最多 `count` 条 `AgentInput`
@@ -189,7 +250,9 @@ impl Mailbox {
     pub async fn snapshot(&self) -> MailboxSnapshot {
         let item = |kind: MailboxItemKind, entry: &MailboxEntry| -> Option<MailboxItem> {
             let blocks: &[ContentBlock] = match &entry.input {
-                AgentInput::Steer(blocks)
+                AgentInput::Steer {
+                    content: blocks, ..
+                }
                 | AgentInput::User {
                     content: blocks, ..
                 } => blocks,
@@ -242,6 +305,33 @@ impl Mailbox {
         let mut q = self.normal.lock().await;
         let index = q.iter().position(|e| &e.id == id)?;
         Some(q.remove(index).expect("index from position").input)
+    }
+
+    /// 是否还有该任务的未消费信封（供 `CancelTask` 定位目标会话）。
+    pub async fn has_task(&self, task_id: TaskId) -> bool {
+        for q in [&self.steer, &self.normal] {
+            if q.lock()
+                .await
+                .iter()
+                .any(|e| is_task_input(&e.input, task_id))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 按任务撤回未消费的信封（`CancelTask`）：只动来源为 `task_id` 的
+    /// `User` / `Steer` 条目，同会话其他任务与普通消息原样保留。
+    pub async fn retract_task(&self, task_id: TaskId) -> usize {
+        let mut removed = 0;
+        for q in [&self.steer, &self.normal] {
+            let mut q = q.lock().await;
+            let before = q.len();
+            q.retain(|e| !is_task_input(&e.input, task_id));
+            removed += before - q.len();
+        }
+        removed
     }
 
     /// 按范围清空（管理面操作；不同于 cancel 的全清，不影响 agent 运行）。

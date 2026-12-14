@@ -348,31 +348,30 @@ pub trait KernelApi: Send + Sync {
     async fn task_comment(
         &self,
         id: &crate::types::TaskId,
-        author: crate::storage::LogAuthor,
-        content: String,
+        input: crate::tasks::CommentInput,
     ) -> Result<crate::storage::Task>;
     async fn task_status(
         &self,
         id: &crate::types::TaskId,
         change: crate::tasks::StatusChange,
-        by: crate::storage::LogAuthor,
+        caller: crate::tasks::Caller,
     ) -> Result<crate::storage::Task>;
     /// 改标题 / 正文（不动状态、不投递）。
     async fn task_update(
         &self,
         id: &crate::types::TaskId,
         edit: crate::tasks::TaskEdit,
-        by: crate::storage::LogAuthor,
+        caller: crate::tasks::Caller,
     ) -> Result<crate::storage::Task>;
     /// 改绑会话（不投递）。
     async fn task_assign(
         &self,
         id: &crate::types::TaskId,
         target: crate::tasks::AssignTarget,
-        by: crate::storage::LogAuthor,
+        caller: crate::tasks::Caller,
     ) -> Result<crate::storage::Task>;
     /// 会话 → 任务（agent 轮内用 `YOMI_SESSION_ID` 解析身份）：`running` 是
-    /// 挂着未收口轮次的，`bound` 是绑定在本会话上、还没结案的。
+    /// 当前正在执行的活跃轮次，`bound` 是绑定在本会话上、还没结案的。
     /// `None` = 这个 daemon 不认识该会话。
     async fn tasks_of_session(
         &self,

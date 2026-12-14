@@ -16,18 +16,20 @@
 
 ## 数据
 
-两张表进 `yomi.db`（`storage/task/`，迁移 v30 `task_ledger`）：
+两张表进 `yomi.db`（`storage/task/`，迁移 v30 `task_ledger` 建表，v31
+`task_creator_session` 增加发起方列）：
 
 - `tasks`：`id`（自增主键，给人看也用它）/ `title` / `body` / `status` / `blocked_on` /
-  `blocked_reason` / `blocked_at` / `parent_id` / `depth` / `session_id` /
+  `blocked_reason` / `blocked_at` / `parent_id` / `depth` / `session_id`（执行方
+  assignee）/ `creator_session_id`（发起方，可空，创建后不变）/
   `template`（JSON）/ `project_id` / `working_dir` / `source` / 时间列
 - `task_log`：`task_id` / `seq`（任务内自增，主键的一部分）/ `kind` /
   `author` / `body` / `session_id` / `reason` / `ref_seq`（收尾指回它关的那
   一轮）/ `created_at`
 
-日志只追加，永不改写；`seq` 由 `MAX(seq)+1` 在同一事务里分配。「还没收口的
-轮次」是读侧的核心定义（在跑 = 有它），四处查询要用，建成视图
-`task_open_turn`，只有一份定义。
+日志只追加，永不改写；`seq` 由 `MAX(seq)+1` 在同一事务里分配。视图
+`task_open_turn`（有 `turn_started` 且无指回它的 `turn_ended`）只用于
+轮次历史账：幂等收口与启动对账。它不参与「在不在跑」的判定。
 
 改任务行与写日志是**一个事务**，而且每个写入只动自己那几列（`save_doc` /
 `save_status` / `save_session`，各自收下这次要写的日志）：进程在中间死不会留下
@@ -57,10 +59,12 @@ task 四态：`open` / `blocked` / `done` / `cancelled`。`done` / `cancelled`
 是终态，不给 reopen（要重做就新建一条）。「Reopen」只出现在 `blocked` 上：
 它是「这个问题解决了，回到 open 继续」，不是把结案翻回去。
 
-**没有 doing。** 「正在做」= 有一轮开了还没收口（`turn_started` 在、且没有
-一条指回它的 `turn_ended`）。列表上的 `running` 就是它；`last_turn` 给「跑过
-但没结案」用（还在跑 = `turn_started`，跑过且没有开着的 = `turn_ended`）。
-轮次数 = `turn_started` 的条数。
+**没有 doing。** 「正在做」（列表与详情上的 `running` / `running_since`）
+是纯内存状态：由 `Conductor` 实现 `TaskRuntime`，看活跃 agent 当前持有的
+轮次来源（出队即认领、`Stopped` 发射时清空）。daemon 重启后没有活跃 agent，
+`running` 全为 `false`，不等历史轮次收口。落库的 `turn_started` / `turn_ended`
+只作轮次历史账：`last_turn` 给「跑过但没结案」用（最近一轮未收口 =
+`turn_started`，已收口 = `turn_ended`），轮次数 = `turn_started` 的条数。
 
 `blocked` 是唯一带附加字段的状态：`blocked_on` 说卡在谁身上
 （`human` / `dependency` / `environment`），`blocked_reason` 说卡在什么上。
@@ -74,20 +78,26 @@ task 四态：`open` / `blocked` / `done` / `cancelled`。`done` / `cancelled`
 
 | 动作 | 谁做 | 结果 |
 |---|---|---|
-| 写评论 | 人 | 记日志 + 投一条 `AgentInput::User`（`origin: Task { task_id, turn_seq }`） |
-| 写评论 | agent | 只记日志，不投递（它自己在跑，投递会自激） |
+| 写评论 | 人 / 发起方 | 记日志 + 直接 `Steer` 执行方（同任务运行中纠偏当前轮；异任务运行中或空闲时独立起轮） |
+| 写评论 | 执行方 | 记日志 + 通知发起方会话（无任务 origin 的 `Steer`） |
+| 写评论 | 第三方 agent | 只记日志，不投递、不解封 |
 | 写评论 | 终态任务 | 只记日志，不唤醒 |
-| 写评论 | blocked 任务 | 记日志 + 自动回到 `open`（记一条 `status` 日志）+ 投递 |
+| 写评论 | blocked 任务 | 人 / 发起方评论时记日志 + 自动回到 `open`（记一条 `status` 日志）+ 投递 |
 
-投递走普通队列：会话空闲就起一轮，正在跑就排在下一轮开始前。想插进当前
-这一轮，用 `yomi session send --steer`（那是聊天面板的能力，不在任务面板）。
-任务信封不参与 steer 提升——steer 不带 origin，提升后这一轮结束收不了口。
+新派任务（`create --start`）与直接重开（仅限 `blocked` 任务 `status open`）
+走普通队列（`AgentInput::User` + `Task` origin）：会话空闲就起一轮，正在跑
+就排在下一轮开始前，逐件独立开轮。评论走带 `Task` origin 的 `Steer`：
+mailbox 运行中只把同任务评论并入当前轮，异任务评论与同来源批次留待空闲
+各自独立起轮，不丢 origin、不串轮次账；发给发起方的回报走无 origin 的
+`Steer`，不污染发起方的轮次账。完整的角色、路由表与多任务隔离规则见
+`task-communication.md`。
 
-**先建卡、后绑会话**：`create` 不给 `--session` 时 `tasks.session_id` 是空的，
-谁要认领就 `assign`（在会话里跑 `yomi task assign <编号> --session`，不带值
-绑的是自己那个会话）。`assign` 只改绑定、不投递：绑完之后那个会话里的普通
-对话轮不是任务轮——不记 `turn_started`、`turns` 不涨、面板上也不会显示
-「在跑」。要正规的任务轮，让人写一条评论（人评论会投递，带 `origin`）。
+**先建卡、后绑会话**：`create` 不给 `--assignee` 时 `tasks.session_id` 是空的，
+首次投递时按模板新建，或由谁认领就 `assign`（在会话里跑
+`yomi task assign <编号> --session`，不带值绑的是自己那个会话）。`assign` 只改
+绑定、不投递：绑完之后那个会话里的普通对话轮不是任务轮——不记 `turn_started`、
+`turns` 不涨、面板上也不会显示「在跑」。要正规的任务轮，让人或发起方写一条
+评论（会投递，带 `origin`）。
 
 ## 执行身份
 
@@ -101,14 +111,17 @@ mailbox / turn，`AgentStatus::Stopped` 原样带回。三个用处：
   轮**：同一会话连跑两轮时，前一轮晚到的收尾关它自己，既不会关掉后一轮，也
   不会因为「已经不是最新一轮」被丢掉。认不出是哪一轮（记开始那笔失败/超时）
   就不猜，留着让启动对账收拾；
-- 人结案时向那一轮所在的会话发 `Cancel`（看 `turn_started` 记的会话，不是
-  任务当前绑定的会话——`assign` 之后旧会话上的轮次也要停得掉）。
+- 非执行方结案时发 `AgentInput::CancelTask { task_id }`（发往内存中正在跑
+  该任务的会话、mailbox 里还有该任务未消费信封的会话，以及当前绑定会话）：
+  只撤回该任务的排队信封，且仅在在跑轮次属于该任务时停轮，保留同会话其他
+  任务的排队项。
 
 **身份看调用方**：agent 的 shell 带着内核注入的 `YOMI_SESSION_ID`，人从终端
-敲命令没有；「带着它、且这个 daemon 认得那个会话」= agent 写的。不看命令里给
-没给 id，也不看任务绑定在哪个会话（`assign` 之后 agent 自己的命令仍算 agent）。
-`SessionTasks` 只用来在轮次收口之后回查「说的是哪件事」，它回 `null` 表示这个
-daemon 不认识该会话。
+敲命令没有；「带着它、且这个 daemon 认得那个会话」= agent 写的。子代理
+（subagent）归到它的父会话：子代理代报评论或结案等同父会话本人操作。不看
+命令里给没给 id，也不看任务绑定在哪个会话（`assign` 之后 agent 自己的命令
+仍算 agent）。`SessionTasks` 只用来在轮次收口之后回查「说的是哪件事」，它回
+`null` 表示这个 daemon 不认识该会话。
 
 ## 兜底
 
@@ -133,31 +146,32 @@ mailbox 被清（`/stop`、撤条目）不需要额外记账：输入还没被�
 
 **轮内不需要 id。** 内核给 shell 注入 `YOMI_SESSION_ID`（已有），
 `comment` / `status` 缺 task id 时用 `TaskCurrent` 回查「这个会话在说哪件
-事」：先看 `running`（挂着未收口轮次的那件），轮次收口之后退到 `bound`
+事」：先看 `running`（内存中正在跑的那件），轮次收口之后退到 `bound`
 （本会话绑着、还没结案的任务）里唯一的那件。同一会话挂着多件时命令列出候选、
 要求显式给 id。
 
-信封里，人刚写的那条评论单独列在「这一轮的输入」，更早的评论按旧 → 新排在
-后面，每条压成一行（多行会把列表的破折号打断）。
+信封里，本轮触发的那条评论（或重开说明）单独列在「这一轮的输入」，更早的
+评论按旧 → 新排在后面，每条压成一行（多行会把列表的破折号打断）。
 
 账本故意不进系统提示：它要说的事全部随 `[task #N]` 信封逐轮到达，而系统提示
 讲的是「agent 怎么工作」这类长期不变的东西。一条规则只写一处，政策变了不会
 出现两版说法。
 
-信封只催状态流转，不催评论：结论写在 `--note` 里，账本少一半重复。note 是
-给人读的结论（几行都行，与评论同一个 2000 字上限），长材料写文件、note 里给
-路径。信封的原文只有一处：`TaskService::envelope`。
+信封示例命令固定带 `#id`（同会话多任务不歧义），并附
+`yomi task list --session --active`；note 是给人读的结论（几行都行，与评论
+同一个 2000 字上限），长材料写文件、note 里给路径。信封与投递路由的原文在
+`tasks/notify.rs`。
 
 ## 界面
 
-面板与 CLI 读同一份账本，看得见的功能面见 `yomi doc task`；这里只记设计约束：
+面板与 CLI 读同一份账本，看得见的功能面见 `yomi doc tasks`；这里只记设计约束：
 
 - 每格的任务由后端筛（`TaskFilter::active_only` / `status`），列表条数不被结案
   的任务占掉；格上那个数字来自一次按状态分组的计数（`TaskStore::counts`），与
   列表的条数上限无关。搜索只在当前这一格的结果里找。
 - 一次取 200 条；到顶时列表末尾给「Load more」，把上限加一页重取——顺序在后端
   且稳定，重取等价于翻页，所以没做游标。抽屉展开时这一行不折行：格子横向滚动。
-- 面板里的状态按钮与 CLI 的 `status` 同一条路径（写日志、人结案会停那一轮、
+- 面板里的状态按钮与 CLI 的 `status` 同一条路径（写日志、非执行方结案定向停该任务轮次、
   评论能重开）；建任务时 `source` 记 `gui`。
 - 账本变更由中央通知监听器计数（`taskRevision`），面板与会话气泡都看这个计数
   重拉，不在各自组件里重复 `listen` 同一个事件。
@@ -169,9 +183,6 @@ mailbox 被清（`/stop`、撤条目）不需要额外记账：输入还没被�
   点一行切到 Tasks 面板并打开它的详情；窄屏是标题旁的任务气泡（最多 20 条，
   没有这类任务时不出现）。
 - 抽屉头部的会话按钮点回那个会话。
-
-账本变更由中央通知监听器计数（`taskRevision`），面板与会话气泡都看这个计数
-重拉，不在各自组件里重复 `listen` 同一个事件。
 
 ## 不做
 

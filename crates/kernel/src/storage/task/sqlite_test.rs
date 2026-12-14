@@ -35,6 +35,8 @@ async fn task_roundtrip_keeps_blocked_fields() {
     item.status = TaskStatus::Blocked;
     item.blocked_on = Some(BlockedOn::Human);
     item.blocked_reason = Some("等确认".into());
+    item.session_id = Some(session());
+    item.creator_session_id = Some(session());
     let item = insert(&store, item).await;
 
     let loaded = store.get_task(&item.id).await.unwrap().expect("task");
@@ -42,6 +44,11 @@ async fn task_roundtrip_keeps_blocked_fields() {
     assert_eq!(loaded.blocked_on, Some(BlockedOn::Human));
     assert_eq!(loaded.blocked_reason.as_deref(), Some("等确认"));
     assert_eq!(loaded.title, "巡检");
+    assert_eq!(loaded.session_id, item.session_id);
+    assert_eq!(loaded.creator_session_id, item.creator_session_id);
+
+    let listed = store.list_tasks(&TaskFilter::default()).await.unwrap();
+    assert_eq!(listed[0].creator_session_id, item.creator_session_id);
 }
 
 #[tokio::test]
@@ -90,31 +97,30 @@ async fn turn_count_counts_turn_starts_only() {
 }
 
 #[tokio::test]
-async fn open_turn_survives_comments_written_inside_it() {
+async fn unclosed_turn_survives_comments_written_inside_it() {
     let store = store().await;
     let item = insert(&store, task("跑着")).await;
-    let session = session();
-
-    assert!(store.open_turn(&item.id).await.unwrap().is_none());
     let turn = store
-        .append_log(&TaskLog::turn_started(item.id, session))
+        .append_log(&TaskLog::turn_started(item.id, session()))
         .await
         .unwrap();
-    // 轮内 agent 写评论：最后一条日志变了，但轮次仍开着。
+    // 轮内 agent 写评论：最后一条日志变了，但未收口的轮次记录仍在。
     store
         .append_log(&TaskLog::comment(item.id, LogAuthor::Agent, "进度"))
         .await
         .unwrap();
-    let open = store.open_turn(&item.id).await.unwrap().expect("open turn");
-    assert_eq!(open.kind, LogKind::TurnStarted);
-    assert_eq!(open.seq, 1);
+    let activity = store.activity(&[item.id]).await.unwrap();
+    assert_eq!(activity[&item.id].last_turn, Some(LogKind::TurnStarted));
+    assert_eq!(store.dangling_turns(Utc::now()).await.unwrap().len(), 1);
 
     assert!(store.close_turn(&item.id, turn, "completed").await.unwrap());
-    assert!(store.open_turn(&item.id).await.unwrap().is_none());
+    let activity = store.activity(&[item.id]).await.unwrap();
+    assert_eq!(activity[&item.id].last_turn, Some(LogKind::TurnEnded));
+    assert!(store.dangling_turns(Utc::now()).await.unwrap().is_empty());
 }
 
 #[tokio::test]
-async fn activity_reports_running_from_last_turn_event() {
+async fn activity_reports_last_turn_from_turn_log() {
     let store = store().await;
     let a = insert(&store, task("a")).await;
     let b = insert(&store, task("b")).await; // 没有日志，不该出现在 activity 里
@@ -130,20 +136,18 @@ async fn activity_reports_running_from_last_turn_event() {
     let latest = store.activity(&[a.id, b.id]).await.unwrap();
     assert_eq!(latest.len(), 1, "没有日志的任务不出现在结果里");
     assert_eq!(latest[&a.id].last.body, "new");
-    assert!(!latest[&a.id].running, "最近一条不是轮次日志");
     assert_eq!(latest[&a.id].last_turn, None);
 
     store
         .append_log(&TaskLog::turn_started(a.id, session()))
         .await
         .unwrap();
-    // 轮次里插一条评论后仍然算「在跑」。
+    // 轮次里插一条评论后，轮次记录仍是未收口。
     store
         .append_log(&TaskLog::comment(a.id, LogAuthor::Agent, "进度"))
         .await
         .unwrap();
     let latest = store.activity(&[a.id]).await.unwrap();
-    assert!(latest[&a.id].running);
     assert_eq!(latest[&a.id].last_turn, Some(LogKind::TurnStarted));
     assert_eq!(latest[&a.id].last.body, "进度");
 }
@@ -220,48 +224,6 @@ async fn bound_tasks_follow_the_session_column() {
     assert_eq!(listed, vec![bound.id], "只看 tasks.session_id，不看轮次");
     assert!(!listed.contains(&other.id));
     assert!(!listed.contains(&closed.id), "结案的不再参与回查");
-}
-
-#[tokio::test]
-async fn running_task_of_session_ignores_finished_turns() {
-    let store = store().await;
-    let item = insert(&store, task("跑着")).await;
-    let session = session();
-
-    let turn = store
-        .append_log(&TaskLog::turn_started(item.id, session.clone()))
-        .await
-        .unwrap();
-    assert_eq!(
-        store.running_tasks_of_session(&session).await.unwrap(),
-        vec![item.id]
-    );
-
-    assert!(store.close_turn(&item.id, turn, "completed").await.unwrap());
-    assert!(store
-        .running_tasks_of_session(&session)
-        .await
-        .unwrap()
-        .is_empty());
-}
-
-#[tokio::test]
-async fn running_tasks_of_session_dedupes_a_task_with_two_open_turns() {
-    let store = store().await;
-    let item = insert(&store, task("两轮都开着")).await;
-    let session = session();
-    // 前一晚的 Stopped 丢了、人又评论了一次：同一任务两条未收口轮次。
-    for _ in 0..2 {
-        store
-            .append_log(&TaskLog::turn_started(item.id, session.clone()))
-            .await
-            .unwrap();
-    }
-    assert_eq!(
-        store.running_tasks_of_session(&session).await.unwrap(),
-        vec![item.id],
-        "同一个任务只报一次，否则 CLI 会以为这一轮有两件事"
-    );
 }
 
 #[tokio::test]
@@ -420,20 +382,17 @@ async fn a_late_end_for_the_previous_turn_leaves_the_next_one_open() {
         .await
         .unwrap();
 
-    // 第一轮的收尾事件现在才到：关的必须是第一轮，第二轮还在跑。
+    // 第一轮的收尾事件现在才到：关的必须是第一轮，第二轮仍未收口。
     assert!(store
         .close_turn(&item.id, first, "completed")
         .await
         .unwrap());
-    let open = store
-        .open_turn(&item.id)
-        .await
-        .unwrap()
-        .expect("第二轮还开着");
-    assert_eq!(open.seq, second);
+    let dangling = store.dangling_turns(Utc::now()).await.unwrap();
+    assert_eq!(dangling.len(), 1);
+    assert_eq!(dangling[0].seq, second);
     assert_eq!(
-        store.running_tasks_of_session(&session).await.unwrap(),
-        vec![item.id]
+        store.activity(&[item.id]).await.unwrap()[&item.id].last_turn,
+        Some(LogKind::TurnStarted)
     );
 
     // 同一轮再关一次是重复上报，不写第二条。
@@ -456,7 +415,11 @@ async fn a_late_end_for_the_previous_turn_leaves_the_next_one_open() {
         .close_turn(&item.id, second, "completed")
         .await
         .unwrap());
-    assert!(store.open_turn(&item.id).await.unwrap().is_none());
+    assert!(store.dangling_turns(Utc::now()).await.unwrap().is_empty());
+    assert_eq!(
+        store.activity(&[item.id]).await.unwrap()[&item.id].last_turn,
+        Some(LogKind::TurnEnded)
+    );
 }
 
 #[tokio::test]

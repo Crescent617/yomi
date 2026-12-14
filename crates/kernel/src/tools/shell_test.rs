@@ -504,7 +504,10 @@ async fn exec_sync_detach_delivers_result_as_steer() {
         _ = tokio::task::spawn_blocking(|| std::thread::sleep(std::time::Duration::from_secs(20))) => None,
     };
     let (_, input) = received.expect("detached result must be delivered as a steer");
-    let crate::agent::AgentInput::Steer(blocks) = input else {
+    let crate::agent::AgentInput::Steer {
+        content: blocks, ..
+    } = input
+    else {
         panic!("expected a steer message");
     };
     let text: String = blocks

@@ -20,6 +20,6 @@ pub use message_buffer::MessageBuffer;
 pub use stream_collector::{StreamCollectionResult, StreamCollectorState};
 pub(crate) use types::DEFAULT_SYSTEM_PROMPT;
 pub use types::{
-    AgentConfig, AgentError, AgentExecutionContext, AgentShared, AgentSpawnArgs, AgentState,
-    SubAgentMode,
+    ActiveTurn, AgentConfig, AgentError, AgentExecutionContext, AgentShared, AgentSpawnArgs,
+    AgentState, SubAgentMode,
 };

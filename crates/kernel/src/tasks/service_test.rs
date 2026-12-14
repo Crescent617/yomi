@@ -6,18 +6,83 @@ use crate::storage::{
     BlockedOn, LogAuthor, LogKind, SqliteSessionStore, SqliteTaskStore, TaskFilter, TaskStatus,
 };
 use crate::types::{ContentBlock, InputOrigin};
+use chrono::Utc;
 use sqlx::sqlite::SqlitePoolOptions;
 use std::sync::Arc;
 
-struct Harness {
-    service: Arc<TaskService>,
+/// 内存活跃轮次 mock：对齐 `Conductor` 一个会话同一时刻只持有一个轮次。
+#[derive(Default)]
+pub(super) struct MockRuntime {
+    active: std::sync::Mutex<
+        std::collections::HashMap<
+            crate::types::SessionId,
+            (crate::types::TaskId, chrono::DateTime<Utc>),
+        >,
+    >,
+}
+
+impl MockRuntime {
+    fn start(&self, task_id: crate::types::TaskId, session: crate::types::SessionId) {
+        self.active
+            .lock()
+            .unwrap()
+            .insert(session, (task_id, Utc::now()));
+    }
+
+    fn stop(&self, session: &crate::types::SessionId) {
+        self.active.lock().unwrap().remove(session);
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::tasks::TaskRuntime for MockRuntime {
+    fn active_turns(
+        &self,
+    ) -> Vec<(
+        crate::types::TaskId,
+        crate::types::SessionId,
+        chrono::DateTime<Utc>,
+    )> {
+        self.active
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(sid, (tid, since))| (*tid, sid.clone(), *since))
+            .collect()
+    }
+
+    fn running_task_of(
+        &self,
+        session_id: &crate::types::SessionId,
+    ) -> Option<crate::types::TaskId> {
+        self.active
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(|(tid, _)| *tid)
+    }
+
+    async fn cancel_targets(&self, task_id: &crate::types::TaskId) -> Vec<crate::types::SessionId> {
+        self.active_turns()
+            .into_iter()
+            .filter(|(tid, _, _)| tid == task_id)
+            .map(|(_, sid, _)| sid)
+            .collect()
+    }
+}
+
+pub(super) struct Harness {
+    pub(super) service: Arc<TaskService>,
     /// 输入的订阅端（看投递了什么）。
-    subscriber: crate::comms::input_bus::InputBusSubscriber,
-    sessions: Arc<dyn crate::storage::SessionStore>,
+    pub(super) subscriber: crate::comms::input_bus::InputBusSubscriber,
+    pub(super) sessions: Arc<dyn crate::storage::SessionStore>,
+    pub(super) input_bus: Arc<InputBus>,
+    pub(super) notifications: Arc<NotificationBus>,
+    pub(super) runtime: Arc<MockRuntime>,
 }
 
 impl Harness {
-    async fn new() -> Self {
+    pub(super) async fn new() -> Self {
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
@@ -29,21 +94,53 @@ impl Harness {
             Arc::new(SqliteSessionStore::new(pool));
         let input_bus = InputBus::new();
         let subscriber = input_bus.subscribe_all();
+        let notifications = Arc::new(NotificationBus::new());
         let service = TaskService::new(
             task_store,
             Arc::clone(&sessions),
             Arc::clone(&input_bus),
-            Arc::new(NotificationBus::new()),
+            Arc::clone(&notifications),
         );
+        let runtime = Arc::new(MockRuntime::default());
+        service.set_runtime(runtime.clone());
         Self {
             service,
             subscriber,
             sessions,
+            input_bus,
+            notifications,
+            runtime,
         }
     }
 
+    /// 模拟 agent 取走输入开轮：记历史 `turn_started` + 认领内存轮次。
+    pub(super) async fn start_turn(
+        &self,
+        id: &crate::types::TaskId,
+        session: &crate::types::SessionId,
+    ) -> i64 {
+        let seq = self.service.record_turn_started(id, session).await.unwrap();
+        self.runtime.start(*id, session.clone());
+        seq
+    }
+
+    /// 模拟 `Stopped` 收尾：收口历史轮次 + 释放内存轮次。
+    pub(super) async fn end_turn(
+        &self,
+        id: &crate::types::TaskId,
+        session: &crate::types::SessionId,
+        seq: i64,
+        reason: &str,
+    ) {
+        self.service
+            .record_turn_ended(id, seq, reason)
+            .await
+            .unwrap();
+        self.runtime.stop(session);
+    }
+
     /// 建一个空会话（`assign --session` 的目标）。
-    async fn seed_session(&self) -> crate::types::SessionId {
+    pub(super) async fn seed_session(&self) -> crate::types::SessionId {
         let id = crate::types::SessionId::new();
         self.sessions
             .create(crate::storage::NewSession::new(id.clone()))
@@ -52,7 +149,7 @@ impl Harness {
         id
     }
 
-    async fn new_task(&self, title: &str) -> crate::storage::Task {
+    pub(super) async fn new_task(&self, title: &str) -> crate::storage::Task {
         self.service
             .create(NewTask {
                 title: title.into(),
@@ -64,7 +161,9 @@ impl Harness {
     }
 
     /// 取一条投递的输入（不阻塞过久：没人投就是 None）。
-    async fn next_input(&mut self) -> Option<(crate::types::SessionId, crate::agent::AgentInput)> {
+    pub(super) async fn next_input(
+        &mut self,
+    ) -> Option<(crate::types::SessionId, crate::agent::AgentInput)> {
         tokio::time::timeout(
             std::time::Duration::from_millis(200),
             self.subscriber.recv(),
@@ -74,12 +173,12 @@ impl Harness {
         .flatten()
     }
 
-    async fn log(&self, id: &crate::types::TaskId) -> Vec<crate::storage::TaskLog> {
+    pub(super) async fn log(&self, id: &crate::types::TaskId) -> Vec<crate::storage::TaskLog> {
         self.service.show(id).await.unwrap().log
     }
 }
 
-fn text_of(content: &[ContentBlock]) -> String {
+pub(super) fn text_of(content: &[ContentBlock]) -> String {
     content
         .iter()
         .filter_map(|block| match block {
@@ -90,19 +189,30 @@ fn text_of(content: &[ContentBlock]) -> String {
         .join("")
 }
 
+pub(super) fn agent_caller() -> Caller {
+    Caller {
+        session_id: None,
+        fallback_author: Some(LogAuthor::Agent),
+    }
+}
+
+fn agent_comment(body: impl Into<String>) -> CommentInput {
+    CommentInput {
+        body: body.into(),
+        caller: agent_caller(),
+    }
+}
+
 #[tokio::test]
 async fn human_comment_logs_and_delivers_with_task_origin() {
     let mut h = Harness::new().await;
     let task = h.new_task("巡检").await;
 
-    h.service
-        .comment(&task.id, LogAuthor::Human, "先看这个")
-        .await
-        .unwrap();
+    h.service.comment(&task.id, "先看这个").await.unwrap();
 
     let (session_id, input) = h.next_input().await.expect("评论应被投递");
-    let crate::agent::AgentInput::User { content, origin } = input else {
-        panic!("expected user input");
+    let crate::agent::AgentInput::Steer { content, origin } = input else {
+        panic!("expected steer input");
     };
     assert_eq!(
         origin,
@@ -132,7 +242,7 @@ async fn agent_comment_is_logged_without_delivery() {
     let task = h.new_task("巡检").await;
 
     h.service
-        .comment(&task.id, LogAuthor::Agent, "跑完一半")
+        .comment(&task.id, agent_comment("跑完一半"))
         .await
         .unwrap();
 
@@ -148,15 +258,12 @@ async fn comment_on_terminal_task_is_text_only() {
         .status(
             &task.id,
             StatusChange::Done { note: None },
-            LogAuthor::Human,
+            Caller::default(),
         )
         .await
         .unwrap();
 
-    h.service
-        .comment(&task.id, LogAuthor::Human, "补一句")
-        .await
-        .unwrap();
+    h.service.comment(&task.id, "补一句").await.unwrap();
     assert!(h.next_input().await.is_none(), "终态任务不唤醒");
     let log = h.log(&task.id).await;
     assert_eq!(log[0].body, "补一句");
@@ -173,16 +280,12 @@ async fn human_comment_reopens_blocked_task() {
                 on: BlockedOn::Human,
                 reason: Some("选 A 还是 B".into()),
             },
-            LogAuthor::Agent,
+            agent_caller(),
         )
         .await
         .unwrap();
 
-    let reopened = h
-        .service
-        .comment(&task.id, LogAuthor::Human, "选 A")
-        .await
-        .unwrap();
+    let reopened = h.service.comment(&task.id, "选 A").await.unwrap();
     assert_eq!(reopened.status, TaskStatus::Open);
     assert!(reopened.blocked_on.is_none());
 
@@ -200,16 +303,9 @@ async fn human_comment_reopens_blocked_task() {
 async fn done_closes_task_and_stops_running_turn() {
     let mut h = Harness::new().await;
     let task = h.new_task("巡检").await;
-    h.service
-        .comment(&task.id, LogAuthor::Human, "开工")
-        .await
-        .unwrap();
+    h.service.comment(&task.id, "开工").await.unwrap();
     let (session_id, _) = h.next_input().await.unwrap();
-    let turn = h
-        .service
-        .record_turn_started(&task.id, &session_id)
-        .await
-        .unwrap();
+    let turn = h.start_turn(&task.id, &session_id).await;
 
     h.service
         .status(
@@ -217,22 +313,21 @@ async fn done_closes_task_and_stops_running_turn() {
             StatusChange::Done {
                 note: Some("做完了".into()),
             },
-            LogAuthor::Human,
+            Caller::default(),
         )
         .await
         .unwrap();
 
     let (cancelled_session, input) = h.next_input().await.expect("结案应停掉这一轮");
     assert_eq!(cancelled_session, session_id);
-    assert!(matches!(input, crate::agent::AgentInput::Cancel));
+    assert!(matches!(
+        input,
+        crate::agent::AgentInput::CancelTask { task_id } if task_id == task.id
+    ));
 
-    // 那一轮还没真正停下来（测试里没有 agent），所以仍算「在跑」；等
-    // `Stopped` 到了才收口。
+    // 内存轮次尚未释放（agent 还在收尾）时仍算在跑；释放后即不在跑。
     assert!(h.service.show(&task.id).await.unwrap().running);
-    h.service
-        .record_turn_ended(&task.id, turn, "cancelled")
-        .await
-        .unwrap();
+    h.end_turn(&task.id, &session_id, turn, "cancelled").await;
 
     let detail = h.service.show(&task.id).await.unwrap();
     assert_eq!(detail.task.status, TaskStatus::Done);
@@ -251,23 +346,17 @@ async fn done_closes_task_and_stops_running_turn() {
 async fn closing_stops_the_turn_in_the_session_it_runs_in() {
     let mut h = Harness::new().await;
     let task = h.new_task("巡检").await;
-    h.service
-        .comment(&task.id, LogAuthor::Human, "开工")
-        .await
-        .unwrap();
+    h.service.comment(&task.id, "开工").await.unwrap();
     let (old_session, _) = h.next_input().await.unwrap();
-    h.service
-        .record_turn_started(&task.id, &old_session)
-        .await
-        .unwrap();
+    h.start_turn(&task.id, &old_session).await;
 
     // 换绑到另一个会话：正在跑的那一轮还在旧会话里。
     let new_session = h.seed_session().await;
     h.service
         .assign(
             &task.id,
-            AssignTarget::Session(new_session),
-            LogAuthor::Human,
+            AssignTarget::Session(new_session.clone()),
+            Caller::default(),
         )
         .await
         .unwrap();
@@ -276,7 +365,7 @@ async fn closing_stops_the_turn_in_the_session_it_runs_in() {
         .status(
             &task.id,
             StatusChange::Cancelled { note: None },
-            LogAuthor::Human,
+            Caller::default(),
         )
         .await
         .unwrap();
@@ -284,9 +373,19 @@ async fn closing_stops_the_turn_in_the_session_it_runs_in() {
     let (stopped, input) = h.next_input().await.expect("停的是旧会话上的那一轮");
     assert_eq!(
         stopped, old_session,
-        "按 turn_started 记的会话停，不看当前绑定"
+        "按内存活跃轮次所在会话停，不看当前绑定"
     );
-    assert!(matches!(input, crate::agent::AgentInput::Cancel));
+    assert!(matches!(
+        input,
+        crate::agent::AgentInput::CancelTask { task_id } if task_id == task.id
+    ));
+    // 当前绑定会话也收到定向撤回（清掉可能还在排队的本任务信封）。
+    let (bound, input) = h.next_input().await.expect("绑定会话也撤回本任务排队信封");
+    assert_eq!(bound, new_session);
+    assert!(matches!(
+        input,
+        crate::agent::AgentInput::CancelTask { task_id } if task_id == task.id
+    ));
 }
 
 #[tokio::test]
@@ -297,7 +396,7 @@ async fn a_closed_task_does_not_start_a_new_turn() {
         .status(
             &task.id,
             StatusChange::Done { note: None },
-            LogAuthor::Human,
+            Caller::default(),
         )
         .await
         .unwrap();
@@ -321,7 +420,7 @@ async fn open_only_applies_to_blocked_tasks() {
         .status(
             &task.id,
             StatusChange::Open { note: None },
-            LogAuthor::Human,
+            Caller::default(),
         )
         .await
         .unwrap_err();
@@ -332,21 +431,15 @@ async fn open_only_applies_to_blocked_tasks() {
 async fn agent_declaring_done_does_not_cancel_its_own_turn() {
     let mut h = Harness::new().await;
     let task = h.new_task("巡检").await;
-    h.service
-        .comment(&task.id, LogAuthor::Human, "开工")
-        .await
-        .unwrap();
+    h.service.comment(&task.id, "开工").await.unwrap();
     let (session_id, _) = h.next_input().await.unwrap();
-    h.service
-        .record_turn_started(&task.id, &session_id)
-        .await
-        .unwrap();
+    h.start_turn(&task.id, &session_id).await;
 
     h.service
         .status(
             &task.id,
             StatusChange::Done { note: None },
-            LogAuthor::Agent,
+            Caller::from_session(Some(session_id)),
         )
         .await
         .unwrap();
@@ -364,7 +457,7 @@ async fn terminal_task_rejects_status_changes() {
         .status(
             &task.id,
             StatusChange::Cancelled { note: None },
-            LogAuthor::Human,
+            Caller::default(),
         )
         .await
         .unwrap();
@@ -373,7 +466,7 @@ async fn terminal_task_rejects_status_changes() {
         .status(
             &task.id,
             StatusChange::Done { note: None },
-            LogAuthor::Human,
+            Caller::default(),
         )
         .await
         .unwrap_err();
@@ -381,22 +474,15 @@ async fn terminal_task_rejects_status_changes() {
 }
 
 #[tokio::test]
-async fn turn_ended_is_idempotent_and_marks_running() {
+async fn turn_ended_is_idempotent_and_clears_running() {
     let h = Harness::new().await;
     let task = h.new_task("巡检").await;
     let session = crate::types::SessionId::new();
 
-    let turn = h
-        .service
-        .record_turn_started(&task.id, &session)
-        .await
-        .unwrap();
+    let turn = h.start_turn(&task.id, &session).await;
     assert!(h.service.show(&task.id).await.unwrap().running);
 
-    h.service
-        .record_turn_ended(&task.id, turn, "completed")
-        .await
-        .unwrap();
+    h.end_turn(&task.id, &session, turn, "completed").await;
     h.service
         .record_turn_ended(&task.id, turn, "completed")
         .await
@@ -447,7 +533,7 @@ async fn reconcile_closes_turns_older_than_startup() {
 }
 
 #[tokio::test]
-async fn list_marks_running() {
+async fn list_marks_running_from_live_runtime_only() {
     let h = Harness::new().await;
     let idle = h.new_task("闲着").await;
     let waiting = h.new_task("等人").await;
@@ -458,26 +544,47 @@ async fn list_marks_running() {
                 on: BlockedOn::Human,
                 reason: None,
             },
-            LogAuthor::Agent,
+            agent_caller(),
         )
         .await
         .unwrap();
-    h.service
-        .turn_started(&idle.id, &crate::types::SessionId::new())
-        .await
-        .unwrap();
+    let session = crate::types::SessionId::new();
+    assert!(matches!(
+        h.service.turn_started(&idle.id, &session).await,
+        crate::tasks::TurnStart::Started(Some(_))
+    ));
+    // 只写历史 `turn_started` 不算在跑；内存认领后才算。
+    assert!(
+        !h.service
+            .list(&TaskFilter::default())
+            .await
+            .unwrap()
+            .iter()
+            .find(|row| row.task.id == idle.id)
+            .unwrap()
+            .running
+    );
 
+    h.runtime.start(idle.id, session.clone());
     let all = h.service.list(&TaskFilter::default()).await.unwrap();
     let running = all.iter().find(|row| row.task.id == idle.id).unwrap();
     assert!(running.running);
+    assert!(running.running_since.is_some());
     let blocked = all.iter().find(|row| row.task.id == waiting.id).unwrap();
     assert!(!blocked.running);
+
+    // 内存轮次释放（如 daemon 重启后活跃表清空）即不在跑，不等历史轮次收口。
+    h.runtime.stop(&session);
+    assert!(
+        !h.service.show(&idle.id).await.unwrap().running,
+        "running 只看内存活跃轮次，不看未收口的 turn_started"
+    );
 }
 
 #[tokio::test]
-async fn running_tasks_of_session_lists_open_turns() {
+async fn running_tasks_of_session_reads_live_turn() {
     let h = Harness::new().await;
-    let session = crate::types::SessionId::new();
+    let session = h.seed_session().await;
     let first = h.new_task("一").await;
     let second = h.new_task("二").await;
 
@@ -487,52 +594,48 @@ async fn running_tasks_of_session_lists_open_turns() {
         .await
         .unwrap()
         .is_empty());
-    h.service
-        .record_turn_started(&first.id, &session)
-        .await
-        .unwrap();
+    let turn = h.start_turn(&first.id, &session).await;
     assert_eq!(
         h.service.running_tasks_of(&session).await.unwrap(),
-        vec![first.id.clone()]
+        vec![first.id]
+    );
+    assert_eq!(
+        h.service.current(&session).await.unwrap().unwrap().running,
+        vec![first.id]
     );
 
-    // 同一会话同时挂着两件事时两条都列出来，由调用方要求显式指定 id。
-    h.service
-        .record_turn_started(&second.id, &session)
+    // 一个会话同一时刻只跑一轮：切到第二件后只报当前那件，收口后为空。
+    h.runtime.start(second.id, session.clone());
+    assert_eq!(
+        h.service.running_tasks_of(&session).await.unwrap(),
+        vec![second.id]
+    );
+    h.end_turn(&first.id, &session, turn, "completed").await;
+    assert!(h
+        .service
+        .running_tasks_of(&session)
         .await
-        .unwrap();
-    let running = h.service.running_tasks_of(&session).await.unwrap();
-    assert_eq!(running.len(), 2);
-    assert!(running.contains(&first.id) && running.contains(&second.id));
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
 async fn empty_comment_is_rejected() {
     let h = Harness::new().await;
     let task = h.new_task("巡检").await;
-    assert!(h
-        .service
-        .comment(&task.id, LogAuthor::Human, "   ")
-        .await
-        .is_err());
+    assert!(h.service.comment(&task.id, "   ").await.is_err());
 }
 
 #[tokio::test]
 async fn human_done_stops_the_turn_even_after_agent_commented() {
     let mut h = Harness::new().await;
     let task = h.new_task("巡检").await;
-    h.service
-        .comment(&task.id, LogAuthor::Human, "开工")
-        .await
-        .unwrap();
+    h.service.comment(&task.id, "开工").await.unwrap();
     let (session_id, _) = h.next_input().await.unwrap();
-    h.service
-        .record_turn_started(&task.id, &session_id)
-        .await
-        .unwrap();
+    h.start_turn(&task.id, &session_id).await;
     // 轮内 agent 写了一条评论：最后一条日志不再是轮次日志。
     h.service
-        .comment(&task.id, LogAuthor::Agent, "正在跑")
+        .comment(&task.id, agent_comment("正在跑"))
         .await
         .unwrap();
 
@@ -540,14 +643,17 @@ async fn human_done_stops_the_turn_even_after_agent_commented() {
         .status(
             &task.id,
             StatusChange::Done { note: None },
-            LogAuthor::Human,
+            Caller::default(),
         )
         .await
         .unwrap();
 
     let (target, input) = h.next_input().await.expect("人结案应当停掉这一轮");
     assert_eq!(target, session_id);
-    assert!(matches!(input, crate::agent::AgentInput::Cancel));
+    assert!(matches!(
+        input,
+        crate::agent::AgentInput::CancelTask { task_id } if task_id == task.id
+    ));
 }
 
 #[tokio::test]
@@ -558,7 +664,7 @@ async fn list_orders_by_last_activity_not_by_status_update() {
 
     // 第二条任务只是更晚建出来，但第一条刚有人说过话：列表要按动静排。
     h.service
-        .comment(&older.id, LogAuthor::Agent, "刚更新过")
+        .comment(&older.id, agent_comment("刚更新过"))
         .await
         .unwrap();
 
@@ -580,7 +686,7 @@ async fn update_rewrites_title_and_body_and_logs_what_changed() {
                 title: Some("  新标题  ".into()),
                 body: Some("新的正文".into()),
             },
-            LogAuthor::Human,
+            Caller::default(),
         )
         .await
         .unwrap();
@@ -609,7 +715,7 @@ async fn update_rejects_empty_title_and_no_op_edits() {
                 title: Some("   ".into()),
                 body: None,
             },
-            LogAuthor::Human,
+            Caller::default(),
         )
         .await
         .unwrap_err();
@@ -624,7 +730,7 @@ async fn update_rejects_empty_title_and_no_op_edits() {
                 title: Some("标题".into()),
                 body: Some("正文".into()),
             },
-            LogAuthor::Human,
+            Caller::default(),
         )
         .await
         .unwrap_err();
@@ -640,7 +746,7 @@ async fn update_works_on_a_closed_task() {
         .status(
             &task.id,
             StatusChange::Done { note: None },
-            LogAuthor::Human,
+            Caller::default(),
         )
         .await
         .unwrap();
@@ -653,7 +759,7 @@ async fn update_works_on_a_closed_task() {
                 title: Some("改对的标题".into()),
                 body: None,
             },
-            LogAuthor::Human,
+            Caller::default(),
         )
         .await
         .unwrap();
@@ -672,7 +778,7 @@ async fn assign_moves_the_task_without_delivering() {
         .assign(
             &task.id,
             AssignTarget::Session(session.clone()),
-            LogAuthor::Human,
+            Caller::default(),
         )
         .await
         .unwrap();
@@ -689,7 +795,7 @@ async fn assign_moves_the_task_without_delivering() {
         .assign(
             &task.id,
             AssignTarget::Session(crate::types::SessionId::new()),
-            LogAuthor::Human,
+            Caller::default(),
         )
         .await
         .unwrap_err();
@@ -709,7 +815,7 @@ async fn assign_to_new_session_creates_one() {
 
     let moved = h
         .service
-        .assign(&task.id, AssignTarget::New, LogAuthor::Human)
+        .assign(&task.id, AssignTarget::New, Caller::default())
         .await
         .unwrap();
     assert!(moved.session_id.is_some(), "应当按模板建一个新会话");
@@ -723,13 +829,13 @@ async fn assign_rejects_terminal_tasks() {
         .status(
             &task.id,
             StatusChange::Done { note: None },
-            LogAuthor::Human,
+            Caller::default(),
         )
         .await
         .unwrap();
     let err = h
         .service
-        .assign(&task.id, AssignTarget::New, LogAuthor::Human)
+        .assign(&task.id, AssignTarget::New, Caller::default())
         .await
         .unwrap_err();
     assert!(err.to_string().contains("already"), "got: {err}");
@@ -739,18 +845,12 @@ async fn assign_rejects_terminal_tasks() {
 async fn a_deleted_session_is_replaced_on_the_next_delivery() {
     let mut h = Harness::new().await;
     let task = h.new_task("巡检").await;
-    h.service
-        .comment(&task.id, LogAuthor::Human, "开工")
-        .await
-        .unwrap();
+    h.service.comment(&task.id, "开工").await.unwrap();
     let (first_session, _) = h.next_input().await.unwrap();
 
     // 会话被回收：下一次投递不能卡死在「会话没了」，要按模板另建并改绑。
     h.sessions.delete(&first_session).await.unwrap();
-    h.service
-        .comment(&task.id, LogAuthor::Human, "还在吗")
-        .await
-        .unwrap();
+    h.service.comment(&task.id, "还在吗").await.unwrap();
 
     let (second_session, _) = h.next_input().await.expect("改绑到新会话后照常投递");
     assert_ne!(second_session, first_session);
@@ -826,10 +926,7 @@ async fn subtasks_stop_at_the_depth_limit() {
 async fn envelope_keeps_the_trigger_apart_and_names_the_previous_outcome() {
     let mut h = Harness::new().await;
     let task = h.new_task("巡检").await;
-    h.service
-        .comment(&task.id, LogAuthor::Human, "第一句")
-        .await
-        .unwrap();
+    h.service.comment(&task.id, "第一句").await.unwrap();
     let (session, _) = h.next_input().await.unwrap();
     let turn = h
         .service
@@ -841,13 +938,10 @@ async fn envelope_keeps_the_trigger_apart_and_names_the_previous_outcome() {
         .await
         .unwrap();
 
-    h.service
-        .comment(&task.id, LogAuthor::Human, "第二句")
-        .await
-        .unwrap();
+    h.service.comment(&task.id, "第二句").await.unwrap();
     let (_, input) = h.next_input().await.unwrap();
-    let crate::agent::AgentInput::User { content, .. } = input else {
-        panic!("expected user input");
+    let crate::agent::AgentInput::Steer { content, .. } = input else {
+        panic!("expected steer input");
     };
     let text = text_of(&content);
 
@@ -867,24 +961,35 @@ async fn envelope_keeps_the_trigger_apart_and_names_the_previous_outcome() {
 }
 
 #[tokio::test]
-async fn envelope_asks_for_a_status_not_a_comment() {
+async fn envelope_carries_explicit_task_id_commands() {
     let mut h = Harness::new().await;
     let task = h.new_task("查天气").await;
     h.service
-        .comment(&task.id, LogAuthor::Human, "查一下明天的天气")
+        .comment(&task.id, "查一下明天的天气")
         .await
         .unwrap();
     let (_, input) = h.next_input().await.unwrap();
-    let crate::agent::AgentInput::User { content, .. } = input else {
-        panic!("expected user input");
+    let crate::agent::AgentInput::Steer { content, .. } = input else {
+        panic!("expected steer input");
     };
     let text = text_of(&content);
 
     assert!(
-        !text.contains("task comment"),
-        "信封不催评论，结论写在 --note 里: {text}"
+        text.contains(&format!("yomi task status done {} --note", task.id)),
+        "收尾命令带任务编号，同会话多任务不歧义: {text}"
     );
-    assert!(text.contains("status done --note"), "{text}");
+    assert!(
+        text.contains(&format!("yomi task status blocked {}", task.id)),
+        "阻塞命令同样带编号: {text}"
+    );
+    assert!(
+        text.contains(&format!("yomi task comment {}", task.id)),
+        "信封给出联系发起方的评论命令: {text}"
+    );
+    assert!(
+        text.contains("yomi task list --session --active"),
+        "信封附同会话待办查询: {text}"
+    );
     assert!(text.contains("note 是人要读的结论"), "{text}");
 }
 
@@ -935,11 +1040,7 @@ async fn text_limits_keep_the_ledger_to_pointers() {
 
     let long_comment = h
         .service
-        .comment(
-            &task.id,
-            LogAuthor::Human,
-            &"评".repeat(COMMENT_MAX_CHARS + 1),
-        )
+        .comment(&task.id, "评".repeat(COMMENT_MAX_CHARS + 1))
         .await
         .unwrap_err()
         .to_string();
@@ -957,7 +1058,7 @@ async fn text_limits_keep_the_ledger_to_pointers() {
                 title: None,
                 body: Some("文".repeat(BODY_MAX_CHARS + 1)),
             },
-            LogAuthor::Human,
+            Caller::default(),
         )
         .await
         .unwrap_err()
@@ -971,18 +1072,15 @@ async fn envelope_collapses_multiline_history_to_one_line() {
     let mut h = Harness::new().await;
     let task = h.new_task("巡检").await;
     h.service
-        .comment(&task.id, LogAuthor::Human, "第一行\n第二行\n\n第三行")
+        .comment(&task.id, "第一行\n第二行\n\n第三行")
         .await
         .unwrap();
     h.next_input().await.unwrap();
 
-    h.service
-        .comment(&task.id, LogAuthor::Human, "接着说")
-        .await
-        .unwrap();
+    h.service.comment(&task.id, "接着说").await.unwrap();
     let (_, input) = h.next_input().await.unwrap();
-    let crate::agent::AgentInput::User { content, .. } = input else {
-        panic!("expected user input");
+    let crate::agent::AgentInput::Steer { content, .. } = input else {
+        panic!("expected steer input");
     };
     let text = text_of(&content);
 
@@ -999,7 +1097,7 @@ async fn show_marks_a_truncated_log() {
     // 内核的详情窗口是 200 条：写满再多写一条，才该说「还有更早的」。
     for i in 0..201 {
         h.service
-            .comment(&task.id, LogAuthor::Agent, &format!("第 {i} 条"))
+            .comment(&task.id, agent_comment(format!("第 {i} 条")))
             .await
             .unwrap();
     }
@@ -1009,7 +1107,7 @@ async fn show_marks_a_truncated_log() {
 
     let short = h.new_task("短日志").await;
     h.service
-        .comment(&short.id, LogAuthor::Agent, "一条")
+        .comment(&short.id, agent_comment("一条"))
         .await
         .unwrap();
     let detail = h.service.show(&short.id).await.unwrap();

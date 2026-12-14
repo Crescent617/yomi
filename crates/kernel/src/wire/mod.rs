@@ -406,6 +406,9 @@ pub enum ReqMethod {
         working_dir: Option<String>,
         #[serde(default)]
         session_id: Option<String>,
+        /// 发起方会话（CLI 透传 `$YOMI_SESSION_ID`）。
+        #[serde(default)]
+        caller_session_id: Option<String>,
         #[serde(default)]
         source: Option<String>,
         /// 建完立刻投给 agent。
@@ -438,9 +441,12 @@ pub enum ReqMethod {
     TaskComment {
         id: i64,
         content: String,
-        /// `human`（默认）/ `agent`
+        /// `human`（默认）/ `agent`；传了有效 `caller_session_id` 时以会话解析为准。
         #[serde(default)]
         author: Option<String>,
+        /// 调用方会话（CLI 透传 `$YOMI_SESSION_ID`）。
+        #[serde(default)]
+        caller_session_id: Option<String>,
     },
     /// 改状态。Result: `Task`。
     TaskStatus {
@@ -454,9 +460,12 @@ pub enum ReqMethod {
         on: Option<String>,
         #[serde(default)]
         reason: Option<String>,
-        /// `human`（默认）/ `agent`
+        /// `human`（默认）/ `agent`；传了有效 `caller_session_id` 时以会话解析为准。
         #[serde(default)]
         by: Option<String>,
+        /// 调用方会话（CLI 透传 `$YOMI_SESSION_ID`）。
+        #[serde(default)]
+        caller_session_id: Option<String>,
     },
     /// 改标题 / 正文。两项可省，但至少给一个。Result: `Task`。
     TaskUpdate {
@@ -465,9 +474,12 @@ pub enum ReqMethod {
         title: Option<String>,
         #[serde(default)]
         body: Option<String>,
-        /// `human`（默认）/ `agent`
+        /// `human`（默认）/ `agent`；传了有效 `caller_session_id` 时以会话解析为准。
         #[serde(default)]
         by: Option<String>,
+        /// 调用方会话（CLI 透传 `$YOMI_SESSION_ID`）。
+        #[serde(default)]
+        caller_session_id: Option<String>,
     },
     /// 改绑会话。`session_id` 与 `new_session` 二选一。Result: `Task`。
     TaskAssign {
@@ -478,13 +490,16 @@ pub enum ReqMethod {
         /// 按任务模板新建一个会话。
         #[serde(default)]
         new_session: Option<bool>,
-        /// `human`（默认）/ `agent`
+        /// `human`（默认）/ `agent`；传了有效 `caller_session_id` 时以会话解析为准。
         #[serde(default)]
         by: Option<String>,
+        /// 调用方会话（CLI 透传 `$YOMI_SESSION_ID`）。
+        #[serde(default)]
+        caller_session_id: Option<String>,
     },
     /// 会话 → 任务（agent 轮内用 `YOMI_SESSION_ID` 解析）。
     /// Result: `SessionTasks { running: [12], bound: [12] }`，或 `null`——
-    /// `running` 是挂着未收口轮次的（「我在说哪件事」），`bound` 是绑定在
+    /// `running` 是当前正在执行的活跃轮次（「我在说哪件事」），`bound` 是绑定在
     /// 本会话上、还没结案的任务；`null` 表示这个 daemon 不认识该会话。
     TaskCurrent {
         session_id: String,
