@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 子代理工具 `agent` 新增可选 `model` 参数：可为单个子代理指定配置中的模型键名（如把简单子任务交给更快、更便宜的模型），不传或留空时继承父会话模型；传入未知模型名会直接报错并列出可用模型。
+
 ## [0.13.11] - 2026-12-13
 
 ### Added

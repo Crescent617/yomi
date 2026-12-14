@@ -332,7 +332,11 @@ Brief the agent like a smart colleague who just walked in — it has no context.
 - Where roles live: builtins (no file needed) — `planner`, `verifier`, `explorer`, `reviewer`; custom — `<name>/ROLE.md` under `~/.yomi/agents/` (global) or `.yomi/agents/` (workspace, wins on name clash).
 - Choosing: usually obvious from the name; otherwise glob the directory and read the file — the first line is the role statement.
 - Creating: pure markdown, first line = one-line role statement; default to the workspace dir (global only when the user asks).
-- One-off roles: skip templates — write the role directly into `prompt`."#
+- One-off roles: skip templates — write the role directly into `prompt`.
+
+## Model
+- Optional `model`: configured model key to run this subagent on a different model (e.g. a cheaper/faster model for simple subtasks). Unknown keys fail with the list of available models.
+- Omit to inherit the parent session's model (default)."#
     }
 
     fn schema(&self) -> Value {
@@ -355,6 +359,10 @@ Brief the agent like a smart colleague who just walked in — it has no context.
                 "template": {
                     "type": "string",
                     "description": "Optional role template name (builtin: planner/verifier/explorer, or a name under ~/.yomi/agents/ or .yomi/agents/ — convention详见工具描述). Omit or pass an empty string to spawn without a role."
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional configured model key for this subagent. Omit or pass an empty string to inherit the parent session's model."
                 }
             },
             "required": ["description", "prompt"]
@@ -450,6 +458,21 @@ Brief the agent like a smart colleague who just walked in — it has no context.
             None => None,
         };
 
+        let requested_model = args["model"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(key) = requested_model {
+            let models = self.shared.models_map();
+            if !models.contains_key(key) {
+                let available = models.keys().cloned().collect::<Vec<_>>().join(", ");
+                return Ok(ToolOutput::error(format!(
+                    "unknown model '{key}'. Available models: {available}. \
+                     Omit 'model' to inherit the parent session's model."
+                )));
+            }
+        }
+
         // Emit metadata event immediately so UI can show jump link before subagent finishes
         if let Some(ref bus) = self.shared.event_bus {
             let mut metadata = std::collections::HashMap::new();
@@ -494,14 +517,20 @@ Brief the agent like a smart colleague who just walked in — it has no context.
                     None => (None, None, None, None),
                 };
             let auto_approve_level = runtime_auto_approve_level.or(persisted_auto_approve_level);
-            // 模板名落库，conductor spawn 时据此应用角色（model/skills 全继承父 session）。
+            // 缺省继承父会话；指定默认模型不钉选。
+            let model_key = match requested_model {
+                Some(key) if key != self.shared.default_model_name() => Some(key.to_string()),
+                Some(_) => None,
+                None => parent_model_key,
+            };
+            // 模板名落库，conductor spawn 时据此应用角色（skills 继承父 session）。
             if let Err(e) = store
                 .create(crate::storage::NewSession {
                     project_id,
                     working_dir,
                     auto_approve_level,
                     parent_id: Some(self.parent_session_id.clone()),
-                    model_key: parent_model_key,
+                    model_key,
                     template: template.map(|t| t.name),
                     origin: crate::storage::SessionOrigin::Subagent,
                     ..crate::storage::NewSession::new(session_id.clone())

@@ -251,10 +251,23 @@ async fn template_fixture(parent_working_dir: Option<&str>) -> (TemplateFixture,
         .unwrap();
 
     let event_bus = EventBus::new();
+    let models: std::collections::BTreeMap<String, crate::provider::ModelConfig> =
+        ["parent-model", "child-model", "default-model"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name.to_string(),
+                    crate::provider::ModelConfig {
+                        name: name.to_string(),
+                        ..crate::provider::ModelConfig::default()
+                    },
+                )
+            })
+            .collect();
     let shared = Arc::new(
         AgentShared::new(
-            Default::default(),
-            String::new(),
+            Arc::new(models),
+            "default-model".to_string(),
             None,
             None,
             Some(Arc::clone(&session_store)),
@@ -284,11 +297,12 @@ fn output_text(out: &crate::types::ToolOutput) -> String {
 }
 
 /// 驱动一次 sync spawn 直到拿到 subagent id，随后用 Completed 事件收尾。
-/// `template` 传 `Some` 会带上该键，`None` 表示完全不传该键。
+/// `template` / `model` 传 `Some` 会带上对应键，`None` 表示完全不传该键。
 async fn run_spawn_opt(
     f: TemplateFixture,
     parent_id: SessionId,
     template: Option<&str>,
+    model: Option<&str>,
 ) -> SessionId {
     let mut input_subscriber = f.input_bus.subscribe_all();
     let mut args = serde_json::json!({
@@ -298,6 +312,9 @@ async fn run_spawn_opt(
     });
     if let Some(t) = template {
         args["template"] = serde_json::Value::String(t.to_string());
+    }
+    if let Some(m) = model {
+        args["model"] = serde_json::Value::String(m.to_string());
     }
     let exec = tokio::spawn(async move {
         f.tool
@@ -331,7 +348,7 @@ async fn run_spawn_opt(
 }
 
 async fn run_spawn(f: TemplateFixture, parent_id: SessionId, template: &str) -> SessionId {
-    run_spawn_opt(f, parent_id, Some(template)).await
+    run_spawn_opt(f, parent_id, Some(template), None).await
 }
 
 #[tokio::test]
@@ -369,7 +386,7 @@ async fn spawn_with_workspace_template_records_name_and_inherits_model() {
 async fn spawn_without_template_spawns_plain_and_inherits_model() {
     let (f, parent_id) = template_fixture(None).await;
     let store = Arc::clone(&f.session_store);
-    let subagent_id = run_spawn_opt(f, parent_id, None).await;
+    let subagent_id = run_spawn_opt(f, parent_id, None, None).await;
 
     let child = store.get(&subagent_id).await.unwrap().unwrap();
     assert_eq!(child.template, None);
@@ -381,7 +398,7 @@ async fn empty_or_blank_template_acts_like_none() {
     for blank in ["", "   ", "\t\n"] {
         let (f, parent_id) = template_fixture(None).await;
         let store = Arc::clone(&f.session_store);
-        let subagent_id = run_spawn_opt(f, parent_id, Some(blank)).await;
+        let subagent_id = run_spawn_opt(f, parent_id, Some(blank), None).await;
 
         let child = store.get(&subagent_id).await.unwrap().unwrap();
         assert_eq!(
@@ -413,6 +430,96 @@ async fn unknown_template_errors_with_available_list() {
     assert!(text.contains("verifier (builtin)"));
     // 找不到时提示 template 可选、可省略
     assert!(text.contains("optional"));
+}
+
+// ── model 参数 ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn spawn_with_explicit_model_overrides_parent() {
+    let (f, parent_id) = template_fixture(None).await;
+    let store = Arc::clone(&f.session_store);
+    let subagent_id = run_spawn_opt(f, parent_id, None, Some("child-model")).await;
+
+    let child = store.get(&subagent_id).await.unwrap().unwrap();
+    assert_eq!(child.model_key.as_deref(), Some("child-model"));
+}
+
+#[tokio::test]
+async fn spawn_with_template_and_explicit_model_keeps_both() {
+    let (f, parent_id) = template_fixture(None).await;
+    let store = Arc::clone(&f.session_store);
+    let subagent_id = run_spawn_opt(f, parent_id, Some("verifier"), Some("child-model")).await;
+
+    let child = store.get(&subagent_id).await.unwrap().unwrap();
+    assert_eq!(child.template.as_deref(), Some("verifier"));
+    assert_eq!(child.model_key.as_deref(), Some("child-model"));
+}
+
+#[tokio::test]
+async fn spawn_with_default_model_clears_inherited_pin() {
+    let (f, parent_id) = template_fixture(None).await;
+    let store = Arc::clone(&f.session_store);
+    let subagent_id = run_spawn_opt(f, parent_id, None, Some("default-model")).await;
+
+    let child = store.get(&subagent_id).await.unwrap().unwrap();
+    assert_eq!(
+        child.model_key, None,
+        "显式选默认模型不钉选，也不继承父会话钉选"
+    );
+}
+
+#[tokio::test]
+async fn empty_or_blank_model_inherits_parent() {
+    for blank in ["", "   ", "\t\n"] {
+        let (f, parent_id) = template_fixture(None).await;
+        let store = Arc::clone(&f.session_store);
+        let subagent_id = run_spawn_opt(f, parent_id, None, Some(blank)).await;
+
+        let child = store.get(&subagent_id).await.unwrap().unwrap();
+        assert_eq!(child.model_key.as_deref(), Some("parent-model"));
+    }
+}
+
+#[tokio::test]
+async fn spawn_without_model_and_unpinned_parent_leaves_model_unpinned() {
+    let (f, parent_id) = template_fixture(None).await;
+    let store = Arc::clone(&f.session_store);
+    store.clear_model_key(&parent_id).await.unwrap();
+
+    let subagent_id = run_spawn_opt(f, parent_id, None, None).await;
+    let child = store.get(&subagent_id).await.unwrap().unwrap();
+    assert_eq!(child.model_key, None);
+}
+
+#[tokio::test]
+async fn unknown_model_errors_with_available_list_and_spawns_nothing() {
+    let (f, parent_id) = template_fixture(None).await;
+    let out = f
+        .tool
+        .exec(
+            serde_json::json!({
+                "description": "bad model",
+                "prompt": "noop",
+                "model": "no-such-model",
+            }),
+            ToolExecCtx::new("call_1", ".", parent_id.as_str()),
+        )
+        .await
+        .unwrap();
+
+    assert!(out.is_error);
+    let text = output_text(&out);
+    assert!(text.contains("unknown model 'no-such-model'"));
+    assert!(text.contains("child-model"));
+    assert!(text.contains("default-model"));
+    assert!(text.contains("parent-model"));
+    assert!(text.contains("Omit 'model'"));
+    assert!(f
+        .session_store
+        .list_subagents(&parent_id)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 /// 事件流捕获最终答案（2026-08-21 e2e 实锤的既有 bug：Stopped 后读
