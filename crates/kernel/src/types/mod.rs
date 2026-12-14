@@ -177,9 +177,20 @@ pub enum InputOrigin {
     },
 }
 
+impl InputOrigin {
+    /// 是否同一来源（忽略 `turn_seq`）：决定 steer 能否并入同一轮。
+    pub fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Cron { job_id: a }, Self::Cron { job_id: b }) => a == b,
+            (Self::Task { task_id: a, .. }, Self::Task { task_id: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+
 /// 一个会话上的任务：agent 在轮内用 `YOMI_SESSION_ID` 认自己是谁。
 ///
-/// `running` 是挂着未收口轮次的（「我这个会话正在跑哪件事」）；`bound` 是
+/// `running` 是当前正在执行的活跃轮次（「我这个会话正在跑哪件事」）；`bound` 是
 /// 绑定在本会话上、还没结案的任务（轮次收口之后 agent 还要接着说话时，
 /// 用它认出说的是哪件事）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

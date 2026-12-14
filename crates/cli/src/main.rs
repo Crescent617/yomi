@@ -365,15 +365,18 @@ enum TaskCommands {
         /// Project id
         #[arg(long)]
         project: Option<String>,
-        /// Pin the task to this existing session
-        #[arg(long)]
-        session: Option<String>,
+        /// Assign to this existing session (alias: --session)
+        #[arg(long, alias = "session")]
+        assignee: Option<String>,
         /// Source tag (default: cli)
         #[arg(long)]
         source: Option<String>,
         /// Deliver the task to the agent now, without waiting for a comment
         #[arg(long)]
         start: bool,
+        /// Print the created task as JSON (includes id and assignee session_id)
+        #[arg(long)]
+        json: bool,
     },
     /// List tasks (most recent activity first)
     List {
@@ -396,7 +399,8 @@ enum TaskCommands {
         /// Task id
         id: String,
     },
-    /// Write a comment (a human comment also wakes the agent)
+    /// Write a comment (a human or creator comment steers the assignee's
+    /// running turn for the same task, or starts a turn once idle)
     ///
     /// Inside a task turn the task comes from `$YOMI_SESSION_ID`, so
     /// `yomi task comment "note"` works; otherwise pass the task id first.
@@ -716,9 +720,10 @@ async fn run_task(args: TaskArgs) -> Result<()> {
             body,
             parent,
             project,
-            session,
+            assignee,
             source,
             start,
+            json,
         } => {
             commands::task::create(
                 &args.global,
@@ -727,9 +732,10 @@ async fn run_task(args: TaskArgs) -> Result<()> {
                     body,
                     parent,
                     project,
-                    session,
+                    assignee,
                     source,
                     start,
+                    json,
                 },
             )
             .await

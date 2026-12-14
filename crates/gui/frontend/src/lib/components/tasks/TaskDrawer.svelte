@@ -350,7 +350,7 @@
             {#if countChars(reply) > COMMENT_MAX}
               {countChars(reply)}/{COMMENT_MAX} — put long material in a file
             {:else if detail.running}
-              queued for the next turn
+              steers the running turn, or starts a new one if busy
             {:else if task.status === "blocked"}
               answering also reopens the task
             {:else}

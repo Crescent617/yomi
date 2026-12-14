@@ -231,7 +231,7 @@ async fn orphan_completion_forwards_reply_to_parent() {
         .expect("reply was not forwarded to parent")
         .expect("input bus closed");
     assert_eq!(sid, SessionId::from("sess_parent"));
-    let AgentInput::Steer(content) = input else {
+    let AgentInput::Steer { content, .. } = input else {
         panic!("expected Steer input");
     };
     assert_eq!(
@@ -284,7 +284,7 @@ async fn failed_orphan_forwards_with_warning_tag() {
         .await
         .expect("failed run's partial reply was not forwarded")
         .expect("input bus closed");
-    let AgentInput::Steer(content) = input else {
+    let AgentInput::Steer { content, .. } = input else {
         panic!("expected Steer input");
     };
     let text = match &content[0] {
@@ -400,7 +400,7 @@ async fn run_loop_forwards_orphan_stop_to_parent() {
         .await
         .expect("orphan stop was not forwarded through the run loop")
         .expect("input bus closed");
-    let AgentInput::Steer(content) = input else {
+    let AgentInput::Steer { content, .. } = input else {
         panic!("expected Steer input");
     };
     assert_eq!(
@@ -468,7 +468,7 @@ async fn stopped_waits_for_slow_persist_before_forwarding() {
         .await
         .expect("orphan stop was not forwarded under slow persist")
         .expect("input bus closed");
-    let AgentInput::Steer(content) = input else {
+    let AgentInput::Steer { content, .. } = input else {
         panic!("expected Steer input");
     };
     assert_eq!(
@@ -498,7 +498,7 @@ async fn max_iterations_orphan_forwards_with_warning_tag() {
         .await
         .expect("max-iterations reply was not forwarded")
         .expect("input bus closed");
-    let AgentInput::Steer(content) = input else {
+    let AgentInput::Steer { content, .. } = input else {
         panic!("expected Steer input");
     };
     let text = match &content[0] {

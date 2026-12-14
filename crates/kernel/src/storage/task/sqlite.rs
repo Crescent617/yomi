@@ -127,6 +127,7 @@ struct TaskRow {
     parent_id: Option<i64>,
     depth: i64,
     session_id: Option<String>,
+    creator_session_id: Option<String>,
     template: Option<String>,
     project_id: Option<String>,
     working_dir: Option<String>,
@@ -147,7 +148,7 @@ fn to_sql_limit(limit: usize) -> i64 {
 
 // 这些 SELECT 的列清单是编译期常量（`TASK_COLS` / `LOG_COLS` 的同一份），
 // sqlx 0.9 要求 SQL 为 `&'static str`，故逐条写成字面量而不是 `format!`。
-const SQL_GET_TASK: &str = "SELECT id, title, body, status, blocked_on, blocked_reason, blocked_at, parent_id, depth, session_id, template, project_id, working_dir, source, created_at, updated_at, closed_at FROM tasks WHERE id = ?";
+const SQL_GET_TASK: &str = "SELECT id, title, body, status, blocked_on, blocked_reason, blocked_at, parent_id, depth, session_id, creator_session_id, template, project_id, working_dir, source, created_at, updated_at, closed_at FROM tasks WHERE id = ?";
 const SQL_LIST_LOG: &str = "SELECT task_id, seq, kind, author, body, session_id, reason, ref_seq, created_at FROM task_log WHERE task_id = ? ORDER BY seq DESC LIMIT ?";
 const SQL_LAST_TURN_END: &str = "SELECT reason FROM task_log WHERE task_id = ? AND kind = 'turn_ended' ORDER BY seq DESC LIMIT 1";
 const SQL_TURN_COUNT: &str =
@@ -155,11 +156,8 @@ const SQL_TURN_COUNT: &str =
 const SQL_COUNT_BY_STATUS: &str = "SELECT status, COUNT(*) FROM tasks GROUP BY status";
 const SQL_BOUND_TASKS: &str =
     "SELECT id FROM tasks WHERE session_id = ? AND status NOT IN ('done', 'cancelled') ORDER BY created_at";
-const SQL_OPEN_TURN: &str = "SELECT l.task_id, l.seq, l.kind, l.author, l.body, l.session_id, l.reason, l.ref_seq, l.created_at FROM task_log l JOIN task_open_turn o ON o.task_id = l.task_id AND o.seq = l.seq WHERE l.task_id = ? ORDER BY l.seq DESC LIMIT 1";
-/// 一个任务可能同时挂着两条未收口轮次（前一晚的 `Stopped` 丢了、人又评论
-/// 了一次），视图会给它出行两次；这里按任务去重。
-const SQL_SESSION_TASKS: &str =
-    "SELECT DISTINCT task_id FROM task_open_turn WHERE session_id = ? ORDER BY task_id";
+/// 启动对账取悬空轮次：一个任务可能同时挂着多条未收口轮次（`Stopped` 丢了
+/// 又起了新轮），这里一行一轮全部带回，由服务层逐一补 `turn_ended`。
 const SQL_DANGLING: &str = "SELECT l.task_id, l.seq, l.kind, l.author, l.body, l.session_id, l.reason, l.ref_seq, l.created_at FROM task_log l JOIN task_open_turn o ON o.task_id = l.task_id AND o.seq = l.seq WHERE l.created_at < ? ORDER BY l.created_at ASC";
 
 /// 关一轮：只有那一轮真的开着（`turn_started` 在、且没人扫过尾）才写，
@@ -211,6 +209,7 @@ impl TryFrom<TaskRow> for Task {
             depth: usize::try_from(r.depth)
                 .map_err(|_| storage_err(format!("bad task depth: {}", r.depth)))?,
             session_id: r.session_id.map(|s| SessionId::from(s.as_str())),
+            creator_session_id: r.creator_session_id.map(|s| SessionId::from(s.as_str())),
             template,
             project_id: r.project_id.map(|s| ProjectId::from(s.as_str())),
             working_dir: r.working_dir,
@@ -257,14 +256,14 @@ impl TryFrom<LogRow> for TaskLog {
     }
 }
 
-/// 列表用的行：最后一条日志 + 这一轮的开口与最近一次收尾的时间。
+/// 列表用的行：最后一条日志 + 未收口轮次与最近一次收尾的时间（推导 `last_turn`）。
 #[derive(sqlx::FromRow)]
 struct ActivityRow {
     #[sqlx(flatten)]
     log: LogRow,
-    /// 还没收口那轮的开始时间（`None` = 没有开着的轮次）。
+    /// 未收口那轮的开始时间（`None` = 账本里没有开着的轮次）。
     open_at: Option<String>,
-    /// 最近一次收尾的时间（判断「跑过但没结案」要看它）。
+    /// 最近一次收尾的时间（判断「跑过但轮次已收口」要看它）。
     last_end_at: Option<String>,
 }
 
@@ -275,9 +274,9 @@ impl TaskStore for SqliteTaskStore {
         // 编号由库分配（自增主键），`RETURNING id` 带回。
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO tasks (title, body, status, blocked_on, blocked_reason, blocked_at, \
-             parent_id, depth, session_id, template, project_id, working_dir, source, \
+             parent_id, depth, session_id, creator_session_id, template, project_id, working_dir, source, \
              created_at, updated_at, closed_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              RETURNING id",
         )
         .bind(&task.title)
@@ -289,6 +288,7 @@ impl TaskStore for SqliteTaskStore {
         .bind(task.parent_id.map(|id| id.0))
         .bind(task.depth as i64)
         .bind(task.session_id.as_ref().map(|id| id.as_str()))
+        .bind(task.creator_session_id.as_ref().map(|id| id.as_str()))
         .bind(template)
         .bind(task.project_id.as_ref().map(|id| id.as_str()))
         .bind(&task.working_dir)
@@ -314,7 +314,7 @@ impl TaskStore for SqliteTaskStore {
     async fn list_tasks(&self, filter: &TaskFilter) -> Result<Vec<Task>> {
         let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             "SELECT id, title, body, status, blocked_on, blocked_reason, blocked_at, parent_id, \
-             depth, session_id, template, project_id, working_dir, source, created_at, \
+             depth, session_id, creator_session_id, template, project_id, working_dir, source, created_at, \
              updated_at, closed_at FROM tasks WHERE 1 = 1",
         );
         if let Some(status) = filter.status {
@@ -440,15 +440,6 @@ impl TaskStore for SqliteTaskStore {
         Ok(count as usize)
     }
 
-    async fn open_turn(&self, task_id: &TaskId) -> Result<Option<TaskLog>> {
-        let row = sqlx::query_as::<_, LogRow>(SQL_OPEN_TURN)
-            .bind(task_id.0)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| storage_err(format!("failed to load the open task turn: {e}")))?;
-        row.map(TaskLog::try_from).transpose()
-    }
-
     async fn close_turn(&self, task_id: &TaskId, turn_seq: i64, reason: &str) -> Result<bool> {
         let seq: Option<i64> = sqlx::query_scalar(SQL_CLOSE_TURN)
             .bind(task_id.0)
@@ -488,9 +479,7 @@ impl TaskStore for SqliteTaskStore {
             .map_err(|e| storage_err(format!("failed to load task activity: {e}")))?;
         let mut out = HashMap::with_capacity(rows.len());
         for row in rows {
-            let running = row.open_at.is_some();
-            let running_since = ts::parse_opt(row.open_at.as_deref())?;
-            let last_turn = if running {
+            let last_turn = if row.open_at.is_some() {
                 Some(LogKind::TurnStarted)
             } else if row.last_end_at.is_some() {
                 Some(LogKind::TurnEnded)
@@ -503,21 +492,10 @@ impl TaskStore for SqliteTaskStore {
                 TaskActivity {
                     last: entry,
                     last_turn,
-                    running,
-                    running_since,
                 },
             );
         }
         Ok(out)
-    }
-
-    async fn running_tasks_of_session(&self, session_id: &SessionId) -> Result<Vec<TaskId>> {
-        let ids: Vec<i64> = sqlx::query_scalar(SQL_SESSION_TASKS)
-            .bind(session_id.as_str())
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| storage_err(format!("failed to resolve session tasks: {e}")))?;
-        Ok(ids.into_iter().map(TaskId).collect())
     }
 
     async fn tasks_bound_to_session(&self, session_id: &SessionId) -> Result<Vec<TaskId>> {

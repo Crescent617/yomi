@@ -1547,6 +1547,7 @@ export interface Task {
   parent_id: number | null;
   depth: number;
   session_id: string | null;
+  creator_session_id: string | null;
   template: TaskTemplate | null;
   project_id: string | null;
   working_dir: string | null;
@@ -1641,7 +1642,7 @@ export async function updateTask(
   return invokeCmd("update_task", { id, title: edit.title, body: edit.body });
 }
 
-/** 写一条评论（人写的会唤醒 agent）。 */
+/** 写一条评论（人/creator 评论会 steer 执行方当前轮，空闲时唤醒起新轮）。 */
 export async function commentTask(id: number, content: string): Promise<Task> {
   return invokeCmd("comment_task", { id, content });
 }

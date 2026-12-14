@@ -4,9 +4,10 @@
 //! 轮次、耗时、结局都从日志里数得出来，不需要第二个状态机。
 //!
 //! 设计要点（`docs/design/task-system.md`）：
-//! - task 状态只有 `open` / `blocked` / `done` / `cancelled`；「正在做」=
-//!   有一轮开了还没收口（`turn_started` 存在、且没有指回它的 `turn_ended`）。
-//!   轮次按引用配对，不靠「最后一条日志」猜：轮内还有评论与状态日志。
+//! - task 状态只有 `open` / `blocked` / `done` / `cancelled`；「正在做」
+//!   （`running`）是纯内存状态，由 `Conductor` 按活跃 agent 的当前轮次给出，
+//!   落库的 `turn_started → turn_ended` 只作轮次历史账（轮次按 `ref_seq`
+//!   配对，不靠「最后一条日志」猜：轮内还有评论与状态日志）。
 //! - 状态只由人和 agent 显式改；日志只追加，永不改写。
 //! - `blocked` 是唯一带附加信息的状态：`blocked_on` 说卡在谁身上。
 
@@ -267,9 +268,13 @@ pub struct Task {
     #[serde(default)]
     pub parent_id: Option<TaskId>,
     pub depth: usize,
-    /// 这件事跑在哪个会话。首条消息投递时创建，之后一直用它。
+    /// 这件事跑在哪个会话（assignee）。首条消息投递时创建，之后一直用它。
     #[serde(default)]
     pub session_id: Option<SessionId>,
+    /// 发起方会话（creator）：agent 创建时记录，人经 GUI/终端创建为 `None`。
+    /// 创建后不变；assignee 评论与结案时向它回报（不等于自身时）。
+    #[serde(default)]
+    pub creator_session_id: Option<SessionId>,
     /// 需要新会话时的配置（会话还没建之前有效）。
     #[serde(default)]
     pub template: Option<TaskTemplate>,
@@ -299,6 +304,7 @@ impl Task {
             parent_id: None,
             depth: 0,
             session_id: None,
+            creator_session_id: None,
             template: None,
             project_id: None,
             working_dir: None,
@@ -329,22 +335,16 @@ impl Task {
     }
 }
 
-/// 列表页需要的一件事的「最近状态」：最后一条日志 + 这一轮是否还在跑。
-///
-/// 「在跑」问的是 `task_open_turn` 视图（有没有开着、没人收口的轮次），不是
-/// 「最近一条日志是不是 turn_started」——轮内还会夹评论和状态变化。
+/// 列表页需要的一件事的「最近动静」：最后一条日志 + 最近一轮的账本记录。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct TaskActivity {
     pub last: TaskLog,
-    /// 最近的事件是不是轮次收尾：界面用「跑过但没结案」判断。`Some(TurnStarted)`
-    /// 表示还在跑；`Some(TurnEnded)` 表示跑过且没有开着的轮次；`None` 表示从没跑过。
+    /// 最近一轮在账本里的状态：`Some(TurnStarted)` 表示有未收口的轮次记录；
+    /// `Some(TurnEnded)` 表示跑过且已收口；`None` 表示从没跑过。
+    /// 「现在在不在跑」由内存 `TaskRuntime` 判定，不看这里。
     #[serde(default)]
     pub last_turn: Option<LogKind>,
-    pub running: bool,
-    /// 这一轮的开始时间（`running` 为 true 时才有）：界面上「跑了多久」
-    /// 要用它，用最后一条日志的时间会被轮内评论反复归零。
-    pub running_since: Option<DateTime<Utc>>,
 }
 
 /// 各状态的条数：面板的 tab 计数与标题用，不随列表的条数上限变化。
@@ -405,9 +405,6 @@ pub trait TaskStore: Send + Sync {
     /// 最近一次收口的轮次结局（`turn_ended.reason`）：信封用它说「上一轮怎么
     /// 结束的」，同样不受日志窗口影响。
     async fn last_turn_end(&self, task_id: &TaskId) -> Result<Option<Option<String>>>;
-    /// 这条任务还没收口的那一轮（`turn_started` 存在、且没有指着它的
-    /// `turn_ended`）；按开始序号取最新的一条。
-    async fn open_turn(&self, task_id: &TaskId) -> Result<Option<TaskLog>>;
     /// 关掉 `turn_seq` 那一轮：写一条 `turn_ended` 指回它，返回是否写入。
     /// 那一轮已经收过口（事件重放、重复上报）或根本不存在时返回 `false`。
     async fn close_turn(&self, task_id: &TaskId, turn_seq: i64, reason: &str) -> Result<bool>;
@@ -416,9 +413,6 @@ pub trait TaskStore: Send + Sync {
     /// 还没收口、且开始时间早于 `before` 的轮次——daemon 启动前就悬空的那
     /// 些（一行一轮，同一任务可能有多行）。
     async fn dangling_turns(&self, before: DateTime<Utc>) -> Result<Vec<TaskLog>>;
-    /// 这个会话里正挂着未收口轮次的任务（`YOMI_SESSION_ID` → 任务的解析，
-    /// agent 轮内不必带 id）。
-    async fn running_tasks_of_session(&self, session_id: &SessionId) -> Result<Vec<TaskId>>;
     /// 绑定在这个会话上、尚未结案的任务（`tasks.session_id`）——轮次收口之后
     /// agent 还要接着说话时，用它在不带编号的情况下认出是哪个任务。
     async fn tasks_bound_to_session(&self, session_id: &SessionId) -> Result<Vec<TaskId>>;

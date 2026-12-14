@@ -1010,6 +1010,7 @@ impl KernelApi for RemoteKernel {
             project_id: input.project_id.map(|id| id.0.to_string()),
             working_dir: input.working_dir,
             session_id: input.session_id.map(|id| id.0.to_string()),
+            caller_session_id: input.caller.session_id.map(|id| id.0.to_string()),
             source: input.source,
             start: Some(input.start),
         })
@@ -1041,13 +1042,13 @@ impl KernelApi for RemoteKernel {
     async fn task_comment(
         &self,
         id: &crate::types::TaskId,
-        author: crate::storage::LogAuthor,
-        content: String,
+        input: crate::tasks::CommentInput,
     ) -> Result<crate::storage::Task> {
         self.call_json(ReqMethod::TaskComment {
             id: id.0,
-            content,
-            author: Some(author.as_str().to_string()),
+            content: input.body,
+            author: input.caller.fallback_author.map(|a| a.as_str().to_string()),
+            caller_session_id: input.caller.session_id.map(|id| id.0.to_string()),
         })
         .await
     }
@@ -1056,7 +1057,7 @@ impl KernelApi for RemoteKernel {
         &self,
         id: &crate::types::TaskId,
         change: crate::tasks::StatusChange,
-        by: crate::storage::LogAuthor,
+        caller: crate::tasks::Caller,
     ) -> Result<crate::storage::Task> {
         let (status, note, on, reason) = match change {
             crate::tasks::StatusChange::Done { note } => ("done", note, None, None),
@@ -1072,7 +1073,8 @@ impl KernelApi for RemoteKernel {
             note,
             on,
             reason,
-            by: Some(by.as_str().to_string()),
+            by: caller.fallback_author.map(|a| a.as_str().to_string()),
+            caller_session_id: caller.session_id.map(|id| id.0.to_string()),
         })
         .await
     }
@@ -1081,13 +1083,14 @@ impl KernelApi for RemoteKernel {
         &self,
         id: &crate::types::TaskId,
         edit: crate::tasks::TaskEdit,
-        by: crate::storage::LogAuthor,
+        caller: crate::tasks::Caller,
     ) -> Result<crate::storage::Task> {
         self.call_json(ReqMethod::TaskUpdate {
             id: id.0,
             title: edit.title,
             body: edit.body,
-            by: Some(by.as_str().to_string()),
+            by: caller.fallback_author.map(|a| a.as_str().to_string()),
+            caller_session_id: caller.session_id.map(|id| id.0.to_string()),
         })
         .await
     }
@@ -1096,7 +1099,7 @@ impl KernelApi for RemoteKernel {
         &self,
         id: &crate::types::TaskId,
         target: crate::tasks::AssignTarget,
-        by: crate::storage::LogAuthor,
+        caller: crate::tasks::Caller,
     ) -> Result<crate::storage::Task> {
         let (session_id, new_session) = match target {
             crate::tasks::AssignTarget::Session(session_id) => {
@@ -1108,7 +1111,8 @@ impl KernelApi for RemoteKernel {
             id: id.0,
             session_id,
             new_session,
-            by: Some(by.as_str().to_string()),
+            by: caller.fallback_author.map(|a| a.as_str().to_string()),
+            caller_session_id: caller.session_id.map(|id| id.0.to_string()),
         })
         .await
     }

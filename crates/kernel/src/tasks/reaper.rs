@@ -18,7 +18,7 @@ pub fn spawn_turn_reaper(
     shutdown: CancellationToken,
 ) {
     // 只收 `Stopped`，但下游每条都要落一次库：容量按突发留足，别让结算
-    // 掉在某次大批量停机里（丢一条 = 那一轮永远显示在跑）。
+    // 掉在某次大批量停机里（丢一条 = 那一轮在历史账里永远缺结局）。
     let mut subscriber = event_bus.subscribe_all_filtered_with_capacity(1024, |envelope| {
         matches!(
             &envelope.event,

@@ -108,28 +108,36 @@ async fn stopped_event_closes_the_turn_of_its_own_task() {
 
     // 结算器是异步的：等到日志里出现收口。
     for _ in 0..50 {
-        if !service.show(&task.id).await.unwrap().running {
+        if service
+            .show(&task.id)
+            .await
+            .unwrap()
+            .log
+            .iter()
+            .any(|entry| entry.kind == LogKind::TurnEnded)
+        {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     let detail = service.show(&task.id).await.unwrap();
-    assert!(!detail.running, "Stopped 应当把这一轮收口");
+    assert_eq!(
+        (detail.log[0].kind, detail.log[0].ref_seq),
+        (LogKind::TurnEnded, Some(seq)),
+        "Stopped 应当把这一轮收口"
+    );
     assert_eq!(
         detail.log[0].reason.as_deref(),
         Some("max_iterations"),
         "结局取自 StopReason"
     );
-    assert!(
-        service.show(&other.id).await.unwrap().running,
-        "同会话里别的任务不该被这条 Stopped 收口"
-    );
     let other_detail = service.show(&other.id).await.unwrap();
     assert_eq!(
         (other_detail.log[0].kind, other_detail.log[0].seq),
         (LogKind::TurnStarted, other_seq),
-        "别人那一轮还开着"
+        "同会话里别的任务不该被这条 Stopped 收口"
     );
+    assert_eq!(other_detail.log.len(), 1, "别人那一轮还开着");
     shutdown.cancel();
 }
 
@@ -185,11 +193,16 @@ async fn a_duplicate_stopped_event_writes_nothing() {
 
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let detail = service.show(&task.id).await.unwrap();
-    assert!(detail.running, "第二轮还开着");
+    let ended = detail
+        .log
+        .iter()
+        .find(|entry| entry.kind == LogKind::TurnEnded)
+        .expect("第一轮已收口");
+    assert_eq!(ended.ref_seq, Some(first), "重放不该动到第二轮");
     assert_eq!(
         (detail.log[0].kind, detail.log[0].seq),
         (LogKind::TurnStarted, second),
-        "重放的收尾不该写出第二条"
+        "第二轮还开着，重放的收尾不该写出第二条"
     );
     assert_eq!(
         detail
@@ -222,7 +235,7 @@ async fn a_late_stopped_event_closes_its_own_turn_only() {
         .await
         .unwrap();
     // 第二轮也开着：收尾事件来之前谁都没关。
-    service
+    let second = service
         .record_turn_started(&task.id, &session)
         .await
         .unwrap();
@@ -252,13 +265,13 @@ async fn a_late_stopped_event_closes_its_own_turn_only() {
 
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let detail = service.show(&task.id).await.unwrap();
-    assert!(detail.running, "第二轮还在跑");
     let ended = detail
         .log
         .iter()
         .find(|entry| entry.kind == LogKind::TurnEnded)
         .expect("第一轮要收口");
     assert_eq!(ended.ref_seq, Some(first), "结束事件指回它自己那一轮");
+    assert_ne!(ended.ref_seq, Some(second), "不能误关第二轮");
     assert_eq!(
         detail
             .log

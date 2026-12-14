@@ -17,11 +17,14 @@ async fn queued_steer_messages_are_joined_with_blank_lines() {
 
     assert_eq!(
         mailbox.try_pull_steer(20).await,
-        vec![
-            text("[From User] first"),
-            text("\n\n"),
-            text("[From Agent: sub_1] second"),
-        ]
+        (
+            vec![
+                text("[From User] first"),
+                text("\n\n"),
+                text("[From Agent: sub_1] second"),
+            ],
+            None,
+        )
     );
 }
 
@@ -35,9 +38,12 @@ async fn steer_limit_counts_messages_instead_of_content_blocks() {
 
     assert_eq!(
         mailbox.try_pull_steer(1).await,
-        vec![text("first"), text(" continuation")]
+        (vec![text("first"), text(" continuation")], None)
     );
-    assert_eq!(mailbox.try_pull_steer(1).await, vec![text("second")]);
+    assert_eq!(
+        mailbox.try_pull_steer(1).await,
+        (vec![text("second")], None)
+    );
 }
 
 // ── 管理面（snapshot / remove / clear_scope） ────────────────────────
@@ -129,4 +135,169 @@ fn mailbox_item_deserializes_without_has_image() {
     });
     let item: crate::comms::MailboxItem = serde_json::from_value(json).unwrap();
     assert!(!item.has_image);
+}
+
+#[tokio::test]
+async fn retract_task_removes_only_matching_task_envelopes() {
+    use crate::types::{InputOrigin, TaskId};
+
+    let mailbox = Mailbox::new();
+    let task_a = TaskId(1);
+    let task_b = TaskId(2);
+    let task_origin = |id| {
+        Some(InputOrigin::Task {
+            task_id: id,
+            turn_seq: None,
+        })
+    };
+    let user_for = |id, body: &str| AgentInput::User {
+        content: vec![text(body)],
+        origin: task_origin(id),
+    };
+
+    mailbox.push(user_for(task_a, "a-queued")).await;
+    mailbox.push(user_for(task_b, "b-queued")).await;
+    mailbox.push(user_input("plain")).await;
+    mailbox
+        .push(AgentInput::Steer {
+            content: vec![text("a-steer")],
+            origin: task_origin(task_a),
+        })
+        .await;
+    mailbox.push_steer(vec![text("plain-steer")]).await;
+
+    assert!(mailbox.has_task(task_a).await, "normal + steer 里有任务 A");
+    assert!(mailbox.has_task(task_b).await);
+    assert!(!mailbox.has_task(TaskId(99)).await);
+    assert_eq!(mailbox.retract_task(task_a).await, 2);
+    assert!(!mailbox.has_task(task_a).await, "撤回后双队列都无任务 A");
+    assert!(mailbox.has_task(task_b).await);
+    assert_eq!(mailbox.retract_task(task_a).await, 0, "重复撤回幂等");
+
+    let (steers, origin) = mailbox.try_pull_steer(20).await;
+    assert_eq!(steers, vec![text("plain-steer")]);
+    assert_eq!(origin, None);
+    let queued = mailbox.try_pull(10).await;
+    assert_eq!(queued.len(), 2, "任务 B 与普通消息保留");
+    assert!(matches!(
+        &queued[0],
+        AgentInput::User { origin: Some(InputOrigin::Task { task_id, .. }), .. } if *task_id == task_b
+    ));
+    assert!(matches!(&queued[1], AgentInput::User { origin: None, .. }));
+}
+
+#[tokio::test]
+async fn idle_steer_batches_only_same_origin() {
+    use crate::types::{InputOrigin, TaskId};
+
+    let mailbox = Mailbox::new();
+    let task_origin = |id| {
+        Some(InputOrigin::Task {
+            task_id: TaskId(id),
+            turn_seq: None,
+        })
+    };
+    let steer_for = |origin, body: &str| AgentInput::Steer {
+        content: vec![text(body)],
+        origin,
+    };
+
+    mailbox.push_steer(vec![text("plain-1")]).await;
+    mailbox.push(steer_for(task_origin(7), "t7-a")).await;
+    mailbox.push(steer_for(task_origin(7), "t7-b")).await;
+    mailbox.push_steer(vec![text("plain-2")]).await;
+    mailbox.push(steer_for(task_origin(8), "t8-a")).await;
+
+    assert_eq!(
+        mailbox.try_pull_steer(20).await,
+        (vec![text("plain-1")], None)
+    );
+    let (batch, origin) = mailbox.try_pull_steer(20).await;
+    assert_eq!(batch, vec![text("t7-a"), text("\n\n"), text("t7-b")]);
+    assert!(matches!(
+        origin,
+        Some(InputOrigin::Task {
+            task_id: TaskId(7),
+            ..
+        })
+    ));
+    assert_eq!(
+        mailbox.try_pull_steer(20).await,
+        (vec![text("plain-2")], None)
+    );
+    let (batch, origin) = mailbox.try_pull_steer(20).await;
+    assert_eq!(batch, vec![text("t8-a")]);
+    assert!(matches!(
+        origin,
+        Some(InputOrigin::Task {
+            task_id: TaskId(8),
+            ..
+        })
+    ));
+    assert!(mailbox.is_steer_empty());
+}
+
+#[tokio::test]
+async fn mid_turn_steer_takes_only_plain_or_running_task() {
+    use crate::types::{InputOrigin, TaskId};
+
+    let mailbox = Mailbox::new();
+    let running = Some(InputOrigin::Task {
+        task_id: TaskId(7),
+        turn_seq: Some(3),
+    });
+    let task_origin = |id| {
+        Some(InputOrigin::Task {
+            task_id: TaskId(id),
+            turn_seq: None,
+        })
+    };
+    let steer_for = |origin, body: &str| AgentInput::Steer {
+        content: vec![text(body)],
+        origin,
+    };
+
+    mailbox.push_steer(vec![text("plain")]).await;
+    mailbox
+        .push(steer_for(task_origin(7), "t7-correction"))
+        .await;
+    mailbox.push(steer_for(task_origin(8), "t8-comment")).await;
+
+    let (batch, _) = mailbox.try_pull_turn_steer(20, running.as_ref()).await;
+    assert_eq!(
+        batch,
+        vec![text("plain"), text("\n\n"), text("t7-correction")]
+    );
+    assert_eq!(mailbox.lens().await.0, 1, "异任务 steer 留待空闲起轮");
+
+    let (batch, origin) = mailbox.try_pull_steer(20).await;
+    assert_eq!(batch, vec![text("t8-comment")]);
+    assert!(matches!(
+        origin,
+        Some(InputOrigin::Task {
+            task_id: TaskId(8),
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn plain_chat_turn_defers_task_steer() {
+    use crate::types::{InputOrigin, TaskId};
+
+    let mailbox = Mailbox::new();
+    mailbox.push_steer(vec![text("chat-steer")]).await;
+    mailbox
+        .push(AgentInput::Steer {
+            content: vec![text("t8-comment")],
+            origin: Some(InputOrigin::Task {
+                task_id: TaskId(8),
+                turn_seq: None,
+            }),
+        })
+        .await;
+
+    let (batch, _) = mailbox.try_pull_turn_steer(20, None).await;
+    assert_eq!(batch, vec![text("chat-steer")]);
+    assert_eq!(mailbox.lens().await.0, 1, "普通对话轮不吞任务 steer");
 }

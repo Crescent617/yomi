@@ -74,7 +74,10 @@ async fn omitted_wait_for_completion_defaults_to_async() {
             .await
             .expect("task steer must be published")
             .unwrap();
-    let crate::agent::AgentInput::Steer(blocks) = input else {
+    let crate::agent::AgentInput::Steer {
+        content: blocks, ..
+    } = input
+    else {
         panic!("expected task steer");
     };
     let prompt: String = blocks.iter().filter_map(|b| b.as_text()).collect();
@@ -104,7 +107,10 @@ async fn omitted_wait_for_completion_defaults_to_async() {
             .expect("completion steer must be published")
             .unwrap();
     assert_eq!(target, parent_id);
-    let crate::agent::AgentInput::Steer(blocks) = input else {
+    let crate::agent::AgentInput::Steer {
+        content: blocks, ..
+    } = input
+    else {
         panic!("expected completion steer");
     };
     let text: String = blocks.iter().filter_map(|b| b.as_text()).collect();
@@ -829,7 +835,10 @@ async fn async_cancel_reclaims_subagent_claim() {
             .expect("cancel steer must be published")
             .unwrap();
     assert_eq!(target, parent_id);
-    let crate::agent::AgentInput::Steer(blocks) = input else {
+    let crate::agent::AgentInput::Steer {
+        content: blocks, ..
+    } = input
+    else {
         panic!("expected Steer input for the cancel notification");
     };
     let text: String = blocks.iter().filter_map(|b| b.as_text()).collect();
@@ -935,7 +944,10 @@ async fn async_direct_cancel_keeps_partial_output_and_hint() {
             .expect("cancel steer must be published")
             .unwrap();
     assert_eq!(target, parent_id);
-    let crate::agent::AgentInput::Steer(blocks) = input else {
+    let crate::agent::AgentInput::Steer {
+        content: blocks, ..
+    } = input
+    else {
         panic!("expected Steer input for the cancel notification");
     };
     let text: String = blocks.iter().filter_map(|b| b.as_text()).collect();

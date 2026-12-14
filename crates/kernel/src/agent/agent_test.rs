@@ -3095,3 +3095,333 @@ async fn pre_compact_cancel_during_overflow_recovery_is_not_failed() {
         agent.last_stop_reason
     );
 }
+
+/// 已结案任务的信封即使漏过 mailbox 撤回、被 agent 取走，也必须在
+/// `turn_started` 返回 `Closed` 时直接丢弃：不注入上下文、不调用模型。
+#[tokio::test]
+async fn closed_task_input_is_dropped_without_starting_turn() {
+    use crate::agent::{Agent, AgentShared, AgentSpawnArgs};
+    use crate::tasks::{TurnStart, TurnTracker};
+    use crate::types::{InputOrigin, SessionId, TaskId};
+    use std::sync::Arc;
+
+    struct ClosedTracker;
+    #[async_trait::async_trait]
+    impl TurnTracker for ClosedTracker {
+        async fn turn_started(&self, _: &TaskId, _: &SessionId) -> TurnStart {
+            TurnStart::Closed
+        }
+    }
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let working_dir = tempfile::tempdir().unwrap();
+    let mut models = std::collections::BTreeMap::new();
+    models.insert(
+        "test".to_string(),
+        crate::provider::ModelConfig {
+            name: "test".to_string(),
+            model_id: "test-id".to_string(),
+            ..Default::default()
+        },
+    );
+    let shared = AgentShared::with_data_dir(
+        crate::config::test_store(Arc::new(models), "test"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        data_dir.path().to_path_buf(),
+    );
+    let shared = Arc::new(shared.with_turn_tracker(Arc::new(ClosedTracker)));
+    let mailbox = Arc::new(crate::comms::Mailbox::new());
+    let cancel = CancelToken::default();
+    let args = AgentSpawnArgs {
+        base_prompt: "test".to_string(),
+        skills: Vec::new(),
+        history: Vec::new(),
+        session_id: SessionId::new().to_string(),
+        parent_session_id: None,
+        max_iterations: 1,
+        tool_loop_guard: crate::agent::LoopGuard::default(),
+        working_dir: working_dir.path().to_path_buf(),
+        cancel_token: Some(cancel.clone()),
+        tool_flags: crate::tools::ToolFlags::new(false),
+        tool_blocklist: Vec::new(),
+        max_tool_output_length: 1024,
+        mailbox: mailbox.clone(),
+        input_bus: None,
+        ext_tools: Vec::new(),
+    };
+    let agent = Agent::new(&shared, args).await;
+    let origin_rx = agent.turn_origin_watch();
+    let loop_task = tokio::spawn(agent.start_loop());
+
+    mailbox
+        .push(crate::agent::AgentInput::User {
+            content: vec![crate::types::ContentBlock::Text {
+                text: "已结案任务的迟到信封".to_string(),
+            }],
+            origin: Some(InputOrigin::Task {
+                task_id: TaskId(9),
+                turn_seq: None,
+            }),
+        })
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !mailbox.is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("agent should dequeue the envelope");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !loop_task.is_finished(),
+        "丢弃已结案输入后 agent 应回到空闲等待，而不是因调模型失败退出"
+    );
+    assert!(origin_rx.borrow().is_none(), "已结案输入不得残留轮次来源");
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), loop_task)
+        .await
+        .expect("cancelled loop exits")
+        .unwrap()
+        .unwrap();
+}
+
+/// `turn_started` 落库被阻塞期间，`turn_origin` 必须已经同步认领：
+/// 此时到达的定向取消能认出在跑轮次并中止本轮，收尾带回正确来源。
+#[tokio::test]
+async fn cancel_while_turn_started_blocked_targets_claimed_origin() {
+    use crate::agent::{Agent, AgentShared, AgentSpawnArgs};
+    use crate::event::{AgentEvent, AgentStatus, Event};
+    use crate::tasks::{TurnStart, TurnTracker};
+    use crate::types::{InputOrigin, SessionId, TaskId};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    struct BlockingTracker {
+        entered: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    #[async_trait::async_trait]
+    impl TurnTracker for BlockingTracker {
+        async fn turn_started(&self, _: &TaskId, _: &SessionId) -> TurnStart {
+            self.entered.notify_one();
+            self.release.notified().await;
+            TurnStart::Started(Some(1))
+        }
+    }
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let working_dir = tempfile::tempdir().unwrap();
+    let mut models = std::collections::BTreeMap::new();
+    models.insert(
+        "test".to_string(),
+        crate::provider::ModelConfig {
+            name: "test".to_string(),
+            model_id: "test-id".to_string(),
+            ..Default::default()
+        },
+    );
+    let mut shared = AgentShared::with_data_dir(
+        crate::config::test_store(Arc::new(models), "test"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        data_dir.path().to_path_buf(),
+    );
+    let event_bus = crate::comms::EventBus::new();
+    shared.event_bus = Some(event_bus.clone());
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let shared = Arc::new(shared.with_turn_tracker(Arc::new(BlockingTracker {
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    })));
+
+    let session_id = SessionId::new();
+    let mut sub = event_bus.subscribe(session_id.clone());
+    let mailbox = Arc::new(crate::comms::Mailbox::new());
+    let cancel = CancelToken::default();
+    let args = AgentSpawnArgs {
+        base_prompt: "test".to_string(),
+        skills: Vec::new(),
+        history: Vec::new(),
+        session_id: session_id.to_string(),
+        parent_session_id: None,
+        max_iterations: 1,
+        tool_loop_guard: crate::agent::LoopGuard::default(),
+        working_dir: working_dir.path().to_path_buf(),
+        cancel_token: Some(cancel.clone()),
+        tool_flags: crate::tools::ToolFlags::new(false),
+        tool_blocklist: Vec::new(),
+        max_tool_output_length: 1024,
+        mailbox: mailbox.clone(),
+        input_bus: None,
+        ext_tools: Vec::new(),
+    };
+    let agent = Agent::new(&shared, args).await;
+    let origin_rx = agent.turn_origin_watch();
+    let loop_task = tokio::spawn(agent.start_loop());
+
+    mailbox
+        .push(crate::agent::AgentInput::User {
+            content: vec![crate::types::ContentBlock::Text {
+                text: "hi".to_string(),
+            }],
+            origin: Some(InputOrigin::Task {
+                task_id: TaskId(7),
+                turn_seq: None,
+            }),
+        })
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(2), entered.notified())
+        .await
+        .expect("turn_started entered");
+    assert!(
+        matches!(
+            origin_rx.borrow().as_ref(),
+            Some(turn) if matches!(
+                turn.origin,
+                InputOrigin::Task {
+                    task_id: TaskId(7),
+                    ..
+                }
+            )
+        ),
+        "turn_started 尚未落库时就必须已认领 origin，否则 CancelTask 会漏停在跑轮次"
+    );
+
+    // 模拟 Conductor 看到 running_this == true 后取消 agent，再放行落库。
+    cancel.cancel();
+    release.notify_one();
+
+    let stopped = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let Some((_, envelope)) = sub.recv().await else {
+                panic!("event bus closed before Stopped");
+            };
+            if let Event::Agent(AgentEvent::Lifecycle {
+                state: AgentStatus::Stopped { origin, .. },
+            }) = envelope.event
+            {
+                break origin;
+            }
+        }
+    })
+    .await
+    .expect("Stopped emitted promptly");
+    assert!(matches!(
+        stopped,
+        Some(InputOrigin::Task {
+            task_id: TaskId(7),
+            turn_seq: Some(1)
+        })
+    ));
+    tokio::time::timeout(Duration::from_secs(2), loop_task)
+        .await
+        .expect("cancelled agent exits")
+        .unwrap()
+        .unwrap();
+    assert!(origin_rx.borrow().is_none(), "Stopped 后清空活跃轮次");
+}
+
+#[tokio::test]
+async fn active_turn_claimed_at_survives_seq_writeback_and_resets_for_next_turn() {
+    use crate::agent::{Agent, AgentShared, AgentSpawnArgs};
+    use crate::types::{InputOrigin, SessionId, TaskId};
+    use std::sync::Arc;
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let working_dir = tempfile::tempdir().unwrap();
+    let mut models = std::collections::BTreeMap::new();
+    models.insert(
+        "test".to_string(),
+        crate::provider::ModelConfig {
+            name: "test".to_string(),
+            model_id: "test-id".to_string(),
+            ..Default::default()
+        },
+    );
+    let shared = Arc::new(AgentShared::with_data_dir(
+        crate::config::test_store(Arc::new(models), "test"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        data_dir.path().to_path_buf(),
+    ));
+    let args = AgentSpawnArgs {
+        base_prompt: "test".to_string(),
+        skills: Vec::new(),
+        history: Vec::new(),
+        session_id: SessionId::new().to_string(),
+        parent_session_id: None,
+        max_iterations: 1,
+        tool_loop_guard: crate::agent::LoopGuard::default(),
+        working_dir: working_dir.path().to_path_buf(),
+        cancel_token: None,
+        tool_flags: crate::tools::ToolFlags::new(false),
+        tool_blocklist: Vec::new(),
+        max_tool_output_length: 1024,
+        mailbox: Arc::new(crate::comms::Mailbox::new()),
+        input_bus: None,
+        ext_tools: Vec::new(),
+    };
+    let mut agent = Agent::new(&shared, args).await;
+    let origin_rx = agent.turn_origin_watch();
+
+    agent.set_turn_origin(Some(InputOrigin::Task {
+        task_id: TaskId(7),
+        turn_seq: None,
+    }));
+    let first = origin_rx.borrow().as_ref().expect("claimed").claimed_at;
+    std::thread::sleep(Duration::from_millis(10));
+
+    // 同一轮落库后回写 turn_seq：保留原开轮时间。
+    agent.set_turn_origin(Some(InputOrigin::Task {
+        task_id: TaskId(7),
+        turn_seq: Some(1),
+    }));
+    assert_eq!(
+        origin_rx.borrow().as_ref().map(|turn| turn.claimed_at),
+        Some(first)
+    );
+
+    // 同任务下一轮（已清空后重开）与异任务都重新计时。
+    agent.emit_lifecycle_stopped(crate::event::StopReason::Completed {
+        finish_reason: None,
+    });
+    assert!(origin_rx.borrow().is_none());
+    std::thread::sleep(Duration::from_millis(10));
+    agent.set_turn_origin(Some(InputOrigin::Task {
+        task_id: TaskId(7),
+        turn_seq: None,
+    }));
+    let second = origin_rx.borrow().as_ref().expect("re-claimed").claimed_at;
+    assert!(second > first, "同任务下一轮重新计时");
+    std::thread::sleep(Duration::from_millis(10));
+    agent.set_turn_origin(Some(InputOrigin::Task {
+        task_id: TaskId(8),
+        turn_seq: None,
+    }));
+    let other = origin_rx.borrow().as_ref().expect("other task").claimed_at;
+    assert!(other > second, "异任务重新计时");
+    agent.set_turn_origin(None);
+}

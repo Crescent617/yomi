@@ -422,7 +422,7 @@ impl ShellTool {
         }
 
         drop(tracker_guard);
-        if let Err(error) = input_bus.publish(session_id.clone(), AgentInput::Steer(contents)) {
+        if let Err(error) = input_bus.publish(session_id.clone(), AgentInput::steer(contents)) {
             tracing::warn!(
                 session = %session_id.0,
                 task = %task_id,

@@ -89,7 +89,7 @@ async fn test_wakes_early_on_steer() {
         tokio::time::sleep(Duration::from_secs(3)).await;
         bus.publish(
             SessionId::from("s1"),
-            AgentInput::Steer(vec![ContentBlock::Text {
+            AgentInput::steer(vec![ContentBlock::Text {
                 text: "background task done".to_string(),
             }]),
         )
@@ -113,7 +113,7 @@ async fn test_ignores_other_sessions() {
 
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        bus.publish(SessionId::from("other_session"), AgentInput::Steer(vec![]))
+        bus.publish(SessionId::from("other_session"), AgentInput::steer(vec![]))
             .unwrap();
     });
 
@@ -187,7 +187,7 @@ async fn test_cancel_token_still_wakes() {
 
 #[test]
 fn test_should_wake_filter() {
-    assert!(should_wake(&AgentInput::Steer(vec![])));
+    assert!(should_wake(&AgentInput::steer(vec![])));
     assert!(!should_wake(&user_input()));
     assert!(!should_wake(&AgentInput::Continue));
     assert!(!should_wake(&AgentInput::Shutdown));

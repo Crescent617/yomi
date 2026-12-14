@@ -682,37 +682,36 @@ impl KernelApi for Kernel {
     async fn task_comment(
         &self,
         id: &crate::types::TaskId,
-        author: crate::storage::LogAuthor,
-        content: String,
+        input: crate::tasks::CommentInput,
     ) -> Result<crate::storage::Task> {
-        Kernel::task_comment(self, id, author, content).await
+        Kernel::task_comment(self, id, input).await
     }
 
     async fn task_status(
         &self,
         id: &crate::types::TaskId,
         change: crate::tasks::StatusChange,
-        by: crate::storage::LogAuthor,
+        caller: crate::tasks::Caller,
     ) -> Result<crate::storage::Task> {
-        Kernel::task_status(self, id, change, by).await
+        Kernel::task_status(self, id, change, caller).await
     }
 
     async fn task_update(
         &self,
         id: &crate::types::TaskId,
         edit: crate::tasks::TaskEdit,
-        by: crate::storage::LogAuthor,
+        caller: crate::tasks::Caller,
     ) -> Result<crate::storage::Task> {
-        Kernel::task_update(self, id, edit, by).await
+        Kernel::task_update(self, id, edit, caller).await
     }
 
     async fn task_assign(
         &self,
         id: &crate::types::TaskId,
         target: crate::tasks::AssignTarget,
-        by: crate::storage::LogAuthor,
+        caller: crate::tasks::Caller,
     ) -> Result<crate::storage::Task> {
-        Kernel::task_assign(self, id, target, by).await
+        Kernel::task_assign(self, id, target, caller).await
     }
 
     async fn tasks_of_session(

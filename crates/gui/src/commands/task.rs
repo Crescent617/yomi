@@ -4,8 +4,8 @@
 //! 账本、同一套语义。GUI 能建任务、看列表与详情、写评论、改状态；改绑会话
 //! （`yomi task assign`）只在 CLI，面板里把绑定当成只读信息。
 
-use kernel::storage::{LogAuthor, Task, TaskCounts, TaskFilter, TaskStatus};
-use kernel::tasks::{NewTask, StatusChange, TaskDetail, TaskEdit, TaskSummary};
+use kernel::storage::{Task, TaskCounts, TaskFilter, TaskStatus};
+use kernel::tasks::{Caller, NewTask, StatusChange, TaskDetail, TaskEdit, TaskSummary};
 use kernel::types::{SessionId, TaskId};
 use tauri::State;
 
@@ -75,7 +75,7 @@ pub async fn update_task(
     }
     state
         .kernel_snapshot()
-        .task_update(&TaskId(id), TaskEdit { title, body }, LogAuthor::Human)
+        .task_update(&TaskId(id), TaskEdit { title, body }, Caller::default())
         .await
         .map_err(|e| GuiError::kernel(format!("update task failed: {e}")))
 }
@@ -112,7 +112,7 @@ pub async fn comment_task(
 ) -> Result<Task, GuiError> {
     state
         .kernel_snapshot()
-        .task_comment(&TaskId(id), LogAuthor::Human, content)
+        .task_comment(&TaskId(id), content.into())
         .await
         .map_err(|e| GuiError::kernel(format!("comment failed: {e}")))
 }
@@ -129,7 +129,7 @@ pub async fn set_task_status(
     let change = StatusChange::parse(&status, note, on, reason).map_err(GuiError::unknown)?;
     state
         .kernel_snapshot()
-        .task_status(&TaskId(id), change, LogAuthor::Human)
+        .task_status(&TaskId(id), change, Caller::default())
         .await
         .map_err(|e| GuiError::kernel(format!("set task status failed: {e}")))
 }

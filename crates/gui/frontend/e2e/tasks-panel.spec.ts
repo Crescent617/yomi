@@ -22,6 +22,7 @@ async function mountTasks(page: Page) {
       parent_id: null,
       depth: 0,
       session_id: null,
+      creator_session_id: null,
       template: null,
       project_id: null,
       working_dir: "/tmp",

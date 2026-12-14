@@ -821,6 +821,7 @@ impl KernelServer {
                 project_id,
                 working_dir,
                 session_id,
+                caller_session_id,
                 source,
                 start,
             } => {
@@ -832,6 +833,9 @@ impl KernelServer {
                     project_id: project_id.map(|id| crate::types::ProjectId::from(id.as_str())),
                     working_dir,
                     session_id: session_id.map(|id| crate::types::SessionId::from(id.as_str())),
+                    caller: crate::tasks::Caller::from_session(
+                        caller_session_id.map(|id| crate::types::SessionId::from(id.as_str())),
+                    ),
                     template: None,
                     start: start.unwrap_or(false),
                 };
@@ -890,21 +894,15 @@ impl KernelServer {
                 id,
                 content,
                 author,
+                caller_session_id,
             } => {
-                let author = match author {
-                    Some(raw) => match crate::storage::LogAuthor::parse(&raw) {
-                        Some(author) => author,
-                        None => {
-                            return rpc_error(
-                                "task_comment_failed",
-                                format!("unknown author: {raw} (human / agent)"),
-                            )
-                        }
-                    },
-                    None => crate::storage::LogAuthor::Human,
+                let caller = match parse_task_caller(caller_session_id, author, "task_comment_failed")
+                {
+                    Ok(caller) => caller,
+                    Err(resp) => return resp,
                 };
-                let id = crate::types::TaskId(id);
-                match self.kernel.task_comment(&id, author, content).await {
+                let input = crate::tasks::CommentInput { body: content, caller };
+                match self.kernel.task_comment(&crate::types::TaskId(id), input).await {
                     Ok(task) => ok_body(task),
                     Err(e) => rpc_error("task_comment_failed", e.to_string()),
                 }
@@ -917,26 +915,22 @@ impl KernelServer {
                 on,
                 reason,
                 by,
+                caller_session_id,
             } => {
-                let by = match by {
-                    Some(raw) => match crate::storage::LogAuthor::parse(&raw) {
-                        Some(author) => author,
-                        None => {
-                            return rpc_error(
-                                "task_status_failed",
-                                format!("unknown author: {raw} (human / agent)"),
-                            )
-                        }
-                    },
-                    None => crate::storage::LogAuthor::Human,
+                let caller = match parse_task_caller(caller_session_id, by, "task_status_failed") {
+                    Ok(caller) => caller,
+                    Err(resp) => return resp,
                 };
                 let change =
                     match crate::tasks::StatusChange::parse(&status, note, on, reason) {
                         Ok(change) => change,
                         Err(message) => return rpc_error("task_status_failed", message),
                     };
-                let id = crate::types::TaskId(id);
-                match self.kernel.task_status(&id, change, by).await {
+                match self
+                    .kernel
+                    .task_status(&crate::types::TaskId(id), change, caller)
+                    .await
+                {
                     Ok(task) => ok_body(task),
                     Err(e) => rpc_error("task_status_failed", e.to_string()),
                 }
@@ -947,18 +941,18 @@ impl KernelServer {
                 title,
                 body,
                 by,
+                caller_session_id,
             } => {
-                let by = match by {
-                    Some(raw) => match crate::storage::LogAuthor::parse(&raw) {
-                        Some(author) => author,
-                        None => {
-                            return rpc_error("task_update_failed", format!("unknown author: {raw}"))
-                        }
-                    },
-                    None => crate::storage::LogAuthor::Human,
+                let caller = match parse_task_caller(caller_session_id, by, "task_update_failed") {
+                    Ok(caller) => caller,
+                    Err(resp) => return resp,
                 };
                 let edit = crate::tasks::TaskEdit { title, body };
-                match self.kernel.task_update(&crate::types::TaskId(id), edit, by).await {
+                match self
+                    .kernel
+                    .task_update(&crate::types::TaskId(id), edit, caller)
+                    .await
+                {
                     Ok(task) => ok_body(task),
                     Err(e) => rpc_error("task_update_failed", e.to_string()),
                 }
@@ -969,18 +963,11 @@ impl KernelServer {
                 session_id,
                 new_session,
                 by,
+                caller_session_id,
             } => {
-                let by = match by {
-                    Some(raw) => match crate::storage::LogAuthor::parse(&raw) {
-                        Some(author) => author,
-                        None => {
-                            return rpc_error(
-                                "task_assign_failed",
-                                format!("unknown author: {raw} (human / agent)"),
-                            )
-                        }
-                    },
-                    None => crate::storage::LogAuthor::Human,
+                let caller = match parse_task_caller(caller_session_id, by, "task_assign_failed") {
+                    Ok(caller) => caller,
+                    Err(resp) => return resp,
                 };
                 let target = match (session_id, new_session.unwrap_or(false)) {
                     (Some(raw), false) => {
@@ -998,7 +985,7 @@ impl KernelServer {
                 };
                 match self
                     .kernel
-                    .task_assign(&crate::types::TaskId(id), target, by)
+                    .task_assign(&crate::types::TaskId(id), target, caller)
                     .await
                 {
                     Ok(task) => ok_body(task),
@@ -1434,6 +1421,31 @@ fn rpc_error(code: &str, message: impl Into<String>) -> RespBody {
             detail: None,
         },
     }
+}
+
+/// 任务写入口的调用方：会话 id 交服务层校验，旧客户端显式传的 `author`/`by`
+/// 作为未传会话时的回退身份。
+fn parse_task_caller(
+    caller_session_id: Option<String>,
+    author: Option<String>,
+    code: &str,
+) -> std::result::Result<crate::tasks::Caller, RespBody> {
+    let fallback_author = match author {
+        Some(raw) => match crate::storage::LogAuthor::parse(&raw) {
+            Some(author) => Some(author),
+            None => {
+                return Err(rpc_error(
+                    code,
+                    format!("unknown author: {raw} (human / agent)"),
+                ))
+            }
+        },
+        None => None,
+    };
+    Ok(crate::tasks::Caller {
+        session_id: caller_session_id.map(|id| crate::types::SessionId::from(id.as_str())),
+        fallback_author,
+    })
 }
 
 /// fs_* 方法的响应包装：错误码来自 `FsError::code()`（客户端按类处理），

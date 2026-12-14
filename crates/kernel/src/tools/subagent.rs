@@ -83,7 +83,7 @@ impl SubagentTool {
         // The Conductor will create the agent if it doesn't exist yet.
         if let Err(e) = self.input_bus.publish(
             session_id.clone(),
-            crate::agent::AgentInput::Steer(vec![ContentBlock::Text { text: prompt }]),
+            crate::agent::AgentInput::steer(vec![ContentBlock::Text { text: prompt }]),
         ) {
             // 任务未发出，回收刚声明的 claim（避免残留吞掉下一次转运）。
             self.shared.subagent_claims.remove(&session_id);
@@ -613,7 +613,7 @@ Brief the agent like a smart colleague who just walked in — it has no context.
                     };
                     if let Err(e) = self_clone.input_bus.publish(
                         self_clone.parent_session_id.clone(),
-                        crate::agent::AgentInput::Steer(vec![ContentBlock::Text { text: steer }]),
+                        crate::agent::AgentInput::steer(vec![ContentBlock::Text { text: steer }]),
                     ) {
                         tracing::warn!("Failed to publish subagent async result: {}", e);
                     }

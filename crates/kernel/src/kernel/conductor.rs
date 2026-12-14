@@ -87,7 +87,75 @@ struct ActiveAgent {
     /// 活状态镜像（agent context 的 watch 接收端，写入即同步——不经
     /// 事件循环，条目移除前摘除也不会冻结）。
     state: tokio::sync::watch::Receiver<AgentState>,
+    /// 在跑轮次的实时镜像：`CancelTask` 与 `running` 据此认领任务归属。
+    turn_origin: tokio::sync::watch::Receiver<Option<crate::agent::ActiveTurn>>,
     permission_state: Option<crate::permission::PermissionState>,
+}
+
+impl ActiveAgent {
+    /// 当前持有的任务轮次：出队即同步认领、`Stopped` 发射时清空，
+    /// 因此覆盖开轮落库与收尾阶段；已退出的 agent 不算在跑。
+    fn active_task(&self) -> Option<(crate::types::TaskId, chrono::DateTime<chrono::Utc>)> {
+        if self.handle.is_finished() {
+            return None;
+        }
+        let turn = self.turn_origin.borrow();
+        let turn = turn.as_ref()?;
+        match turn.origin {
+            crate::types::InputOrigin::Task { task_id, .. } => Some((task_id, turn.claimed_at)),
+            crate::types::InputOrigin::Cron { .. } => None,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::tasks::TaskRuntime for Conductor {
+    fn active_turns(
+        &self,
+    ) -> Vec<(
+        crate::types::TaskId,
+        SessionId,
+        chrono::DateTime<chrono::Utc>,
+    )> {
+        self.active
+            .iter()
+            .filter_map(|a| {
+                let (tid, since) = a.active_task()?;
+                Some((tid, a.key().clone(), since))
+            })
+            .collect()
+    }
+
+    fn running_task_of(&self, session_id: &SessionId) -> Option<crate::types::TaskId> {
+        self.active
+            .get(session_id)?
+            .active_task()
+            .map(|(tid, _)| tid)
+    }
+
+    async fn cancel_targets(&self, task_id: &crate::types::TaskId) -> Vec<SessionId> {
+        // 信封只从 mailbox → active 单向迁移：先查 mailbox 再查 active，
+        // 正在取出的信封必中其一。先克隆句柄再 await，不持分片锁跨 await。
+        let mailboxes: Vec<(SessionId, Arc<Mailbox>)> = self
+            .mailboxes
+            .iter()
+            .map(|e| (e.key().clone(), Arc::clone(e.value())))
+            .collect();
+        let mut targets = Vec::new();
+        for (sid, mb) in mailboxes {
+            if mb.has_task(*task_id).await {
+                targets.push(sid);
+            }
+        }
+        for entry in self.active.iter() {
+            if !targets.contains(entry.key())
+                && entry.active_task().is_some_and(|(tid, _)| tid == *task_id)
+            {
+                targets.push(entry.key().clone());
+            }
+        }
+        targets
+    }
 }
 
 impl Conductor {
@@ -401,8 +469,10 @@ impl Conductor {
         // wind-down 期间的新输入触发 ghost respawn——已删会话不该再
         // 跑 turn。Cancel/Shutdown 豁免：delete_session 自己发的
         // Cancel 要正常走完取消路径。
-        if !matches!(input, AgentInput::Cancel | AgentInput::Shutdown)
-            && self.deleted_sessions.contains(&sid)
+        if !matches!(
+            input,
+            AgentInput::Cancel | AgentInput::Shutdown | AgentInput::CancelTask { .. }
+        ) && self.deleted_sessions.contains(&sid)
         {
             if let Some(mb) = self.mailboxes.get(&sid) {
                 mb.clear().await;
@@ -414,80 +484,26 @@ impl Conductor {
         match input {
             input @ (AgentInput::Cancel | AgentInput::Shutdown) => {
                 let mailbox = self.mailboxes.get(&sid).map(|mb| Arc::clone(&mb));
-                if let Some(agent) = self.active.get(&sid) {
-                    // Shutdown（kernel 关停）与 /stop 同路径，但取消令牌
-                    // 带 shutdown 归因——终态与上下文标记可区分两者。
-                    if matches!(input, AgentInput::Shutdown) {
-                        agent.cancel_token.cancel_for_shutdown();
-                    } else {
-                        agent.cancel_token.cancel();
-                    }
-                }
-                // 旁问与 start 串行（同一把 per-session 锁）：bump 代际
-                // 让 prepare 窗口内的 start 放弃 spawn，再掐在飞流。
-                // 置于 agent cancel 之后——/stop 响应不被旁问锁拖延
-                // （prepare 最坏 1-2s，R4 复审）。
-                {
-                    let _g = self.btw.lock(&sid).await;
-                    self.btw.bump_cancel_gen(&sid);
-                    self.btw.abort(&sid, BtwEndReason::Cancelled);
-                }
-                // 在飞旁问已在臂首随 run 一并终止（代际 + abort）。
+                self.cancel_active(&sid, mailbox, matches!(input, AgentInput::Shutdown), true)
+                    .await;
+            }
+            AgentInput::CancelTask { task_id } => {
+                let mailbox = self.mailboxes.get(&sid).map(|mb| Arc::clone(&mb));
+                // 先撤掉该任务尚未消费的信封（在跑/排队都算），其他任务不动。
                 if let Some(ref mb) = mailbox {
-                    mb.clear().await;
-                    self.emit_mailbox_changed(&sid, mb).await;
+                    if mb.retract_task(task_id).await > 0 {
+                        self.emit_mailbox_changed(&sid, mb).await;
+                    }
                 }
-                // A cancelled agent exits its loop instead of resetting. Wait
-                // for the task to finish; if new input arrived while it was
-                // winding down (its own wake_agent saw the entry above and
-                // bailed), respawn so that input is not stranded in the
-                // mailbox until yet another message arrives.
-                if let Some((_, agent)) = self.active.remove(&sid) {
-                    let mut handle = agent.handle;
-                    if tokio::time::timeout(std::time::Duration::from_secs(5), &mut handle)
-                        .await
-                        .is_err()
-                    {
-                        // turn 收尾（WindingDown：checkpoint + turn_end
-                        // hook 链，每条 30s 硬顶）比 5s 长是常态——值得
-                        // 再等一条 hook 的上界：此时 detach 会让旧 agent
-                        // 的 hook 链/Stopped 与 respawn 的新 turn 并发
-                        // 乱序（2026-09-21 评审 M2）。
-                        // 活镜像（watch 直供）：延等判定在 /stop 主路径
-                        // 真实生效，不是 remove 后的冻结值。
-                        let winding_down =
-                            *agent.state.borrow() == crate::agent::AgentState::WindingDown;
-                        if winding_down
-                            && tokio::time::timeout(std::time::Duration::from_secs(30), &mut handle)
-                                .await
-                                .is_ok()
-                        {
-                            // 收尾完成，干净退出。
-                        } else {
-                            // Stuck task (e.g. a tool ignoring cancellation),
-                            // 或 hook 链超出一条的上界。mailbox 无竞态
-                            // （cancelled agent 总在 Idle 检查处退出），
-                            // hook 链并发的保序由 per-session 链锁兜底
-                            // （hook::run_session_point）；迟到的 Stopped
-                            // 落进新 turn 属已记录的病理窗口。
-                            tracing::warn!(
-                                "cancel: agent for session={} did not exit within grace; detaching",
-                                sid.0
-                            );
-                        }
-                    }
-                    // 已删除会话不 respawn：清空 mailbox 即可，输入没有
-                    // 接收者。
-                    if !self.deleted_sessions.contains(&sid) {
-                        if let Some(mb) = mailbox {
-                            if !mb.is_empty() {
-                                self.wake_agent(&sid, mb).await;
-                            }
-                        }
-                    } else if let Some(mb) = mailbox {
-                        mb.clear().await;
-                        self.emit_mailbox_changed(&sid, mb.as_ref()).await;
-                    }
+                // 只有在跑轮次确属该任务时才停轮；在跑别的任务或普通对话时，
+                // 撤回排队信封即可，不打扰当前 run。
+                let running_this = self
+                    .active
+                    .get(&sid)
+                    .and_then(|a| a.active_task())
+                    .is_some_and(|(tid, _)| tid == task_id);
+                if running_this {
+                    self.cancel_active(&sid, mailbox, false, false).await;
                 }
             }
             // PermissionResponse and AskUserResponse are consumed directly by
@@ -511,9 +527,11 @@ impl Conductor {
                             .await,
                         origin,
                     },
-                    AgentInput::Steer(content) => AgentInput::Steer(
-                        crate::utils::asset::process_image_blocks(content, &self.data_dir).await,
-                    ),
+                    AgentInput::Steer { content, origin } => AgentInput::Steer {
+                        content: crate::utils::asset::process_image_blocks(content, &self.data_dir)
+                            .await,
+                        origin,
+                    },
                     other => other,
                 };
                 let mb = self
@@ -522,7 +540,7 @@ impl Conductor {
                     .or_insert_with(|| Arc::new(Mailbox::new()))
                     .clone();
 
-                Self::push_to_mailbox(&mb, input).await;
+                mb.push(input).await;
                 self.emit_mailbox_changed(&sid, &mb).await;
                 // User activity (message/steer/queue): refresh the session's
                 // recency so session lists order by real use, not creation.
@@ -536,10 +554,76 @@ impl Conductor {
         }
     }
 
-    async fn push_to_mailbox(mailbox: &Mailbox, input: AgentInput) {
-        match input {
-            AgentInput::Steer(content) => mailbox.push_steer(content).await,
-            other => mailbox.push(other).await,
+    /// 取消当前活跃 agent 并等其退出，随后按 mailbox 余量唤醒新 agent。
+    /// `clear_all = true`（`/stop`、Shutdown）清空整个 mailbox；
+    /// `false`（`CancelTask`）保留其他任务的排队信封，仅由调用方预先撤回本任务项。
+    async fn cancel_active(
+        &self,
+        sid: &SessionId,
+        mailbox: Option<Arc<Mailbox>>,
+        shutdown: bool,
+        clear_all: bool,
+    ) {
+        if let Some(agent) = self.active.get(sid) {
+            // Shutdown（kernel 关停）与 /stop 同路径，但取消令牌带 shutdown
+            // 归因——终态与上下文标记可区分两者。
+            if shutdown {
+                agent.cancel_token.cancel_for_shutdown();
+            } else {
+                agent.cancel_token.cancel();
+            }
+        }
+        // 旁问与 start 串行（同一把 per-session 锁）：bump 代际让 prepare
+        // 窗口内的 start 放弃 spawn，再掐在飞流。仅会话级取消中止旁问，
+        // `CancelTask` 只停单个任务，不打断独立的只读旁问。
+        if clear_all {
+            let _g = self.btw.lock(sid).await;
+            self.btw.bump_cancel_gen(sid);
+            self.btw.abort(sid, BtwEndReason::Cancelled);
+        }
+        if clear_all {
+            if let Some(ref mb) = mailbox {
+                mb.clear().await;
+                self.emit_mailbox_changed(sid, mb).await;
+            }
+        }
+        // A cancelled agent exits its loop instead of resetting. Wait for it
+        // to finish; if new input arrived while it was winding down, respawn
+        // so that input is not stranded in the mailbox.
+        if let Some((_, agent)) = self.active.remove(sid) {
+            let mut handle = agent.handle;
+            if tokio::time::timeout(std::time::Duration::from_secs(5), &mut handle)
+                .await
+                .is_err()
+            {
+                // turn 收尾（WindingDown：checkpoint + turn_end hook 链，每条
+                // 30s 硬顶）比 5s 长是常态——值得再等一条 hook 的上界，避免
+                // 旧 agent 的 hook 链/Stopped 与 respawn 的新 turn 并发乱序。
+                let winding_down = *agent.state.borrow() == crate::agent::AgentState::WindingDown;
+                if winding_down
+                    && tokio::time::timeout(std::time::Duration::from_secs(30), &mut handle)
+                        .await
+                        .is_ok()
+                {
+                    // 收尾完成，干净退出。
+                } else {
+                    tracing::warn!(
+                        "cancel: agent for session={} did not exit within grace; detaching",
+                        sid.0
+                    );
+                }
+            }
+            // 已删除会话不 respawn：清空 mailbox 即可，输入没有接收者。
+            if !self.deleted_sessions.contains(sid) {
+                if let Some(mb) = mailbox {
+                    if !mb.is_empty() {
+                        self.wake_agent(sid, mb).await;
+                    }
+                }
+            } else if let Some(mb) = mailbox {
+                mb.clear().await;
+                self.emit_mailbox_changed(sid, mb.as_ref()).await;
+            }
         }
     }
 
@@ -668,7 +752,7 @@ impl Conductor {
             crate::tools::format_agent_message(&sid.0, format_args!("Follow-up reply\n{body}"));
         if let Err(error) = self.input_bus.publish(
             parent,
-            AgentInput::Steer(vec![crate::types::ContentBlock::Text { text: steer }]),
+            AgentInput::steer(vec![crate::types::ContentBlock::Text { text: steer }]),
         ) {
             tracing::warn!("failed to forward orphan subagent reply: {error}");
         }
@@ -1236,6 +1320,7 @@ impl Conductor {
 
         let agent = Agent::new(&shared, args).await;
         let state_watch = agent.state_watch();
+        let turn_origin_watch = agent.turn_origin_watch();
 
         // 过闸后二次检查（B1）：上方异步段（history/prompt/Agent::new）
         // 可能跨越 intake 关闭——此处到 insert 无 await，逃逸窗口缩到
@@ -1266,6 +1351,7 @@ impl Conductor {
                 handle,
                 cancel_token,
                 state: state_watch,
+                turn_origin: turn_origin_watch,
                 permission_state: shared.permission_state.clone(),
             },
         );
