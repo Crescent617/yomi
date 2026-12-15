@@ -458,9 +458,10 @@ impl ChannelHub {
                                 continue;
                             }
                             // Message reactions: feedback steered into the
-                            // RUNNING session only (never a trigger). The
-                            // target lookup costs one platform GET, so it
-                            // runs off-loop like doc comments.
+                            // session (waking an idle one only when
+                            // `wake_on_reaction` is on). The target lookup
+                            // costs one platform GET, so it runs off-loop
+                            // like doc comments.
                             ChannelEvent::MessageReaction(notice) => {
                                 let (name, config, store, adapter, kernel_w) = (
                                     name_gate.clone(),

@@ -1221,6 +1221,7 @@ async fn test_start_and_shutdown() {
             approval_chat_id: None,
             admin_users: vec![],
             disabled_events: vec![],
+            wake_on_reaction: false,
         },
         ChannelConfig {
             name: "mock2".to_string(),
@@ -1243,6 +1244,7 @@ async fn test_start_and_shutdown() {
             approval_chat_id: None,
             admin_users: vec![],
             disabled_events: vec![],
+            wake_on_reaction: false,
         },
     ];
 
