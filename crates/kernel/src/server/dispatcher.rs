@@ -236,18 +236,26 @@ impl KernelServer {
             ReqMethod::ListProjects => {
                 rpc_body("list_projects_failed", self.kernel.list_projects().await)
             }
-            ReqMethod::CreateProject { dir, name } => rpc_body(
+            ReqMethod::CreateProject {
+                dir,
+                name,
+                instruction,
+            } => rpc_body(
                 "create_project_failed",
-                self.kernel.create_project(dir.into(), name).await,
+                self.kernel.create_project(dir.into(), name, instruction).await,
             ),
             ReqMethod::GetProject { project_id } => rpc_body(
                 "get_project_failed",
                 self.kernel.get_project(&ProjectId::from(project_id)).await,
             ),
-            ReqMethod::RenameProject { project_id, name } => rpc_body(
-                "rename_project_failed",
+            ReqMethod::UpdateProject {
+                project_id,
+                name,
+                instruction,
+            } => rpc_body(
+                "update_project_failed",
                 self.kernel
-                    .rename_project(&ProjectId::from(project_id), name)
+                    .update_project(&ProjectId::from(project_id), name, instruction)
                     .await
                     .map(|()| serde_json::Value::Null),
             ),

@@ -72,6 +72,8 @@ struct SessionContext {
     closed: Vec<Message>,
     session_info: Option<crate::storage::SessionInfo>,
     cwd: std::path::PathBuf,
+    /// 所属项目的自定义指令（`projects.instruction`），透传给 `SystemPromptBuilder`。
+    project_instruction: Option<String>,
     /// 组装好的系统提示（spawn 与旁问共用同一份，避免两条路径漂移）。
     base_prompt: String,
     base_clone: Arc<AgentShared>,
@@ -864,6 +866,9 @@ impl Conductor {
             .map(std::path::PathBuf::from);
 
         let cwd = crate::utils::path::session_workspace_dir(&self.data_dir, working_dir);
+        let project_instruction = self
+            .resolve_project_instruction(session_info.as_ref(), &cwd)
+            .await;
 
         // Resolve workspace skill directory
         let workspace_skill_dir = crate::skill::workspace_skill_dir(&cwd).await;
@@ -1001,6 +1006,7 @@ impl Conductor {
             closed,
             session_info,
             cwd,
+            project_instruction,
             base_prompt,
             base_clone: Arc::new(base_clone),
             skills,
@@ -1008,6 +1014,38 @@ impl Conductor {
             tool_flags,
             ext_tools,
         }
+    }
+
+    /// 解析项目自定义指令：优先按会话 `project_id`，无归属（如 CLI 直接
+    /// 按目录开会话）时回退按 `cwd` 匹配项目目录。spawn 与预览共用。
+    async fn resolve_project_instruction(
+        &self,
+        session_info: Option<&crate::storage::SessionInfo>,
+        cwd: &std::path::Path,
+    ) -> Option<String> {
+        let store = self.agent_shared.project_store.as_ref()?;
+        let by_id = match session_info.and_then(|i| i.project_id.as_ref()) {
+            Some(pid) => match store.get(pid).await {
+                Ok(Some(project)) => Some(project.instruction),
+                Ok(None) => None,
+                Err(e) => {
+                    tracing::warn!(project_id = %pid.0, "failed to load project instruction: {e}");
+                    None
+                }
+            },
+            None => None,
+        };
+        let raw = match by_id {
+            Some(instruction) => Some(instruction),
+            None => match store.get_by_dir(&cwd.to_string_lossy()).await {
+                Ok(project) => project.map(|p| p.instruction),
+                Err(e) => {
+                    tracing::warn!(dir = %cwd.display(), "failed to load project instruction by dir: {e}");
+                    None
+                }
+            },
+        };
+        raw.filter(|s| !s.trim().is_empty())
     }
 
     /// 组装一份"若现在 spawn 主会话会得到"的完整 system prompt——
@@ -1062,6 +1100,17 @@ impl Conductor {
         let is_watch = routed.as_ref().is_some_and(|(_, _, watch, _)| *watch);
         let mapped_sid = routed.as_ref().map(|(_, _, _, sid)| sid.0.as_str());
         let effective_sid = session_id.or(mapped_sid);
+        let preview_session = match (&self.agent_shared.session_store, effective_sid) {
+            (Some(store), Some(sid)) => store
+                .get(&crate::types::SessionId::from(sid))
+                .await
+                .ok()
+                .flatten(),
+            _ => None,
+        };
+        let project_instruction = self
+            .resolve_project_instruction(preview_session.as_ref(), &cwd)
+            .await;
 
         let composed = crate::prompt::compose_system_prompt(crate::prompt::SystemPromptParts {
             base_prompt: cfg.agent.system_prompt.clone(),
@@ -1084,6 +1133,7 @@ impl Conductor {
             .with_skills(&skills)
             .with_working_dir(&cwd)
             .with_session_id(effective_sid.unwrap_or("preview"))
+            .with_project_instruction(project_instruction.as_deref())
             .with_data_dir(&self.data_dir)
             .build()
             .await)
@@ -1125,6 +1175,7 @@ impl Conductor {
                 .with_skills(&ctx.skills)
                 .with_working_dir(&ctx.cwd)
                 .with_session_id(&sid.0)
+                .with_project_instruction(ctx.project_instruction.as_deref())
                 .with_data_dir(&self.data_dir)
                 .build()
                 .await;
@@ -1308,6 +1359,7 @@ impl Conductor {
         // `with_per_session` 也已把 compactor 对齐到它。
         let args = AgentSpawnArgs::new(ctx.base_prompt, sid.0.clone(), mailbox, ctx.cwd.clone())
             .with_skills(ctx.skills)
+            .with_project_instruction(ctx.project_instruction)
             .with_arc_history(ctx.history)
             .with_max_iterations(ctx.cfg.agent.max_iterations)
             .with_tool_loop_guard(ctx.cfg.agent.tool_loop_guard())

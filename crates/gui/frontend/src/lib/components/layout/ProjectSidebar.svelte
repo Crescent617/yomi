@@ -24,6 +24,7 @@
     FolderOpen,
     MoreVertical,
     Pencil,
+    Settings2,
     Trash2,
     Copy,
     Pin,
@@ -34,6 +35,7 @@
   } from "lucide-svelte";
   import * as api from "../../api";
   import ConfirmDialog from "../ui/ConfirmDialog.svelte";
+  import ProjectFormModal from "./ProjectFormModal.svelte";
   import StatusDot from "./StatusDot.svelte";
   import QueuedIndicator from "./QueuedIndicator.svelte";
   import SessionForkMenuItem from "./SessionForkMenuItem.svelte";
@@ -48,6 +50,7 @@
     getSession,
     showNotification,
     purgeSessionLocalState,
+    type ProjectState,
     type SessionState,
   } from "../../state.svelte";
   import {
@@ -109,6 +112,8 @@
   let forkingSessionId = $state<string | null>(null);
   let renameValue = $state("");
   let deletingProject = $state<{ id: string; name: string } | null>(null);
+  let creatingProject = $state(false);
+  let editingProject = $state<ProjectState | null>(null);
   let deletingSession = $state<{ id: string; title: string } | null>(null);
   const sidebarView = $derived(guiPreferences.layout.sidebar_view);
   let allSessionsLoaded = $state(false);
@@ -770,11 +775,11 @@
     // 先收尾编辑态：await 窗口内的 deliberate blur 不会再触发第二次
     // 提交（同值虽幂等，但会重复 toast）。
     renamingProjectId = null;
-    if (!name) return;
+    const p = projectState.projects.find((x) => x.id === project_id);
+    if (!name || !p) return;
     try {
-      await api.renameProject(project_id, name);
-      const p = projectState.projects.find((x) => x.id === project_id);
-      if (p) p.name = name;
+      await api.updateProject(project_id, name, p.instruction);
+      p.name = name;
       showNotification("Project renamed", "success");
     } catch (e: unknown) {
       console.error(
@@ -783,6 +788,20 @@
       );
       showNotification("Failed to rename project", "error");
     }
+  }
+
+  function handleProjectSaved(saved: api.ProjectInfo) {
+    const existing = projectState.projects.find((x) => x.id === saved.id);
+    if (existing) {
+      existing.name = saved.name;
+      existing.dir = saved.dir;
+      existing.instruction = saved.instruction;
+      existing.updated_at = saved.updated_at;
+    } else {
+      projectState.projects.unshift({ ...saved });
+    }
+    creatingProject = false;
+    editingProject = null;
   }
 
   async function confirmRenameSession(session_id: string) {
@@ -1375,6 +1394,13 @@
       </div>
     {:else}
       <div in:fly={{ x: 8, duration: 160, opacity: 0.3 }}>
+        <button
+          type="button"
+          onclick={() => (creatingProject = true)}
+          class="mb-1 flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-border text-xs text-muted-foreground transition-colors hover:border-ring hover:text-foreground"
+        >
+          <Plus size={13} /> New Project
+        </button>
         {#each sortedProjects as project (project.id)}
           {@const isActive =
             getSession(sessionState.activeSessionId ?? "")?.project_id ===
@@ -1461,6 +1487,16 @@
                       }}
                     >
                       <Pencil size={12} /> Rename
+                    </button>
+                    <button
+                      class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-foreground hover:bg-secondary/50 text-left"
+                      onclick={(e: Event) => {
+                        e.stopPropagation();
+                        editingProject = project;
+                        showMenu = null;
+                      }}
+                    >
+                      <Settings2 size={12} /> Configure
                     </button>
                     <button
                       class="w-full flex items-center gap-2 px-3 py-1.5 text-xs text-destructive hover:bg-destructive/10 text-left"
@@ -1905,6 +1941,17 @@
   onConfirm={confirmDeleteProject}
   onCancel={() => (deletingProject = null)}
 />
+
+{#if creatingProject || editingProject}
+  <ProjectFormModal
+    project={editingProject}
+    onClose={() => {
+      creatingProject = false;
+      editingProject = null;
+    }}
+    onSaved={handleProjectSaved}
+  />
+{/if}
 
 <ConfirmDialog
   open={deletingSession !== null}

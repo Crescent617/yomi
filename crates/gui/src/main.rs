@@ -204,7 +204,7 @@ pub fn run() {
             commands::project::list_projects,
             commands::project::create_project,
             commands::project::get_project,
-            commands::project::rename_project,
+            commands::project::update_project,
             commands::project::delete_project,
             commands::fs::fs_list_dir,
             commands::fs::fs_stat,

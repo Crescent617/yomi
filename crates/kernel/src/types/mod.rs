@@ -224,6 +224,8 @@ pub struct Project {
     pub id: ProjectId,
     pub name: String,
     pub dir: std::path::PathBuf,
+    #[serde(default)]
+    pub instruction: String,
     pub created_at: chrono::DateTime<chrono::Utc>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }

@@ -76,13 +76,7 @@
   async function loadProjects() {
     try {
       const list = await api.listProjects();
-      projectState.projects = list.map((p) => ({
-        id: p.id,
-        name: p.name,
-        dir: p.dir,
-        created_at: p.created_at,
-        updated_at: p.updated_at,
-      }));
+      projectState.projects = list.map((p) => ({ ...p }));
     } catch (e) {
       console.error("Failed to load projects:", e);
     }

@@ -8,7 +8,7 @@ use sqlx::sqlite::SqlitePool;
 use tracing::{info, warn};
 
 /// Current schema version - bump this when adding new migrations
-pub const CURRENT_SCHEMA_VERSION: i64 = 31;
+pub const CURRENT_SCHEMA_VERSION: i64 = 32;
 
 /// A single database migration (can contain multiple SQL statements)
 struct Migration {
@@ -447,6 +447,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 31,
         name: "task_creator_session",
         sqls: &["ALTER TABLE tasks ADD COLUMN creator_session_id TEXT;"],
+    },
+    Migration {
+        version: 32,
+        name: "add_project_instruction",
+        sqls: &["ALTER TABLE projects ADD COLUMN instruction TEXT NOT NULL DEFAULT '';"],
     },
 ];
 

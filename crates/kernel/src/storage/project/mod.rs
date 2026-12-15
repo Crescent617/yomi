@@ -7,7 +7,7 @@ use async_trait::async_trait;
 #[async_trait]
 pub trait ProjectStore: Send + Sync {
     /// Create a new project
-    async fn create(&self, id: &ProjectId, name: &str, dir: &str) -> Result<()>;
+    async fn create(&self, id: &ProjectId, name: &str, dir: &str, instruction: &str) -> Result<()>;
 
     /// Get project by ID
     async fn get(&self, id: &ProjectId) -> Result<Option<Project>>;
@@ -18,8 +18,8 @@ pub trait ProjectStore: Send + Sync {
     /// List all projects, ordered by `updated_at` DESC
     async fn list(&self) -> Result<Vec<Project>>;
 
-    /// Update project name
-    async fn update_name(&self, id: &ProjectId, name: &str) -> Result<()>;
+    /// Update project name and instruction
+    async fn update(&self, id: &ProjectId, name: &str, instruction: &str) -> Result<()>;
 
     /// Touch project (update `updated_at`)
     async fn touch(&self, id: &ProjectId) -> Result<()>;
@@ -35,3 +35,7 @@ fn storage_err(msg: impl Into<String>) -> KernelError {
 
 pub mod sqlite;
 pub use sqlite::SqliteProjectStore;
+
+#[cfg(test)]
+#[path = "sqlite_test.rs"]
+mod tests;

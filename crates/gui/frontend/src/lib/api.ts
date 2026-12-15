@@ -114,6 +114,7 @@ export interface ProjectInfo {
   id: string;
   name: string;
   dir: string;
+  instruction: string;
   created_at: string;
   updated_at: string;
 }
@@ -209,8 +210,9 @@ export async function fsCreateDir(
 export async function createProject(
   dir: string,
   name?: string,
+  instruction?: string,
 ): Promise<ProjectInfo> {
-  return invokeCmd("create_project", { dir, name });
+  return invokeCmd("create_project", { dir, name, instruction });
 }
 
 export async function getProject(
@@ -219,11 +221,16 @@ export async function getProject(
   return invokeCmd("get_project", { project_id: project_id });
 }
 
-export async function renameProject(
+export async function updateProject(
   project_id: string,
   name: string,
+  instruction: string,
 ): Promise<void> {
-  return invokeCmd("rename_project", { project_id: project_id, name });
+  return invokeCmd("update_project", {
+    project_id: project_id,
+    name,
+    instruction,
+  });
 }
 
 export interface DeleteProjectResult {

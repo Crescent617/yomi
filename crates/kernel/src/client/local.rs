@@ -110,16 +110,22 @@ impl KernelApi for Kernel {
         &self,
         dir: std::path::PathBuf,
         name: Option<String>,
+        instruction: Option<String>,
     ) -> Result<Project> {
-        Self::create_project(self, dir, name).await
+        Self::create_project(self, dir, name, instruction).await
     }
 
     async fn get_project(&self, id: &ProjectId) -> Result<Option<Project>> {
         Self::get_project(self, id).await
     }
 
-    async fn rename_project(&self, id: &ProjectId, name: String) -> Result<()> {
-        Self::rename_project(self, id, name).await
+    async fn update_project(
+        &self,
+        id: &ProjectId,
+        name: String,
+        instruction: String,
+    ) -> Result<()> {
+        Self::update_project(self, id, name, instruction).await
     }
 
     async fn delete_project(&self, id: &ProjectId) -> Result<crate::storage::GcReport> {

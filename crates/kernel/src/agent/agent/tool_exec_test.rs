@@ -200,6 +200,7 @@ async fn cancel_persists_cancelled_results_for_unfinished_calls() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut agent = Agent::new(&shared, args).await;
 
@@ -351,6 +352,7 @@ async fn closed_out_history_does_not_re_execute_batch() {
             mailbox: Arc::new(crate::comms::Mailbox::new()),
             input_bus: None,
             ext_tools: Vec::new(),
+            project_instruction: None,
         };
         Agent::new(&shared, args).await
     }
@@ -452,6 +454,7 @@ async fn identical_call_loop_warns_then_breaks_turn() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut agent = Agent::new(&shared, args).await;
     agent.tool_registry.register(EchoTool);
@@ -581,6 +584,7 @@ async fn fresh_results_do_not_trip_the_guard() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut agent = Agent::new(&shared, args).await;
     agent
@@ -681,6 +685,7 @@ mod dispatch {
             mailbox: Arc::new(crate::comms::Mailbox::new()),
             input_bus: None,
             ext_tools: Vec::new(),
+            project_instruction: None,
         };
         Agent::new(&shared, args).await
     }

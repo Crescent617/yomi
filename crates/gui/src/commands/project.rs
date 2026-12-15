@@ -16,10 +16,11 @@ pub async fn create_project(
     state: State<'_, AppState>,
     dir: String,
     name: Option<String>,
+    instruction: Option<String>,
 ) -> Result<Project, GuiError> {
     let coord = state.kernel_snapshot();
     let project = coord
-        .create_project(dir.into(), name)
+        .create_project(dir.into(), name, instruction)
         .await
         .map_err(GuiError::kernel)?;
     Ok(project)
@@ -39,14 +40,15 @@ pub async fn get_project(
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub async fn rename_project(
+pub async fn update_project(
     state: State<'_, AppState>,
     project_id: String,
     name: String,
+    instruction: String,
 ) -> Result<(), GuiError> {
     let coord = state.kernel_snapshot();
     coord
-        .rename_project(&ProjectId::from(project_id), name)
+        .update_project(&ProjectId::from(project_id), name, instruction)
         .await
         .map_err(GuiError::kernel)?;
     Ok(())

@@ -532,6 +532,7 @@ impl Kernel {
             data_dir,
         )
         .with_cron(cron_store.clone(), Arc::clone(&cron_scheduler))
+        .with_project_store(Some(project_store.clone()))
         .with_skill_scan_depth(skill_scan_depth)
         .with_persist_pool(persist_pool);
 
@@ -840,6 +841,7 @@ impl Kernel {
         &self,
         dir: std::path::PathBuf,
         name: Option<String>,
+        instruction: Option<String>,
     ) -> Result<Project> {
         let abs = tokio::fs::canonicalize(&dir).await.unwrap_or(dir);
         let dir_str = abs
@@ -857,12 +859,16 @@ impl Kernel {
                 .unwrap_or("Unnamed")
                 .to_string()
         });
+        let instruction = instruction.unwrap_or_default();
         let id = ProjectId::new();
-        self.project_store.create(&id, &name, dir_str).await?;
+        self.project_store
+            .create(&id, &name, dir_str, &instruction)
+            .await?;
         Ok(Project {
             id,
             name,
             dir: abs,
+            instruction,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         })
@@ -878,9 +884,14 @@ impl Kernel {
         self.project_store.get(id).await
     }
 
-    /// Rename a project
-    pub async fn rename_project(&self, id: &ProjectId, name: String) -> Result<()> {
-        self.project_store.update_name(id, &name).await
+    /// Update a project's name and instruction
+    pub async fn update_project(
+        &self,
+        id: &ProjectId,
+        name: String,
+        instruction: String,
+    ) -> Result<()> {
+        self.project_store.update(id, &name, &instruction).await
     }
 
     /// Rename a session (update title in storage, normalized: collapse whitespace, truncated to 20 chars).
