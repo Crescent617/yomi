@@ -32,9 +32,11 @@
   } from "../../settings.svelte";
   import { connectionState } from "../../connection.svelte";
   import {
+    startInstall,
     startUpdateChecker,
     stopUpdateChecker,
     updateCheckState,
+    updateInstallState,
   } from "../../update-check.svelte";
   import { getVersion } from "@tauri-apps/api/app";
   import { onMount } from "svelte";
@@ -48,6 +50,7 @@
 
   // ── Update check (GitHub Releases) ───────────────────────────────────
   let updateOpen = $state(false);
+  let confirmingInstall = $state(false);
   let updateRef = $state<HTMLDivElement>();
   let updateCardRef = $state<HTMLDivElement>();
   const updateVersion = $derived(
@@ -59,6 +62,45 @@
     updateVersion !== null &&
       guiPreferences.updates.dismissed_version !== updateVersion,
   );
+  const canOneClick = $derived(
+    Boolean(updateCheckState.capability?.supported && updateCheckState.asset),
+  );
+  const methodLabel = $derived(
+    updateCheckState.capability?.method === "brew"
+      ? "Homebrew"
+      : updateCheckState.capability?.method === "dmg"
+        ? "DMG (signed)"
+        : updateCheckState.capability?.method === "msi"
+          ? "Windows Installer (MSI)"
+          : null,
+  );
+  const installPercent = $derived(
+    updateInstallState.total > 0
+      ? Math.min(
+          100,
+          Math.round(
+            (updateInstallState.downloaded / updateInstallState.total) * 100,
+          ),
+        )
+      : 0,
+  );
+  const installStageLabel = $derived.by(() => {
+    switch (updateInstallState.stage) {
+      case "downloading":
+        return updateInstallState.downloaded >= updateInstallState.total &&
+          updateInstallState.total > 0
+          ? "Verifying checksum…"
+          : `Downloading… ${installPercent}%`;
+      case "verifying":
+        return "Verifying…";
+      case "staging":
+        return "Preparing update…";
+      case "restarting":
+        return "Restarting Yomi…";
+      default:
+        return "";
+    }
+  });
 
   async function openReleasePage() {
     const url = updateCheckState.release_url;
@@ -73,6 +115,7 @@
   async function dismissUpdate() {
     if (!updateVersion) return;
     updateOpen = false;
+    confirmingInstall = false;
     const prefs = snapshotGuiPreferences();
     prefs.updates.dismissed_version = updateVersion;
     try {
@@ -155,7 +198,14 @@
     getVersion()
       .then((v) => (version = v))
       .catch(() => {});
-    startUpdateChecker();
+    startUpdateChecker((outcome) => {
+      const level = outcome.ok
+        ? outcome.in_progress
+          ? "info"
+          : "success"
+        : "error";
+      showNotification(outcome.message, level);
+    });
     return () => {
       stopUpdateChecker();
       if (copyResetTimer) clearTimeout(copyResetTimer);
@@ -169,6 +219,19 @@
   );
   const shellCount = $derived(runningShells.length);
   const streamingCount = $derived(streamingSessions().length);
+  const runningCount = $derived(streamingCount + shellCount);
+  const runningSummary = $derived(
+    [
+      streamingCount > 0
+        ? `${streamingCount} ${streamingCount === 1 ? "agent" : "agents"}`
+        : "",
+      shellCount > 0
+        ? `${shellCount} ${shellCount === 1 ? "shell" : "shells"}`
+        : "",
+    ]
+      .filter(Boolean)
+      .join(" and "),
+  );
 
   $effect(() => {
     if (shellCount === 0 && streamingCount === 0) open = false;
@@ -571,26 +634,93 @@
                   ).toLocaleDateString()}
                 </div>
               {/if}
+              {#if canOneClick && methodLabel}
+                <div class="text-[10px] text-muted-foreground">
+                  Install via {methodLabel}
+                </div>
+              {:else if updateCheckState.capability && !updateCheckState.capability.supported && updateCheckState.capability.reason}
+                <div class="text-[10px] text-muted-foreground">
+                  {updateCheckState.capability.reason}
+                </div>
+              {/if}
             </div>
 
             <div class="h-px bg-border"></div>
 
-            <div class="flex items-center gap-2">
-              <button
-                type="button"
-                class="inline-flex h-7 items-center gap-1.5 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90"
-                onclick={() => void openReleasePage()}
-              >
-                View release
-              </button>
-              <button
-                type="button"
-                class="inline-flex h-7 items-center rounded-md border border-border bg-secondary px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-secondary/80"
-                onclick={() => void dismissUpdate()}
-              >
-                Dismiss
-              </button>
-            </div>
+            {#if updateInstallState.stage}
+              <div class="space-y-1.5">
+                <div class="text-xs text-muted-foreground">
+                  {installStageLabel}
+                </div>
+                <div class="h-1 overflow-hidden rounded-full bg-secondary">
+                  <div
+                    class="h-full bg-primary transition-[width] duration-200 {updateInstallState.stage ===
+                      'downloading' && updateInstallState.total > 0
+                      ? ''
+                      : 'w-full animate-pulse'}"
+                    style:width={updateInstallState.stage === "downloading" &&
+                    updateInstallState.total > 0
+                      ? `${installPercent}%`
+                      : undefined}
+                  ></div>
+                </div>
+              </div>
+            {:else}
+              {#if updateInstallState.error}
+                <p class="text-[11px] leading-snug text-error">
+                  {updateInstallState.error}
+                </p>
+              {/if}
+              {#if confirmingInstall && runningCount > 0}
+                <p class="text-[11px] leading-snug text-warning">
+                  Restarting stops {runningSummary}.
+                </p>
+              {/if}
+              <div class="flex flex-wrap items-center gap-2">
+                {#if canOneClick}
+                  <button
+                    type="button"
+                    class="inline-flex h-7 items-center gap-1.5 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90"
+                    onclick={() => {
+                      if (runningCount > 0 && !confirmingInstall) {
+                        confirmingInstall = true;
+                        return;
+                      }
+                      void startInstall();
+                    }}
+                  >
+                    <CircleArrowUp class="h-3 w-3" aria-hidden="true" />
+                    {updateInstallState.error
+                      ? "Retry update"
+                      : confirmingInstall
+                        ? "Restart & update"
+                        : "Update & restart"}
+                  </button>
+                  <button
+                    type="button"
+                    class="inline-flex h-7 items-center rounded-md border border-border bg-secondary px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-secondary/80"
+                    onclick={() => void openReleasePage()}
+                  >
+                    Release notes
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    class="inline-flex h-7 items-center gap-1.5 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90"
+                    onclick={() => void openReleasePage()}
+                  >
+                    View release
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="inline-flex h-7 items-center rounded-md border border-border bg-secondary px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-secondary/80"
+                  onclick={() => void dismissUpdate()}
+                >
+                  Dismiss
+                </button>
+              </div>
+            {/if}
           </PopoverPanel>
         {/if}
       </div>

@@ -14,3 +14,4 @@ pub mod session;
 pub mod skill;
 pub mod system;
 pub mod task;
+pub mod update;

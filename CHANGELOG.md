@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.15] - 2026-12-16
+
+### Added
+
+- GUI 右下角更新弹窗支持一键升级并重启：macOS 支持 Homebrew 与 DMG 替换（校验哈希与签名、失败回滚），Windows 支持 per-user MSI 静默升级，重启后提示升级结果。
+
 ### Fixed
 
 - `yomi doc channels` 补充飞书命令分组、watch 模式、表情回应与云文档评论说明；配置文档澄清模型环境变量组装为 `from_env`，须配合 `YOMI_DEFAULT_MODEL=from_env` 生效。

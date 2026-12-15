@@ -1,4 +1,14 @@
 import { getVersion } from "@tauri-apps/api/app";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import {
+  errorMessage,
+  getUpdateCapability,
+  installGuiUpdate,
+  takeUpdateOutcome,
+  type UpdateCapability,
+  type UpdateOutcome,
+  type UpdateProgress,
+} from "./api";
 
 /**
  * Polls GitHub Releases for a newer yomi version. Checking is silent by
@@ -14,6 +24,13 @@ export type UpdateCheckStatus =
   | "up_to_date"
   | "error";
 
+export interface ReleaseAsset {
+  name: string;
+  url: string;
+  sha256: string;
+  size: number;
+}
+
 export interface UpdateCheckState {
   status: UpdateCheckStatus;
   /** Current app version, plain semver (e.g. "0.7.23"). */
@@ -26,6 +43,15 @@ export interface UpdateCheckState {
   published_at: string | null;
   /** Epoch ms of the last completed check. */
   checked_at: number | null;
+  capability: UpdateCapability | null;
+  asset: ReleaseAsset | null;
+}
+
+export interface UpdateInstallState {
+  stage: UpdateProgress["stage"] | null;
+  downloaded: number;
+  total: number;
+  error: string | null;
 }
 
 export const updateCheckState = $state<UpdateCheckState>({
@@ -35,6 +61,15 @@ export const updateCheckState = $state<UpdateCheckState>({
   release_url: null,
   published_at: null,
   checked_at: null,
+  capability: null,
+  asset: null,
+});
+
+export const updateInstallState = $state<UpdateInstallState>({
+  stage: null,
+  downloaded: 0,
+  total: 0,
+  error: null,
 });
 
 const LATEST_RELEASE_URL =
@@ -100,12 +135,16 @@ export interface LatestRelease {
   version: string;
   url: string;
   published_at: string | null;
+  assets: unknown[];
 }
 
 /** Validate the GitHub API payload; returns null for anything unexpected. */
 export function releaseFromApi(json: unknown): LatestRelease | null {
   if (!json || typeof json !== "object") return null;
-  const { tag_name, html_url, published_at } = json as Record<string, unknown>;
+  const { tag_name, html_url, published_at, assets } = json as Record<
+    string,
+    unknown
+  >;
   if (typeof tag_name !== "string" || typeof html_url !== "string") {
     return null;
   }
@@ -115,7 +154,53 @@ export function releaseFromApi(json: unknown): LatestRelease | null {
     version,
     url: html_url,
     published_at: typeof published_at === "string" ? published_at : null,
+    assets: Array.isArray(assets) ? assets : [],
   };
+}
+
+/** Pick the GUI installer matching the install method reported by Rust. */
+export function assetForMethod(
+  assets: unknown[],
+  version: string,
+  method: UpdateCapability["method"] | undefined,
+): ReleaseAsset | null {
+  const name =
+    method === "brew" || method === "dmg"
+      ? `Yomi_${version}_aarch64.dmg`
+      : method === "msi"
+        ? `Yomi_${version}_x64_en-US.msi`
+        : null;
+  if (!name) return null;
+  for (const raw of assets) {
+    if (!raw || typeof raw !== "object") continue;
+    const {
+      name: n,
+      browser_download_url,
+      digest,
+      size,
+    } = raw as Record<string, unknown>;
+    if (n !== name) continue;
+    if (
+      typeof browser_download_url !== "string" ||
+      !browser_download_url.startsWith(
+        "https://github.com/Crescent617/yomi/releases/download/",
+      )
+    ) {
+      continue;
+    }
+    const match =
+      typeof digest === "string"
+        ? /^sha256:([0-9a-fA-F]{64})$/.exec(digest)
+        : null;
+    if (!match || typeof size !== "number" || size <= 0) continue;
+    return {
+      name,
+      url: browser_download_url,
+      sha256: match[1].toLowerCase(),
+      size,
+    };
+  }
+  return null;
 }
 
 async function fetchLatestRelease(): Promise<LatestRelease | null> {
@@ -139,11 +224,15 @@ export async function checkForUpdates(): Promise<void> {
   if (updateCheckState.status === "checking") return;
   updateCheckState.status = "checking";
   try {
-    const [current, release] = await Promise.all([
+    const [current, release, capability] = await Promise.all([
       getVersion(),
       fetchLatestRelease(),
+      updateCheckState.capability
+        ? Promise.resolve(updateCheckState.capability)
+        : getUpdateCapability().catch(() => null),
     ]);
     updateCheckState.current_version = current;
+    updateCheckState.capability = capability;
     updateCheckState.checked_at = Date.now();
     if (!release) {
       updateCheckState.status = "error";
@@ -157,20 +246,60 @@ export async function checkForUpdates(): Promise<void> {
     updateCheckState.latest_version = release.version;
     updateCheckState.release_url = release.url;
     updateCheckState.published_at = release.published_at;
+    updateCheckState.asset = assetForMethod(
+      release.assets,
+      release.version,
+      capability?.method,
+    );
     updateCheckState.status = comparison > 0 ? "available" : "up_to_date";
   } catch {
     updateCheckState.status = "error";
   }
 }
 
+export async function startInstall(): Promise<void> {
+  const { asset, latest_version } = updateCheckState;
+  if (!asset || !latest_version || updateInstallState.stage) return;
+  updateInstallState.stage = "downloading";
+  updateInstallState.downloaded = 0;
+  updateInstallState.total = asset.size;
+  updateInstallState.error = null;
+  try {
+    await installGuiUpdate(
+      { url: asset.url, sha256: asset.sha256, size: asset.size },
+      latest_version,
+    );
+    updateInstallState.stage = "restarting";
+  } catch (e) {
+    updateInstallState.stage = null;
+    updateInstallState.error = errorMessage(e);
+  }
+}
+
 let initialTimer: ReturnType<typeof setTimeout> | null = null;
 let intervalTimer: ReturnType<typeof setInterval> | null = null;
+let unlistenProgress: UnlistenFn | null = null;
 let started = false;
 
 /** Delay the first check so it does not compete with startup work. */
-export function startUpdateChecker(): void {
+export function startUpdateChecker(
+  onOutcome?: (outcome: UpdateOutcome) => void,
+): void {
   if (started) return;
   started = true;
+  void takeUpdateOutcome()
+    .then((outcome) => {
+      if (outcome) onOutcome?.(outcome);
+    })
+    .catch(() => {});
+  void listen<UpdateProgress>("gui:update-progress", (event) => {
+    updateInstallState.stage = event.payload.stage;
+    updateInstallState.downloaded = event.payload.downloaded;
+    updateInstallState.total = event.payload.total;
+  }).then((unlisten) => {
+    if (started) unlistenProgress = unlisten;
+    else unlisten();
+  });
   initialTimer = setTimeout(() => {
     initialTimer = null;
     void checkForUpdates();
@@ -182,6 +311,8 @@ export function startUpdateChecker(): void {
 
 export function stopUpdateChecker(): void {
   started = false;
+  unlistenProgress?.();
+  unlistenProgress = null;
   if (initialTimer) {
     clearTimeout(initialTimer);
     initialTimer = null;

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "vitest";
 import {
+  assetForMethod,
   compareVersions,
   parseVersion,
   releaseFromApi,
@@ -81,6 +82,7 @@ describe("releaseFromApi", () => {
       version: "0.7.24",
       url: "https://github.com/Crescent617/yomi/releases/tag/v0.7.24",
       published_at: "2026-07-29T09:22:18Z",
+      assets: [],
     });
   });
 
@@ -91,6 +93,7 @@ describe("releaseFromApi", () => {
     });
     expect(release?.version).toBe("0.7.24");
     expect(release?.published_at).toBeNull();
+    expect(release?.assets).toEqual([]);
   });
 
   test("rejects malformed payloads", () => {
@@ -100,5 +103,58 @@ describe("releaseFromApi", () => {
     expect(
       releaseFromApi({ tag_name: "not-a-version", html_url: "x" }),
     ).toBeNull();
+  });
+});
+
+describe("assetForMethod", () => {
+  const sha = "A".repeat(64);
+  const assets = [
+    {
+      name: "Yomi_0.7.24_aarch64.dmg",
+      browser_download_url:
+        "https://github.com/Crescent617/yomi/releases/download/v0.7.24/Yomi_0.7.24_aarch64.dmg",
+      digest: `sha256:${sha}`,
+      size: 47_000_000,
+    },
+    {
+      name: "Yomi_0.7.24_x64_en-US.msi",
+      browser_download_url:
+        "https://github.com/Crescent617/yomi/releases/download/v0.7.24/Yomi_0.7.24_x64_en-US.msi",
+      digest: `sha256:${"b".repeat(64)}`,
+      size: 46_000_000,
+    },
+  ];
+
+  test("selects the signed DMG for brew and dmg installs", () => {
+    for (const method of ["brew", "dmg"] as const) {
+      expect(assetForMethod(assets, "0.7.24", method)).toEqual({
+        name: "Yomi_0.7.24_aarch64.dmg",
+        url: assets[0].browser_download_url,
+        sha256: sha.toLowerCase(),
+        size: 47_000_000,
+      });
+    }
+  });
+
+  test("selects the MSI for msi installs", () => {
+    expect(assetForMethod(assets, "0.7.24", "msi")?.name).toBe(
+      "Yomi_0.7.24_x64_en-US.msi",
+    );
+  });
+
+  test("returns null when unsupported or digest is missing/untrusted", () => {
+    expect(assetForMethod(assets, "0.7.24", null)).toBeNull();
+    expect(assetForMethod(assets, "0.7.24", undefined)).toBeNull();
+    expect(
+      assetForMethod([{ ...assets[0], digest: undefined }], "0.7.24", "dmg"),
+    ).toBeNull();
+    expect(
+      assetForMethod(
+        [{ ...assets[0], browser_download_url: "https://evil.example/x.dmg" }],
+        "0.7.24",
+        "dmg",
+      ),
+    ).toBeNull();
+    expect(assetForMethod([], "0.7.24", "dmg")).toBeNull();
   });
 });
