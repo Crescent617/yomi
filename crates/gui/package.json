@@ -1,6 +1,6 @@
 {
   "name": "yomi-gui",
-  "version": "0.13.14",
+  "version": "0.13.15",
   "description": "Yomi GUI — Tauri v2 + Svelte 5",
   "private": true,
   "scripts": {
