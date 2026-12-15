@@ -239,6 +239,8 @@ cron 主动投递）；没有卡片与表情回应，运行进度只用「正在
 
 ### 模型
 
+下列变量（含应用节的 `YOMI_CONTEXT_WINDOW`）组装为 `from_env` 模型追加到 `[[models]]`，不改已有模型；须设 `YOMI_DEFAULT_MODEL=from_env` 才会启用。
+
 | 变量 | 说明 |
 |---|---|
 | `YOMI_PROVIDER` | 模型提供商 |
@@ -260,12 +262,12 @@ cron 主动投递）；没有卡片与表情回应，运行进度只用「正在
 | `YOMI_TOOL_LOOP_WARN` | 工具循环警告阈值（覆盖 `agent.tool_loop_warn_threshold`） | `2` |
 | `YOMI_TOOL_LOOP_BREAK` | 工具循环熔断阈值（覆盖 `agent.tool_loop_break_threshold`） | `3` |
 | `YOMI_ENABLE_SUB_AGENTS` | 启用子 agent | `true` |
-| `YOMI_CONTEXT_WINDOW` | 上下文窗口 | `131072` |
+| `YOMI_CONTEXT_WINDOW` | 上下文窗口（写入 `from_env` 模型） | `131072` |
 | `YOMI_COMPACTOR_RATIO` | 压缩阈值比例 | `0.9` |
 | `YOMI_MAX_TOOL_OUTPUT_LENGTH` | 最大工具输出（字节） | `16000` |
 | `YOMI_MAX_CHECKPOINTS` | 最大检查点数 | `5` |
 | `YOMI_TOOL_BLOCKLIST` | 工具禁用列表（逗号分隔正则） | — |
-| `YOMI_DEFAULT_MODEL` | 默认模型标识名 | — |
+| `YOMI_DEFAULT_MODEL` | 默认模型标识名（用模型环境变量时设为 `from_env`） | — |
 | `YOMI_SKILL_FOLDERS` | 技能目录（逗号分隔） | — |
 | `YOMI_SKILL_SCAN_DEPTH` | 技能目录扫描深度（覆盖 `skill_scan_depth`） | `1` |
 | `YOMI_STREAM_MAX_RETRIES` | 单轮 streaming 重试上限 | `20` |

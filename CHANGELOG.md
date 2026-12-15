@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `yomi doc channels` 补充飞书命令分组、watch 模式、表情回应与云文档评论说明；配置文档澄清模型环境变量组装为 `from_env`，须配合 `YOMI_DEFAULT_MODEL=from_env` 生效。
+
 ## [0.13.14] - 2026-12-15
 
 ### Added
