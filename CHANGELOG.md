@@ -15,6 +15,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `yomi doc` 常用主题支持单数别名（如 `yomi doc task`、`yomi doc channel`）。
+- `yomi doc sessions` 补记 `yomi session ctx` 与 `yomi btw` 命令。
+
+### Fixed
+
+- 修正 `yomi doc channels` 中 `/settings` 可调项、云文档权限命令与 `doctor` 检查范围的说明。
+- 修正配置文档：启动时无通道的 daemon 新增通道须重启才能生效。
+- 修正 `yomi doc skills`：`yomi skill list` 实时读盘，不走 daemon 缓存。
+- 修正 `yomi doc tools` 与 `yomi doc extensions`：`/clear` 不重新扫描外挂工具。
+- 修正 `yomi doc sessions` 与 `yomi doc debug`：`session send` 空闲立即起轮；`run --yolo` 与 `--auto-approve dangerous` 在 `--resume` 时仍自动批准全部确认。
+- 配置参考文档补记工具循环哨兵 `tool_loop_warn_threshold`（默认 `2`）、`tool_loop_break_threshold`（默认 `3`）及 `YOMI_TOOL_LOOP_WARN` / `YOMI_TOOL_LOOP_BREAK`，并移除 `[[channels]]` 下误列的 `context_window`。
+- 修正 `yomi doc hooks` 字段数与示例 JSON（补 `"v":1`），并去除 `yomi doc` 中的重复段落。
+
 ## [0.13.13] - 2026-12-15
 
 ### Added

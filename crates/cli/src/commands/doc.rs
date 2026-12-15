@@ -19,26 +19,26 @@ struct Topic {
 const TOPICS: &[Topic] = &[
     Topic {
         name: "skills",
-        aliases: &[],
+        aliases: &["skill"],
         summary: "skill 体系：三层目录与优先级、SKILL.md 格式、安装/调试 skill",
         content: include_str!("../../docs/skills.md"),
     },
     Topic {
         name: "config",
         aliases: &[],
-        summary: "配置：config show/get/set/schema、改后须重启、[env] 注入、socket 鉴权",
+        summary: "配置：config show/get/set/schema、daemon reload 热更边界、[env] 注入、socket 鉴权",
         content: include_str!("../../docs/config.md"),
     },
     Topic {
         name: "channels",
-        aliases: &[],
+        aliases: &["channel"],
         summary: "通道：connect 扫码接入、平台能力对照、门禁与白名单、生效方式、微信 24 小时窗口",
         content: include_str!("../../docs/channels.md"),
     },
     Topic {
         name: "sessions",
-        aliases: &[],
-        summary: "会话：检索/查看/驱动（cat/search/send/wait/mailbox/cancel）、运行态、规则文件、route_session 外部路由",
+        aliases: &["session"],
+        summary: "会话：检索/查看/驱动（cat/search/send/ctx/btw/wait/mailbox/cancel）、运行态、规则文件、route_session 外部路由",
         content: include_str!("../../docs/sessions.md"),
     },
     Topic {
@@ -49,14 +49,14 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "tasks",
-        aliases: &[],
+        aliases: &["task"],
         summary: "任务账本：命令、日志与轮次、状态机、GUI",
         content: include_str!("../../docs/tasks.md"),
     },
     Topic {
         name: "daemon",
         aliases: &[],
-        summary: "daemon：status/restart/stop、doctor 自检、自杀式重启、日志位置",
+        summary: "daemon：status/restart/stop/config、reload 热更、自杀式重启",
         content: include_str!("../../docs/daemon.md"),
     },
     Topic {
@@ -75,13 +75,13 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "hooks",
-        aliases: &[],
+        aliases: &["hook"],
         summary: "hook 契约：pre_tool_use 否决闸、turn/daemon 生命周期通知、stdin schema、退出码",
         content: include_str!("../../docs/hooks.md"),
     },
     Topic {
         name: "tools",
-        aliases: &[],
+        aliases: &["tool"],
         summary: "外挂 tool 契约：tool.json manifest、调用协议、图片回传、审批级别",
         content: include_str!("../../docs/tools.md"),
     },
@@ -309,6 +309,13 @@ mod tests {
             lookup("extensions").unwrap().name
         );
         assert_eq!(lookup("EXT-PKG").unwrap().name, "ext-pkg");
+        for singular in ["skill", "channel", "session", "task", "hook", "tool"] {
+            assert_eq!(
+                lookup(singular).unwrap().name,
+                format!("{singular}s"),
+                "单数别名 {singular} 应落到复数主题"
+            );
+        }
         assert!(lookup("nope").is_none());
     }
 

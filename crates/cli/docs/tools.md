@@ -2,7 +2,7 @@
 
 相关：`yomi doc extensions`（总览）、`yomi doc hooks`。
 
-文件系统注册，零配置文件：目录即注册表，执行位即开关。agent 会话 spawn 时扫描 `$YOMI_DATA_DIR/tools/` 合并进工具表（快照）——新会话 / `/clear` / idle respawn 后生效，无 reload。
+文件系统注册，零配置文件：目录即注册表，执行位即开关。agent 会话 spawn 时扫描 `$YOMI_DATA_DIR/tools/` 合并进工具表（快照）——新会话 / idle respawn 后生效（`/clear` 沿用原工具表），无 reload。
 
 ## 目录布局
 

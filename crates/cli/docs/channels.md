@@ -8,9 +8,9 @@
 | --- | --- |
 | `yomi channel connect <feishu\|weixin>` | 扫码换凭据并写进配置（进程内跑完，不需要 daemon 在跑）。`feishu` 可加 `--domain lark`；`weixin` 支持 `--qr-png <路径>`、`--verify-code <数字>`、`--timeout <秒>` |
 | `yomi channel new-thread --chat <oc_> --text <任务>` | 在飞书群起一个新话题，并在绑定该话题的新会话里执行任务；返回 `session_id` / `thread_url` |
-| `yomi doctor` | 自检里有一节 channels：在线实例、凭据错误、探活结果 |
+| `yomi doctor` | channels 行只显示实例接收状态（`receiving` / `not receiving` / `error`），不验凭据、不探活 |
 
-IM 内的命令（通道会话里发）：`/bind <session_id>` 把本对话改绑到已有会话（admin）；`/thread <文本>` 一次性开话题，`/threads on\|off\|reset` 按群覆盖话题回复；`/settings` 改本通道的模型、审批级别、观察项；`/cron` 只看发往本会话的定时任务，`--all` 看全部。
+IM 内的命令（通道会话里发）：`/bind <session_id>` 把本对话改绑到已有会话（admin）；`/thread <文本>` 一次性开话题，`/threads on\|off\|reset` 按群覆盖话题回复；`/settings`（飞书，admin）改 @、话题回复（话题内不显示）、模型、ctx 比例、watch（仅群）；云文档权限申请用 `/permits` `/approve` `/deny` 处理；`/cron` 只看发往本会话的定时任务，`--all` 看全部。
 
 `/channel connect <platform>` 是 GUI 与 TUI 里的同一个入口。注意区分：`/bind` 是「把这段聊天绑到某个会话」，`/channel connect` 是「接入一个新的平台通道」。
 
@@ -50,7 +50,7 @@ allowed_users = ["o9cq…@im.wechat"]   # 空 = 不限制
 
 ## 生效方式
 
-门禁参数改完 `reload` 就地生效，**增删通道、启停、换凭据**会走蓝绿重建（凭据改错保留旧连接）。完整的分段规则见 `yomi doc config`。
+门禁参数改完 `reload` 就地生效；增删启停、换凭据走蓝绿重建（凭据改错保留旧连接）。启动时无通道的 daemon 新增通道（含首次 `channel connect`）须 `daemon restart`，`reload` 会整份拒绝。分段规则见 `yomi doc config`。
 
 `yomi channel connect` 写配置是**整块替换**同名通道块：手写的名单、`observability`、`enabled = false` 都会被覆盖，写前原文件留在 `config.toml.bak`（含凭据明文，权限 0600；只有一份，再连一次会覆盖它）。
 
@@ -72,6 +72,6 @@ allowed_users = ["o9cq…@im.wechat"]   # 空 = 不限制
 ## 排查
 
 - 日志里通道起没起：`starting channel channel=<name>`；微信另有 `starting WeChat (iLink) long-poll receiver`。
-- 凭据坏：飞书看 `doctor` 的 channels 行与 `await_ready` 探活结果；微信看 `ret -14`。
+- 凭据坏：飞书看 daemon 日志与发送失败回执（`doctor` 不验凭据、不探活）；微信看 `ret -14`。
 - 消息进不来：先看 `allowed_users` / `blocked_users` / `require_mention` 三道门（名单外收到 🙏 或无回复，屏蔽名单完全静默），再看通道是否在线。
-- 回复发不出去：微信多为 24 小时窗口；飞书多为应用缺权限（`doctor` 与错误信息里都点得出缺哪项）。
+- 回复发不出去：微信多为 24 小时窗口；飞书多为应用缺权限（看发送错误回执与 daemon 日志）。
