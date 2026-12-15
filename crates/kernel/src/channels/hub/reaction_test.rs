@@ -211,20 +211,25 @@ async fn fetch_failure_drops_quietly() {
 
 #[tokio::test]
 async fn blocked_operator_drops() {
-    let store = test_store().await;
-    let mock = Arc::new(MockAdapter {
-        target: Mutex::new(Some(target())),
-        ..Default::default()
-    });
-    let adapter: Arc<dyn PlatformAdapter> = mock.clone();
-    let mut config = feishu_config();
-    config.blocked_users = vec!["ou_user".to_string()];
-    config.wake_on_reaction = true;
-    let kernel = Weak::new();
-    handle_message_reaction("mock", &config, &store, &kernel, &adapter, notice()).await;
-    // The target fetch happened (the access check needs its chat id);
-    // the denial drops the event before any session work.
-    assert_eq!(mock.fetch_calls.lock().unwrap().len(), 1);
+    use std::sync::atomic::Ordering;
+
+    let (addr, calls, _) = stub_llm().await;
+    let (store, mock, config, kernel, sid, _tmp) = normal_setup(|config, kconfig| {
+        config.blocked_users = vec!["ou_user".to_string()];
+        config.wake_on_reaction = true;
+        use_stub_model(addr, kconfig);
+    })
+    .await;
+    kernel.start();
+    let adapter: Arc<dyn PlatformAdapter> = mock;
+    let kernel_weak = Arc::downgrade(&kernel);
+    handle_message_reaction("mock", &config, &store, &kernel_weak, &adapter, notice()).await;
+    // 给 conductor 留出消费窗口：若黑名单被绕过会真的发起模型请求。
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!kernel.is_session_running(&sid));
+    let snapshot = kernel.mailbox_snapshot(&sid).await;
+    assert!(snapshot.steer.is_empty() && snapshot.queue.is_empty());
 }
 
 #[tokio::test]

@@ -186,13 +186,15 @@ pub(super) async fn handle_message_reaction(
         sender_name.as_deref(),
         config.platform.name(),
     );
+    // 用户名查询期间 run 可能已收尾，以投递前的状态记录是否唤醒。
+    let woke = !kernel.is_session_running(&sid);
     info!(
         channel = %channel_name,
         session_id = %sid.0,
         msg_id = %notice.message_id,
         emoji = %notice.emoji_type,
         operator = %notice.operator_open_id,
-        wake = !running,
+        wake = woke,
         "reaction steered"
     );
     kernel

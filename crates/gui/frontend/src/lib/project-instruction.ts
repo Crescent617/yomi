@@ -4,7 +4,7 @@ export interface ProjectPathEntry {
 }
 
 // 结构化路径以 HTML 注释随 instruction 同字段保存，供编辑面板精确回显；
-// 模型读到的是上方渲染好的 Markdown 列表。
+// 后端 `SystemPromptBuilder` 注入 SP 前会剥离末尾该注释块（保留格式，勿在 notes 末尾手写）。
 const META_MARKER = "<!-- yomi:project-paths\n";
 const META_SUFFIX = "\n-->";
 // 仅匹配末尾注释块之前紧邻的生成路径段，避免误删 notes 里的同名标题。
@@ -15,16 +15,13 @@ export function parseProjectInstruction(raw: string | null | undefined): {
   paths: ProjectPathEntry[];
   notes: string;
 } {
-  const text = (raw ?? "").trim();
+  const text = (raw ?? "").replace(/\r\n?/g, "\n").trim();
   if (!text) return { paths: [], notes: "" };
 
   const nlMarker = "\n" + META_MARKER;
   const nlIdx = text.lastIndexOf(nlMarker);
-  const startIdx = text.startsWith(META_MARKER)
-    ? 0
-    : nlIdx >= 0
-      ? nlIdx + 1
-      : -1;
+  const startIdx =
+    nlIdx >= 0 ? nlIdx + 1 : text.startsWith(META_MARKER) ? 0 : -1;
   if (startIdx < 0) return { paths: [], notes: text };
 
   const tail = text.slice(startIdx + META_MARKER.length);
@@ -33,18 +30,24 @@ export function parseProjectInstruction(raw: string | null | undefined): {
     const parsed: unknown = JSON.parse(
       tail.slice(0, tail.length - META_SUFFIX.length),
     );
-    if (!Array.isArray(parsed)) return { paths: [], notes: text };
-    const paths = parsed
-      .filter(
-        (item): item is { path: string; note?: unknown } =>
-          typeof item === "object" &&
-          item !== null &&
-          typeof (item as { path?: unknown }).path === "string",
+    if (
+      !Array.isArray(parsed) ||
+      parsed.some(
+        (item) =>
+          typeof item !== "object" ||
+          item === null ||
+          typeof (item as { path?: unknown }).path !== "string",
       )
-      .map((item) => ({
-        path: item.path,
-        note: typeof item.note === "string" ? item.note : "",
-      }));
+    ) {
+      return { paths: [], notes: text };
+    }
+    const paths = parsed.map((item) => ({
+      path: (item as { path: string }).path,
+      note:
+        typeof (item as { note?: unknown }).note === "string"
+          ? (item as { note: string }).note
+          : "",
+    }));
     const notes = text
       .slice(0, startIdx)
       .trimEnd()
@@ -57,7 +60,10 @@ export function parseProjectInstruction(raw: string | null | undefined): {
 }
 
 function codeSpan(value: string): string {
-  return value.includes("`") ? "`` " + value + " ``" : "`" + value + "`";
+  const runs = value.match(/`+/g);
+  if (!runs) return "`" + value + "`";
+  const fence = "`".repeat(Math.max(...runs.map((r) => r.length)) + 1);
+  return `${fence} ${value} ${fence}`;
 }
 
 export function formatProjectInstruction(

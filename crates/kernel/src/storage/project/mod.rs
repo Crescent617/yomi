@@ -18,8 +18,13 @@ pub trait ProjectStore: Send + Sync {
     /// List all projects, ordered by `updated_at` DESC
     async fn list(&self) -> Result<Vec<Project>>;
 
-    /// Update project name and instruction
-    async fn update(&self, id: &ProjectId, name: &str, instruction: &str) -> Result<()>;
+    /// Update project name and/or instruction (`None` leaves the column unchanged)
+    async fn update(
+        &self,
+        id: &ProjectId,
+        name: Option<&str>,
+        instruction: Option<&str>,
+    ) -> Result<()>;
 
     /// Touch project (update `updated_at`)
     async fn touch(&self, id: &ProjectId) -> Result<()>;

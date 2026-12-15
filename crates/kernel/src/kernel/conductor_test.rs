@@ -761,10 +761,87 @@ async fn project_instruction_resolved_for_sessions_and_preview() {
         .unwrap();
     assert!(by_sid.contains("关联路径：/tmp/shared"), "{by_sid}");
 
-    project_store.update(&pid, "demo", "  ").await.unwrap();
+    project_store.update(&pid, None, Some("  ")).await.unwrap();
     let cleared = conductor
         .preview_system_prompt(Some(proj_dir), None, None)
         .await
         .unwrap();
     assert!(!cleared.contains("关联路径"), "{cleared}");
+}
+
+#[tokio::test]
+async fn explicit_empty_project_instruction_wins_over_cwd_project() {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    let session_store: Arc<dyn SessionStore> = Arc::new(SqliteSessionStore::new(pool.clone()));
+    let project_store = Arc::new(crate::storage::SqliteProjectStore::new(pool));
+    let tmp = tempfile::TempDir::new().unwrap();
+    let data_dir = tmp.path();
+
+    // 项目 A 归属会话但指令为空；会话 cwd 恰好落在指令非空的项目 B 目录。
+    let proj_a = data_dir.join("a");
+    let proj_b = data_dir.join("b");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+    let pid_a = crate::types::ProjectId::new();
+    let pid_b = crate::types::ProjectId::new();
+    project_store
+        .create(&pid_a, "A", &proj_a.to_string_lossy(), "")
+        .await
+        .unwrap();
+    project_store
+        .create(&pid_b, "B", &proj_b.to_string_lossy(), "B 的指令")
+        .await
+        .unwrap();
+
+    let sid = SessionId::from("sess_explicit_a");
+    session_store
+        .create(NewSession {
+            project_id: Some(pid_a),
+            working_dir: Some(proj_b.to_string_lossy().to_string()),
+            ..NewSession::new(sid.clone())
+        })
+        .await
+        .unwrap();
+
+    let cfg: crate::config::Config = Default::default();
+    let snapshot = crate::config::derive(&cfg).await;
+    let config_store = crate::config::ConfigStore::new(snapshot, data_dir.join("config.toml"));
+    let message_store: Arc<dyn MessageStore> = Arc::new(JsonlMessageStore::new(data_dir, data_dir));
+    let event_bus = EventBus::new();
+    let input_bus = InputBus::new();
+    let rx = input_bus.subscribe_all();
+    let shared = AgentShared::with_data_dir(
+        config_store.clone(),
+        None,
+        None,
+        Some(session_store),
+        Some(message_store),
+        None,
+        None,
+        Vec::new(),
+        None,
+        data_dir.to_path_buf(),
+    )
+    .with_project_store(Some(project_store));
+    let conductor = Conductor::new(
+        Arc::new(shared),
+        config_store,
+        rx,
+        Arc::clone(&event_bus),
+        Arc::clone(&input_bus),
+        data_dir.to_path_buf(),
+        Arc::new(NotificationBus::new()),
+        CancellationToken::new(),
+    );
+
+    let ctx = conductor.resolve_session_context(&sid).await;
+    assert_eq!(
+        ctx.project_instruction, None,
+        "空指令项目 A 不应串用目录项目 B"
+    );
 }

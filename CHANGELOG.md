@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - 飞书通道新增 `wake_on_reaction` 配置（默认 `false`）：开启后，普通会话空闲时收到表情回应也会 steer 起新轮；默认仍只在运行中注入当前轮。
+- GUI 侧边栏新增项目创建与配置面板：可维护项目名称、关联路径及用途说明和额外项目指令；首页新建项目入口同步改用该面板。
+- 项目面板保存的指令会在该项目所有会话（含子代理与旁问）下次唤醒时自动注入系统提示（位于 `AGENTS.md` 之后，上限 4 KiB，超限自动截断）。
 
 ## [0.13.12] - 2026-12-15
 

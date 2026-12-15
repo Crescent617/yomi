@@ -203,8 +203,8 @@ impl KernelApi for RemoteKernel {
     async fn update_project(
         &self,
         id: &ProjectId,
-        name: String,
-        instruction: String,
+        name: Option<String>,
+        instruction: Option<String>,
     ) -> Result<()> {
         self.call_unit(ReqMethod::UpdateProject {
             project_id: id.0.to_string(),

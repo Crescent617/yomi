@@ -656,3 +656,25 @@ async fn builder_skips_blank_project_instruction_and_truncates_oversized() {
     assert!(!prompt.contains('界'), "截断点必须回退到 UTF-8 字符边界");
     assert!(prompt.contains("(truncated)"));
 }
+
+#[tokio::test]
+async fn builder_strips_project_paths_meta_comment_before_injection() {
+    let raw = "跨仓库先读契约\n\n## Associated Paths\n- `/tmp/shared` — 共享库\n\n<!-- yomi:project-paths\n[{\"path\":\"/tmp/shared\",\"note\":\"共享库\"}]\n-->\n\n";
+    let prompt = super::SystemPromptBuilder::new()
+        .base_prompt("BASE")
+        .with_project_instruction(Some(raw))
+        .build()
+        .await;
+    assert!(prompt.contains("跨仓库先读契约"), "{prompt}");
+    assert!(prompt.contains("- `/tmp/shared` — 共享库"), "{prompt}");
+    assert!(!prompt.contains("yomi:project-paths"), "{prompt}");
+
+    // notes 中部出现同名标记但末尾不是合法元数据块时不误剥。
+    let inline = "说明 <!-- yomi:project-paths\n[{\"path\":\"/x\"}]\n-->\n\n正文";
+    let prompt2 = super::SystemPromptBuilder::new()
+        .base_prompt("BASE")
+        .with_project_instruction(Some(inline))
+        .build()
+        .await;
+    assert!(prompt2.contains("正文"), "{prompt2}");
+}

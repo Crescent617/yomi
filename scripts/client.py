@@ -22,10 +22,10 @@ import struct
 import sys
 
 MAX_FRAME_SIZE = 8 * 1024 * 1024
-WIRE_PROTOCOL_VERSION = 34
+WIRE_PROTOCOL_VERSION = 35
 # Oldest daemon wire protocol this client interoperates with; kept in
 # sync with WIRE_MIN_COMPATIBLE_VERSION in crates/kernel/src/wire/mod.rs.
-WIRE_MIN_COMPATIBLE_VERSION = 34
+WIRE_MIN_COMPATIBLE_VERSION = 35
 
 
 def socket_path() -> str:
@@ -127,11 +127,14 @@ class Client:
     def list_projects(self) -> dict:
         return self.request("list_projects")
 
-    def create_project(self, dir: str, name: str | None = None) -> dict:
-        return self.request("create_project", dir=dir, name=name)
+    def create_project(self, dir: str, name: str | None = None, instruction: str | None = None) -> dict:
+        return self.request("create_project", dir=dir, name=name, instruction=instruction)
 
     def get_project(self, project_id: str) -> dict:
         return self.request("get_project", project_id=project_id)
+
+    def update_project(self, project_id: str, name: str | None = None, instruction: str | None = None) -> dict:
+        return self.request("update_project", project_id=project_id, name=name, instruction=instruction)
 
     def create_session(self, project_id: str | None = None, working_dir: str | None = None) -> dict:
         return self.request("create_session", project_id=project_id, working_dir=working_dir, auto_approve_level="safe")

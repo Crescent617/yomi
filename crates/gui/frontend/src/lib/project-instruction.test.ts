@@ -58,11 +58,47 @@ describe("project-instruction", () => {
 
   it("preserves user-written headings and markers inside notes across saves", () => {
     const notes =
-      "说明里提到 <!-- yomi:project-paths\n不是元数据\n-->\n\n## Associated Paths\n- 用户手写段落\n- 第二条";
+      "说明里提到 <!-- yomi:project-paths\n不是元数据\n-->\n\n## Associated Paths\n- 用户手写段落\n- 第二条\n\n## Associated Paths\n- 第三个手写段";
     const paths = [{ path: "/tmp/gen", note: "生成项" }];
     const once = formatProjectInstruction(paths, notes);
     const parsed = parseProjectInstruction(once);
     expect(parsed).toEqual({ paths, notes });
     expect(formatProjectInstruction(parsed.paths, parsed.notes)).toBe(once);
+  });
+
+  it("handles notes starting with the marker and CRLF metadata blocks", () => {
+    const paths = [{ path: "/tmp/gen", note: "生成项" }];
+    const leadingNotes =
+      '<!-- yomi:project-paths\n[{"path":"/notes/own"}]\n-->\n\n正文';
+    const formatted = formatProjectInstruction(paths, leadingNotes);
+    expect(parseProjectInstruction(formatted)).toEqual({
+      paths,
+      notes: leadingNotes,
+    });
+
+    const crlf =
+      '规则\r\n\r\n## Associated Paths\r\n- `/tmp/win` — 说明\r\n\r\n<!-- yomi:project-paths\r\n[{"path":"/tmp/win","note":"说明"}]\r\n-->';
+    expect(parseProjectInstruction(crlf)).toEqual({
+      paths: [{ path: "/tmp/win", note: "说明" }],
+      notes: "规则",
+    });
+  });
+
+  it("rejects non-array or malformed-entry JSON without throwing", () => {
+    for (const bad of ["{}", "null", '[{"path": 1}]']) {
+      const raw = `正文\n\n<!-- yomi:project-paths\n${bad}\n-->`;
+      expect(parseProjectInstruction(raw)).toEqual({ paths: [], notes: raw });
+    }
+  });
+
+  it("uses a longer backtick fence when the path contains double backticks", () => {
+    const formatted = formatProjectInstruction(
+      [{ path: "/tmp/a``b", note: "" }],
+      "",
+    );
+    expect(formatted).toContain("- ``` /tmp/a``b ```");
+    expect(parseProjectInstruction(formatted).paths).toEqual([
+      { path: "/tmp/a``b", note: "" },
+    ]);
   });
 });

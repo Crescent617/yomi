@@ -56,7 +56,7 @@ You are {{name}}.
 - **include 路径**：`{% include "extra-rules.md" %}` 只从 `$YOMI_DATA_DIR/prompts/` 读取（支持子目录），拒绝绝对路径、`..` 与符号链接逃逸，单文件上限 64 KiB。
 - **报错与兜底**：模板语法错误在 `reload` / 写盘时直接拒绝并保留旧配置；运行期错误（如 include 文件事后被删、循环超步数上限）记 warn 并回退内置 SP。
 - **预览**：`yomi rpc preview_system_prompt` 预览本地新会话；加 `'{"chat_id":"oc_…"}'` 按该群实际路由与 watch 状态预览（该群须已有会话映射）。
-- `# Attachments`、`# Mentions`、`# Watch mode` 已内置在 `sp.md` 里按条件渲染；自定义 `system_prompt` 完整接管 base 段，用 `{{builtin_sp}}` 可继承当前模式下渲染好的完整内置 SP。模板之后仍由系统追加群/会话 rules、`AGENTS.md`、扩展 snippets、`# Skills`、`# Environment`。
+- `# Attachments`、`# Mentions`、`# Watch mode` 已内置在 `sp.md` 里按条件渲染；自定义 `system_prompt` 完整接管 base 段，用 `{{builtin_sp}}` 可继承当前模式下渲染好的完整内置 SP。模板之后仍由系统追加群/会话 rules、`AGENTS.md`、项目指令（GUI 项目面板配置，存 `projects.instruction`，上限 4 KiB）、扩展 snippets、`# Skills`、`# Environment`。
 
 ## socket 鉴权（ws 远端 attach）
 

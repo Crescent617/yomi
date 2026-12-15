@@ -342,6 +342,61 @@ async fn handle_clear_keeps_system_prompt() {
     assert!(prompt_text.contains("BASE_PROMPT_MARKER"));
 }
 
+#[tokio::test]
+async fn agent_new_injects_project_instruction_into_system_prompt() {
+    use crate::agent::{Agent, AgentShared, AgentSpawnArgs};
+    use crate::types::{ContentBlock, Message, Role, SessionId};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let shared = Arc::new(AgentShared::new(
+        Arc::new(BTreeMap::new()),
+        "test".to_string(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+    ));
+    let working_dir = tempfile::tempdir().unwrap();
+    let args = AgentSpawnArgs {
+        base_prompt: "BASE".to_string(),
+        skills: Vec::new(),
+        history: Vec::new(),
+        session_id: SessionId::new().to_string(),
+        parent_session_id: None,
+        max_iterations: 1,
+        tool_loop_guard: crate::agent::LoopGuard::default(),
+        working_dir: working_dir.path().to_path_buf(),
+        cancel_token: None,
+        tool_flags: crate::tools::ToolFlags::new(false),
+        tool_blocklist: Vec::new(),
+        max_tool_output_length: 1024,
+        mailbox: Arc::new(crate::comms::Mailbox::new()),
+        input_bus: None,
+        ext_tools: Vec::new(),
+        project_instruction: Some("PROJECT_INSTR_MARKER".to_string()),
+    };
+    let agent = Agent::new(&shared, args).await;
+    let messages = agent.message_buffer.messages();
+    assert_eq!(messages[0].role, Role::System);
+    let prompt_text = messages[0]
+        .content
+        .iter()
+        .find_map(|block| match block {
+            ContentBlock::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("system prompt has text");
+    assert!(
+        prompt_text.contains("PROJECT_INSTR_MARKER"),
+        "{prompt_text}"
+    );
+}
+
 /// Compaction results intentionally exclude system messages (see
 /// `Compactor::full_compact`); `apply_compacted_messages` must re-prepend the
 /// buffer's system prompt so `/compact` and auto-compaction never lose it.

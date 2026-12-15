@@ -223,13 +223,12 @@ export async function getProject(
 
 export async function updateProject(
   project_id: string,
-  name: string,
-  instruction: string,
+  patch: { name?: string; instruction?: string },
 ): Promise<void> {
   return invokeCmd("update_project", {
     project_id: project_id,
-    name,
-    instruction,
+    name: patch.name ?? null,
+    instruction: patch.instruction ?? null,
   });
 }
 

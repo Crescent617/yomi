@@ -775,11 +775,11 @@
     // 先收尾编辑态：await 窗口内的 deliberate blur 不会再触发第二次
     // 提交（同值虽幂等，但会重复 toast）。
     renamingProjectId = null;
-    const p = projectState.projects.find((x) => x.id === project_id);
-    if (!name || !p) return;
+    if (!name) return;
     try {
-      await api.updateProject(project_id, name, p.instruction);
-      p.name = name;
+      await api.updateProject(project_id, { name });
+      const p = projectState.projects.find((x) => x.id === project_id);
+      if (p) p.name = name;
       showNotification("Project renamed", "success");
     } catch (e: unknown) {
       console.error(
