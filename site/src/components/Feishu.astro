@@ -1,0 +1,79 @@
+---
+import Icon from './Icon.astro';
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+
+const items = [
+  {
+    icon: 'terminal',
+    title: 'Slash commands per thread',
+    desc: 'Each Feishu thread maps to its own session. Steer a running turn, queue the next one, or ask a tool-free side question with /btw.',
+    commands: ['/steer', '/queue', '/stop', '/btw', '/compact', '/model', '/help all'],
+  },
+  {
+    icon: 'wrench',
+    title: '/settings control panel',
+    desc: 'Dropdown card for @-mention gating, reply-in-thread, model, context window, and watch mode (admin).',
+    commands: ['/settings', '/mention', '/threads', '/bind'],
+  },
+  {
+    icon: 'bot',
+    title: 'Watch mode (/watch on)',
+    desc: 'Mirror every message and reaction in a group into one silent observer session, batched every 3s with no cards or auto-replies. Yomi speaks only via the Lark skill when needed, and keeps its memory after /watch off.',
+    commands: ['/watch on', '/watch off'],
+  },
+  {
+    icon: 'smartphone',
+    title: 'Reactions, cron & doc approvals',
+    desc: 'Emoji reactions steer running turns (wake_on_reaction wakes idle ones). Get DM’d when runs finish, manage cron jobs in chat, and approve cloud-doc permission requests.',
+    commands: ['/subscribe', '/cron', '/permits', '/approve'],
+  },
+];
+---
+
+<section id="feishu" class="border-t border-line/70">
+  <div class="mx-auto max-w-5xl px-6 py-24">
+    <p class="micro-label text-primary">Feishu playbook</p>
+    <h2 class="mt-3 text-3xl font-bold tracking-tight">
+      Working with Yomi in Feishu
+    </h2>
+    <p class="mt-4 max-w-2xl text-muted">
+      In groups, prefix commands with an @mention of the bot. Scope follows
+      where you send them: inside a thread for that thread, at the top level
+      for the whole chat.
+    </p>
+    <div class="mt-12 grid gap-x-8 gap-y-10 sm:grid-cols-2">
+      {
+        items.map(({ icon, title, desc, commands }) => (
+          <div>
+            <div class="flex items-center gap-2.5 text-primary">
+              <Icon name={icon} class="h-5 w-5" />
+              <h3 class="font-semibold text-fg">{title}</h3>
+            </div>
+            <p class="mt-2 text-sm leading-relaxed text-muted">{desc}</p>
+            <div class="mt-3 flex flex-wrap gap-1.5">
+              {commands.map((cmd) => (
+                <code class="rounded border border-line bg-code px-1.5 py-0.5 font-mono text-xs text-fg">
+                  {cmd}
+                </code>
+              ))}
+            </div>
+          </div>
+        ))
+      }
+    </div>
+    <div class="mt-10 flex flex-wrap gap-x-6 gap-y-2 text-sm">
+      <a class="text-primary hover:underline" href={`${base}/docs/channels`}>
+        Full channel & Feishu command reference (中文) →
+      </a>
+      <a
+        class="text-primary hover:underline"
+        href="https://github.com/crescent617/yomi/blob/main/docs/CONFIG.md#channels--im-通道"
+        target="_blank"
+        rel="noopener"
+      >
+        Channel configuration →
+      </a>
+    </div>
+  </div>
+</section>

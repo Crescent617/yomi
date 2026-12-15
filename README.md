@@ -24,7 +24,7 @@
 
 - **TUI** — minimalist terminal interface for seamless interaction
 - **GUI** — desktop app built with Tauri for a richer experience
-- **Channels** — Feishu/Telegram integration in daemon mode: every chat gets its own persistent agent session (see [Channels](#channels-im-integration))
+- **Channels** — Feishu / Telegram / WeChat integration in daemon mode: every chat or thread gets its own persistent agent session, plus watch mode and cron delivery (see [Channels](#channels-im-integration))
 - **Extensions** — drop executables into `hooks/` or `tools/` directories: gate tool calls, add custom tools, or hook daemon lifecycle (see [`docs/EXTENSIONS.md`](docs/EXTENSIONS.md))
 - **Tools** — built-in file operations (read/write/edit), glob/grep, shell command execution, and more
 - **Configurable** — context window, agent tools, and LLM provider settings
@@ -71,19 +71,19 @@ See [CONFIG.md](docs/CONFIG.md) for more options.
 
 ```bash
 # General
-export YOMI_CONTEXT_WINDOW=200k
+export YOMI_CONTEXT_WINDOW=200k        # accepts integers or 128k / 200k / 1m
 
-# OpenAI
-export OPENAI_API_KEY=sk-...
-export OPENAI_API_MODEL=gpt-4o  # optional, defaults to gpt-4o
-export OPENAI_API_BASE=https://xxx
-
-# Anthropic
+# Provider credentials (openai / anthropic / openai_response)
 export YOMI_PROVIDER=anthropic
-export ANTHROPIC_AUTH_TOKEN=sk-...
-export ANTHROPIC_BASE_URL=https://xxx
-export ANTHROPIC_MODEL=xxx
+export YOMI_API_KEY=sk-...
+export YOMI_MODEL=claude-sonnet-4-5
+export YOMI_API_BASE=https://xxx       # optional custom endpoint
+
+# Model env vars above assemble a model named "from_env"; select it:
+export YOMI_DEFAULT_MODEL=from_env
 ```
+
+Persistent setup lives in `~/.yomi/config.toml` (`[[models]]`, `[agent]`, `[env]`); see [CONFIG.md](docs/CONFIG.md). Changes under `[env]` require `yomi daemon restart`.
 
 ### Web Search
 
@@ -191,23 +191,27 @@ Run Yomi as a long-lived daemon to serve IM chats. Every chat (or thread) gets i
 
 | Platform | Support |
 | --- | --- |
-| Feishu | Full: live status cards for run progress, interactive cards (`/settings`, `/cron`, mailbox), reply-in-thread, @-mention gating, run-completion subscriptions, doc-comment triggers |
-| Telegram | Basic: text-only chat (markdown, quote replies; no cards) |
+| Feishu | Full: live status cards, interactive panels (`/settings`, `/cron`, `/bg`, `/mailbox`), per-thread sessions, watch mode (`/watch`), emoji-reaction steering, `/subscribe` completion DMs, cloud-doc permission approvals, doc-comment triggers |
+| Telegram | Text chat (markdown, quote replies; no cards) |
+| WeChat | Single-chat only, replies within 24h of the user's last message; no cards or cron push; two-way images/files (25 MiB cap); voice uses WeChat's built-in transcription |
 
-Frequently used in-chat commands (run `/help` in a chat for the full list):
+#### Feishu playbook
 
-- `/model` — show or switch the session's model
-- `/stop` — cancel the current run
-- `/settings` — interactive panel: mention / reply-in-thread / model overrides (admin)
-- `/cron` — interactive panel: pause / resume / delete scheduled jobs (admin)
-- `/subscribe` — get notified when runs complete
-- `/clear` — clear the session's context
+In groups, every slash command requires an @mention of the bot. Commands sent inside a thread apply to that thread; top-level commands apply to the whole chat (admin-only mutations noted in `/help all`).
+
+- **Turn control** — `/steer <text>` injects into the running turn, `/queue <text>` (`/q`) queues for the next, `/stop` (`/s`) cancels, `/btw <question>` runs a tool-free side question (not saved to history), `/compact` / `/clear` (`/c`) compact or reset context.
+- **Models** — `/models` (`/ml`) lists models; `/model [key]` (`/m`) shows or switches the thread (or chat) model.
+- **Group settings** — `/settings` (`/set`) opens a dropdown card for @-mention gating, reply-in-thread, model, context window (25/50/75/100%), and watch mode; `/mention`, `/threads`, `/bind [session_id]` manage overrides and session mapping.
+- **Watch mode** — `@Yomi /watch on` (admin, top-level) mirrors all group messages and reactions (no @ needed) into one silent observer session, batched every 3s or 50 messages, with no cards or auto-replies. Yomi replies only via the `lark` skill; `/watch off` restores normal mode on the same session with its memory intact.
+- **Reactions & automation** — Emoji reactions steer the running turn (`wake_on_reaction = true` also wakes idle sessions). `/subscribe` (`-r` for threads) DMs on completion; `/cron` manages scheduled jobs; `/permits`, `/approve <id> [view|edit|full_access]`, `/deny <id>` handle cloud-doc permission requests.
+
+Full command table and rules files: [`crates/cli/docs/channels.md`](crates/cli/docs/channels.md) (also `yomi doc channels`).
 
 ```bash
-yomi daemon start    # serve the configured channels
+yomi daemon restart   # start or restart the daemon (the GUI runs an embedded daemon)
 ```
 
-See [`docs/CONFIG.md`](docs/CONFIG.md) for `[[channels]]` setup (platform credentials, mention / reply-in-thread defaults, per-channel models).
+See [`docs/CONFIG.md`](docs/CONFIG.md) for `[[channels]]` setup (credentials, allowlists, mention / reply-in-thread defaults).
 
 ## Safety
 

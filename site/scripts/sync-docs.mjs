@@ -8,6 +8,7 @@ const site = dirname(fileURLToPath(import.meta.url));
 const jobs = [
   ['../../docs/CONFIG.md', '../src/content/docs/config.md'],
   ['../../CHANGELOG.md', '../src/content/docs/changelog.md'],
+  ['../../crates/cli/docs/channels.md', '../src/content/docs/channels.md'],
 ];
 
 for (const [from, to] of jobs) {

@@ -8,20 +8,24 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 ---
 
 <header class="sticky top-0 z-50 border-b border-line/70 bg-bg/80 backdrop-blur">
-  <nav class="mx-auto flex h-14 max-w-5xl items-center justify-between px-6">
-    <a href={`${base}/`} class="flex items-center gap-2.5 font-mono text-lg font-bold tracking-tight">
+  <nav class="mx-auto flex h-14 max-w-5xl items-center justify-between gap-3 px-4 sm:gap-5 sm:px-6">
+    <a href={`${base}/`} class="flex shrink-0 items-center gap-2.5 font-mono text-lg font-bold tracking-tight">
       <Image src={catLight} alt="yomi" class="h-7 w-7 dark:hidden" />
       <Image src={catDark} alt="yomi" class="hidden h-7 w-7 dark:block" />
       yomi
     </a>
-    <div class="flex items-center gap-5">
+    <div class="flex items-center gap-3 sm:gap-5">
+      <a
+        href={`${base}/docs/channels`}
+        class="text-xs text-muted transition-colors hover:text-fg sm:text-sm">Channels</a
+      >
       <a
         href={`${base}/docs/config`}
-        class="text-sm text-muted transition-colors hover:text-fg">Config</a
+        class="text-xs text-muted transition-colors hover:text-fg sm:text-sm">Config</a
       >
       <a
         href={`${base}/docs/changelog`}
-        class="text-sm text-muted transition-colors hover:text-fg">Changelog</a
+        class="text-xs text-muted transition-colors hover:text-fg sm:text-sm">Changelog</a
       >
       <a
         href="https://github.com/crescent617/yomi"
