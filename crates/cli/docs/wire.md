@@ -31,7 +31,7 @@ yomi CLI、TUI、GUI 与 daemon 之间的 JSON 协议，外部插件可用来订
 连上后先调 `hello`：
 
 ```json
-{"type":"response","id":1,"body":{"status":"ok","result":{"proto":36,"min_proto":36,"instance_id":"…","version":"0.13.9"}}}
+{"type":"response","id":1,"body":{"status":"ok","result":{"proto":35,"min_proto":35,"instance_id":"…","version":"0.13.13"}}}
 ```
 
 - 兼容判定是窗口重叠（`server.proto >= client.min_proto && server.min_proto <= client.proto`），不是相等。

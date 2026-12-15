@@ -9,7 +9,11 @@
     parseProjectInstruction,
     type ProjectPathEntry,
   } from "../../project-instruction";
-  import { showNotification, type ProjectState } from "../../state.svelte";
+  import {
+    projectState,
+    showNotification,
+    type ProjectState,
+  } from "../../state.svelte";
   import Modal from "../ui/Modal.svelte";
 
   // 与 kernel `PROJECT_INSTRUCTION_MAX_BYTES` 对齐，避免保存后被静默截断。
@@ -58,11 +62,12 @@
     }
   }
 
-  async function browsePath(index: number) {
+  async function browsePath(entry: ProjectPathEntry) {
     try {
       const selected = await pickDirectory("选择关联路径");
-      if (selected && paths[index]) {
-        paths[index].path = selected;
+      // await 期间行可能已被删除，仅当该行仍在列表中才回填。
+      if (selected && paths.includes(entry)) {
+        entry.path = selected;
       }
     } catch (e) {
       console.error("Failed to open directory picker:", e);
@@ -81,7 +86,10 @@
     try {
       if (project) {
         const trimmedName = name.trim();
-        await api.updateProject(project.id, trimmedName, instruction);
+        await api.updateProject(project.id, {
+          name: trimmedName,
+          instruction,
+        });
         showNotification("Project updated", "success");
         onSaved({
           ...project,
@@ -91,12 +99,17 @@
         });
       } else {
         const trimmedName = name.trim() || undefined;
+        const alreadyListed = projectState.projects.some(
+          (p) => p.dir === dir.trim(),
+        );
         const saved = await api.createProject(
           dir.trim(),
           trimmedName,
           instruction,
         );
         if (
+          alreadyListed ||
+          projectState.projects.some((p) => p.id === saved.id) ||
           (trimmedName !== undefined && saved.name !== trimmedName) ||
           saved.instruction !== instruction
         ) {
@@ -159,10 +172,9 @@
       </div>
 
       <div>
-        <label for="project-dir" class="mb-1.5 block text-sm font-medium">
-          Project Directory {#if !project}<span class="text-error">*</span>{/if}
-        </label>
         {#if project}
+          <span class="mb-1.5 block text-sm font-medium">Project Directory</span
+          >
           <div
             class="flex h-9 items-center truncate rounded-md border border-border bg-secondary/40 px-3 font-mono text-xs text-muted-foreground"
             title={project.dir}
@@ -170,6 +182,9 @@
             {project.dir}
           </div>
         {:else}
+          <label for="project-dir" class="mb-1.5 block text-sm font-medium">
+            Project Directory <span class="text-error">*</span>
+          </label>
           <div class="flex gap-2">
             <input
               id="project-dir"
@@ -197,11 +212,7 @@
 
     <section class="border-t border-border pt-4">
       <div class="flex items-center justify-between">
-        <h3
-          class="text-xs font-medium uppercase tracking-wide text-muted-foreground"
-        >
-          Associated Paths
-        </h3>
+        <h3 class="micro-label text-muted-foreground">Associated Paths</h3>
         <button
           type="button"
           onclick={() => paths.push({ path: "", note: "" })}
@@ -217,7 +228,7 @@
 
       {#if paths.length > 0}
         <div class="mt-3 space-y-2">
-          {#each paths as entry, i (i)}
+          {#each paths as entry (entry)}
             <div class="flex items-center gap-2">
               <input
                 type="text"
@@ -229,7 +240,8 @@
               />
               <button
                 type="button"
-                onclick={() => browsePath(i)}
+                onclick={() => browsePath(entry)}
+                aria-label="Browse associated directory"
                 class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md border border-input text-muted-foreground transition-colors hover:bg-secondary hover:text-foreground"
                 title="Browse directory"
               >
@@ -244,7 +256,8 @@
               />
               <button
                 type="button"
-                onclick={() => paths.splice(i, 1)}
+                onclick={() => paths.splice(paths.indexOf(entry), 1)}
+                aria-label="Remove associated path"
                 class="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
                 title="Remove path"
               >
@@ -263,7 +276,9 @@
           <span class="font-normal text-muted-foreground">optional</span>
         </label>
         <span
-          class="text-xs {overLimit ? 'text-error' : 'text-muted-foreground'}"
+          class="micro-label {overLimit
+            ? 'text-error'
+            : 'text-muted-foreground'}"
         >
           {byteLength} / {MAX_INSTRUCTION_BYTES} bytes
         </span>
@@ -273,10 +288,10 @@
         bind:value={notes}
         placeholder="Extra conventions or rules for this project..."
         rows="4"
-        aria-invalid={attempted && overLimit}
+        aria-invalid={overLimit}
         class="w-full resize-y rounded-md border border-input bg-background px-3 py-2 text-sm outline-none transition-shadow placeholder:text-muted-foreground focus:ring-2 focus:ring-ring aria-[invalid=true]:border-error aria-[invalid=true]:ring-error/20"
       ></textarea>
-      {#if attempted && overLimit}
+      {#if overLimit}
         <p class="mt-1 text-xs text-error">
           Instruction exceeds {MAX_INSTRUCTION_BYTES} bytes; please shorten it before
           saving.

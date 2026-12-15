@@ -1029,8 +1029,9 @@ impl Conductor {
                 Ok(Some(project)) => Some(project.instruction),
                 Ok(None) => None,
                 Err(e) => {
+                    // 查询失败不回退按目录查，避免把同目录其他项目的指令串进来。
                     tracing::warn!(project_id = %pid.0, "failed to load project instruction: {e}");
-                    None
+                    return None;
                 }
             },
             None => None,
@@ -1101,11 +1102,15 @@ impl Conductor {
         let mapped_sid = routed.as_ref().map(|(_, _, _, sid)| sid.0.as_str());
         let effective_sid = session_id.or(mapped_sid);
         let preview_session = match (&self.agent_shared.session_store, effective_sid) {
-            (Some(store), Some(sid)) => store
-                .get(&crate::types::SessionId::from(sid))
-                .await
-                .ok()
-                .flatten(),
+            (Some(store), Some(sid)) => {
+                match store.get(&crate::types::SessionId::from(sid)).await {
+                    Ok(session) => session,
+                    Err(e) => {
+                        tracing::warn!(session_id = %sid, "preview: failed to load session: {e}");
+                        None
+                    }
+                }
+            }
             _ => None,
         };
         let project_instruction = self

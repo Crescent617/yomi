@@ -248,6 +248,13 @@ impl KernelServer {
                 "get_project_failed",
                 self.kernel.get_project(&ProjectId::from(project_id)).await,
             ),
+            ReqMethod::RenameProject { project_id, name } => rpc_body(
+                "rename_project_failed",
+                self.kernel
+                    .update_project(&ProjectId::from(project_id), Some(name), None)
+                    .await
+                    .map(|()| serde_json::Value::Null),
+            ),
             ReqMethod::UpdateProject {
                 project_id,
                 name,

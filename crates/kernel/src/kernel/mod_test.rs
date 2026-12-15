@@ -206,6 +206,134 @@ async fn create_session_inherits_project_dir_when_working_dir_absent() {
     kernel.stop().await;
 }
 
+/// 无 `project_id` 的会话（如 CLI）按 `working_dir` 回退命中项目指令：
+/// 走真实 `create_project` / `create_session` 的路径归一化与 `wake_agent`
+/// → `Agent::new` 注入链路，模型请求体含项目指令但不含面板回显注释。
+#[tokio::test]
+async fn cwd_fallback_injects_project_instruction_end_to_end() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const SSE: &str = "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"stub\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    tokio::spawn({
+        let bodies = std::sync::Arc::clone(&bodies);
+        async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let bodies = std::sync::Arc::clone(&bodies);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let header_end = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let len: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    while buf.len() - header_end < len {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    bodies
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[header_end..]).to_string());
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{SSE}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        }
+    });
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut config = crate::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        models: vec![crate::provider::ModelConfig {
+            name: "stub".into(),
+            model_id: "stub".into(),
+            endpoint: format!("http://{addr}"),
+            api_key: "stub".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    config.agent.default_model = "stub".into();
+    config.finalize();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
+
+    let proj_dir = tmp.path().join("cli-proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let instruction = "E2E_PROJECT_RULE\n\n## Associated Paths\n- `/tmp/shared` — 共享库\n\n<!-- yomi:project-paths\n[{\"path\":\"/tmp/shared\",\"note\":\"共享库\"}]\n-->";
+    kernel
+        .create_project(
+            proj_dir.clone(),
+            Some("cli-proj".into()),
+            Some(instruction.into()),
+        )
+        .await
+        .unwrap();
+
+    kernel.start();
+    let sid = kernel
+        .create_session(crate::kernel::CreateSessionInput {
+            origin: crate::storage::SessionOrigin::User,
+            project_id: None,
+            working_dir: Some(proj_dir),
+            auto_approve_level: None,
+            tool_blocklist: vec![],
+            model_key: None,
+            context_window: None,
+        })
+        .await
+        .unwrap();
+    kernel
+        .send_message(
+            &sid,
+            vec![ContentBlock::Text {
+                text: "hi".to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if !bodies.lock().unwrap().is_empty() && !kernel.is_session_running(&sid) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "model turn never completed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let bodies = bodies.lock().unwrap();
+    assert!(bodies[0].contains("E2E_PROJECT_RULE"), "{}", bodies[0]);
+    assert!(bodies[0].contains("/tmp/shared"), "{}", bodies[0]);
+    assert!(!bodies[0].contains("yomi:project-paths"), "{}", bodies[0]);
+
+    kernel.stop().await;
+}
+
 /// Mailbox 管理面端到端：入队可见、撤回、按范围清空、`MailboxChanged`
 /// 事件计数跟随。本地黑洞 listener（accept 后永不响应）让 agent 挂在
 /// 首个模型请求上，保证 pending 条目不被抢先消费——环境无关的确定性。

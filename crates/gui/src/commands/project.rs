@@ -43,8 +43,8 @@ pub async fn get_project(
 pub async fn update_project(
     state: State<'_, AppState>,
     project_id: String,
-    name: String,
-    instruction: String,
+    name: Option<String>,
+    instruction: Option<String>,
 ) -> Result<(), GuiError> {
     let coord = state.kernel_snapshot();
     coord

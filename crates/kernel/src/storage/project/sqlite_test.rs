@@ -28,7 +28,7 @@ async fn create_and_update_roundtrip_instruction() {
     assert_eq!(by_dir.instruction, "初始指令");
 
     store
-        .update(&id, "renamed", "关联路径：/tmp/shared")
+        .update(&id, Some("renamed"), Some("关联路径：/tmp/shared"))
         .await
         .unwrap();
     let updated = store.get(&id).await.unwrap().unwrap();
@@ -38,8 +38,19 @@ async fn create_and_update_roundtrip_instruction() {
         .instruction
         .contains("关联路径"));
 
-    store.update(&id, "renamed", "").await.unwrap();
-    assert_eq!(store.get(&id).await.unwrap().unwrap().instruction, "");
+    // None 只改传入字段，不回退另一列。
+    store
+        .update(&id, Some("renamed-again"), None)
+        .await
+        .unwrap();
+    let renamed = store.get(&id).await.unwrap().unwrap();
+    assert_eq!(renamed.name, "renamed-again");
+    assert_eq!(renamed.instruction, "关联路径：/tmp/shared");
+
+    store.update(&id, None, Some("")).await.unwrap();
+    let cleared = store.get(&id).await.unwrap().unwrap();
+    assert_eq!(cleared.name, "renamed-again");
+    assert_eq!(cleared.instruction, "");
 }
 
 #[tokio::test]

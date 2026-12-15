@@ -68,9 +68,14 @@ impl ProjectStore for SqliteProjectStore {
         Ok(rows.into_iter().map(Into::into).collect())
     }
 
-    async fn update(&self, id: &ProjectId, name: &str, instruction: &str) -> Result<()> {
+    async fn update(
+        &self,
+        id: &ProjectId,
+        name: Option<&str>,
+        instruction: Option<&str>,
+    ) -> Result<()> {
         sqlx::query(
-            "UPDATE projects SET name = ?, instruction = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            "UPDATE projects SET name = COALESCE(?, name), instruction = COALESCE(?, instruction), updated_at = CURRENT_TIMESTAMP WHERE id = ?",
         )
         .bind(name)
         .bind(instruction)

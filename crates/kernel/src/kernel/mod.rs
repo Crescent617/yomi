@@ -884,14 +884,16 @@ impl Kernel {
         self.project_store.get(id).await
     }
 
-    /// Update a project's name and instruction
+    /// Update a project's name and/or instruction (`None` leaves it unchanged)
     pub async fn update_project(
         &self,
         id: &ProjectId,
-        name: String,
-        instruction: String,
+        name: Option<String>,
+        instruction: Option<String>,
     ) -> Result<()> {
-        self.project_store.update(id, &name, &instruction).await
+        self.project_store
+            .update(id, name.as_deref(), instruction.as_deref())
+            .await
     }
 
     /// Rename a session (update title in storage, normalized: collapse whitespace, truncated to 20 chars).

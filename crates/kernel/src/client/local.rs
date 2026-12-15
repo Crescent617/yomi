@@ -122,8 +122,8 @@ impl KernelApi for Kernel {
     async fn update_project(
         &self,
         id: &ProjectId,
-        name: String,
-        instruction: String,
+        name: Option<String>,
+        instruction: Option<String>,
     ) -> Result<()> {
         Self::update_project(self, id, name, instruction).await
     }

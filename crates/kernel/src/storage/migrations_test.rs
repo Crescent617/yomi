@@ -30,7 +30,8 @@ async fn create_test_pool() -> SqlitePool {
         .unwrap()
 }
 
-// 模拟 v4 之后、v32 之前的存量库：手工跳过了 v4，需补上 projects 表。
+// 合成库迁移记录直接置于 v18/v26/v27/v29，仅补建后续迁移涉及的表；
+// v32 访问 projects，而起点版本 > 4 不会重跑 v4，故需补建该表。
 async fn create_legacy_projects_table(pool: &SqlitePool) {
     sqlx::query(
         r"CREATE TABLE projects (

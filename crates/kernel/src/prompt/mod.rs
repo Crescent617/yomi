@@ -21,6 +21,26 @@ pub struct SystemPromptBuilder<'a> {
 /// 项目指令（`projects.instruction`）注入上限，对齐 channel/session rules。
 pub(crate) const PROJECT_INSTRUCTION_MAX_BYTES: usize = 4096;
 
+/// 剥离 GUI 项目面板用于回显的末尾元数据注释块，不注入模型上下文。
+fn strip_project_paths_meta(s: &str) -> &str {
+    const NL: &str = "\n<!-- yomi:project-paths\n";
+    const CRLF: &str = "\r\n<!-- yomi:project-paths\r\n";
+    let start = [s.rfind(NL), s.rfind(CRLF)]
+        .into_iter()
+        .flatten()
+        .max()
+        .map(|idx| idx + 1)
+        .or_else(|| {
+            (s.starts_with("<!-- yomi:project-paths\n")
+                || s.starts_with("<!-- yomi:project-paths\r\n"))
+            .then_some(0)
+        });
+    match start {
+        Some(idx) if s.ends_with("\n-->") => s[..idx].trim_end(),
+        _ => s,
+    }
+}
+
 const SKILL_SECTION_HEADER: &str = "# Skills\nIMPORTANT: before replying, you must scan available skills and load skill content with `read` tool when a request matches its description.\n\n";
 
 /// 空态提示：无条目时 path 线索随之缺席，agent 无从推断新 skill 的安装
@@ -297,7 +317,7 @@ impl<'a> SystemPromptBuilder<'a> {
 
         // 项目指令（projects.instruction）在 AGENTS.md 之后注入：同层约定后者优先。
         if let Some(raw) = self.project_instruction {
-            let trimmed = raw.trim();
+            let trimmed = strip_project_paths_meta(raw.trim_end()).trim();
             if !trimmed.is_empty() {
                 prompt.push_str("\n\n");
                 prompt.push_str(&crate::utils::strs::truncate_with_suffix(
