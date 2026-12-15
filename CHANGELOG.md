@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.14] - 2026-12-15
+
 ### Added
 
 - `yomi doc` 常用主题支持单数别名（如 `yomi doc task`、`yomi doc channel`）。
