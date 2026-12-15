@@ -59,6 +59,11 @@ just ci
 
 e2e/调试起 daemon 必须三重隔离：`YOMI_DATA_DIR`（数据）、`YOMI_SOCKET`（socket/pid）、`YOMI_CONFIG`（**config 也必须隔离**——只隔离前两个的话，daemon 按默认发现读 `~/.yomi/config.toml`，以真 bot 身份连渠道 ws，测试实例与生产同号在线抢消息）。`evals/ext-e2e.sh` 已内置空 config 范例。
 
+### Release CI
+
+- `release.yml`（tag `v*` 触发）三平台各自编译、即建即发；release profile 用 `thin` LTO + 默认并行 codegen（勿回退 fat LTO + `codegen-units=1`，单线程链接曾占发版耗时一半以上）。
+- Actions 缓存按 ref 隔离，tag 只能回退读默认分支 `main`。`cache-warm.yml` 在 `main` 保持依赖缓存：精确命中即跳过构建，仅依赖/编译配置/rustc 变更时补编；其 job id 与 `Swatinem/rust-cache` 配置须与 `release.yml` 对齐，避免缓存键漂移。
+
 ## Architecture Overview
 
 ### Crate Structure
