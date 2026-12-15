@@ -16,7 +16,7 @@ skill = 一个目录 + 其中的 `SKILL.md`：frontmatter 声明用途，正文�
 
 符号链接会被跟随（stow/nix 部署可用），dangling 链接跳过。
 
-生效时机：spawn 时经 loader 加载，目录扫描结果缓存 60s（全 daemon 共享）——新装的 skill 最晚约 1 分钟内生效，无 reload 命令。`yomi skill list` 查看当前生效清单（同样走缓存）。
+生效时机：spawn 时经 loader 加载，daemon 内目录扫描结果缓存 60s——新装的 skill 最晚约 1 分钟内进入会话索引，无 reload 命令。`yomi skill list` 实时扫盘，按当前目录口径列出生效清单（不走 daemon 缓存）。
 
 ## 从生态安装别人的 skill
 

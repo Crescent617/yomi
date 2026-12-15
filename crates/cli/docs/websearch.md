@@ -19,7 +19,7 @@
 
 ## 配置路径
 
-- daemon/CLI：`yomi config set env.SEARXNG_URL http://127.0.0.1:8080`——落 config.toml `[env]` 段，启动时注入进程环境且**覆盖宿主同名变量**；改后 `daemon restart` 生效（重启子进程会先清掉旧注入值再重读 `[env]`，删条目也须重启才真失效）。
+- daemon/CLI：`yomi config set env.SEARXNG_URL http://127.0.0.1:8080`（写入 `[env]`，覆盖宿主同名变量；改与删都须 `daemon restart`，见 `yomi doc config`）。
 - GUI：启动时读 `~/.env`（Windows 为 `%USERPROFILE%\.env`），改后重启 GUI。
 
 ## 坑

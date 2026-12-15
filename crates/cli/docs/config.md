@@ -13,15 +13,13 @@
 
 这四个子命令都只动文件，不需要 daemon 在跑。生效与差异查询在 `yomi daemon` 下：`reload`（应用盘上那份）、`config`（盘上与运行中的差异）。
 
-相关：`yomi daemon auth-hash [密码]`——算 socket 密码的 blake3 哈希。省略密码则从 stdin 读（不进 shell history）；`--generate` 生成随机高熵 token，输出明文 token + 哈希 + 配置指引（抗暴力破解全靠 token 熵，推荐）。
-
 ## 行为要点
 
 - 配置文件默认 `~/.yomi/config.toml`（`-c/--config` 全局可换）。
 - `get`/`set` 按 `.` 分隔走 JSON 对象取值，数组字段（如 `[[models]]`）无法按键索引——改数组请直接编辑配置文件。
 - `[env]` 段：启动时注入进程环境且**覆盖宿主同名变量**；改与删都须 `daemon restart` 才生效——重启子进程会先清掉旧注入值再重读 `[env]`。
 - 改完配置如何生效（`yomi daemon reload` 的分段规则）：
-  - **值类（其余全部）**：立即生效。`[[channels]]` 走实例级收敛——gate 参数（`require_mention`、白名单等）就地换；增删启停与凭据轮换走蓝绿重建（先探活再切换，凭据改错保留旧连接）。
+  - **值类（其余全部）**：立即生效。`[[channels]]` 走实例级收敛——gate 参数（`require_mention`、白名单等）就地换；增删启停与凭据轮换走蓝绿重建（先探活再切换，凭据改错保留旧连接；启动时无通道的 daemon 新增通道须 `daemon restart`）。
   - **资源类**：`data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、`skill_folders`、`skill_scan_depth`、`max_checkpoints`——进程启动时已构建，reload 拒绝并点名，改完 `yomi daemon restart`。
   - 没有部分生效：命中资源类时值类改动也不落。daemon 不改你的文件，失败原因见 `yomi daemon config`，盘上内容原样保留。
 - GUI 另从 `~/.env`（Windows 为 `%USERPROFILE%\.env`）读环境变量，改后重启 GUI。
@@ -62,7 +60,7 @@ You are {{name}}.
 
 daemon 只听 unix socket 或明文 ws——TLS 靠反代终结，客户端连 `wss://`。鉴权在 ws Upgrade 握手查 `Authorization: Bearer`，不过即 401（映射 PermissionDenied）。
 
-1. daemon 端：`yomi daemon auth-hash --generate`，把输出的哈希写入 `socket_auth_hash`（或 env `YOMI_SOCKET_AUTH_HASH`）。
+1. daemon 端：`yomi daemon auth-hash --generate`（推荐：输出明文 token + blake3 哈希 + 配置指引；也可 `auth-hash [密码]`，省略密码则从 stdin 读），把哈希写入 `socket_auth_hash`（或 env `YOMI_SOCKET_AUTH_HASH`）。
 2. 客户端：env 设 `YOMI_SOCKET_AUTH` 为明文 token。
 
 边界与坑：

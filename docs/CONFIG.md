@@ -41,7 +41,7 @@ KIMI_AGENT_API_KEY = "sk-..."
 
 | 分类 | 字段 | reload 行为 |
 | --- | --- | --- |
-| 值类 | 其余全部：`[agent]`（含 `[agent.compactor]`，新 run 用新值）、`[[models]]`、`[tasks]`、`[gc]`、`[features]`、`[[channels]]`、`auto_approve` | 立即生效。`[[channels]]` 走实例级收敛：gate 参数就地换、增删启停与凭据轮换走蓝绿重建（先探活再切换，凭据改错保留旧连接） |
+| 值类 | 其余全部：`[agent]`（含 `[agent.compactor]`，新 run 用新值）、`[[models]]`、`[tasks]`、`[gc]`、`[features]`、`[[channels]]`、`auto_approve` | 立即生效。`[[channels]]` 走实例级收敛：gate 参数就地换、增删启停与凭据轮换走蓝绿重建（先探活再切换，凭据改错保留旧连接；启动时无通道的 daemon 新增通道须 `daemon restart`） |
 | 资源类 | `data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、`skill_folders`、`skill_scan_depth`、`max_checkpoints` | 拒绝并点名，改完 `yomi daemon restart`。这些在进程启动时已构建（数据库句柄、日志订阅、监听器、进程环境、技能扫描器、检查点存储），换不掉 |
 
 命中资源类字段时整份都不落——要么全部生效，要么全部不动。daemon 不改写你的文件：
@@ -63,7 +63,7 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 | `max_tokens` | integer | 单次最大输出 token | — |
 | `temperature` | float | 温度 | — |
 | `sse_timeout_secs` | integer | SSE 流超时（秒） | `30` |
-| `context_window` | integer | 上下文窗口大小 | `131072` |
+| `context_window` | integer | 上下文窗口大小；会话级覆盖用 `yomi session ctx` / TUI `/ctx` / GUI ctx 仪表 / 通道 `/settings` 卡 | `131072` |
 | `headers` | object | 额外 HTTP 请求头 | `{}` |
 
 | provider | 说明 |
@@ -91,6 +91,8 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 | `name` | string | Agent 身份名，作为 SP 模板的 `{{name}}` 变量 | `"Yomi"` |
 | `default_model` | string | 默认模型标识名 | `"default"` |
 | `max_iterations` | integer | 单轮最大迭代次数 | `100` |
+| `tool_loop_warn_threshold` | integer | 同一调用（参数与结果均相同）连续重复该次数后注入警告（`0` 关闭，`1` 按 `2` 处理） | `2` |
+| `tool_loop_break_threshold` | integer | 同一调用连续重复达到该次数即熔断结束本轮（`0` 关闭，`1` 按 `2` 处理） | `3` |
 | `enable_subagent` | boolean | 允许 spawn 子 agent | `true` |
 | `system_prompt` | string | 自定义系统提示模板（Jinja2：`{{name}}`、`{{builtin_sp}}`、`{% if is_watch_mode %}` 等，见 `yomi doc config`） | 内置 |
 | `tool_blocklist` | string[] | 工具禁用列表（正则） | `[]` |
@@ -216,7 +218,6 @@ cron 主动投递）；没有卡片与表情回应，运行进度只用「正在
 | `chat_users` | 按群追加允许名单（`chat_id → 用户列表`，`"*"` = 该群对所有人开放）：名单内用户仅在这些群（含群内 thread）可用，其余群与私聊仍按全局名单判定；屏蔽名单优先 | `{}` |
 | `require_mention` | 群聊需 @ 触发（斜杠命令任何模式下都要 @，不受此开关影响） | `true` |
 | `reply_in_thread` | 群聊回复锚定触发消息的 thread（飞书话题 / Telegram 引用） | `false` |
-| `context_window`（`[[models]]` 内） | 模型上下文窗口（压缩触发点等）；session 级覆盖：GUI ctx 仪表 / TUI `/ctx` / `yomi session ctx` / channel `/settings` 卡 | 必填 |
 | `auto_approve_level` | 通道级自动批准：`safe`/`caution`/`dangerous` | `safe` |
 | `observability` | 状态卡片 + 运行回执 | `true` |
 | `tool_trace` | 最终回复附运行轨迹：飞书是折叠面板，纯文本平台（telegram / weixin）默认不附（一整段工具行贴进聊天没法看），可显式设 `true` 打开 | 飞书 `true`，其余 `false` |
@@ -256,6 +257,8 @@ cron 主动投递）；没有卡片与表情回应，运行进度只用「正在
 | `YOMI_DATA_DIR` | 数据目录 | `~/.yomi` |
 | `YOMI_AUTO_APPROVE` | 自动批准级别 | `safe` |
 | `YOMI_MAX_ITERATIONS` | 最大迭代次数 | `100` |
+| `YOMI_TOOL_LOOP_WARN` | 工具循环警告阈值（覆盖 `agent.tool_loop_warn_threshold`） | `2` |
+| `YOMI_TOOL_LOOP_BREAK` | 工具循环熔断阈值（覆盖 `agent.tool_loop_break_threshold`） | `3` |
 | `YOMI_ENABLE_SUB_AGENTS` | 启用子 agent | `true` |
 | `YOMI_CONTEXT_WINDOW` | 上下文窗口 | `131072` |
 | `YOMI_COMPACTOR_RATIO` | 压缩阈值比例 | `0.9` |

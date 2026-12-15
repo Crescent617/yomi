@@ -20,7 +20,7 @@ $YOMI_DATA_DIR/hooks/pre_tool_use/   # gate 点（另有 post_tool_use/pre_compa
 
 ## stdin schema
 
-单行 compact JSON，五字段（`snake_case`，稳定契约只增不改）：
+单行 compact JSON，六字段（`snake_case`，稳定契约只增不改）：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -34,7 +34,7 @@ $YOMI_DATA_DIR/hooks/pre_tool_use/   # gate 点（另有 post_tool_use/pre_compa
 例：
 
 ```json
-{"session_id":"sess_01M1…","cwd":"/work/dir","hook_event_name":"pre_tool_use","tool_name":"shell","tool_input":{"command":"rm -rf /tmp/x"}}
+{"v":1,"session_id":"sess_01M1…","cwd":"/work/dir","hook_event_name":"pre_tool_use","tool_name":"shell","tool_input":{"command":"rm -rf /tmp/x"}}
 ```
 
 ## 环境变量
@@ -105,10 +105,10 @@ stdin（单行 JSON，契约只增不改）：
 
 ```json
 // turn_start
-{"session_id":"sess_…","cwd":"/work/dir","hook_event_name":"turn_start",
+{"v":1,"session_id":"sess_…","cwd":"/work/dir","hook_event_name":"turn_start",
  "user_msg_id":"msg_…","is_steer":false,"input_preview":"前 200 字符…"}
 // turn_end（error 字段仅 failed 时出现）
-{"session_id":"sess_…","cwd":"/work/dir","hook_event_name":"turn_end",
+{"v":1,"session_id":"sess_…","cwd":"/work/dir","hook_event_name":"turn_end",
  "user_msg_id":"msg_…","stop_reason":"completed","duration_ms":12345,
  "iterations":7}
 ```
@@ -171,7 +171,7 @@ stdin（单行 JSON，契约只增不改）：
 | `daemon_up` | 服务就绪**后**（socket 已在服务） | 不等（后台跑，不挡开机；脚本可回连 CLI） |
 | `daemon_down` | 关停信号触发后、kernel 拆除前（socket 仍在服务，可回连 CLI） | 等（每条 30s 上限兜底；先等可能仍在飞的 up 链收尾，up/down 不并发） |
 
-stdin 是精简契约 `{"event":"daemon_up","cwd":"<data_dir>"}`（无 session）；env 注入 `YOMI_EVENT`/`YOMI_DATA_DIR`/`YOMI_STATE_DIR`，`YOMI_SESSION_ID` 显式移除。脚本 cwd = 数据目录。
+stdin 是精简契约 `{"v":1,"event":"daemon_up","cwd":"<data_dir>"}`（无 session）；env 注入 `YOMI_EVENT`/`YOMI_DATA_DIR`/`YOMI_STATE_DIR`，`YOMI_SESSION_ID` 显式移除。脚本 cwd = 数据目录。
 
 常驻进程随 yomi 起落的写法（脚本要立即返回，后台孩子经引擎 setsid 自然存活；两个点都要幂等——重启 = down 全跑 + up 全跑）：
 

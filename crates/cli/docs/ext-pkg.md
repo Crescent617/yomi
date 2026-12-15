@@ -154,8 +154,7 @@ cron 按 `ext:<名>:` 前缀清扫 → 摘 hooks/bin 挂载（**仅当** symlink
 
 - v1 不支持 tools/skill 资源挂载（二期）；bin 只收扁平文件，多文件
   工具走外挂 tools/（`yomi doc tools`）。
-- snippet 单文件 16KB 上限，超出截断带标记；同一扩展多个 snippet 各
-  自带 `# Extension:` 标题。
+- 同一扩展多个 snippet 各自带 `# Extension:` 标题。
 - 单文件 1MB / 总量 256MB / 1 万文件：包是"约定 + 小脚本"的载体，
   藏超大文件按恶意/损坏处理，install 直接拒绝。
 - 子目录源（`owner/repo/ext/foo`）：整仓 clone 后只复制子目录；
