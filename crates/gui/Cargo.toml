@@ -31,6 +31,8 @@ mime_guess = { workspace = true }
 toml = { workspace = true }
 tempfile = { workspace = true }
 blake3 = { workspace = true }
+sha2 = { workspace = true }
+reqwest = { workspace = true }
 
 # Daemon lifecycle (shared with CLI)
 directories = { workspace = true }

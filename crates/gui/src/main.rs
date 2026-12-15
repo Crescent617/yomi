@@ -13,6 +13,7 @@ mod pet_runtime;
 #[cfg(test)]
 mod pet_test;
 mod state;
+mod update;
 mod window;
 
 use state::AppState;
@@ -328,6 +329,9 @@ pub fn run() {
             commands::system::get_git_diff_summary,
             commands::system::get_git_file_diff_raw,
             commands::system::get_clipboard_file_paths,
+            commands::update::get_update_capability,
+            commands::update::take_update_outcome,
+            commands::update::install_gui_update,
         ]);
 
     #[cfg(debug_assertions)]

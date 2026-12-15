@@ -555,6 +555,48 @@ export async function setKeepAwake(enabled: boolean): Promise<boolean> {
   return invokeCmd("set_keep_awake", { enabled });
 }
 
+export interface UpdateCapability {
+  supported: boolean;
+  method: "brew" | "dmg" | "msi" | null;
+  reason: string | null;
+}
+
+export interface UpdateAsset {
+  url: string;
+  sha256: string;
+  size: number;
+}
+
+export interface UpdateProgress {
+  stage: "downloading" | "verifying" | "staging" | "restarting";
+  downloaded: number;
+  total: number;
+}
+
+export interface UpdateOutcome {
+  ok: boolean;
+  in_progress: boolean;
+  from_version: string;
+  to_version: string;
+  message: string;
+}
+
+export async function getUpdateCapability(): Promise<UpdateCapability> {
+  return invokeCmd("get_update_capability");
+}
+
+export async function takeUpdateOutcome(): Promise<UpdateOutcome | null> {
+  return invokeCmd("take_update_outcome");
+}
+
+/** Bypasses invokeCmd's 30s timeout: large downloads report via gui:update-progress. */
+export async function installGuiUpdate(
+  asset: UpdateAsset,
+  to_version: string,
+): Promise<void> {
+  return invoke("install_gui_update", { asset, to_version });
+}
+
 /** 登录项当前状态。桌面三平台可用；命令缺失（mobile/旧后端）时抛异常，前端据此隐藏开关。 */
 export async function getLoginItem(): Promise<boolean> {
   return invokeCmd("get_login_item");

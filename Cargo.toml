@@ -101,6 +101,7 @@ notify-rust = "4.11"
 # See: https://github.com/time-rs/time/issues/783
 time = "=0.3.47"
 blake3 = "1.5"
+sha2 = "0.10"
 fix-path-env = { git = "https://github.com/tauri-apps/fix-path-env-rs", rev = "c4c45d50" }
 portable-pty = "0.9"
 tauri = "2"
