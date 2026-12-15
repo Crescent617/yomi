@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.13] - 2026-12-15
+
 ### Added
 
 - 飞书通道新增 `wake_on_reaction` 配置（默认 `false`）：开启后，普通会话空闲时收到表情回应也会 steer 起新轮；默认仍只在运行中注入当前轮。
