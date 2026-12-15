@@ -48,10 +48,8 @@ rustflags = [
 protocol = "sparse"
 
 [profile.release]
-# fat LTO + 单 codegen 单元 vs thin 实测无收益（2026-09-29 同缓存
-# 命中两 run：fat 31.3min / thin 35.4min，单次样本噪声内但数据在
-# fat 侧）；瓶颈是 windows-latest runner 恒定吞吐，profile 微调在
-# 噪声里，不再动。
-lto = true
-codegen-units = 1
+# thin LTO + 默认并行 codegen：fat LTO + codegen-units=1 的链接期
+# 单线程代码生成占发版耗时一半以上（2026-12-15 实测 macOS 链接
+# 20.6m/39m；M4 业务增量编译+链接 257s→89s）。
+lto = "thin"
 strip = true
