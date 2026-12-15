@@ -355,6 +355,7 @@ export interface ProjectState {
   id: string;
   name: string;
   dir: string;
+  instruction: string;
   created_at: string;
   updated_at: string;
 }

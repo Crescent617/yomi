@@ -148,7 +148,10 @@ async fn create_session_inherits_project_dir_when_working_dir_absent() {
 
     let proj_dir = tmp.path().join("proj");
     std::fs::create_dir_all(&proj_dir).unwrap();
-    let project = kernel.create_project(proj_dir.clone(), None).await.unwrap();
+    let project = kernel
+        .create_project(proj_dir.clone(), None, None)
+        .await
+        .unwrap();
 
     let new_session = |project_id, working_dir| crate::kernel::CreateSessionInput {
         origin: crate::storage::SessionOrigin::User,

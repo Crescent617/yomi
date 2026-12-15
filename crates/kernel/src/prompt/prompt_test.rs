@@ -604,3 +604,55 @@ async fn builder_appends_extension_snippets_after_memory() {
         .await;
     assert!(!prompt.contains("# Extension:"));
 }
+
+#[tokio::test]
+async fn builder_appends_project_instruction_after_agents_md_before_snippets() {
+    let data = tempfile::tempdir().unwrap();
+    let ext = data.path().join("extensions/demo/snippets");
+    std::fs::create_dir_all(&ext).unwrap();
+    std::fs::write(ext.join("rules.md"), "snippet body").unwrap();
+
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(cwd.path().join("AGENTS.md"), "agents body").unwrap();
+
+    let prompt = super::SystemPromptBuilder::new()
+        .base_prompt("BASE")
+        .with_working_dir(cwd.path())
+        .with_project_instruction(Some("  关联路径：/tmp/shared  "))
+        .with_data_dir(data.path())
+        .build()
+        .await;
+
+    let agents_pos = prompt.find("agents body").unwrap();
+    let instr_pos = prompt.find("关联路径：/tmp/shared").unwrap();
+    let snip_pos = prompt.find("snippet body").unwrap();
+    assert!(
+        agents_pos < instr_pos && instr_pos < snip_pos,
+        "order: AGENTS.md < project_instruction < snippets\n{prompt}"
+    );
+    assert!(!prompt.contains("  关联路径"));
+}
+
+#[tokio::test]
+async fn builder_skips_blank_project_instruction_and_truncates_oversized() {
+    let blank = super::SystemPromptBuilder::new()
+        .base_prompt("BASE")
+        .with_project_instruction(Some("  \n\t "))
+        .build()
+        .await;
+    assert!(!blank.contains("(truncated)"));
+
+    // 后缀 "\n\n(truncated)" 占 13 字节，正文预算 4083；让 3 字节中文字符横跨 4083 边界。
+    let mut oversized = "a".repeat(4081);
+    oversized.push('界');
+    oversized.push_str(&"b".repeat(100));
+    let prompt = super::SystemPromptBuilder::new()
+        .base_prompt("BASE")
+        .with_project_instruction(Some(&oversized))
+        .build()
+        .await;
+
+    assert!(prompt.contains(&"a".repeat(4081)));
+    assert!(!prompt.contains('界'), "截断点必须回退到 UTF-8 字符边界");
+    assert!(prompt.contains("(truncated)"));
+}

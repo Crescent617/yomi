@@ -68,13 +68,15 @@ use serde::{Deserialize, Serialize};
 /// 另：`fs_*` 系列（远程文件系统能力）、`AgentStatus::Stopped.origin` 与
 /// `ReqMethod::channel_connect_*` 都是纯增量，不单独占版本号——新纪律即
 /// 「增量不升版，靠 Hello 窗口内的逐帧容错」。
-pub const WIRE_PROTOCOL_VERSION: u32 = 35;
+/// 36: `ReqMethod::RenameProject` 改为 `UpdateProject`（变体改名且新增必填
+/// 字段）——属破坏性变更，新老端在 Hello 处快速失败。
+pub const WIRE_PROTOCOL_VERSION: u32 = 36;
 
 /// Oldest peer wire protocol this build still interoperates with.
 /// Raised only together with a breaking [`WIRE_PROTOCOL_VERSION`] bump;
 /// while changes stay additive, client and daemon releases may drift
 /// apart by any number of versions and keep working.
-pub const WIRE_MIN_COMPATIBLE_VERSION: u32 = 35;
+pub const WIRE_MIN_COMPATIBLE_VERSION: u32 = 36;
 
 /// One party's wire compatibility window: the version it speaks and the
 /// oldest peer version it still interoperates with.
@@ -235,13 +237,16 @@ pub enum ReqMethod {
     CreateProject {
         dir: String,
         name: Option<String>,
+        #[serde(default)]
+        instruction: Option<String>,
     },
     GetProject {
         project_id: String,
     },
-    RenameProject {
+    UpdateProject {
         project_id: String,
         name: String,
+        instruction: String,
     },
     DeleteProject {
         project_id: String,

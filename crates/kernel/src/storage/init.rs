@@ -164,7 +164,7 @@ impl StorageSet {
         let workspace_dir_str = workspace_dir.to_str().unwrap_or("");
         if project_store.get(&default_project_id).await?.is_none() {
             project_store
-                .create(&default_project_id, "Default", workspace_dir_str)
+                .create(&default_project_id, "Default", workspace_dir_str, "")
                 .await?;
         }
 

@@ -5,7 +5,7 @@ use crate::event::{AgentEvent, AgentStatus, Event, InternalEvent, StopReason};
 use crate::notification::{AgentActivity, NotificationBus};
 use crate::storage::message::jsonl::JsonlMessageStore;
 use crate::storage::migrations::run_migrations;
-use crate::storage::{MessageStore, NewSession, SessionStore, SqliteSessionStore};
+use crate::storage::{MessageStore, NewSession, ProjectStore, SessionStore, SqliteSessionStore};
 use crate::types::{ContentBlock, Message, Role, SessionId};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -641,4 +641,130 @@ enabled = true
         "{}",
         parent_ctx.base_prompt
     );
+}
+
+#[tokio::test]
+async fn project_instruction_resolved_for_sessions_and_preview() {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    let session_store: Arc<dyn SessionStore> = Arc::new(SqliteSessionStore::new(pool.clone()));
+    let project_store = Arc::new(crate::storage::SqliteProjectStore::new(pool));
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let data_dir = tmp.path();
+    let proj_dir = data_dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj_dir_str = proj_dir.to_string_lossy().to_string();
+
+    let pid = crate::types::ProjectId::new();
+    project_store
+        .create(&pid, "demo", &proj_dir_str, "关联路径：/tmp/shared")
+        .await
+        .unwrap();
+
+    let parent_id = SessionId::from("sess_proj_parent");
+    let sub_id = SessionId::from("sub_proj_child");
+    let orphan_id = SessionId::from("sess_no_project");
+    let cli_id = SessionId::from("sess_cli_in_proj");
+    session_store
+        .create(NewSession {
+            project_id: Some(pid.clone()),
+            working_dir: Some(proj_dir_str.clone()),
+            ..NewSession::new(parent_id.clone())
+        })
+        .await
+        .unwrap();
+    session_store
+        .create(NewSession {
+            parent_id: Some(parent_id.clone()),
+            project_id: Some(pid.clone()),
+            working_dir: Some(proj_dir_str.clone()),
+            ..NewSession::new(sub_id.clone())
+        })
+        .await
+        .unwrap();
+    session_store
+        .create(NewSession::new(orphan_id.clone()))
+        .await
+        .unwrap();
+    // CLI 创建的会话 project_id 为 None，仅靠 working_dir 归属项目。
+    session_store
+        .create(NewSession {
+            working_dir: Some(proj_dir_str.clone()),
+            ..NewSession::new(cli_id.clone())
+        })
+        .await
+        .unwrap();
+
+    let cfg: crate::config::Config = Default::default();
+    let snapshot = crate::config::derive(&cfg).await;
+    let config_store = crate::config::ConfigStore::new(snapshot, data_dir.join("config.toml"));
+    let message_store: Arc<dyn MessageStore> = Arc::new(JsonlMessageStore::new(data_dir, data_dir));
+    let event_bus = EventBus::new();
+    let input_bus = InputBus::new();
+    let rx = input_bus.subscribe_all();
+    let shared = AgentShared::with_data_dir(
+        config_store.clone(),
+        None,
+        None,
+        Some(session_store),
+        Some(message_store),
+        None,
+        None,
+        Vec::new(),
+        None,
+        data_dir.to_path_buf(),
+    )
+    .with_project_store(Some(project_store.clone()));
+    let conductor = Conductor::new(
+        Arc::new(shared),
+        config_store,
+        rx,
+        Arc::clone(&event_bus),
+        Arc::clone(&input_bus),
+        data_dir.to_path_buf(),
+        Arc::new(NotificationBus::new()),
+        CancellationToken::new(),
+    );
+
+    for sid in [&parent_id, &sub_id, &cli_id] {
+        let ctx = conductor.resolve_session_context(sid).await;
+        assert_eq!(
+            ctx.project_instruction.as_deref(),
+            Some("关联路径：/tmp/shared")
+        );
+    }
+    assert_eq!(
+        conductor
+            .resolve_session_context(&orphan_id)
+            .await
+            .project_instruction,
+        None
+    );
+
+    let preview = conductor
+        .preview_system_prompt(Some(proj_dir.clone()), None, None)
+        .await
+        .unwrap();
+    assert!(preview.contains("关联路径：/tmp/shared"), "{preview}");
+
+    // 显式传 session_id 预览时按其 project_id 解析（即使 cwd 参数不同）。
+    let other_dir = data_dir.join("elsewhere");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let by_sid = conductor
+        .preview_system_prompt(Some(other_dir), Some(parent_id.0.as_str()), None)
+        .await
+        .unwrap();
+    assert!(by_sid.contains("关联路径：/tmp/shared"), "{by_sid}");
+
+    project_store.update(&pid, "demo", "  ").await.unwrap();
+    let cleared = conductor
+        .preview_system_prompt(Some(proj_dir), None, None)
+        .await
+        .unwrap();
+    assert!(!cleared.contains("关联路径"), "{cleared}");
 }

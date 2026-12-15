@@ -184,6 +184,7 @@ impl Agent {
             .with_skills(&args.skills)
             .with_working_dir(&args.working_dir)
             .with_session_id(&args.session_id)
+            .with_project_instruction(args.project_instruction.as_deref())
             .with_data_dir(&shared.data_dir)
             .build()
             .await;

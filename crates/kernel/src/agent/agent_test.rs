@@ -252,6 +252,7 @@ async fn repeated_token_usage_events_are_recorded_once() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut agent = Agent::new(&shared, args).await;
     agent.current_model_config = Some(Arc::new(model_config));
@@ -318,6 +319,7 @@ async fn handle_clear_keeps_system_prompt() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut agent = Agent::new(&shared, args).await;
 
@@ -383,6 +385,7 @@ async fn apply_compacted_messages_keeps_system_prompt() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut agent = Agent::new(&shared, args).await;
 
@@ -455,6 +458,7 @@ async fn force_full_compact_emits_event_bracket_on_early_failure() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut subscriber = event_bus.subscribe(session_id.clone());
     let mut agent = Agent::new(&shared, args).await;
@@ -554,6 +558,7 @@ async fn compaction_result_emits_compacted_outcome() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut subscriber = event_bus.subscribe(session_id.clone());
     let mut agent = Agent::new(&shared, args).await;
@@ -638,6 +643,7 @@ async fn cancelled_agent_exits_loop() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let agent = Agent::new(&shared, args).await;
     agent.cancel_token.cancel();
@@ -758,6 +764,7 @@ async fn retrying_event_carries_retry_after_wait() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut subscriber = event_bus.subscribe(session_id.clone());
     let mut agent = Agent::new(&shared, args).await;
@@ -886,6 +893,7 @@ async fn interrupted_marker_closes_pending_tool_batch() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut agent = Agent::new(&shared, args).await;
 
@@ -1004,6 +1012,7 @@ async fn pre_tool_use_hook_denies_tool_call() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut agent = Agent::new(&shared, args).await;
 
@@ -1093,6 +1102,7 @@ mod rewind_tests {
             mailbox: Arc::new(crate::comms::Mailbox::new()),
             input_bus: None,
             ext_tools: Vec::new(),
+            project_instruction: None,
         };
         let agent = Agent::new(&shared, args).await;
         RewindHarness {
@@ -1397,6 +1407,7 @@ async fn empty_completion_is_not_persisted_and_fails_turn_cleanly() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut subscriber = event_bus.subscribe(session_id.clone());
     let mut agent = Agent::new(&shared, args).await;
@@ -1504,6 +1515,7 @@ async fn stopped_event_carries_turn_origin() {
         mailbox: mailbox.clone(),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let agent = Agent::new(&shared, args).await;
     let loop_task = tokio::spawn(agent.start_loop());
@@ -1644,6 +1656,7 @@ async fn ext_tools_merge_shadow_and_blocklist() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools,
+        project_instruction: None,
     };
     let agent = Agent::new(&shared, args).await;
 
@@ -1708,6 +1721,7 @@ async fn interrupted_marker_user_cancel_stays_off_direct_store_write() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut agent = Agent::new(&shared, args).await;
 
@@ -1788,6 +1802,7 @@ async fn interrupted_marker_user_cancel_is_published_to_bus() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut agent = Agent::new(&shared, args).await;
     let mut sub = bus.subscribe(SessionId::from(session_id));
@@ -1899,6 +1914,7 @@ async fn build_turn_hook_agent(session_id: &str) -> TurnHookHarness {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut agent = Agent::new(&shared, args).await;
     let msg = crate::types::Message::user("hello turn hooks");
@@ -2355,6 +2371,7 @@ async fn loop_max_iterations_winds_down_visibly_without_turn_hooks() {
         mailbox: mailbox.clone(),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let agent = Agent::new(&shared, args).await;
     let loop_task = tokio::spawn(agent.start_loop());
@@ -2509,6 +2526,7 @@ async fn retry_budget_exhaustion_fails_the_turn() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut agent = Agent::new(&shared, args).await;
 
@@ -2618,6 +2636,7 @@ async fn pre_compact_hook_fires_before_auto_compaction() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut agent = Agent::new(&shared, args).await;
     let model_config = ModelConfig {
@@ -2776,6 +2795,7 @@ async fn pre_compact_manual_payload_threshold_gate_and_cancel() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut agent = Agent::new(&shared, spawn_args(vec![Arc::new(Message::user("short"))])).await;
     let model_config = ModelConfig {
@@ -2915,6 +2935,7 @@ async fn pre_compact_cancel_during_auto_compaction_unwinds_once() {
             mailbox: Arc::new(crate::comms::Mailbox::new()),
             input_bus: None,
             ext_tools: Vec::new(),
+            project_instruction: None,
         };
         let mut agent = Agent::new(&shared, args).await;
         agent.start_turn_if_needed().await;
@@ -3069,6 +3090,7 @@ async fn pre_compact_cancel_during_overflow_recovery_is_not_failed() {
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut agent = Agent::new(&shared, args).await;
     agent.start_turn_if_needed().await;
@@ -3155,6 +3177,7 @@ async fn closed_task_input_is_dropped_without_starting_turn() {
         mailbox: mailbox.clone(),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let agent = Agent::new(&shared, args).await;
     let origin_rx = agent.turn_origin_watch();
@@ -3270,6 +3293,7 @@ async fn cancel_while_turn_started_blocked_targets_claimed_origin() {
         mailbox: mailbox.clone(),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let agent = Agent::new(&shared, args).await;
     let origin_rx = agent.turn_origin_watch();
@@ -3383,6 +3407,7 @@ async fn active_turn_claimed_at_survives_seq_writeback_and_resets_for_next_turn(
         mailbox: Arc::new(crate::comms::Mailbox::new()),
         input_bus: None,
         ext_tools: Vec::new(),
+        project_instruction: None,
     };
     let mut agent = Agent::new(&shared, args).await;
     let origin_rx = agent.turn_origin_watch();

@@ -81,6 +81,8 @@ pub struct AgentSpawnArgs {
     /// wire 外部扩展工具的代理（spawn 时快照；agent 生命周期内不刷新，
     /// 新注册的工具在下一次 agent respawn 时生效）。
     pub ext_tools: Vec<Arc<dyn crate::tools::Tool>>,
+    /// 所属项目的自定义指令（`projects.instruction`），由 `SystemPromptBuilder` 注入。
+    pub project_instruction: Option<String>,
 }
 
 // ext_tools 是 dyn Tool 无法 Debug，手工实现有意省略，故压制本 lint。
@@ -130,7 +132,15 @@ impl AgentSpawnArgs {
             input_bus: None,
             mailbox: mailbox.into(),
             ext_tools: Vec::new(),
+            project_instruction: None,
         }
+    }
+
+    /// Set the owning project's custom instruction
+    #[must_use]
+    pub fn with_project_instruction(mut self, instruction: Option<String>) -> Self {
+        self.project_instruction = instruction;
+        self
     }
 
     /// Set wire extension tool proxies
@@ -426,6 +436,8 @@ pub struct AgentShared {
     pub(crate) persist_pool: Option<Arc<crate::kernel::persist_pool::PersistPool>>,
     /// Cron store for scheduled job operations (None when cron is disabled).
     pub cron_store: Option<Arc<dyn crate::cron::CronStore>>,
+    /// Project store for resolving per-project instructions at spawn.
+    pub project_store: Option<Arc<dyn crate::storage::ProjectStore>>,
     /// Shared slot for the running cron scheduler. Owned by `Kernel`, filled by
     /// `KernelServer` on start; tools use it to notify the scheduler of job
     /// changes. Empty when not running under a daemon.
@@ -502,6 +514,7 @@ impl AgentShared {
             subagent_claims: Arc::new(dashmap::DashSet::new()),
             persist_pool: None,
             cron_store: None,
+            project_store: None,
             cron_scheduler: Arc::new(std::sync::Mutex::new(None)),
             turn_tracker: None,
         }
@@ -555,6 +568,16 @@ impl AgentShared {
     ) -> Self {
         self.cron_store = store;
         self.cron_scheduler = scheduler;
+        self
+    }
+
+    /// Set the project store used to resolve project instructions.
+    #[must_use]
+    pub fn with_project_store(
+        mut self,
+        store: Option<Arc<dyn crate::storage::ProjectStore>>,
+    ) -> Self {
+        self.project_store = store;
         self
     }
 

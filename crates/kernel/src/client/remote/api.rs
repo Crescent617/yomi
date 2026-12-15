@@ -183,10 +183,12 @@ impl KernelApi for RemoteKernel {
         &self,
         dir: std::path::PathBuf,
         name: Option<String>,
+        instruction: Option<String>,
     ) -> Result<Project> {
         self.call_json(ReqMethod::CreateProject {
             dir: dir.to_string_lossy().to_string(),
             name,
+            instruction,
         })
         .await
     }
@@ -198,10 +200,16 @@ impl KernelApi for RemoteKernel {
         .await
     }
 
-    async fn rename_project(&self, id: &ProjectId, name: String) -> Result<()> {
-        self.call_unit(ReqMethod::RenameProject {
+    async fn update_project(
+        &self,
+        id: &ProjectId,
+        name: String,
+        instruction: String,
+    ) -> Result<()> {
+        self.call_unit(ReqMethod::UpdateProject {
             project_id: id.0.to_string(),
             name,
+            instruction,
         })
         .await
     }

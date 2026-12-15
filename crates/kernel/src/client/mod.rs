@@ -147,9 +147,11 @@ pub trait KernelApi: Send + Sync {
         &self,
         dir: std::path::PathBuf,
         name: Option<String>,
+        instruction: Option<String>,
     ) -> Result<Project>;
     async fn get_project(&self, id: &ProjectId) -> Result<Option<Project>>;
-    async fn rename_project(&self, id: &ProjectId, name: String) -> Result<()>;
+    async fn update_project(&self, id: &ProjectId, name: String, instruction: String)
+        -> Result<()>;
     /// Delete a project and all its sessions (incl. subagents) with their
     /// resources. Returns a report of what was removed.
     async fn delete_project(&self, id: &ProjectId) -> Result<crate::storage::GcReport>;

@@ -19,8 +19,8 @@
   } from "../../session";
   import * as api from "../../api";
   import { previewFile } from "../../file-preview.svelte";
-  import { pickDirectory } from "../../fs/directoryPicker.svelte";
   import TabBar from "../layout/TabBar.svelte";
+  import ProjectFormModal from "../layout/ProjectFormModal.svelte";
   import MessageList from "./MessageList.svelte";
   import ChatInput from "./ChatInput.svelte";
   import SessionRail from "./SessionRail.svelte";
@@ -145,9 +145,8 @@
       false,
   );
 
-  let selectedProjectId = $state<string | "new">("");
-  let newProjectPath = $state("");
-  let newProjectName = $state("");
+  let selectedProjectId = $state<string>("");
+  let newProjectOpen = $state(false);
   let permission_level = $state("");
   let chatInputRef: {
     setContent?: (text: string) => void;
@@ -310,13 +309,7 @@
       .listProjects()
       .then((list) => {
         if (cancelled) return;
-        projectState.projects = list.map((p) => ({
-          id: p.id,
-          name: p.name,
-          dir: p.dir,
-          created_at: p.created_at,
-          updated_at: p.updated_at,
-        }));
+        projectState.projects = list.map((p) => ({ ...p }));
       })
       .catch(() => {});
     api
@@ -390,59 +383,16 @@
       }
     }
 
-    let project_id: string | undefined;
-    let working_dir: string;
-
-    if (selectedProjectId === "") {
+    const project = projectState.projects.find(
+      (p) => p.id === selectedProjectId,
+    );
+    if (!project) {
       showNotification("Please select a project", "error");
       return;
     }
-
-    if (selectedProjectId === "new") {
-      const dir = newProjectPath.trim();
-      if (!dir) {
-        showNotification("Project path is required", "error");
-        return;
-      }
-      submitting = true;
-      try {
-        const project = await api.createProject(
-          dir,
-          newProjectName.trim() || undefined,
-        );
-        project_id = project.id;
-        working_dir = project.dir;
-        projectState.projects.push({
-          id: project.id,
-          name: project.name,
-          dir: project.dir,
-          created_at: project.created_at,
-          updated_at: project.updated_at,
-        });
-      } catch (e: unknown) {
-        console.error(
-          "Failed to create project:",
-          e instanceof Error ? e.message : e,
-        );
-        showNotification(
-          "Failed to create project: " + api.errorMessage(e),
-          "error",
-        );
-        submitting = false;
-        return;
-      }
-    } else {
-      const project = projectState.projects.find(
-        (p) => p.id === selectedProjectId,
-      );
-      if (!project) {
-        showNotification("Please select a project", "error");
-        return;
-      }
-      project_id = project.id;
-      working_dir = project.dir;
-      submitting = true;
-    }
+    const project_id = project.id;
+    const working_dir = project.dir;
+    submitting = true;
 
     try {
       const id = await api.createSession(
@@ -514,17 +464,6 @@
       );
     } finally {
       submitting = false;
-    }
-  }
-
-  async function browseProjectDir() {
-    try {
-      const selected = await pickDirectory("选择项目目录");
-      if (selected) {
-        newProjectPath = selected;
-      }
-    } catch (e) {
-      console.error("Failed to open directory picker:", e);
     }
   }
 
@@ -1290,7 +1229,7 @@
               <div class="flex items-center gap-3">
                 <!-- Project selector -->
                 <div class="relative" bind:this={projectDropdownRef}>
-                  {#if selectedProjectId !== "" && selectedProjectId !== "new"}
+                  {#if selectedProjectId !== ""}
                     {@const sel = projectState.projects.find(
                       (p) => p.id === selectedProjectId,
                     )}
@@ -1322,11 +1261,7 @@
                       class="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors"
                     >
                       <FolderOpen class="w-4 h-4" />
-                      <span class="max-w-[140px] truncate">
-                        {selectedProjectId === "new"
-                          ? "+ New Project"
-                          : "Select project"}
-                      </span>
+                      <span class="max-w-[140px] truncate">Select project</span>
                       <ChevronDown class="w-3 h-3" />
                     </button>
                   {/if}
@@ -1420,13 +1355,10 @@
                       <button
                         type="button"
                         onclick={() => {
-                          selectedProjectId = "new";
+                          newProjectOpen = true;
                           projectDropdownOpen = false;
                         }}
-                        class="w-full flex items-center gap-2 text-left px-3 py-2 text-sm hover:bg-accent transition-colors text-primary font-medium shrink-0 {selectedProjectId ===
-                        'new'
-                          ? 'bg-accent/50'
-                          : ''}"
+                        class="w-full flex items-center gap-2 text-left px-3 py-2 text-sm hover:bg-accent transition-colors text-primary font-medium shrink-0"
                       >
                         <Plus class="w-3.5 h-3.5" />
                         New Project...
@@ -1476,41 +1408,6 @@
               </button>
             </div>
           </div>
-
-          <!-- New project inputs -->
-          {#if selectedProjectId === "new"}
-            <div
-              class="mt-3 space-y-2 rounded-lg border border-border bg-card p-3 shadow-sm"
-            >
-              <div class="flex gap-2">
-                <div class="relative flex-1">
-                  <FolderOpen
-                    class="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-muted-foreground"
-                  />
-                  <input
-                    type="text"
-                    bind:value={newProjectPath}
-                    placeholder="Project directory path..."
-                    class="w-full pl-9 pr-3 py-2 rounded-lg border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-ring focus:border-ring"
-                  />
-                </div>
-                <button
-                  type="button"
-                  onclick={browseProjectDir}
-                  class="shrink-0 px-3 py-2 rounded-lg border border-border bg-background text-sm text-muted-foreground hover:bg-secondary hover:text-foreground transition-colors"
-                  title="Browse directory"
-                >
-                  Browse
-                </button>
-              </div>
-              <input
-                type="text"
-                bind:value={newProjectName}
-                placeholder="Project name (optional)..."
-                class="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm focus:outline-none focus:ring-2 focus:ring-ring focus:border-ring"
-              />
-            </div>
-          {/if}
 
           <!-- Recent sessions quick-resume -->
           <div class="mt-6">
@@ -1605,3 +1502,17 @@
     {/if}
   </div>
 </div>
+
+{#if newProjectOpen}
+  <ProjectFormModal
+    project={null}
+    onClose={() => (newProjectOpen = false)}
+    onSaved={(saved) => {
+      if (!projectState.projects.some((p) => p.id === saved.id)) {
+        projectState.projects.unshift({ ...saved });
+      }
+      selectedProjectId = saved.id;
+      newProjectOpen = false;
+    }}
+  />
+{/if}

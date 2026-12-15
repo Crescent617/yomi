@@ -13,9 +13,13 @@ pub struct SystemPromptBuilder<'a> {
     skills: &'a [Arc<Skill>],
     working_dir: Option<&'a std::path::Path>,
     session_id: Option<&'a str>,
+    project_instruction: Option<&'a str>,
     /// 扩展包 snippet 来源（`extensions/*/snippets/*.md`）；`None` = 不拼。
     data_dir: Option<&'a std::path::Path>,
 }
+
+/// 项目指令（`projects.instruction`）注入上限，对齐 channel/session rules。
+pub(crate) const PROJECT_INSTRUCTION_MAX_BYTES: usize = 4096;
 
 const SKILL_SECTION_HEADER: &str = "# Skills\nIMPORTANT: before replying, you must scan available skills and load skill content with `read` tool when a request matches its description.\n\n";
 
@@ -258,6 +262,13 @@ impl<'a> SystemPromptBuilder<'a> {
         self
     }
 
+    /// 注入项目级自定义指令（拼在 `AGENTS.md` 之后、扩展 snippets 之前）。
+    #[must_use]
+    pub const fn with_project_instruction(mut self, instruction: Option<&'a str>) -> Self {
+        self.project_instruction = instruction;
+        self
+    }
+
     /// 拼接已安装扩展包的 snippets（`extensions/*/snippets/*.md`）。
     #[must_use]
     pub const fn with_data_dir(mut self, dir: &'a std::path::Path) -> Self {
@@ -281,6 +292,19 @@ impl<'a> SystemPromptBuilder<'a> {
                     prompt.push_str("\n\n");
                     prompt.push_str(file.content.trim());
                 }
+            }
+        }
+
+        // 项目指令（projects.instruction）在 AGENTS.md 之后注入：同层约定后者优先。
+        if let Some(raw) = self.project_instruction {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                prompt.push_str("\n\n");
+                prompt.push_str(&crate::utils::strs::truncate_with_suffix(
+                    trimmed,
+                    PROJECT_INSTRUCTION_MAX_BYTES,
+                    "\n\n(truncated)",
+                ));
             }
         }
 

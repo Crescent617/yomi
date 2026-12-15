@@ -30,6 +30,22 @@ async fn create_test_pool() -> SqlitePool {
         .unwrap()
 }
 
+// 模拟 v4 之后、v32 之前的存量库：手工跳过了 v4，需补上 projects 表。
+async fn create_legacy_projects_table(pool: &SqlitePool) {
+    sqlx::query(
+        r"CREATE TABLE projects (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            dir TEXT NOT NULL UNIQUE,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn test_migrations_run_in_order() {
     let pool = create_test_pool().await;
@@ -147,6 +163,7 @@ async fn migration_28_defaults_existing_sessions_to_user() {
         .execute(&pool)
         .await
         .unwrap();
+    create_legacy_projects_table(&pool).await;
 
     run_migrations(&pool).await.unwrap();
 
@@ -226,6 +243,7 @@ async fn migration_27_collapses_doc_comment_keys_by_document() {
         .await
         .unwrap();
     }
+    create_legacy_projects_table(&pool).await;
 
     run_migrations(&pool).await.unwrap();
 
@@ -363,6 +381,7 @@ async fn migration_19_dedupes_cron_job_names() {
         .await
         .unwrap();
     }
+    create_legacy_projects_table(&pool).await;
 
     run_migrations(&pool).await.unwrap();
 
@@ -428,6 +447,7 @@ async fn migration_30_adds_the_task_ledger_without_touching_other_tables() {
         .execute(&pool)
         .await
         .unwrap();
+    create_legacy_projects_table(&pool).await;
 
     run_migrations(&pool).await.unwrap();
 
@@ -461,12 +481,16 @@ async fn migration_31_adds_creator_session_id_preserving_existing_tasks() {
     let pool = create_test_pool().await;
     run_migrations(&pool).await.unwrap();
 
-    // 回到 v30：去掉 v31 的列与迁移记录，插一条存量任务再升级。
+    // 回到 v30：去掉 v31/v32 的列与迁移记录，插一条存量任务再升级。
     sqlx::query("ALTER TABLE tasks DROP COLUMN creator_session_id")
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM _schema_migrations WHERE version = 31")
+    sqlx::query("ALTER TABLE projects DROP COLUMN instruction")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM _schema_migrations WHERE version >= 31")
         .execute(&pool)
         .await
         .unwrap();
@@ -480,11 +504,46 @@ async fn migration_31_adds_creator_session_id_preserving_existing_tasks() {
 
     run_migrations(&pool).await.unwrap();
 
-    assert_eq!(get_current_version(&pool).await.unwrap(), 31);
+    assert_eq!(
+        get_current_version(&pool).await.unwrap(),
+        CURRENT_SCHEMA_VERSION
+    );
     let creator: Option<String> =
         sqlx::query_scalar("SELECT creator_session_id FROM tasks WHERE title = '旧任务'")
             .fetch_one(&pool)
             .await
             .unwrap();
     assert_eq!(creator, None, "存量任务的 creator 为空（按人创建处理）");
+}
+
+#[tokio::test]
+async fn migration_32_adds_project_instruction_preserving_existing_projects() {
+    let pool = create_test_pool().await;
+    run_migrations(&pool).await.unwrap();
+
+    sqlx::query("ALTER TABLE projects DROP COLUMN instruction")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM _schema_migrations WHERE version = 32")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO projects (id, name, dir) VALUES ('p1', '旧项目', '/tmp/p1')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    run_migrations(&pool).await.unwrap();
+
+    assert_eq!(
+        get_current_version(&pool).await.unwrap(),
+        CURRENT_SCHEMA_VERSION
+    );
+    let instruction: String =
+        sqlx::query_scalar("SELECT instruction FROM projects WHERE id = 'p1'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(instruction, "", "存量项目指令默认为空串");
 }
