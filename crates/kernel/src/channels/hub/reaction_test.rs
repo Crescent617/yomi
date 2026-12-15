@@ -178,6 +178,7 @@ async fn disabled_feature_skips_target_fetch() {
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
     let mut config = feishu_config();
     config.disabled_events = vec!["reaction".to_string()];
+    config.wake_on_reaction = true;
     let kernel = Weak::new();
     handle_message_reaction("mock", &config, &store, &kernel, &adapter, notice()).await;
     assert!(mock.fetch_calls.lock().unwrap().is_empty());
@@ -218,6 +219,7 @@ async fn blocked_operator_drops() {
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
     let mut config = feishu_config();
     config.blocked_users = vec!["ou_user".to_string()];
+    config.wake_on_reaction = true;
     let kernel = Weak::new();
     handle_message_reaction("mock", &config, &store, &kernel, &adapter, notice()).await;
     // The target fetch happened (the access check needs its chat id);
@@ -239,23 +241,28 @@ async fn no_mapping_drops() {
     assert_eq!(mock.fetch_calls.lock().unwrap().len(), 1);
 }
 
-#[tokio::test]
-async fn idle_session_drops_without_steer() {
+async fn normal_setup(
+    configure: impl FnOnce(&mut ChannelConfig, &mut crate::config::Config),
+) -> (
+    Arc<dyn ChannelStore>,
+    Arc<MockAdapter>,
+    ChannelConfig,
+    Arc<Kernel>,
+    SessionId,
+    tempfile::TempDir,
+) {
     let store = test_store().await;
     let mock = Arc::new(MockAdapter {
         target: Mutex::new(Some(target())),
         ..Default::default()
     });
-    let adapter: Arc<dyn PlatformAdapter> = mock.clone();
-    let config = feishu_config();
-
-    // A real (never-started) kernel with a real session: the mapping
-    // resolves but `is_session_running` is false — the reaction drops.
+    let mut config = feishu_config();
     let tmp = tempfile::TempDir::new().unwrap();
     let mut kconfig = crate::config::Config {
         data_dir: tmp.path().to_path_buf(),
         ..crate::config::Config::default()
     };
+    configure(&mut config, &mut kconfig);
     kconfig.finalize();
     let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
     let sid = kernel
@@ -281,11 +288,138 @@ async fn idle_session_drops_without_steer() {
         )
         .await
         .unwrap();
+    (store, mock, config, kernel, sid, tmp)
+}
 
+fn use_stub_model(addr: std::net::SocketAddr, kconfig: &mut crate::config::Config) {
+    kconfig.models.push(crate::provider::ModelConfig {
+        name: "stub".to_string(),
+        model_id: "stub".to_string(),
+        endpoint: format!("http://{addr}"),
+        api_key: "stub".to_string(),
+        context_window: 128_000,
+        ..Default::default()
+    });
+    kconfig.agent.default_model = "stub".to_string();
+}
+
+#[tokio::test]
+async fn idle_session_drops_without_steer() {
+    use std::sync::atomic::Ordering;
+
+    let (addr, calls, _) = stub_llm().await;
+    let (store, mock, config, kernel, sid, _tmp) =
+        normal_setup(|_, kconfig| use_stub_model(addr, kconfig)).await;
+    kernel.start();
+    let adapter: Arc<dyn PlatformAdapter> = mock;
     let kernel_weak = Arc::downgrade(&kernel);
     handle_message_reaction("mock", &config, &store, &kernel_weak, &adapter, notice()).await;
+    // 给 conductor 留出消费窗口：删掉空闲拦截时这里会真的发起模型请求。
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(!kernel.is_session_running(&sid));
     let snapshot = kernel.mailbox_snapshot(&sid).await;
     assert!(snapshot.steer.is_empty() && snapshot.queue.is_empty());
+}
+
+/// 固定回 "ok" 的 SSE mock LLM，返回地址、请求计数与请求体列表。
+async fn stub_llm() -> (
+    std::net::SocketAddr,
+    Arc<std::sync::atomic::AtomicUsize>,
+    Arc<Mutex<Vec<String>>>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const SSE: &str = "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"stub\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    tokio::spawn({
+        let calls = Arc::clone(&calls);
+        let bodies = Arc::clone(&bodies);
+        async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let calls = Arc::clone(&calls);
+                let bodies = Arc::clone(&bodies);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let header_end = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let len: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    while buf.len() - header_end < len {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    bodies
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[header_end..]).to_string());
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{SSE}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        }
+    });
+    (addr, calls, bodies)
+}
+
+#[tokio::test]
+async fn idle_session_wakes_when_wake_on_reaction_enabled() {
+    use std::sync::atomic::Ordering;
+
+    let (addr, calls, bodies) = stub_llm().await;
+    let (store, mock, config, kernel, sid, _tmp) = normal_setup(|config, kconfig| {
+        config.wake_on_reaction = true;
+        use_stub_model(addr, kconfig);
+    })
+    .await;
+    kernel.start();
+    let adapter: Arc<dyn PlatformAdapter> = mock;
+    let kernel_weak = Arc::downgrade(&kernel);
+
+    handle_message_reaction("mock", &config, &store, &kernel_weak, &adapter, notice()).await;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while calls.load(Ordering::SeqCst) == 0 || kernel.is_session_running(&sid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "idle session never ran a turn for the reaction"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1, "one new turn for the idle reaction");
+    assert!(
+        bodies[0].contains("[reaction] Emoji-reaction event"),
+        "{}",
+        bodies[0]
+    );
+    assert!(bodies[0].contains("om_target"));
 }
 
 /// The first (most specific) mapping hit wins even when a less specific
@@ -396,7 +530,9 @@ async fn watch_setup(
 
 #[tokio::test]
 async fn watch_chat_mirrors_reaction_into_batch() {
-    let (store, mock, config, kernel, _sid) = watch_setup("oc_chat_w1", vec![], vec![]).await;
+    let (store, mock, mut config, kernel, _sid) = watch_setup("oc_chat_w1", vec![], vec![]).await;
+    // watch 始终攒批镜像，不受 wake_on_reaction 开关影响。
+    config.wake_on_reaction = true;
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
     let kernel_weak = Arc::downgrade(&kernel);
     handle_message_reaction("mock", &config, &store, &kernel_weak, &adapter, notice()).await;

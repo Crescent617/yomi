@@ -223,7 +223,8 @@ cron 主动投递）；没有卡片与表情回应，运行进度只用「正在
 | `history_context` | 触发时注入的最近聊天记录条数（0 关闭） | `20` |
 | `admin_users` | 管理员 `open_id` 列表（`/restart`、`/permits` 等命令与审批按钮鉴权） | `[]` |
 | `approval_chat_id` | 飞书云文档权限申请的通知群；未配置则私聊 `admin_users` | — |
-| `disabled_events` | 运行时停用的平台事件（飞书支持 `doc_comment`） | `[]` |
+| `disabled_events` | 运行时停用的平台事件（飞书支持 `reaction` / `doc_comment` / `welcome`） | `[]` |
+| `wake_on_reaction` | 普通会话空闲时收到表情是否 steer 起新轮并公开回复（运行中始终 steer；watch 会话始终攒批镜像，不受此项影响） | `false` |
 
 运行期命令：`/thread <文本>` 一次性开话题回复；`/threads on|off|reset` 按群覆盖 `reply_in_thread`（admin）。
 

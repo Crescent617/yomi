@@ -3,14 +3,16 @@
 //! chat's mapping kind:
 //!
 //! - **Normal chats**: feedback steered into the RUNNING session of the
-//!   reacted message's conversation — never a trigger. An idle session
-//!   is NOT woken (every 👍 spawning a run would burn a model call per
-//!   emoji), so reactions arriving after the run settles are dropped.
+//!   reacted message's conversation. An idle session is NOT woken unless
+//!   `wake_on_reaction = true` (default `false`: every 👍 spawning a run
+//!   would burn a model call and post a reply per emoji). When enabled,
+//!   the same steer payload wakes the idle mapped session for a new turn.
 //! - **Watch chats** (`/watch on`, chat-level mapping): reactions are
 //!   observations like any mirrored message — batched into the watch
-//!   mirror queue and delivered on the next window flush, never
-//!   dropped, and the user-allowlist miss bypass applies (a watched
-//!   chat mirrors the whole conversation, same as `gate.rs`).
+//!   mirror queue and delivered on the next window flush (waking an idle
+//!   observer, with channel output suppressed), never dropped, and the
+//!   user-allowlist miss bypass applies (a watched chat mirrors the whole
+//!   conversation, same as `gate.rs`).
 //!
 //! The whole feature is one `disabled_events = ["reaction"]` away from
 //! silence, and inert on platforms whose adapter doesn't implement
@@ -165,7 +167,8 @@ pub(super) async fn handle_message_reaction(
         );
         return;
     };
-    if !kernel.is_session_running(&sid) {
+    let running = kernel.is_session_running(&sid);
+    if !running && !config.wake_on_reaction {
         debug!(
             channel = %channel_name,
             session_id = %sid.0,
@@ -189,6 +192,7 @@ pub(super) async fn handle_message_reaction(
         msg_id = %notice.message_id,
         emoji = %notice.emoji_type,
         operator = %notice.operator_open_id,
+        wake = !running,
         "reaction steered"
     );
     kernel

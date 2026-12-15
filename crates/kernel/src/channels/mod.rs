@@ -204,6 +204,13 @@ pub struct ChannelConfig {
     /// subscription — this disables *reacting* without a console trip.
     #[serde(default)]
     pub disabled_events: Vec<String>,
+    /// When enabled, a user's emoji reaction on a message of an **idle**
+    /// mapped session steers it and starts a new turn (replies publicly).
+    /// Default `false`: idle reactions are dropped so a stray 👍 in a
+    /// group never burns a model turn. Running sessions are always
+    /// steered, and watch chats always mirror in batches regardless.
+    #[serde(default)]
+    pub wake_on_reaction: bool,
 }
 
 /// Event feature: Feishu doc comments (`drive.notice.comment_add_v1`).
@@ -214,7 +221,8 @@ pub(crate) const EVENT_DOC_COMMENT: &str = "doc_comment";
 pub(crate) const EVENT_WELCOME: &str = "welcome";
 
 /// Event feature: Feishu message reactions (`im.message.reaction.created_v1`)
-/// — a user's emoji reaction steered into the running session as feedback.
+/// — a user's emoji reaction steered into the session as feedback (waking
+/// an idle normal session only when `ChannelConfig::wake_on_reaction` is on).
 pub(crate) const EVENT_REACTION: &str = "reaction";
 
 fn default_history_context() -> usize {
@@ -256,6 +264,7 @@ impl Default for ChannelConfig {
             approval_chat_id: None,
             admin_users: Vec::new(),
             disabled_events: Vec::new(),
+            wake_on_reaction: false,
         }
     }
 }

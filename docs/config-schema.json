@@ -162,6 +162,10 @@
             "boolean",
             "null"
           ]
+        },
+        "wake_on_reaction": {
+          "description": "When enabled, a user's emoji reaction on a message of an **idle**\nmapped session steers it and starts a new turn (replies publicly).\nDefault `false`: idle reactions are dropped so a stray 👍 in a\ngroup never burns a model turn. Running sessions are always\nsteered, and watch chats always mirror in batches regardless.",
+          "type": "boolean"
         }
       },
       "required": [
