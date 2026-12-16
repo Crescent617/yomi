@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `/queue`（`/q`）、`/steer`、`/thread`（`/t`）触发消息的正文不再带有命令前缀本身，投递给模型的内容保留发送者身份头与正文原有换行。
+- `/mailbox` 与 GUI 待发送列表（PendingBar）的预览与「编辑后重发」文本不再混入身份头或引用、历史上下文块；会话中的用户气泡与插话条也只显示用户正文，不显示身份头和上下文块。
+
 ## [0.13.16] - 2026-12-16
 
 ### Added

@@ -62,9 +62,9 @@ pub enum MailboxItemKind {
 pub struct MailboxItem {
     pub id: MailboxItemId,
     pub kind: MailboxItemKind,
-    /// 展示用预览（拍平 + ≤80 字符）。
+    /// 展示用预览（用户正文拍平 + ≤80 字符，不含身份头、上下文块与图片衍生提示）。
     pub preview: String,
-    /// 首个文本块的全文（供前端"编辑后重发"）；非文本消息为 None。
+    /// 用户正文全文（不含身份头、上下文块与图片衍生提示，供前端"编辑后重发"）；非文本消息为 None。
     pub text: Option<String>,
     /// 是否含非文本块（图片等附件）——面板显示 📎 用。default：兼容
     /// 还没有该字段的旧 daemon。
@@ -92,12 +92,26 @@ pub struct MailboxSnapshot {
     pub queue: Vec<MailboxItem>,
 }
 
-/// 从内容块里取预览与全文：首个文本块；预览拍平截断。
+/// 管理面预览与用户正文：取末尾的非图片衍生 Text 块（hub 把引用/历史上下文块排在用户
+/// 正文之前；图片路径标注、`[image unavailable]`、下载失败与省略提示都是模型上下文装饰，
+/// 不是用户敲的正文），并剥掉适配器身份头首行。只用于快照，不影响模型输入。
 fn texts_of(blocks: &[ContentBlock]) -> (String, Option<String>, usize) {
-    let text = blocks.iter().find_map(|b| match b {
-        ContentBlock::Text { text } => Some(text.clone()),
-        _ => None,
-    });
+    let mut last_text: Option<&str> = None;
+    let mut prev_was_image = false;
+    for block in blocks {
+        if let ContentBlock::Text { text } = block {
+            if !(prev_was_image && crate::utils::asset::is_image_annotation(text))
+                && !is_image_notice_text(text)
+            {
+                last_text = Some(text.as_str());
+            }
+        }
+        prev_was_image = matches!(block, ContentBlock::ImageUrl { .. });
+    }
+    let text = last_text
+        .map(strip_channel_header)
+        .filter(|t| !t.trim().is_empty())
+        .map(str::to_string);
     let flat = text
         .as_deref()
         .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "));
@@ -108,6 +122,41 @@ fn texts_of(blocks: &[ContentBlock]) -> (String, Option<String>, usize) {
         None => "[non-text content]".to_string(),
     };
     (preview, text, blocks.len())
+}
+
+fn is_image_notice_text(text: &str) -> bool {
+    if (text.starts_with("[image omitted: too large, ") || text.starts_with("[image unavailable: "))
+        && text.ends_with(']')
+    {
+        return true;
+    }
+    if text.starts_with("[Failed to download image: ") && text.ends_with(']') {
+        return true;
+    }
+    text.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(" more image(s) omitted]"))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn strip_channel_header(text: &str) -> &str {
+    let t = text.strip_prefix("[From User] ").unwrap_or(text);
+    match t.find('\n') {
+        Some(nl) => {
+            let head = &t[..nl];
+            if head.starts_with('[') && head.contains("[platform:") {
+                &t[nl + 1..]
+            } else {
+                text
+            }
+        }
+        None => {
+            if t.starts_with('[') && t.contains("[platform:") {
+                ""
+            } else {
+                text
+            }
+        }
+    }
 }
 
 impl fmt::Debug for Mailbox {

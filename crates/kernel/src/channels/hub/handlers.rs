@@ -31,11 +31,11 @@ use crate::channels::{
 
 /// 普通消息与 /steer /thread /queue 命令共享的统一触发流程：
 /// `prepare_trigger` 解析会话与上下文（历史/引用）→ 标题登记（剥掉命令
-/// 词后的 payload；普通消息为全文，空则跳过）→ verbatim 注入触发消息
-/// （适配器元数据头随行，agent 看得到发送者与锚点）→ 文件附件与图片
-/// 延迟下载（全部在 gate 之后；只处理触发消息自身的块——历史/引用块
-/// 由 context 侧按行处理，见 `fetch_message_files` 注释）→ 按 delivery
-/// 投递。四条路径的行为改动只改这里。
+/// 词后的 payload；普通消息为全文，空则跳过）→ 组装触发消息块（适配器
+/// 元数据头随行；普通消息 `Verbatim` 原样，命令臂 `CommandPayload` 用剥掉
+/// 命令词后的正文）→ 文件附件与图片延迟下载（全部在 gate 之后；只处理
+/// 触发消息自身的块——历史/引用块由 context 侧按行处理，见
+/// `fetch_message_files` 注释）→ 按 delivery 投递。
 #[allow(clippy::too_many_arguments)] // 通道调度上下文六件套 + 触发参数，同 prepare_trigger 先例
 async fn run_verbatim_trigger(
     channel_name: &str,
@@ -46,6 +46,7 @@ async fn run_verbatim_trigger(
     obs: &Arc<ObsTracker>,
     msg: &ChannelMessage,
     kind: TriggerKind,
+    body: TriggerBody,
     delivery: Delivery,
     title: &str,
 ) -> Result<()> {
@@ -55,7 +56,10 @@ async fn run_verbatim_trigger(
     if !title.is_empty() {
         kernel.note_title_input(&sid, title);
     }
-    let mut user_blocks: Vec<ContentBlock> = msg.content.clone();
+    let mut user_blocks: Vec<ContentBlock> = match body {
+        TriggerBody::Verbatim => msg.content.clone(),
+        TriggerBody::CommandPayload => command_user_blocks(msg),
+    };
     let msg_id = msg.external_message_id.clone().unwrap_or_default();
     fetch_trigger_files(kernel, channel_name, adapter, &msg_id, &mut user_blocks).await;
     blocks.extend(user_blocks);
@@ -72,6 +76,48 @@ async fn run_verbatim_trigger(
 enum Delivery {
     Steer,
     Queue,
+}
+
+/// 触发消息的用户正文形态：普通消息原样注入 `content`（保留 @ 提及等），
+/// 命令臂注入去掉命令词后的用户正文。
+enum TriggerBody {
+    Verbatim,
+    CommandPayload,
+}
+
+/// 命令臂（/steer /queue /thread）的模型侧正文：保留发送者身份头与文档
+/// 评论的 `> 引用` 段，正文取 `raw_text` 去掉首个命令 token 后的原文片段
+/// （保留内部换行与后续出现的命令词，只剥开头这一个命令 token）。
+fn command_user_blocks(msg: &ChannelMessage) -> Vec<ContentBlock> {
+    let raw = msg.raw_text.as_deref().unwrap_or("").trim();
+    let payload = raw
+        .find(char::is_whitespace)
+        .map_or("", |i| raw[i..].trim_start());
+
+    let content_text = msg
+        .content
+        .iter()
+        .find_map(ContentBlock::as_text)
+        .unwrap_or("");
+    let mut prefix = String::new();
+    if let Some(nl) = content_text.find('\n') {
+        let head = &content_text[..nl];
+        if head.starts_with('[') && head.contains("[platform:") {
+            prefix.push_str(head);
+            prefix.push('\n');
+            if msg.doc_comment.is_some() {
+                if let Some((quote, _)) = content_text[nl + 1..].split_once("\n\n") {
+                    if quote.starts_with("> ") {
+                        prefix.push_str(quote);
+                        prefix.push_str("\n\n");
+                    }
+                }
+            }
+        }
+    }
+    vec![ContentBlock::Text {
+        text: format!("{prefix}{payload}"),
+    }]
 }
 
 /// The refusal text for a chat-scoped command run in a doc-comment
@@ -260,6 +306,7 @@ pub(crate) async fn handle_incoming_message(
                 obs,
                 &msg,
                 TriggerKind::Normal,
+                TriggerBody::CommandPayload,
                 Delivery::Steer,
                 &text,
             )
@@ -283,6 +330,7 @@ pub(crate) async fn handle_incoming_message(
                 obs,
                 &msg,
                 TriggerKind::OneShotThread,
+                TriggerBody::CommandPayload,
                 Delivery::Steer,
                 &text,
             )
@@ -325,6 +373,7 @@ pub(crate) async fn handle_incoming_message(
                 obs,
                 &msg,
                 TriggerKind::Normal,
+                TriggerBody::CommandPayload,
                 Delivery::Queue,
                 &text,
             )
@@ -898,6 +947,7 @@ pub(crate) async fn handle_incoming_message(
                 obs,
                 &msg,
                 TriggerKind::Normal,
+                TriggerBody::Verbatim,
                 Delivery::Steer,
                 msg.raw_text.as_deref().unwrap_or(""),
             )

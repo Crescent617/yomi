@@ -104,7 +104,7 @@ pub async fn extract_inline_image(msg: &mut crate::types::Message, data_dir: &Pa
 /// The annotation format [`process_image_blocks`] appends after each
 /// resolved image — machine-recognizable so the blocks can be stripped
 /// back out wherever the pristine content is needed.
-fn is_image_annotation(text: &str) -> bool {
+pub(crate) fn is_image_annotation(text: &str) -> bool {
     let Some(rest) = text.strip_prefix("[image ") else {
         return false;
     };

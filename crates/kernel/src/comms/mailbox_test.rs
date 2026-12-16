@@ -122,6 +122,104 @@ async fn preview_flattens_and_truncates() {
     assert!(snap.queue[0].preview.chars().count() <= 80);
 }
 
+#[tokio::test]
+async fn snapshot_text_uses_user_block_without_context_or_header() {
+    let mailbox = Mailbox::new();
+    let header =
+        "[2026-12-16 19:00:00][from: 李华儒 (ou_1)][chat_id: oc_1][msg_id: om_1][platform: feishu]";
+    mailbox
+        .push(AgentInput::User {
+            origin: None,
+            content: vec![
+                text("<quoted_message>\n被引用的话\n</quoted_message>"),
+                text("<recent_chat_history>\n别人说过的话\n</recent_chat_history>"),
+                text(&format!("{header}\n用户真正排队的句子\n第二行")),
+            ],
+        })
+        .await;
+    let snap = mailbox.snapshot().await;
+    assert_eq!(
+        snap.queue[0].text.as_deref(),
+        Some("用户真正排队的句子\n第二行")
+    );
+    assert_eq!(snap.queue[0].preview, "用户真正排队的句子 第二行");
+
+    mailbox
+        .push_steer(vec![text(&format!("[From User] {header}\n插一句"))])
+        .await;
+    let snap = mailbox.snapshot().await;
+    assert_eq!(snap.steer[0].text.as_deref(), Some("插一句"));
+}
+
+#[tokio::test]
+async fn snapshot_text_skips_image_annotations_and_notices() {
+    let mailbox = Mailbox::new();
+    let tmp = tempfile::tempdir().unwrap();
+    let header =
+        "[2026-12-16 19:00:00][from: 李华儒 (ou_1)][chat_id: oc_1][msg_id: om_1][platform: feishu]";
+    let img = |url: &str| ContentBlock::ImageUrl {
+        image_url: url.to_string().into(),
+    };
+
+    // 与 conductor 入队前一致走真实 process_image_blocks：用户正文后追加图片路径标注与缺失占位。
+    let user_blocks = crate::utils::asset::process_image_blocks(
+        vec![
+            text("<quoted_message>\n被引用的话\n</quoted_message>"),
+            text(&format!("{header}\n看图说话")),
+            img("data:image/png;base64,aGVsbG8tcG5n"),
+            img("asset://deadbeef0123456789abcdef0123456789abcdef0123456789abcdef0123456789.png"),
+        ],
+        tmp.path(),
+    )
+    .await;
+    let mut content = user_blocks;
+    // append_message_images 在末尾追加下载失败与超限省略提示 Text。
+    content.push(text("[Failed to download image: timeout]"));
+    content.push(text("[2 more image(s) omitted]"));
+    mailbox
+        .push(AgentInput::User {
+            origin: None,
+            content,
+        })
+        .await;
+
+    // 纯图片普通消息：msg.content 的用户块只有单行 header，后接图片与路径标注。
+    let pure_img = crate::utils::asset::process_image_blocks(
+        vec![text(header), img("data:image/png;base64,aGVsbG8tcG5n")],
+        tmp.path(),
+    )
+    .await;
+    mailbox
+        .push(AgentInput::User {
+            origin: None,
+            content: pure_img,
+        })
+        .await;
+
+    // steer 用户块带 [From User] 前缀且尾置 [image N: ...] 标注。
+    let steer_blocks = crate::utils::asset::process_image_blocks(
+        vec![
+            text(&format!("[From User] {header}\n插一句")),
+            img("data:image/png;base64,aGVsbG8tcG5n"),
+        ],
+        tmp.path(),
+    )
+    .await;
+    mailbox.push_steer(steer_blocks).await;
+
+    let snap = mailbox.snapshot().await;
+    assert_eq!(snap.queue[0].text.as_deref(), Some("看图说话"));
+    assert_eq!(snap.queue[0].preview, "看图说话");
+    assert!(snap.queue[0].has_image);
+
+    assert_eq!(snap.queue[1].text, None);
+    assert_eq!(snap.queue[1].preview, "[non-text content]");
+    assert!(snap.queue[1].has_image);
+
+    assert_eq!(snap.steer[0].text.as_deref(), Some("插一句"));
+    assert_eq!(snap.steer[0].preview, "插一句");
+}
+
 #[test]
 fn mailbox_item_deserializes_without_has_image() {
     // 旧 daemon（0.7.96）的快照没有 has_image：新前端必须能反序列化。
