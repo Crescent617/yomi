@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.16] - 2026-12-16
+
+### Added
+
+- GUI 右下角版本号改为「检查更新」入口：点开可查看当前版本与检查结果、随时手动检查更新，忽略过的版本仍可从这里找到并升级。
+
 ## [0.13.15] - 2026-12-16
 
 ### Added
