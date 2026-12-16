@@ -484,12 +484,24 @@ impl KernelServer {
                 }
                 .await,
             ),
-            ReqMethod::ListMessages { session_id } => rpc_body(
-                "list_messages_failed",
-                self.kernel
-                    .list_messages(&SessionId::from(session_id))
-                    .await,
-            ),
+            ReqMethod::ListMessages {
+                session_id,
+                before,
+                limit,
+            } => {
+                let sid = SessionId::from(session_id);
+                if before.is_none() && limit.is_none() {
+                    // 不带分页参数保持旧版全量 JSON 数组响应（兼容旧 GUI/TUI/CLI）。
+                    rpc_body("list_messages_failed", self.kernel.list_messages(&sid).await)
+                } else {
+                    rpc_body(
+                        "list_messages_failed",
+                        self.kernel
+                            .list_messages_window(&sid, before.as_deref(), limit)
+                            .await,
+                    )
+                }
+            }
             ReqMethod::ReadSessionJsonl {
                 session_id,
                 before_offset,

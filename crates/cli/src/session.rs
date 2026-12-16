@@ -366,7 +366,7 @@ pub async fn run_session_loop(
     let messages = if kernel_reachable {
         match tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            kernel.list_messages(&session_id),
+            kernel.list_messages(&session_id, None, None),
         )
         .await
         {
@@ -381,7 +381,7 @@ pub async fn run_session_loop(
         None
     };
     match messages {
-        Some(Ok(msgs)) if msgs.is_empty() => {
+        Some(Ok(page)) if page.messages.is_empty() => {
             if let Err(e) = kernel.delete_session(&session_id).await {
                 tracing::warn!("Failed to delete empty session: {}", e);
             }
