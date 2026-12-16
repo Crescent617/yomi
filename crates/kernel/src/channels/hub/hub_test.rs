@@ -3250,11 +3250,8 @@ async fn thread_command_titles_session_from_payload_text() {
     kernel.stop().await;
 }
 
-/// `/thread <text>` steer carries the adapter's metadata header: the
-/// thread-opening message identifies its sender like a plain message
-/// does, instead of a bare "[From User] <payload>". The trigger is
-/// steered verbatim — the command token stays in the text, as it does
-/// for a plain message's own content.
+/// `/thread <text>` 的模型侧 steer 保留适配器身份头（agent 能看到发起人
+/// 与锚点），正文去掉 `/thread` 命令词、用实际任务文本。
 #[tokio::test]
 async fn thread_command_steer_carries_metadata_header() {
     let (store, kernel, _tmp) = watch_batch_harness().await;
@@ -3308,14 +3305,26 @@ async fn thread_command_steer_carries_metadata_header() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         let msgs = kernel.list_messages(&sid).await.unwrap_or_default();
-        let hit = msgs.iter().find(|m| format!("{m:?}").contains("看看这个"));
-        if let Some(m) = hit {
-            let blob = format!("{m:?}");
-            assert!(blob.contains("[from: 李华儒 (ou_1)]"), "{blob}");
-            assert!(
-                blob.contains("/thread 看看这个"),
-                "verbatim trigger keeps the command token: {blob}"
-            );
+        let hit = msgs.iter().find_map(|m| match m {
+            crate::types::SessionMessage::Steer(u)
+                if u.content
+                    .iter()
+                    .filter_map(ContentBlock::as_text)
+                    .any(|t| t.contains("看看这个")) =>
+            {
+                Some(u)
+            }
+            _ => None,
+        });
+        if let Some(u) = hit {
+            let text = u
+                .content
+                .iter()
+                .filter_map(ContentBlock::as_text)
+                .collect::<String>();
+            assert!(text.contains("[from: 李华儒 (ou_1)]"), "{text}");
+            assert!(text.ends_with("\n看看这个"), "{text}");
+            assert!(!text.contains("/thread"), "command token leaked: {text}");
             break;
         }
         assert!(
@@ -3327,10 +3336,8 @@ async fn thread_command_steer_carries_metadata_header() {
     kernel.stop().await;
 }
 
-/// `/steer` 与 `/queue` 与 /thread 同契：注入/排队消息 verbatim 带适配
-/// 器元数据头，agent 能看到注入者与来源；图片经延迟下载随消息进入
-/// （/steer 此前静默丢图）、文件占位符改写为 saved 路径（命令臂此前
-/// 不下载）——统一走 `run_verbatim_trigger` 后与普通消息同路径。
+/// `/steer` 与 `/queue` 的管理面条目取用户正文（`item.text` 不带身份头或
+/// 命令词），图片块数与文件占位延迟下载改写（saved 路径）保持不变。
 #[tokio::test]
 async fn steer_and_queue_carry_metadata_header() {
     let (store, kernel, _tmp) = watch_batch_harness().await;
@@ -3412,15 +3419,17 @@ async fn steer_and_queue_carry_metadata_header() {
     loop {
         let snap = kernel.mailbox_snapshot(&sid).await;
         if snap.steer.len() == 1 && snap.queue.len() == 1 {
-            let blob = format!("{:?} {:?}", snap.steer, snap.queue);
-            for needle in [
-                "[from: 李华儒 (ou_1)]",
-                "/steer 插一句",
-                "/queue 排个队",
-                "(saved:",
-            ] {
-                assert!(blob.contains(needle), "missing {needle}: {blob}");
+            assert_eq!(snap.steer[0].text.as_deref(), Some("插一句"));
+            assert!(snap.steer[0].has_image, "steer image flag kept");
+            let q_text = snap.queue[0].text.as_deref().unwrap_or("");
+            for needle in ["排个队", "(saved:"] {
+                assert!(q_text.contains(needle), "missing {needle}: {q_text}");
             }
+            assert!(!q_text.contains("/queue"), "command token leaked: {q_text}");
+            assert!(
+                !q_text.contains("[platform:"),
+                "header leaked into item.text: {q_text}"
+            );
             let steer_item = &snap.steer[0];
             assert!(
                 steer_item.blocks_len >= 2,
@@ -3432,6 +3441,212 @@ async fn steer_and_queue_carry_metadata_header() {
         assert!(
             std::time::Instant::now() < deadline,
             "steer/queue never landed"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    kernel.stop().await;
+}
+
+/// `/queue` 落普通用户消息（非 steer），管理面 `item.text` 为纯用户正文，
+/// 不带 `/q` `/queue`（含粘连在 mention 后、`@bot` 后缀）或身份头，保留
+/// 原始换行与非 bot 提及，不动正文里后续出现的 `/q` `/queue`。
+#[tokio::test]
+async fn queue_command_strips_command_token_from_body() {
+    let (store, kernel, _tmp) = watch_batch_harness().await;
+    let mock = Arc::new(MockAdapter::new("mock"));
+    let adapter: Arc<dyn PlatformAdapter> = mock.clone();
+    let obs = Arc::new(ObsTracker::new());
+    let config = ChannelConfig {
+        name: "mock".to_string(),
+        enabled: true,
+        platform: PlatformConfig::Feishu {
+            app_id: "fake".into(),
+            app_secret: "fake".into(),
+        },
+        require_mention: false,
+        ..Default::default()
+    };
+    let header = |mid: &str| {
+        format!(
+            "[2026-10-04 09:00:00][from: 李华儒 (ou_1)][chat_id: oc_qstrip][msg_id: {mid}][platform: feishu]"
+        )
+    };
+    let msg = |mid: &str, raw: &str, body: &str| ChannelMessage {
+        external_chat_id: "oc_qstrip".to_string(),
+        external_user_id: "ou_1".to_string(),
+        external_message_id: Some(mid.to_string()),
+        is_mention: true,
+        raw_text: Some(raw.to_string()),
+        content: vec![ContentBlock::Text {
+            text: format!("{}\n{body}", header(mid)),
+        }],
+        image_keys: vec![],
+        thread_id: None,
+        root_id: None,
+        parent_id: None,
+        is_group: true,
+        create_time: Some(1000),
+        doc_comment: None,
+    };
+    let handle = |m: ChannelMessage| {
+        handle_incoming_message(
+            "mock",
+            &config,
+            &store,
+            Arc::clone(&kernel),
+            m,
+            &obs,
+            &adapter,
+        )
+    };
+    handle(msg("m0", "blocker", "blocker")).await.unwrap();
+    let sid = store
+        .find_mapping("mock", "oc_qstrip")
+        .await
+        .unwrap()
+        .expect("session created");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if kernel.get_session(&sid).await.unwrap().phase == "streaming" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "agent not blocked");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // (raw_text, content 正文, 期望入队正文) —— raw_text 与 content 的差异
+    // 按各适配器真实关系构造（剥 bot mention vs 保留 mention 原文）。
+    let cases: [(&str, &str, &str); 6] = [
+        (
+            "/q  后补第一行\n第二行",
+            "/q  后补第一行\n第二行",
+            "后补第一行\n第二行",
+        ),
+        ("/queue 用全名", "<@ou_bot>小嘟 /queue 用全名", "用全名"),
+        (
+            "/q 比较 /q 和 /queue",
+            "<@ou_bot>小嘟/q 比较 /q 和 /queue",
+            "比较 /q 和 /queue",
+        ),
+        ("/q 带后缀", "@my_bot /q 带后缀", "带后缀"),
+        ("/queue 带后缀", "/queue@my_bot 带后缀", "带后缀"),
+        (
+            "/q 让 <@ou_2>张三 看下",
+            "<@ou_bot>小嘟 /q 让 <@ou_2>张三 看下",
+            "让 <@ou_2>张三 看下",
+        ),
+    ];
+    for (idx, (raw, body, _)) in cases.iter().enumerate() {
+        let mid = format!("mq{idx}");
+        handle(msg(&mid, raw, body)).await.unwrap();
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let snap = kernel.mailbox_snapshot(&sid).await;
+        if snap.queue.len() == cases.len() {
+            let got: Vec<&str> = snap
+                .queue
+                .iter()
+                .map(|i| i.text.as_deref().unwrap_or(""))
+                .collect();
+            let expected: Vec<&str> = cases.iter().map(|(_, _, want)| *want).collect();
+            assert_eq!(got, expected);
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "queue never landed: {snap:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    kernel.stop().await;
+}
+
+/// 文档评论里的 `/queue` 同样剥命令词（含 `@bot/q` 粘连原文），落库普通
+/// `Role::User` 消息保留评论元数据头与 `> 引用` 段。直接断言落库结果以
+/// 避开空闲会话立即消费 `mailbox.normal` 的窗口竞态。
+#[tokio::test]
+async fn doc_comment_queue_strips_command_token() {
+    let (store, kernel, _tmp) = watch_batch_harness().await;
+    let mock = Arc::new(MockAdapter::new("mock"));
+    let adapter: Arc<dyn PlatformAdapter> = mock.clone();
+    let obs = Arc::new(ObsTracker::new());
+    let config = ChannelConfig {
+        name: "mock".to_string(),
+        enabled: true,
+        platform: PlatformConfig::Feishu {
+            app_id: "fake".into(),
+            app_secret: "fake".into(),
+        },
+        require_mention: true,
+        ..Default::default()
+    };
+    let head = "[2026-10-04 09:00:00][from_user_id: ou_1][platform: feishu][doc: docx:tok_docq][comment_id: c_q1]";
+    let msg = ChannelMessage {
+        external_chat_id: String::new(),
+        external_user_id: "ou_1".to_string(),
+        external_message_id: None,
+        is_mention: true,
+        raw_text: Some("/q 评论排队正文".to_string()),
+        content: vec![ContentBlock::Text {
+            text: format!("{head}\n> 引用原文\n\n@bot/q 评论排队正文"),
+        }],
+        image_keys: vec![],
+        thread_id: None,
+        root_id: None,
+        parent_id: None,
+        is_group: false,
+        create_time: Some(1000),
+        doc_comment: Some(crate::channels::DocCommentRef {
+            file_token: "tok_docq".to_string(),
+            file_type: "docx".to_string(),
+            comment_id: "c_q1".to_string(),
+        }),
+    };
+    handle_incoming_message(
+        "mock",
+        &config,
+        &store,
+        Arc::clone(&kernel),
+        msg,
+        &obs,
+        &adapter,
+    )
+    .await
+    .unwrap();
+    let key = crate::channels::doc_comment_session_key("docx", "tok_docq");
+    let sid = store
+        .find_mapping("mock", &key)
+        .await
+        .unwrap()
+        .expect("doc session created");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let msgs = kernel.list_messages(&sid).await.unwrap_or_default();
+        let found = msgs.iter().find_map(|m| match m {
+            crate::types::SessionMessage::User(u)
+                if u.content
+                    .iter()
+                    .filter_map(ContentBlock::as_text)
+                    .any(|t| t.contains("评论排队正文")) =>
+            {
+                Some(u)
+            }
+            _ => None,
+        });
+        if let Some(u) = found {
+            let text = u
+                .content
+                .iter()
+                .filter_map(ContentBlock::as_text)
+                .collect::<String>();
+            assert_eq!(text, format!("{head}\n> 引用原文\n\n评论排队正文"));
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "user message never persisted"
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
@@ -11532,11 +11747,8 @@ async fn queue_command_carries_images() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     };
     let item = &snap.queue[0];
-    assert!(
-        item.preview.contains("看图说话"),
-        "preview: {}",
-        item.preview
-    );
+    assert_eq!(item.text.as_deref(), Some("看图说话"), "item: {item:?}");
+    assert_eq!(item.preview, "看图说话", "preview: {}", item.preview);
     assert!(
         item.blocks_len >= 2,
         "image block must ride along: blocks_len={}",
