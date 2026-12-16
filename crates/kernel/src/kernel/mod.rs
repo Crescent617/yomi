@@ -2227,6 +2227,42 @@ impl Kernel {
         Ok(crate::types::SessionMessage::from_storage(raw))
     }
 
+    /// 分页读取展示窗口（首屏尾页或游标之前的一页更早消息）。
+    pub async fn list_messages_window(
+        &self,
+        session_id: &SessionId,
+        before: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<crate::client::PaginatedMessages> {
+        self.wait_message_persist_drained(session_id, "list_messages_window")
+            .await;
+        let limit = limit
+            .unwrap_or(crate::client::DEFAULT_MESSAGE_PAGE_LIMIT)
+            .max(1);
+        let (messages, next_cursor) = self
+            .message_store()
+            .await
+            .get_window(&session_id.0, before.map(str::to_owned), limit)
+            .await?;
+        Ok(crate::client::PaginatedMessages {
+            messages,
+            next_cursor,
+        })
+    }
+
+    async fn wait_message_persist_drained(&self, session_id: &SessionId, what: &'static str) {
+        if let Some(pool) = self.agent_shared.persist_pool.as_ref() {
+            // 沿 `spawn history read` 的读取路径惯例：上限 1s（非 30s），只等该会话积压写盘，没积压瞬时返回。
+            persist_pool::wait_drained_within(
+                pool,
+                session_id,
+                what,
+                std::time::Duration::from_secs(1),
+            )
+            .await;
+        }
+    }
+
     /// Get checkpoints for a session.
     pub async fn get_checkpoints(
         &self,

@@ -47,7 +47,10 @@ describe("forkSession", () => {
 
     apiMocks.forkSession.mockResolvedValue("forked");
     apiMocks.getSession.mockResolvedValue(hydratedSession);
-    apiMocks.getMessages.mockResolvedValue([]);
+    apiMocks.getMessages.mockResolvedValue({
+      messages: [],
+      next_cursor: null,
+    });
     apiMocks.getTodos.mockResolvedValue({ todos: [] });
     apiMocks.listRunningSessions.mockResolvedValue([]);
     apiMocks.listSubagents.mockResolvedValue([]);

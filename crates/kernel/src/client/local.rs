@@ -285,8 +285,19 @@ impl KernelApi for Kernel {
     async fn list_messages(
         &self,
         session_id: &SessionId,
-    ) -> Result<Vec<crate::types::SessionMessage>> {
-        Self::list_messages(self, session_id).await
+        before: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<crate::client::PaginatedMessages> {
+        match (before, limit) {
+            (None, None) => {
+                let messages = Kernel::list_messages(self, session_id).await?;
+                Ok(crate::client::PaginatedMessages {
+                    messages,
+                    next_cursor: None,
+                })
+            }
+            _ => Self::list_messages_window(self, session_id, before, limit).await,
+        }
     }
 
     async fn get_session(&self, session_id: &SessionId) -> Result<crate::types::SessionResponse> {

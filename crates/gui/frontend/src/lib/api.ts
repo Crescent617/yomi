@@ -740,10 +740,21 @@ export type SessionMessage =
   | SessionMessageAssistant
   | SessionMessageTool;
 
+export interface PaginatedMessages {
+  messages: SessionMessage[];
+  next_cursor: string | null;
+}
+
 export async function getMessages(
   session_id: string,
-): Promise<SessionMessage[]> {
-  return invokeCmd("get_messages", { session_id: session_id });
+  before?: string | null,
+  limit?: number | null,
+): Promise<PaginatedMessages> {
+  return invokeCmd("get_messages", {
+    session_id: session_id,
+    before: before ?? null,
+    limit: limit ?? null,
+  });
 }
 
 export async function getSession(session_id: string): Promise<{

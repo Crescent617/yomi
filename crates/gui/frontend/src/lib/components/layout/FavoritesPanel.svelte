@@ -154,7 +154,7 @@
       requestActivePanel("chat");
       // activateSession already surfaces failures via an error toast.
       await activateSession(target.session_id);
-      requestScrollToMessage(target.message_id);
+      requestScrollToMessage(target.message_id, target.session_id);
     } catch (e) {
       console.error("Failed to open source session:", e);
     }

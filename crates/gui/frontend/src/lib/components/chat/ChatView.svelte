@@ -11,7 +11,8 @@
   import {
     activateSession,
     closeTab,
-    loadSessionMessages,
+    initialPageLimit,
+    replaceHistoryWindow,
     syncSessionStatus,
     refreshCheckpoints,
     appendSessionMessages,
@@ -423,11 +424,12 @@
         (session) => session.id === id,
       )?.phase_revision;
       const sessionInfo = await api.getSession(id);
-      const msgs = await api.getMessages(id);
+      const limit = initialPageLimit();
+      const page = await api.getMessages(id, null, limit);
       const session = sessionState.sessions.find((s) => s.id === id);
       if (session && phaseRevisionAtRequest !== undefined) {
         syncSessionStatus(id, sessionInfo, phaseRevisionAtRequest);
-        loadSessionMessages(id, msgs);
+        replaceHistoryWindow(session, page, limit !== null);
         refreshCheckpoints(id);
         const buf = streamingMessages[id] ?? [];
         if (buf.length > 0) {

@@ -336,6 +336,14 @@ pub enum ReqMethod {
     },
     ListMessages {
         session_id: String,
+        /// 向前（更早）翻页的不透明游标，由上次响应的 `next_cursor` 原样传回；
+        /// 省略表示从最新末尾开始。`limit` 与 `before` 都省略时返回全量（旧行为）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+        /// 目标可见消息条数（不含 System/Internal；单页返回的消息条数不超过 limit（最小按 1 处理），另有单页软字节预算兜底）。
+        /// `before` 带了而省略 `limit` 时取默认值（`DEFAULT_MESSAGE_PAGE_LIMIT`）；`before` 与 `limit` 都省略时返回全量数组。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
     },
     ReadSessionJsonl {
         session_id: String,
