@@ -21,12 +21,22 @@ async function stubTauri(page: Page) {
     const w = window as unknown as {
       __invokeLog: { cmd: string; args?: unknown }[];
       __TAURI_INTERNALS__: Record<string, unknown>;
+      __TAURI_EVENT_PLUGIN_INTERNALS__: Record<string, unknown>;
     };
     w.__invokeLog = [];
+    w.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+      unregisterListener: () => {},
+    };
     w.__TAURI_INTERNALS__ = {
       invoke: async (cmd: string, args?: Record<string, unknown>) => {
         w.__invokeLog.push({ cmd, args });
         if (cmd === "plugin:app|version") return "0.7.0";
+        if (cmd === "plugin:event|listen") return 1;
+        if (cmd === "plugin:event|unlisten") return null;
+        if (cmd === "take_update_outcome") return null;
+        if (cmd === "get_update_capability") {
+          return { supported: false, method: null, reason: null };
+        }
         if (cmd === "plugin:store|load") return 1;
         if (cmd === "plugin:store|get") return [null, false];
         if (cmd === "plugin:store|set" || cmd === "plugin:store|save") {
@@ -53,6 +63,8 @@ async function mountStatusBar(page: Page) {
     if (!target) throw new Error("Missing statusbar host");
     mount(StatusBar, { target });
     await tick();
+    // Disable the 5s startup timer so tests drive checks explicitly.
+    window.__e2e.updateCheck.stopUpdateChecker();
   });
 }
 
@@ -174,4 +186,70 @@ test("stays silent when the release check fails", async ({ page }) => {
   // No prompt, no error surface — the bar just shows the current version.
   await expect(page.getByTitle(/^Update available:/)).toHaveCount(0);
   await expect(page.getByText("v0.7.0", { exact: true })).toBeVisible();
+});
+
+test("checks manually from the version chip and still opens a dismissed update", async ({
+  page,
+}) => {
+  await stubTauri(page);
+  await page.route(RELEASE_API, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(releasePayload("0.7.0")),
+    }),
+  );
+  await page.goto("/e2e");
+  await page.waitForFunction(() => window.__e2e);
+  await mountStatusBar(page);
+
+  const versionChip = page.getByTitle("Check for updates (current v0.7.0)");
+  await expect(versionChip).toBeVisible();
+
+  // Before any check: popover opens with the current version and idle text.
+  await versionChip.click();
+  await expect(
+    page.getByText("Software updates", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Updates have not been checked yet.", { exact: true }),
+  ).toBeVisible();
+
+  // Manual check reports up to date.
+  await page.getByRole("button", { name: "Check now" }).click();
+  await expect(
+    page.getByText("Yomi is up to date.", { exact: true }),
+  ).toBeVisible();
+
+  // A newer release appears on the next manual check.
+  await page.unroute(RELEASE_API);
+  await page.route(RELEASE_API, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(releasePayload("9.9.9")),
+    }),
+  );
+  await page.getByRole("button", { name: "Check now" }).click();
+  await expect(
+    page.getByTitle("Update available: v9.9.9 — click for details"),
+  ).toBeVisible();
+  await expect(page.getByText("Software updates", { exact: true })).toHaveCount(
+    0,
+  );
+
+  // Dismiss hides the prompt and closes the popover, but the version chip
+  // still reaches the release without waiting for another version.
+  await page.getByRole("button", { name: "Dismiss" }).click();
+  await expect(
+    page.getByTitle("Update available: v9.9.9 — click for details"),
+  ).toHaveCount(0);
+  await versionChip.click();
+  await expect(
+    page.getByText("Update available", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "View release" }),
+  ).toBeVisible();
+  await expect(page.getByRole("button", { name: "Dismiss" })).toHaveCount(0);
 });

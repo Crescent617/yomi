@@ -32,6 +32,7 @@
   } from "../../settings.svelte";
   import { connectionState } from "../../connection.svelte";
   import {
+    checkForUpdates,
     startInstall,
     startUpdateChecker,
     stopUpdateChecker,
@@ -107,6 +108,16 @@
     if (!url) return;
     try {
       await openDefault(url);
+    } catch (error) {
+      showNotification(`Failed to open link: ${errorMessage(error)}`, "error");
+    }
+  }
+
+  const REPO_URL = "https://github.com/Crescent617/yomi";
+
+  async function openRepo() {
+    try {
+      await openDefault(REPO_URL);
     } catch (error) {
       showNotification(`Failed to open link: ${errorMessage(error)}`, "error");
     }
@@ -596,8 +607,8 @@
       <Coffee class="size-3.5" aria-hidden="true" />
     </button>
 
-    {#if showUpdate && updateVersion}
-      <div bind:this={updateRef} class="relative flex items-center">
+    <div bind:this={updateRef} class="relative flex items-center gap-1">
+      {#if showUpdate && updateVersion}
         <button
           type="button"
           class="flex items-center gap-1 rounded px-1 py-0.5 text-primary transition-colors hover:bg-secondary/70"
@@ -608,14 +619,39 @@
           <CircleArrowUp class="w-3 h-3" aria-hidden="true" />
           <span class="micro-label">v{updateVersion}</span>
         </button>
+      {/if}
 
-        {#if updateOpen}
-          <PopoverPanel
-            bind:ref={updateCardRef}
-            title="Update available"
-            padded
-            class="absolute bottom-full right-0 z-30 mb-1 w-64"
-          >
+      {#if version}
+        <button
+          type="button"
+          class="micro-label flex items-center gap-0.5 rounded px-1 py-0.5 text-muted-foreground transition-colors hover:bg-secondary/70 hover:text-foreground"
+          aria-expanded={updateOpen}
+          title="Check for updates (current v{version})"
+          onclick={() => (updateOpen = !updateOpen)}
+        >
+          <span>v{version}</span>
+        </button>
+      {/if}
+
+      {#if updateOpen}
+        <PopoverPanel
+          bind:ref={updateCardRef}
+          title={updateVersion ? "Update available" : "Software updates"}
+          padded
+          class="absolute bottom-full right-0 z-30 mb-1 w-64"
+        >
+          {#snippet headerActions()}
+            <button
+              type="button"
+              class="text-muted-foreground transition-colors hover:text-foreground"
+              title="Open Yomi on GitHub"
+              aria-label="Open Yomi on GitHub"
+              onclick={() => void openRepo()}
+            >
+              <Github class="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          {/snippet}
+          {#if updateVersion}
             <div class="space-y-0.5">
               <div class="flex items-center justify-between gap-2 text-xs">
                 <span class="micro-label text-muted-foreground">Current</span>
@@ -712,39 +748,65 @@
                     View release
                   </button>
                 {/if}
-                <button
-                  type="button"
-                  class="inline-flex h-7 items-center rounded-md border border-border bg-secondary px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-secondary/80"
-                  onclick={() => void dismissUpdate()}
-                >
-                  Dismiss
-                </button>
+                {#if showUpdate}
+                  <button
+                    type="button"
+                    class="inline-flex h-7 items-center rounded-md border border-border bg-secondary px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-secondary/80"
+                    onclick={() => void dismissUpdate()}
+                  >
+                    Dismiss
+                  </button>
+                {/if}
               </div>
             {/if}
-          </PopoverPanel>
-        {/if}
-      </div>
-    {/if}
+          {:else}
+            <div class="space-y-0.5">
+              <div class="flex items-center justify-between gap-2 text-xs">
+                <span class="micro-label text-muted-foreground">Current</span>
+                <span class="font-mono text-[10px]">v{version}</span>
+              </div>
+            </div>
+            <p class="text-xs text-muted-foreground">
+              {#if updateCheckState.status === "checking"}
+                Checking for updates…
+              {:else if updateCheckState.status === "up_to_date"}
+                Yomi is up to date.
+              {:else if updateCheckState.status === "error"}
+                Could not check for updates. Check your network connection.
+              {:else}
+                Updates have not been checked yet.
+              {/if}
+            </p>
+          {/if}
 
-    {#if version}
-      <a
-        href="https://github.com/Crescent617/yomi"
-        class="micro-label [font-family:var(--font-sans)] text-muted-foreground hover:text-foreground flex items-center gap-0.5 transition-colors"
-        title="Open Yomi on GitHub"
-        onclick={(event) => {
-          event.preventDefault();
-          void openDefault(event.currentTarget.href).catch((error) => {
-            showNotification(
-              `Failed to open link: ${errorMessage(error)}`,
-              "error",
-            );
-          });
-        }}
-      >
-        <Github class="w-3 h-3" aria-hidden="true" />
-        <span>v{version}</span>
-      </a>
-    {/if}
+          <div class="h-px bg-border"></div>
+          <div class="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              disabled={updateCheckState.status === "checking" ||
+                Boolean(updateInstallState.stage)}
+              class="inline-flex h-7 items-center gap-1.5 rounded-md border border-border bg-secondary px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-secondary/80 disabled:opacity-50"
+              onclick={() => void checkForUpdates()}
+            >
+              {#if updateCheckState.status === "checking"}
+                <LoaderCircle class="h-3 w-3 animate-spin" aria-hidden="true" />
+              {/if}
+              Check now
+            </button>
+            {#if updateCheckState.checked_at}
+              <span class="text-[10px] text-muted-foreground">
+                Checked {new Date(
+                  updateCheckState.checked_at,
+                ).toLocaleTimeString([], {
+                  hour: "2-digit",
+                  minute: "2-digit",
+                })}
+              </span>
+            {/if}
+          </div>
+        </PopoverPanel>
+      {/if}
+    </div>
     <AttentionBox />
   </div>
 </div>
