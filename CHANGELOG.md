@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.17] - 2026-12-17
+
+### Added
+
+- GUI 设置 Chat 分组新增「Paginate chat history」开关（默认关闭）：开启后长会话首屏只加载末尾 40 条消息，向上滚动或点击翻页时再加载更早内容。
+
 ### Fixed
 
 - `/queue`（`/q`）、`/steer`、`/thread`（`/t`）触发消息的正文不再带有命令前缀本身，投递给模型的内容保留发送者身份头与正文原有换行。
