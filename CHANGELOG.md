@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.18] - 2026-12-17
+
 ### Changed
 
 - Homebrew 安装的一键更新会先执行 brew update 更新源并在应用保持运行时升级，安装完成后再重启进入新版本；升级失败时保持应用与正在运行的会话不中断，并在更新弹窗中显示原因。
