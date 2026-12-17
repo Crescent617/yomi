@@ -221,7 +221,8 @@ async function fetchLatestRelease(): Promise<LatestRelease | null> {
 }
 
 export async function checkForUpdates(): Promise<void> {
-  if (updateCheckState.status === "checking") return;
+  if (updateInstallState.stage || updateCheckState.status === "checking")
+    return;
   updateCheckState.status = "checking";
   try {
     const [current, release, capability] = await Promise.all([
@@ -260,7 +261,10 @@ export async function checkForUpdates(): Promise<void> {
 export async function startInstall(): Promise<void> {
   const { asset, latest_version } = updateCheckState;
   if (!asset || !latest_version || updateInstallState.stage) return;
-  updateInstallState.stage = "downloading";
+  updateInstallState.stage =
+    updateCheckState.capability?.method === "brew"
+      ? "installing"
+      : "downloading";
   updateInstallState.downloaded = 0;
   updateInstallState.total = asset.size;
   updateInstallState.error = null;

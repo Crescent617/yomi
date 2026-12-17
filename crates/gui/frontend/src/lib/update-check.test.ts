@@ -1,9 +1,12 @@
 import { describe, expect, test } from "vitest";
 import {
   assetForMethod,
+  checkForUpdates,
   compareVersions,
   parseVersion,
   releaseFromApi,
+  updateCheckState,
+  updateInstallState,
 } from "./update-check.svelte";
 
 describe("parseVersion", () => {
@@ -156,5 +159,22 @@ describe("assetForMethod", () => {
       ),
     ).toBeNull();
     expect(assetForMethod([], "0.7.24", "dmg")).toBeNull();
+  });
+});
+
+describe("checkForUpdates while installing", () => {
+  test("does not re-check or clobber status during an active install stage", async () => {
+    updateInstallState.stage = "installing";
+    updateCheckState.status = "available";
+    updateCheckState.latest_version = "9.9.9";
+    try {
+      await checkForUpdates();
+      expect(updateCheckState.status).toBe("available");
+      expect(updateInstallState.stage).toBe("installing");
+    } finally {
+      updateInstallState.stage = null;
+      updateCheckState.status = "idle";
+      updateCheckState.latest_version = null;
+    }
   });
 });

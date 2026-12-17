@@ -94,6 +94,8 @@
           : `Downloading… ${installPercent}%`;
       case "verifying":
         return "Verifying…";
+      case "installing":
+        return "Installing via Homebrew…";
       case "staging":
         return "Preparing update…";
       case "restarting":
@@ -630,6 +632,12 @@
           onclick={() => (updateOpen = !updateOpen)}
         >
           <span>v{version}</span>
+          {#if updateInstallState.stage}
+            <LoaderCircle
+              class="h-3 w-3 animate-spin"
+              aria-label="Update in progress"
+            />
+          {/if}
         </button>
       {/if}
 
@@ -717,7 +725,8 @@
                   <button
                     type="button"
                     class="inline-flex h-7 items-center gap-1.5 rounded-md bg-primary px-2.5 text-xs font-medium text-primary-foreground transition-colors hover:bg-primary/90"
-                    onclick={() => {
+                    onclick={(e) => {
+                      e.stopPropagation();
                       if (runningCount > 0 && !confirmingInstall) {
                         confirmingInstall = true;
                         return;

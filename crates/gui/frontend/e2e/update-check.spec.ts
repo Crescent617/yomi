@@ -16,10 +16,20 @@ const releasePayload = (version: string) => ({
   published_at: "2026-07-29T09:22:18Z",
 });
 
-async function stubTauri(page: Page) {
-  await page.addInitScript(() => {
+async function stubTauri(
+  page: Page,
+  options: {
+    capability?: {
+      supported: boolean;
+      method: "brew" | "dmg" | "msi" | null;
+      reason: string | null;
+    };
+  } = {},
+) {
+  await page.addInitScript((opts) => {
     const w = window as unknown as {
       __invokeLog: { cmd: string; args?: unknown }[];
+      __finishInstall: (err?: string) => void;
       __TAURI_INTERNALS__: Record<string, unknown>;
       __TAURI_EVENT_PLUGIN_INTERNALS__: Record<string, unknown>;
     };
@@ -35,7 +45,21 @@ async function stubTauri(page: Page) {
         if (cmd === "plugin:event|unlisten") return null;
         if (cmd === "take_update_outcome") return null;
         if (cmd === "get_update_capability") {
-          return { supported: false, method: null, reason: null };
+          return (
+            opts.capability ?? {
+              supported: false,
+              method: null,
+              reason: null,
+            }
+          );
+        }
+        if (cmd === "install_gui_update") {
+          return await new Promise<void>((resolve, reject) => {
+            w.__finishInstall = (err?: string) => {
+              if (err) reject(new Error(err));
+              else resolve();
+            };
+          });
         }
         if (cmd === "plugin:store|load") return 1;
         if (cmd === "plugin:store|get") return [null, false];
@@ -50,7 +74,7 @@ async function stubTauri(page: Page) {
       plugins: {},
       convertFileSrc: (p: string) => p,
     };
-  });
+  }, options);
 }
 
 async function mountStatusBar(page: Page) {
@@ -252,4 +276,109 @@ test("checks manually from the version chip and still opens a dismissed update",
     page.getByRole("button", { name: "View release" }),
   ).toBeVisible();
   await expect(page.getByRole("button", { name: "Dismiss" })).toHaveCount(0);
+});
+
+const brewReleasePayload = (version: string) => ({
+  ...releasePayload(version),
+  assets: [
+    {
+      name: `Yomi_${version}_aarch64.dmg`,
+      browser_download_url: `https://github.com/Crescent617/yomi/releases/download/v${version}/Yomi_${version}_aarch64.dmg`,
+      digest: `sha256:${"a".repeat(64)}`,
+      size: 50_000_000,
+    },
+  ],
+});
+
+async function openHomebrewUpdatePopover(page: Page) {
+  await stubTauri(page, {
+    capability: { supported: true, method: "brew", reason: null },
+  });
+  await page.route(RELEASE_API, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify(brewReleasePayload("9.9.9")),
+    }),
+  );
+  await page.goto("/e2e");
+  await page.waitForFunction(() => window.__e2e);
+  await mountStatusBar(page);
+  await runUpdateCheck(page);
+
+  await page.getByTitle("Update available: v9.9.9 — click for details").click();
+  await expect(
+    page.getByText("Install via Homebrew", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Update & restart", exact: true }),
+  ).toBeVisible();
+}
+
+test("keeps Homebrew install progress in an open popover until restart", async ({
+  page,
+}) => {
+  await openHomebrewUpdatePopover(page);
+
+  await page
+    .getByRole("button", { name: "Update & restart", exact: true })
+    .click();
+
+  // The button is swapped for progress in place: click bubbling must not
+  // be mistaken for an outside click that closes the popover.
+  await expect(
+    page.getByText("Installing via Homebrew…", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Update available", { exact: true }),
+  ).toBeVisible();
+
+  // Closing manually and reopening the popover still shows live progress.
+  await page.mouse.click(4, 4);
+  await expect(
+    page.getByText("Installing via Homebrew…", { exact: true }),
+  ).toHaveCount(0);
+  await page.getByTitle("Check for updates (current v0.7.0)").click();
+  await expect(
+    page.getByText("Installing via Homebrew…", { exact: true }),
+  ).toBeVisible();
+
+  await page.evaluate(() => {
+    (
+      window as unknown as { __finishInstall: (err?: string) => void }
+    ).__finishInstall();
+  });
+  await expect(
+    page.getByText("Restarting Yomi…", { exact: true }),
+  ).toBeVisible();
+});
+
+test("shows a Homebrew install error inside the popover with retry", async ({
+  page,
+}) => {
+  await openHomebrewUpdatePopover(page);
+
+  await page
+    .getByRole("button", { name: "Update & restart", exact: true })
+    .click();
+  await expect(
+    page.getByText("Installing via Homebrew…", { exact: true }),
+  ).toBeVisible();
+
+  await page.evaluate(() => {
+    (
+      window as unknown as { __finishInstall: (err?: string) => void }
+    ).__finishInstall("Homebrew download failed (HTTP 502)");
+  });
+  await expect(
+    page.getByText("Homebrew download failed (HTTP 502)", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Update available", { exact: true }),
+  ).toBeVisible();
+
+  await page.getByRole("button", { name: "Retry update", exact: true }).click();
+  await expect(
+    page.getByText("Installing via Homebrew…", { exact: true }),
+  ).toBeVisible();
 });
