@@ -1,6 +1,7 @@
-//! One-click GUI self-update: download and verify a release asset, stage
-//! it, then hand off to a detached helper that installs it after this
-//! process (and its embedded daemon) exits cleanly.
+//! One-click GUI self-update: for Homebrew, upgrade casks while this GUI
+//! stays open and exit to relaunch only after the install succeeds. For DMG
+//! and MSI, download and stage the asset first, then hand off to a detached
+//! helper that swaps binaries after this process exits.
 
 use std::path::{Path, PathBuf};
 
@@ -30,7 +31,7 @@ pub struct UpdateCapability {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateProgress {
-    /// "downloading" | "verifying" | "staging" | "restarting"
+    /// "downloading" | "verifying" | "installing" | "staging" | "restarting"
     pub stage: &'static str,
     pub downloaded: u64,
     pub total: u64,
@@ -220,28 +221,25 @@ pub async fn stage_and_restart(
     let _ = tokio::fs::remove_file(exit_path(data_dir)).await;
     let _ = tokio::fs::remove_file(log_path(data_dir)).await;
 
-    // Homebrew downloads and verifies the DMG itself; skip a duplicate 47 MB fetch.
-    let asset_path = if method == "brew" {
-        None
-    } else {
-        Some(
-            download_verified(asset, &data_dir.join("cache/updates"), |done, total| {
-                let _ = app.emit(
-                    "gui:update-progress",
-                    UpdateProgress {
-                        stage: "downloading",
-                        downloaded: done,
-                        total,
-                    },
-                );
-            })
-            .await?,
-        )
-    };
+    if method == "brew" {
+        return imp::upgrade_brew(app, data_dir, from_version, to_version).await;
+    }
+
+    let asset_path = download_verified(asset, &data_dir.join("cache/updates"), |done, total| {
+        let _ = app.emit(
+            "gui:update-progress",
+            UpdateProgress {
+                stage: "downloading",
+                downloaded: done,
+                total,
+            },
+        );
+    })
+    .await?;
     imp::stage_and_spawn(
         app,
         method,
-        asset_path.as_deref(),
+        Some(&asset_path),
         data_dir,
         from_version,
         to_version,
@@ -280,8 +278,7 @@ fn read_log_tail(path: &Path) -> Option<String> {
 }
 
 /// Read the outcome of an update attempt. While the detached installer is
-/// still running (e.g. user relaunched Yomi mid-brew), keep `pending`
-/// intact so completion/failure is reported on the next launch.
+/// still running, keep `pending` intact so the result is reported once done.
 pub fn take_outcome(data_dir: &Path) -> Option<UpdateOutcome> {
     let raw = std::fs::read_to_string(pending_path(data_dir)).ok()?;
     let pending: PendingUpdate = serde_json::from_str(&raw).ok()?;
@@ -334,6 +331,141 @@ pub fn take_outcome(data_dir: &Path) -> Option<UpdateOutcome> {
 /// Shell single-quote a path/argument.
 pub fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+#[cfg(target_os = "macos")]
+async fn run_brew_cmd(
+    brew: &Path,
+    args: &[&str],
+    log: &std::fs::File,
+) -> Result<std::process::ExitStatus, GuiError> {
+    tokio::process::Command::new(brew)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log.try_clone()?))
+        .stderr(std::process::Stdio::from(log.try_clone()?))
+        .status()
+        .await
+        .map_err(|e| GuiError::unknown(format!("failed to run brew: {e}")))
+}
+
+#[cfg(target_os = "macos")]
+fn brew_failure(data_dir: &Path, label: &str, code: Option<i32>) -> GuiError {
+    let detail = code.map_or_else(
+        || "terminated by signal".to_string(),
+        |c| format!("exit code {c}"),
+    );
+    let tail = std::fs::read(log_path(data_dir))
+        .ok()
+        .and_then(|bytes| {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let lines: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            if lines.is_empty() {
+                return None;
+            }
+            let start = lines.len().saturating_sub(5);
+            Some(
+                lines[start..]
+                    .join(" | ")
+                    .chars()
+                    .take(800)
+                    .collect::<String>(),
+            )
+        })
+        .map(|t| format!(": {t}"))
+        .unwrap_or_default();
+    GuiError::unknown(format!("{label} failed ({detail}){tail}"))
+}
+
+#[cfg(target_os = "macos")]
+async fn bundle_short_version(app_bundle: &Path) -> Result<String, GuiError> {
+    let plist = app_bundle.join("Contents/Info.plist");
+    let plist_arg = plist.to_string_lossy().into_owned();
+    let output = run_checked(
+        "/usr/bin/plutil",
+        &[
+            "-extract",
+            "CFBundleShortVersionString",
+            "raw",
+            "-o",
+            "-",
+            &plist_arg,
+        ],
+    )
+    .await?;
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Upgrade Homebrew taps, formula and cask while the current GUI keeps running.
+/// Only succeeds once `app_bundle` on disk reports `to_version`.
+#[cfg(target_os = "macos")]
+async fn run_brew_upgrade(
+    brew: &Path,
+    app_bundle: &Path,
+    data_dir: &Path,
+    to_version: &str,
+) -> Result<(), GuiError> {
+    let state_dir = data_dir.join("state");
+    tokio::fs::create_dir_all(&state_dir).await?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path(data_dir))?;
+
+    // Plain `brew upgrade` skips auto-update if brew ran in the last 24h;
+    // update explicitly so tapping Retry fetches a freshly published cask.
+    let update_status = run_brew_cmd(brew, &["update"], &log).await?;
+    if !update_status.success() {
+        return Err(brew_failure(
+            data_dir,
+            "Homebrew update",
+            update_status.code(),
+        ));
+    }
+
+    let formula_installed = tokio::process::Command::new(brew)
+        .args(["list", "--formula", "yomi"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .await
+        .is_ok_and(|s| s.success());
+    if formula_installed {
+        let status = run_brew_cmd(brew, &["upgrade", "--formula", "yomi"], &log).await?;
+        if !status.success() {
+            return Err(brew_failure(
+                data_dir,
+                "Homebrew CLI upgrade",
+                status.code(),
+            ));
+        }
+    }
+
+    // --no-quit keeps Homebrew from quitting this still-running app mid-install.
+    // stdin/stdout are non-TTY, so brew's confirm prompt is skipped as well.
+    let status = run_brew_cmd(brew, &["upgrade", "--no-quit", "--cask", "yomi-app"], &log).await?;
+    if !status.success() {
+        return Err(brew_failure(
+            data_dir,
+            "Homebrew app upgrade",
+            status.code(),
+        ));
+    }
+
+    // Even after `brew update`, a tap can briefly lag behind the GitHub release
+    // (CI pushes them separately). Never restart back into the old build.
+    let installed = bundle_short_version(app_bundle).await?;
+    if installed != to_version {
+        return Err(GuiError::unknown(format!(
+            "Homebrew still has Yomi v{installed} instead of v{to_version}; the Homebrew tap may not have updated yet. Yomi was left running — please try again shortly."
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -439,94 +571,31 @@ mod imp {
             .is_ok_and(|s| s.success())
     }
 
-    pub(super) async fn stage_and_spawn(
-        app_handle: &tauri::AppHandle,
-        method: &str,
-        asset_path: Option<&Path>,
-        data_dir: &Path,
-        from_version: String,
-        to_version: &str,
-    ) -> Result<(), GuiError> {
-        let exe = std::env::current_exe()?;
-        let app_bundle = app_bundle_root(&exe)
-            .ok_or_else(|| GuiError::unknown("not running from an .app bundle"))?;
-        let pid = std::process::id();
-        let log = log_path(data_dir);
-        let exit = exit_path(data_dir);
+    fn relaunch_script(app_bundle: &Path, log: &Path) -> String {
         let app_q = sh_quote(&app_bundle.to_string_lossy());
-        // If the user relaunched Yomi mid-install, quit it before `open` so
-        // LaunchServices starts the new bundle instead of focusing the old one.
+        // Quit any stale instance the user opened meanwhile so LaunchServices
+        // starts the updated bundle instead of focusing the old one.
         let app_re = sh_quote(&format!(
             "^{}/Contents/MacOS/",
             app_bundle.to_string_lossy()
         ));
-        let relaunch = format!(
+        format!(
             "if pgrep -f {app_re} >/dev/null 2>&1; then\n  osascript -e 'quit app \"Yomi\"' >/dev/null 2>&1\n  for _ in $(seq 1 25); do pgrep -f {app_re} >/dev/null 2>&1 || break; sleep 0.2; done\nfi\nopen {app_q} >> {log} 2>&1\n",
             log = sh_quote(&log.to_string_lossy()),
-        );
-        let mut staged_dir: Option<PathBuf> = None;
-        let script = match method {
-            "brew" => {
-                let brew = find_brew().ok_or_else(|| GuiError::unknown("Homebrew not found"))?;
-                let brew_q = sh_quote(&brew.to_string_lossy());
-                let formula_check = if tokio::process::Command::new(&brew)
-                    .args(["list", "--formula", "yomi"])
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status()
-                    .await
-                    .is_ok_and(|s| s.success())
-                {
-                    format!("{brew_q} upgrade yomi; ")
-                } else {
-                    String::new()
-                };
-                format!(
-                    "if {brew_q} list --cask yomi-app >/dev/null 2>&1; then\n  {{ {formula_check}{brew_q} upgrade --cask yomi-app; }} >> {log} 2>&1\n  code=$?\nelse\n  echo 'yomi-app cask not installed' >> {log}\n  code=1\nfi\n[ $code -ne 0 ] && echo $code > {exit}\n{relaunch}",
-                    log = sh_quote(&log.to_string_lossy()),
-                    exit = sh_quote(&exit.to_string_lossy()),
-                )
-            }
-            "dmg" => {
-                let dmg = asset_path.ok_or_else(|| GuiError::unknown("missing DMG asset"))?;
-                let _ = app_handle.emit(
-                    "gui:update-progress",
-                    UpdateProgress {
-                        stage: "staging",
-                        downloaded: 0,
-                        total: 0,
-                    },
-                );
-                let parent = app_bundle
-                    .parent()
-                    .ok_or_else(|| GuiError::unknown("invalid app path"))?;
-                let staged = parent.join(format!(".Yomi.app.new-{pid}"));
-                let backup = parent.join(format!(".Yomi.app.old-{pid}"));
-                let _ = tokio::fs::remove_dir_all(&staged).await;
-                if let Err(e) = stage_dmg(dmg, &app_bundle, &staged).await {
-                    let _ = tokio::fs::remove_dir_all(&staged).await;
-                    return Err(e);
-                }
-                let body = format!(
-                    "rm -rf {backup}\nif ! mv {app_q} {backup} >> {log} 2>&1; then echo 1 > {exit}; {relaunch}exit 1; fi\nif mv {staged} {app_q} >> {log} 2>&1; then\n  rm -rf {backup} {dmg}\n  {relaunch}else\n  mv {backup} {app_q} >> {log} 2>&1\n  echo 1 > {exit}\n  {relaunch}exit 1\nfi\n",
-                    backup = sh_quote(&backup.to_string_lossy()),
-                    staged = sh_quote(&staged.to_string_lossy()),
-                    dmg = sh_quote(&dmg.to_string_lossy()),
-                    log = sh_quote(&log.to_string_lossy()),
-                    exit = sh_quote(&exit.to_string_lossy()),
-                );
-                staged_dir = Some(staged);
-                body
-            }
-            _ => return Err(GuiError::unknown("unsupported update method")),
-        };
-        let full = format!(
-            "#!/bin/sh\npid={pid}\nfor _ in $(seq 1 150); do kill -0 $pid 2>/dev/null || break; sleep 0.2; done\nif kill -0 $pid 2>/dev/null; then echo 'timed out waiting for Yomi to quit' >> {log}; echo 1 > {exit}; {relaunch}exit 1; fi\n{script}",
-            log = sh_quote(&log.to_string_lossy()),
-            exit = sh_quote(&exit.to_string_lossy()),
-        );
-        let script_path = std::env::temp_dir().join(format!("yomi-update-{pid}.sh"));
+        )
+    }
+
+    async fn spawn_helper_and_exit(
+        app_handle: &tauri::AppHandle,
+        full: String,
+        staged_dir: Option<PathBuf>,
+        data_dir: &Path,
+        from_version: String,
+        to_version: String,
+        method: &str,
+    ) -> Result<(), GuiError> {
+        let script_path =
+            std::env::temp_dir().join(format!("yomi-update-{}.sh", std::process::id()));
         let spawn_result = async {
             tokio::fs::write(&script_path, full).await?;
             spawn_detached_unix(&script_path)
@@ -543,7 +612,7 @@ mod imp {
         };
         let pending = PendingUpdate {
             from_version,
-            to_version: to_version.to_string(),
+            to_version,
             method: method.to_string(),
             helper_pid: child.id().unwrap_or(0),
         };
@@ -560,6 +629,113 @@ mod imp {
             handle.exit(0);
         });
         Ok(())
+    }
+
+    pub(super) async fn upgrade_brew(
+        app_handle: &tauri::AppHandle,
+        data_dir: &Path,
+        from_version: String,
+        to_version: &str,
+    ) -> Result<(), GuiError> {
+        let exe = std::env::current_exe()?;
+        let app_bundle = app_bundle_root(&exe)
+            .ok_or_else(|| GuiError::unknown("not running from an .app bundle"))?;
+        let brew = find_brew().ok_or_else(|| GuiError::unknown("Homebrew not found"))?;
+        let _ = app_handle.emit(
+            "gui:update-progress",
+            UpdateProgress {
+                stage: "installing",
+                downloaded: 0,
+                total: 0,
+            },
+        );
+
+        // Run brew while this GUI (and its daemon) is still alive; on error
+        // return to the UI without exiting or touching `pending`.
+        run_brew_upgrade(&brew, &app_bundle, data_dir, to_version).await?;
+
+        let log = log_path(data_dir);
+        let exit = exit_path(data_dir);
+        let relaunch = relaunch_script(&app_bundle, &log);
+        let pid = std::process::id();
+        let full = format!(
+            "#!/bin/sh\npid={pid}\nfor _ in $(seq 1 150); do kill -0 $pid 2>/dev/null || break; sleep 0.2; done\nif kill -0 $pid 2>/dev/null; then echo 'timed out waiting for Yomi to quit' >> {log}; echo 1 > {exit}; {relaunch}exit 1; fi\n{relaunch}",
+            log = sh_quote(&log.to_string_lossy()),
+            exit = sh_quote(&exit.to_string_lossy()),
+        );
+        spawn_helper_and_exit(
+            app_handle,
+            full,
+            None,
+            data_dir,
+            from_version,
+            to_version.to_string(),
+            "brew",
+        )
+        .await
+    }
+
+    pub(super) async fn stage_and_spawn(
+        app_handle: &tauri::AppHandle,
+        method: &str,
+        asset_path: Option<&Path>,
+        data_dir: &Path,
+        from_version: String,
+        to_version: &str,
+    ) -> Result<(), GuiError> {
+        if method != "dmg" {
+            return Err(GuiError::unknown("unsupported update method"));
+        }
+        let exe = std::env::current_exe()?;
+        let app_bundle = app_bundle_root(&exe)
+            .ok_or_else(|| GuiError::unknown("not running from an .app bundle"))?;
+        let pid = std::process::id();
+        let log = log_path(data_dir);
+        let exit = exit_path(data_dir);
+        let app_q = sh_quote(&app_bundle.to_string_lossy());
+        let relaunch = relaunch_script(&app_bundle, &log);
+        let dmg = asset_path.ok_or_else(|| GuiError::unknown("missing DMG asset"))?;
+        let _ = app_handle.emit(
+            "gui:update-progress",
+            UpdateProgress {
+                stage: "staging",
+                downloaded: 0,
+                total: 0,
+            },
+        );
+        let parent = app_bundle
+            .parent()
+            .ok_or_else(|| GuiError::unknown("invalid app path"))?;
+        let staged = parent.join(format!(".Yomi.app.new-{pid}"));
+        let backup = parent.join(format!(".Yomi.app.old-{pid}"));
+        let _ = tokio::fs::remove_dir_all(&staged).await;
+        if let Err(e) = stage_dmg(dmg, &app_bundle, &staged).await {
+            let _ = tokio::fs::remove_dir_all(&staged).await;
+            return Err(e);
+        }
+        let script = format!(
+            "rm -rf {backup}\nif ! mv {app_q} {backup} >> {log} 2>&1; then echo 1 > {exit}; {relaunch}exit 1; fi\nif mv {staged} {app_q} >> {log} 2>&1; then\n  rm -rf {backup} {dmg}\n  {relaunch}else\n  mv {backup} {app_q} >> {log} 2>&1\n  echo 1 > {exit}\n  {relaunch}exit 1\nfi\n",
+            backup = sh_quote(&backup.to_string_lossy()),
+            staged = sh_quote(&staged.to_string_lossy()),
+            dmg = sh_quote(&dmg.to_string_lossy()),
+            log = sh_quote(&log.to_string_lossy()),
+            exit = sh_quote(&exit.to_string_lossy()),
+        );
+        let full = format!(
+            "#!/bin/sh\npid={pid}\nfor _ in $(seq 1 150); do kill -0 $pid 2>/dev/null || break; sleep 0.2; done\nif kill -0 $pid 2>/dev/null; then echo 'timed out waiting for Yomi to quit' >> {log}; echo 1 > {exit}; {relaunch}exit 1; fi\n{script}",
+            log = sh_quote(&log.to_string_lossy()),
+            exit = sh_quote(&exit.to_string_lossy()),
+        );
+        spawn_helper_and_exit(
+            app_handle,
+            full,
+            Some(staged),
+            data_dir,
+            from_version,
+            to_version.to_string(),
+            method,
+        )
+        .await
     }
 
     async fn stage_dmg(dmg: &Path, current_app: &Path, staged: &Path) -> Result<(), GuiError> {
@@ -691,6 +867,17 @@ mod imp {
         None
     }
 
+    pub(super) async fn upgrade_brew(
+        _app_handle: &tauri::AppHandle,
+        _data_dir: &Path,
+        _from_version: String,
+        _to_version: &str,
+    ) -> Result<(), GuiError> {
+        Err(GuiError::unknown(
+            "Homebrew update is only available on macOS",
+        ))
+    }
+
     pub(super) async fn stage_and_spawn(
         app_handle: &tauri::AppHandle,
         method: &str,
@@ -770,6 +957,15 @@ mod imp {
 
     pub(super) async fn capability() -> UpdateCapability {
         unsupported("Automatic GUI update is not available on this platform")
+    }
+
+    pub(super) async fn upgrade_brew(
+        _app_handle: &tauri::AppHandle,
+        _data_dir: &Path,
+        _from_version: String,
+        _to_version: &str,
+    ) -> Result<(), GuiError> {
+        Err(GuiError::unknown("automatic update is not supported"))
     }
 
     pub(super) async fn stage_and_spawn(

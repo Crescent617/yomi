@@ -238,3 +238,195 @@ fn read_log_tail_decodes_msiexec_utf16le() {
     std::fs::write(&log, bytes).unwrap();
     assert_eq!(read_log_tail(&log).as_deref(), Some("fatal: disk full"));
 }
+
+#[cfg(target_os = "macos")]
+fn write_fake_app(app_bundle: &Path, version: &str) {
+    let contents = app_bundle.join("Contents");
+    std::fs::create_dir_all(&contents).unwrap();
+    std::fs::write(
+        contents.join("Info.plist"),
+        format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.yomi.gui</string><key>CFBundleShortVersionString</key><string>{version}</string></dict></plist>\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn fake_app_version(app_bundle: &Path) -> String {
+    let out = std::process::Command::new("/usr/bin/plutil")
+        .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
+        .arg(app_bundle.join("Contents/Info.plist"))
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[cfg(target_os = "macos")]
+fn write_fake_brew(dir: &Path, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join("fake-brew.sh");
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn brew_upgrade_updates_tap_then_upgrades_formula_and_cask() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("Applications/Yomi.app");
+    let data_dir = tmp.path().join("data");
+    write_fake_app(&app, "0.13.17");
+    let args_log = tmp.path().join("args.log");
+    let brew = write_fake_brew(
+        tmp.path(),
+        &format!(
+            "printf '%s\\n' \"$*\" >> {}\n\
+             if [ \"$1\" = \"update\" ]; then echo 'tap updated'; exit 0; fi\n\
+             if [ \"$1\" = \"list\" ]; then exit 0; fi\n\
+             case \" $* \" in *\" --formula \"*) echo 'formula upgraded'; exit 0 ;; esac\n\
+             echo 'Downloading Yomi 0.13.99...'\n\
+             /usr/bin/plutil -replace CFBundleShortVersionString -string '0.13.99' {}\n\
+             exit 0",
+            sh_quote(&args_log.to_string_lossy()),
+            sh_quote(&app.join("Contents/Info.plist").to_string_lossy()),
+        ),
+    );
+
+    run_brew_upgrade(&brew, &app, &data_dir, "0.13.99")
+        .await
+        .unwrap();
+
+    let calls = std::fs::read_to_string(&args_log).unwrap();
+    assert!(calls.starts_with("update\n"), "{calls}");
+    let formula_pos = calls.find("upgrade --formula yomi").unwrap();
+    let cask_pos = calls.find("upgrade --no-quit --cask yomi-app").unwrap();
+    assert!(formula_pos < cask_pos);
+    assert_eq!(fake_app_version(&app), "0.13.99");
+    let log = std::fs::read_to_string(log_path(&data_dir)).unwrap();
+    assert!(log.contains("tap updated"));
+    assert!(log.contains("formula upgraded"));
+    assert!(log.contains("Downloading Yomi 0.13.99..."));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn brew_update_failure_skips_upgrade_and_reports_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("Applications/Yomi.app");
+    let data_dir = tmp.path().join("data");
+    write_fake_app(&app, "0.13.17");
+    let args_log = tmp.path().join("args.log");
+    let brew = write_fake_brew(
+        tmp.path(),
+        &format!(
+            "printf '%s\\n' \"$*\" >> {}\n\
+             if [ \"$1\" = \"update\" ]; then echo 'tap fetch failed' >&2; exit 3; fi\n\
+             exit 0",
+            sh_quote(&args_log.to_string_lossy()),
+        ),
+    );
+
+    let err = run_brew_upgrade(&brew, &app, &data_dir, "0.13.99")
+        .await
+        .unwrap_err();
+
+    assert!(err.message.contains("tap fetch failed"), "{}", err.message);
+    let calls = std::fs::read_to_string(&args_log).unwrap();
+    assert_eq!(calls, "update\n", "{calls}");
+    assert!(!pending_path(&data_dir).exists());
+    assert!(!exit_path(&data_dir).exists());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn brew_upgrade_skips_formula_when_not_installed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("Applications/Yomi.app");
+    let data_dir = tmp.path().join("data");
+    write_fake_app(&app, "0.13.17");
+    let args_log = tmp.path().join("args.log");
+    let brew = write_fake_brew(
+        tmp.path(),
+        &format!(
+            "printf '%s\\n' \"$*\" >> {}\n\
+             if [ \"$1\" = \"update\" ]; then exit 0; fi\n\
+             if [ \"$1\" = \"list\" ]; then exit 1; fi\n\
+             /usr/bin/plutil -replace CFBundleShortVersionString -string '0.13.99' {}\n\
+             exit 0",
+            sh_quote(&args_log.to_string_lossy()),
+            sh_quote(&app.join("Contents/Info.plist").to_string_lossy()),
+        ),
+    );
+
+    run_brew_upgrade(&brew, &app, &data_dir, "0.13.99")
+        .await
+        .unwrap();
+
+    let calls = std::fs::read_to_string(&args_log).unwrap();
+    assert!(calls.contains("list --formula yomi"), "{calls}");
+    assert!(!calls.contains("upgrade --formula yomi"), "{calls}");
+    assert!(calls.contains("upgrade --no-quit --cask yomi-app"));
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn brew_upgrade_failure_reports_log_tail_and_leaves_no_pending_or_exit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("Applications/Yomi.app");
+    let data_dir = tmp.path().join("data");
+    write_fake_app(&app, "0.13.17");
+    let brew = write_fake_brew(
+        tmp.path(),
+        "if [ \"$1\" = \"update\" ]; then exit 0; fi\n\
+         if [ \"$1\" = \"list\" ]; then exit 1; fi\n\
+         echo 'App Management permission denied: cannot update /Applications/Yomi.app' >&2\n\
+         echo 'Then run this command again.' >&2\n\
+         exit 1",
+    );
+
+    let err = run_brew_upgrade(&brew, &app, &data_dir, "0.13.99")
+        .await
+        .unwrap_err();
+
+    assert!(
+        err.message.contains("App Management permission denied"),
+        "{}",
+        err.message
+    );
+    assert!(
+        err.message.contains("Then run this command again."),
+        "{}",
+        err.message
+    );
+    assert_eq!(fake_app_version(&app), "0.13.17");
+    assert!(!pending_path(&data_dir).exists());
+    assert!(!exit_path(&data_dir).exists());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn brew_upgrade_rejects_when_disk_version_did_not_reach_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = tmp.path().join("Applications/Yomi.app");
+    let data_dir = tmp.path().join("data");
+    write_fake_app(&app, "0.13.17");
+    let brew = write_fake_brew(
+        tmp.path(),
+        "if [ \"$1\" = \"update\" ]; then exit 0; fi\n\
+         if [ \"$1\" = \"list\" ]; then exit 1; fi\n\
+         echo 'Warning: yomi-app 0.13.17 is already installed and up-to-date.'\n\
+         exit 0",
+    );
+
+    let err = run_brew_upgrade(&brew, &app, &data_dir, "0.13.99")
+        .await
+        .unwrap_err();
+
+    assert!(err.message.contains("0.13.17"), "{}", err.message);
+    assert!(err.message.contains("0.13.99"), "{}", err.message);
+    assert!(!pending_path(&data_dir).exists());
+    assert!(!exit_path(&data_dir).exists());
+}

@@ -568,7 +568,7 @@ export interface UpdateAsset {
 }
 
 export interface UpdateProgress {
-  stage: "downloading" | "verifying" | "staging" | "restarting";
+  stage: "downloading" | "verifying" | "installing" | "staging" | "restarting";
   downloaded: number;
   total: number;
 }
