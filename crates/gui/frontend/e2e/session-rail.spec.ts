@@ -89,7 +89,7 @@ async function stubFileReads(page: Page) {
             subagents: [],
           };
         }
-        if (cmd === "get_messages") return [];
+        if (cmd === "get_messages") return { messages: [], next_cursor: null };
         if (cmd === "get_todos") return { todos: [] };
         if (cmd === "list_subagents") return [];
         return null;

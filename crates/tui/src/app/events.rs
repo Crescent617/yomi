@@ -413,8 +413,9 @@ impl Model {
                 // compaction) — reload the full history from the kernel.
                 Event::Agent(kernel::event::AgentEvent::MessageReplaced { .. }) => {
                     let sid = kernel::types::SessionId::from(self.session_id.clone());
-                    match self.kernel.list_messages(&sid).await {
-                        Ok(session_messages) => {
+                    match self.kernel.list_messages(&sid, None, None).await {
+                        Ok(page) => {
+                            let session_messages = page.messages;
                             let context_window = self.context_window;
                             let total_tokens = crate::app::calc_token_usage(&session_messages);
                             // 三处推值共享同一份缓存：/ctx 与换模型后的

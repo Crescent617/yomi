@@ -219,6 +219,49 @@ fn resolve_channel_session_defaults_is_group_true() {
 }
 
 #[test]
+fn list_messages_without_pagination_matches_legacy_wire_bytes() {
+    let method = ReqMethod::ListMessages {
+        session_id: "sess_1".to_string(),
+        before: None,
+        limit: None,
+    };
+    assert_eq!(
+        serde_json::to_string(&method).unwrap(),
+        r#"{"list_messages":{"session_id":"sess_1"}}"#
+    );
+    assert_eq!(
+        serde_json::from_str::<ReqMethod>(r#"{"list_messages":{"session_id":"sess_1"}}"#).unwrap(),
+        method
+    );
+}
+
+#[test]
+fn list_messages_pagination_fields_round_trip() {
+    let method = ReqMethod::ListMessages {
+        session_id: "sess_1".to_string(),
+        before: Some("12345".to_string()),
+        limit: Some(60),
+    };
+    let json = serde_json::to_string(&method).unwrap();
+    assert_eq!(
+        json,
+        r#"{"list_messages":{"session_id":"sess_1","before":"12345","limit":60}}"#
+    );
+    assert_eq!(serde_json::from_str::<ReqMethod>(&json).unwrap(), method);
+    // 只带 limit 不带 before（首屏尾页）同样合法。
+    let tail: ReqMethod =
+        serde_json::from_str(r#"{"list_messages":{"session_id":"sess_1","limit":60}}"#).unwrap();
+    assert_eq!(
+        tail,
+        ReqMethod::ListMessages {
+            session_id: "sess_1".to_string(),
+            before: None,
+            limit: Some(60),
+        }
+    );
+}
+
+#[test]
 fn channel_event_frame_round_trips_with_type_tag() {
     let msg = WireMsg::ChannelEvent(crate::channels::ChannelWireEvent {
         channel: "bot".to_string(),

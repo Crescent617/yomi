@@ -33,6 +33,19 @@ pub struct PaginatedSessions {
     pub next_cursor: Option<String>,
 }
 
+/// 分页默认页大小（传了 `before` 但未传 `limit` 时使用）。
+/// 首屏与翻页最多 40 条可见消息（纯问答约 20 轮，足够铺满并留出向上滚动余量，
+/// 又只渲染几十个气泡保证快速出首屏）。
+pub const DEFAULT_MESSAGE_PAGE_LIMIT: usize = 40;
+
+/// 分页读取会话消息的结果（时间正序排列的一段连续历史）。
+/// `next_cursor` 为 `None` 表示更早已经读完。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PaginatedMessages {
+    pub messages: Vec<crate::types::SessionMessage>,
+    pub next_cursor: Option<String>,
+}
+
 /// Raw, unformatted byte range from a session JSONL file.
 pub type SessionJsonlChunk = crate::utils::file_chunk::FileChunk;
 
@@ -240,10 +253,14 @@ pub trait KernelApi: Send + Sync {
         session_id: &SessionId,
         scope: crate::comms::MailboxScope,
     ) -> Result<usize>;
+    /// 查询会话消息。`before` 与 `limit` 都省略时返回全量历史（`next_cursor` 为 None）；
+    /// 传了任一参数时按页返回最新或更早的一段（`next_cursor` 为下一页游标）。
     async fn list_messages(
         &self,
         session_id: &SessionId,
-    ) -> Result<Vec<crate::types::SessionMessage>>;
+        before: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<PaginatedMessages>;
     async fn read_session_jsonl(
         &self,
         session_id: &SessionId,

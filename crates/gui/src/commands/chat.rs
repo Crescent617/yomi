@@ -206,15 +206,15 @@ pub async fn unsubscribe(
 pub async fn get_messages(
     state: State<'_, AppState>,
     session_id: String,
-) -> Result<Vec<serde_json::Value>, GuiError> {
+    before: Option<String>,
+    limit: Option<usize>,
+) -> Result<kernel::client::PaginatedMessages, GuiError> {
     let coord = state.kernel_snapshot();
     let sid = SessionId::from(session_id);
-    let messages = coord.list_messages(&sid).await.map_err(GuiError::kernel)?;
-    let values: Vec<_> = messages
-        .into_iter()
-        .map(serde_json::to_value)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(values)
+    coord
+        .list_messages(&sid, before.as_deref(), limit)
+        .await
+        .map_err(GuiError::kernel)
 }
 
 #[tauri::command(rename_all = "snake_case")]

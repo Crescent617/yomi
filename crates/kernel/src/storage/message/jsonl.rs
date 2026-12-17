@@ -1,7 +1,7 @@
 //! JSON Lines implementation of `MessageStore`
 
 use super::{storage_err, MessageStore};
-use crate::types::{Message, Result};
+use crate::types::{Message, Result, SessionMessage};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
 use tokio::fs::{self, File};
@@ -143,6 +143,20 @@ impl MessageStore for JsonlMessageStore {
             .map_err(|e| storage_err(e.to_string()))?;
 
         Ok(())
+    }
+
+    async fn get_window(
+        &self,
+        session_id: &str,
+        before: Option<String>,
+        limit: usize,
+    ) -> Result<(Vec<SessionMessage>, Option<String>)> {
+        let path = self.file_path(session_id);
+        tokio::task::spawn_blocking(move || {
+            super::window::read_session_window_file(&path, before, limit)
+        })
+        .await
+        .map_err(|e| storage_err(format!("window reader task failed: {e}")))?
     }
 }
 

@@ -58,6 +58,8 @@ export interface GuiPreferences {
   chat: {
     homeModel: string | null;
     autoScroll: boolean;
+    /** 开启后先加载尾页、向上按需拉更早历史；默认关闭，沿用全量加载。 */
+    paginateHistory: boolean;
     auto_approve_level: PermissionLevel | null;
     activityGroupExpansion: ActivityGroupExpansionPreference;
   };
@@ -116,6 +118,7 @@ export const defaultGuiPreferences: GuiPreferences = {
   chat: {
     homeModel: null,
     autoScroll: true,
+    paginateHistory: false,
     auto_approve_level: null,
     activityGroupExpansion: "while_running",
   },
@@ -256,6 +259,10 @@ function normalizeGuiPreferences(
       homeModel: value?.chat?.homeModel ?? defaultGuiPreferences.chat.homeModel,
       autoScroll:
         value?.chat?.autoScroll ?? defaultGuiPreferences.chat.autoScroll,
+      paginateHistory:
+        typeof value?.chat?.paginateHistory === "boolean"
+          ? value.chat.paginateHistory
+          : defaultGuiPreferences.chat.paginateHistory,
       auto_approve_level: normalizePermissionLevel(
         value?.chat?.auto_approve_level,
       ),
@@ -334,6 +341,7 @@ async function loadLegacyPreferences(s: Store): Promise<GuiPreferences> {
     chat: {
       homeModel: legacyHomeModel,
       autoScroll: defaultGuiPreferences.chat.autoScroll,
+      paginateHistory: defaultGuiPreferences.chat.paginateHistory,
       auto_approve_level: defaultGuiPreferences.chat.auto_approve_level,
       activityGroupExpansion: defaultGuiPreferences.chat.activityGroupExpansion,
     },

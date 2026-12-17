@@ -485,11 +485,26 @@ impl KernelApi for RemoteKernel {
     async fn list_messages(
         &self,
         session_id: &SessionId,
-    ) -> Result<Vec<crate::types::SessionMessage>> {
-        self.call_json(ReqMethod::ListMessages {
-            session_id: session_id.0.to_string(),
-        })
-        .await
+        before: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<crate::client::PaginatedMessages> {
+        let value: serde_json::Value = self
+            .call(ReqMethod::ListMessages {
+                session_id: session_id.0.to_string(),
+                before: before.map(str::to_owned),
+                limit,
+            })
+            .await?;
+        // 老 daemon 不认识分页字段（serde 忽略未知字段）会照常返回全量数组；
+        // 不带分页参数的调用在新 daemon 上也返回数组。统一包装成全量页返回。
+        if value.is_array() {
+            let messages = serde_json::from_value(value)?;
+            return Ok(crate::client::PaginatedMessages {
+                messages,
+                next_cursor: None,
+            });
+        }
+        Ok(serde_json::from_value(value)?)
     }
 
     async fn get_session(&self, session_id: &SessionId) -> Result<crate::types::SessionResponse> {

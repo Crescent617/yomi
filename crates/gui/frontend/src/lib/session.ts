@@ -1,5 +1,5 @@
 import * as api from "./api";
-import type { SessionMessage } from "./api";
+import type { PaginatedMessages, SessionMessage } from "./api";
 import type { TaggedContentBlock } from "./types";
 import { refreshMailbox } from "./mailbox.svelte";
 import { closeBtwCard } from "./btw.svelte";
@@ -18,6 +18,7 @@ import {
   type SessionState,
 } from "./state.svelte";
 import { applySessionPhaseIfUnchanged } from "./session-phase";
+import { guiPreferences } from "./settings.svelte";
 import { sendNotification } from "@tauri-apps/plugin-notification";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
@@ -133,6 +134,10 @@ export function createSessionState(
     messages: [],
     message_rewrite_revision: 0,
     messages_loaded: false,
+    history_cursor: null,
+    history_loading_older: false,
+    history_gen: 0,
+    history_paginated: false,
     phase: "idle",
     phase_revision: 0,
     checkpoints: [],
@@ -203,11 +208,59 @@ export function upsertSession(session: SessionState) {
   }
 }
 
+/** 初始首屏与手动翻一页的目标可见消息数：约 20 轮问答，能快速出首屏又留出几屏向上滚动余量。 */
+export const MESSAGE_PAGE_SIZE = 40;
+/** 收藏跳转时单批向前拉取的可见消息数（比手动翻页大，减少大跨度跳转的往返次数）。 */
+const JUMP_PAGE_LIMIT = 120;
+
+/** 分页开关关闭时 `limit` 传 `null`：后端按原行为返回全量历史，`next_cursor` 为 null。 */
+export function initialPageLimit(): number | null {
+  return guiPreferences.chat.paginateHistory ? MESSAGE_PAGE_SIZE : null;
+}
+
+/**
+ * 用新拉到的尾页整体替换会话窗口（初次加载、compact/`MessageReplaced`、开关模式对齐、新建会话预拉）。
+ * `paginated` 记录本次窗口是按分页尾页（true）还是全量（false）装载，供设置开关切换时判断是否对齐。
+ * 推进 `history_gen`：凡在旧窗口上发出的在飞翻页请求，回来后都会被丢弃。
+ * 消息解析与 `token_usage` 计算沿用 `loadSessionMessages` 的既有规则。
+ */
+export function replaceHistoryWindow(
+  session: SessionState,
+  page: PaginatedMessages,
+  paginated: boolean,
+): void {
+  loadSessionMessages(session.id, page.messages);
+  session.history_cursor = page.next_cursor;
+  session.history_loading_older = false;
+  session.history_paginated = paginated;
+  session.history_gen += 1;
+}
+
+/** 发起一次尾页加载时的模式与请求参数（快照，避免在飞期间开关变化导致窗口内容与标记错位）。 */
+function tailRequestArgs(): { paginated: boolean; limit: number | null } {
+  const paginated = guiPreferences.chat.paginateHistory;
+  return { paginated, limit: paginated ? MESSAGE_PAGE_SIZE : null };
+}
+
+const tailLoadSeqBySession = new Map<string, number>();
+
+function beginTailLoad(sessionId: string): number {
+  const seq = (tailLoadSeqBySession.get(sessionId) ?? 0) + 1;
+  tailLoadSeqBySession.set(sessionId, seq);
+  return seq;
+}
+
+function isLatestTailLoad(sessionId: string, seq: number): boolean {
+  return tailLoadSeqBySession.get(sessionId) === seq;
+}
+
 async function hydrateSession(sessionId: string, session: SessionState) {
   const phaseRevisionAtRequest = session.phase_revision;
-  const [info, msgs, todos] = await Promise.all([
+  const { paginated, limit } = tailRequestArgs();
+  const tailSeq = beginTailLoad(sessionId);
+  const [info, page, todos] = await Promise.all([
     api.getSession(sessionId),
-    api.getMessages(sessionId),
+    api.getMessages(sessionId, null, limit),
     api.getTodos(sessionId).catch(() => ({ todos: [] })),
     refreshSubagents(sessionId),
   ]);
@@ -224,7 +277,200 @@ async function hydrateSession(sessionId: string, session: SessionState) {
   session.updated_at = info.updated_at;
   session.todos = todos.todos;
   syncSessionStatus(sessionId, info, phaseRevisionAtRequest);
-  loadSessionMessages(sessionId, msgs);
+  // 在飞期间若已有更晚发起的尾页加载落地（compact/clear/loadLatestMessages），丢弃旧快照。
+  if (isLatestTailLoad(sessionId, tailSeq)) {
+    applyTailPage(session, page, paginated);
+  }
+}
+
+/**
+ * 把新拉到的最新尾页放进 `session`（`paginated` 为本次拉取时的模式快照）。
+ * - 非分页拉取 / 首次加载：整窗替换并采用尾页游标。
+ * - 分页开启的重访（窗口已加载，且 `tail[0]` 仍在旧窗口里）：保留 `tail[0]` 之前的前缀
+ *   （剔除其中出现在新尾页里的 id 防止重叠重复），后接新尾页，游标保持原值——
+ *   窗口仍是连到最新尾部的连续后缀，且已翻到顶的全量窗口（游标为 null）不会因重访缩回一页。
+ *   若新尾页第一条不在旧窗口（中间错过太多或历史已改写），退回整窗替换，不挖洞。
+ */
+function applyTailPage(
+  session: SessionState,
+  page: PaginatedMessages,
+  paginated: boolean,
+): void {
+  const tail = parseSessionMessages(page.messages);
+  const canMerge =
+    paginated &&
+    session.messages_loaded &&
+    tail.length > 0 &&
+    session.messages.some((m) => m.id === tail[0].id);
+  if (!canMerge) {
+    replaceHistoryWindow(session, page, paginated);
+    return;
+  }
+
+  const idx = session.messages.findIndex((m) => m.id === tail[0].id);
+  const tailIds = new Set(tail.map((m) => m.id));
+  const prefix = session.messages
+    .slice(0, idx)
+    .filter((m) => !tailIds.has(m.id));
+  const merged = [...prefix, ...tail];
+  const unchanged =
+    merged.length === session.messages.length &&
+    merged.every(
+      (m, i) =>
+        m.id === session.messages[i].id &&
+        m.created_at === session.messages[i].created_at,
+    );
+  if (!unchanged) {
+    session.messages = merged;
+    session.message_rewrite_revision += 1;
+  }
+  session.history_paginated = true;
+  // 与 loadSessionMessages 的补齐规则一致：仅在当前无 token_usage 时用尾页读数补，
+  // 不在流式中拿旧持久化 usage 覆盖实时读数。
+  let latestTokenUsage: SessionState["token_usage"];
+  for (let i = tail.length - 1; i >= 0; i--) {
+    const m = tail[i];
+    if (m.type === "assistant" && m.token_usage) {
+      latestTokenUsage = {
+        ...m.token_usage,
+        context_window: session.token_usage?.context_window,
+      };
+      break;
+    }
+  }
+  // 只在当前无读数时补（与 loadSessionMessages 一致），不用旧的持久化 usage 覆盖实时流式读数。
+  if (latestTokenUsage !== undefined && session.token_usage === undefined) {
+    session.token_usage = latestTokenUsage;
+  }
+  session.messages_loaded = true;
+}
+
+/**
+ * 重拉最新一页并整窗替换（用于 `MessageReplaced`：compact 改写、/undo、/clear、checkpoint 回滚，
+ * 以及偏好开关切换后的窗口模式对齐）。旧窗口前缀可能已被截断/改写，绝不拼回旧前缀；
+ * 与 `hydrateSession` 共享尾页序号，保证只有最后发起的尾页请求落地。
+ */
+export async function loadLatestMessages(sessionId: string): Promise<void> {
+  const seq = beginTailLoad(sessionId);
+  const { paginated, limit } = tailRequestArgs();
+  const page = await api.getMessages(sessionId, null, limit);
+  if (!isLatestTailLoad(sessionId, seq)) return;
+  const session = getSession(sessionId);
+  if (!session) return;
+  replaceHistoryWindow(session, page, paginated);
+}
+
+/** 把更早一页解析出的消息去重后前插进当前窗口；代次不符直接丢弃。 */
+function prependWindow(
+  sessionId: string,
+  expectedGen: number,
+  expectedCursor: string,
+  rawOlder: SessionMessage[],
+  nextCursor: string | null,
+): number {
+  const cur = getSession(sessionId);
+  if (!cur || cur.history_gen !== expectedGen) return 0;
+  const existingIds = new Set(cur.messages.map((m) => m.id));
+  const seen = new Set<string>();
+  const fresh = parseSessionMessages(rawOlder).filter((m) => {
+    if (existingIds.has(m.id) || seen.has(m.id)) return false;
+    seen.add(m.id);
+    return true;
+  });
+  if (fresh.length > 0) {
+    // 只往头部前插，绝不动尾部：在飞期间 `Stopped` flush、用户新消息或流式追加
+    // 可能已往 `session.messages` 尾部写过新条目，直接 `slice` 拼接尾部会丢它们。
+    cur.messages = [...fresh, ...cur.messages];
+    // DisplayItemProjection 只往后增量消费，prepend 必须触发整体重投影（跨页 action_group 合并）。
+    cur.message_rewrite_revision += 1;
+  }
+  // 游标推进或确认仍在原游标位置才回写；next_cursor 原样不动时视为读到底，防死循环。
+  if (fresh.length > 0 || cur.history_cursor === expectedCursor) {
+    cur.history_cursor =
+      nextCursor === expectedCursor && fresh.length === 0 ? null : nextCursor;
+  }
+  // 不更新 token_usage：它描述当前上下文尾部占用，不能被更早一页的旧值覆盖。
+  return fresh.length;
+}
+
+const inflightOlderPages = new Map<
+  string,
+  { gen: number; promise: Promise<number> }
+>();
+
+/**
+ * 向前拉一页更早历史并前插进 `session.messages`。同一时刻每会话同一代次只有一次请求在飞，
+ * 并发调用共享同一个 Promise；代次已变的旧请求不占新代次的单飞位。
+ * 返回本次实际新增的解析后消息条数。分页开关关闭或 `history_cursor` 为 null 时立即返回 0。
+ */
+export function loadOlderMessages(
+  sessionId: string,
+  limit: number = MESSAGE_PAGE_SIZE,
+): Promise<number> {
+  const session = getSession(sessionId);
+  if (
+    !session ||
+    !session.history_cursor ||
+    !guiPreferences.chat.paginateHistory
+  ) {
+    return Promise.resolve(0);
+  }
+  const gen = session.history_gen;
+  const existing = inflightOlderPages.get(sessionId);
+  if (existing && existing.gen === gen) return existing.promise;
+
+  const cursor = session.history_cursor;
+  session.history_loading_older = true;
+
+  const run = (async () => {
+    try {
+      const page = await api.getMessages(sessionId, cursor, limit);
+      return prependWindow(
+        sessionId,
+        gen,
+        cursor,
+        page.messages,
+        page.next_cursor,
+      );
+    } finally {
+      const curEntry = inflightOlderPages.get(sessionId);
+      if (curEntry && curEntry.gen === gen) {
+        inflightOlderPages.delete(sessionId);
+        const cur = getSession(sessionId);
+        if (cur) cur.history_loading_older = false;
+      }
+    }
+  })();
+
+  inflightOlderPages.set(sessionId, { gen, promise: run });
+  return run;
+}
+
+/**
+ * 为跳到指定消息（如收藏）逐批往前翻，直到 `messageId` 已在窗口内、翻到最早一条、
+ * 游标不再前进或 `signal` 中止。复用 `loadOlderMessages` 的单飞与去重逻辑，
+ * 因此每一步窗口都是连续后缀；中止只停止继续拉取，不回滚已前插的正常历史。
+ */
+export async function loadUntilMessageLoaded(
+  sessionId: string,
+  messageId: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (!guiPreferences.chat.paginateHistory) {
+    return !!getSession(sessionId)?.messages.some((m) => m.id === messageId);
+  }
+  const seenCursors = new Set<string>();
+  for (let i = 0; i < 2000; i++) {
+    if (signal?.aborted) return false;
+    const s = getSession(sessionId);
+    if (!s || !guiPreferences.chat.paginateHistory) return false;
+    if (s.messages.some((m) => m.id === messageId)) return true;
+    const cursor = s.history_cursor;
+    if (!cursor || seenCursors.has(cursor)) return false;
+    seenCursors.add(cursor);
+    await loadOlderMessages(sessionId, JUMP_PAGE_LIMIT);
+  }
+  return !!getSession(sessionId)?.messages.some((m) => m.id === messageId);
 }
 
 export async function loadSessionData(sessionId: string) {
@@ -430,13 +676,7 @@ export function closeTab(session: SessionState, tabId: string) {
 
 // ── Message loading ──────────────────────────────────────────────────────
 
-export function loadSessionMessages(
-  session_id: string,
-  messages: SessionMessage[],
-) {
-  const session = getSession(session_id);
-  if (!session) return;
-
+export function parseSessionMessages(messages: SessionMessage[]): Message[] {
   const parsedMessages: Message[] = [];
   for (const m of messages) {
     switch (m.kind) {
@@ -499,6 +739,17 @@ export function loadSessionMessages(
       }
     }
   }
+  return parsedMessages;
+}
+
+export function loadSessionMessages(
+  session_id: string,
+  messages: SessionMessage[],
+) {
+  const session = getSession(session_id);
+  if (!session) return;
+
+  const parsedMessages = parseSessionMessages(messages);
 
   // The reloaded history is authoritative: when no assistant message
   // carries token_usage (post-/clear the history is empty; post-/compact
