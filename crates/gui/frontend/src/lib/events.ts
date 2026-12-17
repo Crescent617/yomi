@@ -21,7 +21,7 @@ import {
   sendDesktopNotification,
   refreshCheckpoints,
   appendSessionMessages,
-  loadSessionMessages,
+  loadLatestMessages,
 } from "./session";
 
 // ── Event helpers ────────────────────────────────────────────────────────
@@ -278,14 +278,13 @@ function handleModelEvent(session: SessionState, event: ModelChunk): boolean {
     const active = event.compacting.active;
     if (!active) {
       streamingMessages[session.id] = [];
-      api
-        .getMessages(session.id)
-        .then((msgs) => {
-          loadSessionMessages(session.id, msgs);
-        })
-        .catch((e: Error) =>
-          console.error("Failed to reload messages after compaction:", e),
-        );
+      // 这里在 handle_compaction_result 落盘前发出：compact 失败、取消或历史未改写时
+      // 不会发 `MessageReplaced`，必须在这里重拉把已持久化的尾部补回（开关关闭时 limit=null
+      // 拉全量，与原版一致）；若随后 compact 成功改写，`MessageReplaced` 还会再触发一次
+      // `loadLatestMessages`（loadLatestMessages 内按 seq 只采纳最后发起的结果）。
+      loadLatestMessages(session.id).catch((e: Error) =>
+        console.error("Failed to reload messages after compaction:", e),
+      );
     }
     return true;
   } else if (event.error) {
@@ -587,12 +586,9 @@ function handleAgentEvent(session: SessionState, event: AgentEvent): boolean {
   } else if (event.message_replaced !== undefined) {
     streamingMessages[session.id] = [];
     setSessionPhase(session, "idle");
-    api
-      .getMessages(session.id)
-      .then((msgs) => loadSessionMessages(session.id, msgs))
-      .catch((e: Error) =>
-        console.error("Failed to reload messages after MessageReplaced:", e),
-      );
+    loadLatestMessages(session.id).catch((e: Error) =>
+      console.error("Failed to reload messages after MessageReplaced:", e),
+    );
     refreshCheckpoints(session.id);
     showNotification("Session message replaced", "info");
     return true;

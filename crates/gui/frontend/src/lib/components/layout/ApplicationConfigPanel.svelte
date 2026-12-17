@@ -590,6 +590,28 @@
               class="h-4 w-4 accent-primary"
             />
           </label>
+          <label
+            class="flex cursor-pointer items-center justify-between gap-4 border-t border-border px-4 py-3.5"
+          >
+            <div>
+              <div class="text-sm text-foreground">Paginate chat history</div>
+              <div class="text-xs text-muted-foreground">
+                Load the newest messages first and fetch older ones as you
+                scroll up.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              aria-label="Paginate chat history"
+              checked={guiPreferences.chat.paginateHistory}
+              onchange={(event) =>
+                update(
+                  (value) =>
+                    (value.chat.paginateHistory = event.currentTarget.checked),
+                )}
+              class="h-4 w-4 accent-primary"
+            />
+          </label>
           <div
             class="flex flex-col gap-3 border-t border-border px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
           >

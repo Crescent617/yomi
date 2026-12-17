@@ -29,6 +29,11 @@
   } from "./search-highlight";
   import { hasOpenModal } from "../../modal-stack";
   import { tick } from "svelte";
+  import {
+    loadLatestMessages,
+    loadOlderMessages,
+    loadUntilMessageLoaded,
+  } from "../../session";
   import type { ActivityGroupOverride } from "./activity-expansion";
 
   const activeSession = $derived(getActiveSession());
@@ -216,6 +221,119 @@
     releaseAfterLoad = false;
   }
 
+  // ── Paginated history (older pages above the loaded window) ──────────
+  // 前插发生在列表上方：以当前视口顶部可见的 `[data-message-id]` 元素为锚点，
+  // 前插完成后把该元素拉回原来的屏幕偏移（用 += 调整差值，加载期间用户自己滚过、
+  // 或下方流式内容增长都不会把视口带偏）；锚点元素不在 DOM 时退回 scrollHeight 差值。
+  const SEARCH_PAGE_LIMIT = 300;
+  interface ScrollAnchor {
+    id: string | null;
+    offset: number;
+    fallbackTop: number;
+    fallbackHeight: number;
+  }
+
+  function captureScrollAnchor(): ScrollAnchor | null {
+    const container = scrollContainer;
+    const content = messageContent;
+    if (!container || !content) return null;
+    const containerRect = container.getBoundingClientRect();
+    const fallbackTop = container.scrollTop;
+    const fallbackHeight = container.scrollHeight;
+    const nodes = content.querySelectorAll<HTMLElement>("[data-message-id]");
+    for (const el of nodes) {
+      const rect = el.getBoundingClientRect();
+      if (rect.bottom > containerRect.top) {
+        const id = el.getAttribute("data-message-id");
+        if (id) {
+          return {
+            id,
+            offset: rect.top - containerRect.top,
+            fallbackTop,
+            fallbackHeight,
+          };
+        }
+      }
+    }
+    return { id: null, offset: 0, fallbackTop, fallbackHeight };
+  }
+
+  function restoreScrollAnchor(anchor: ScrollAnchor | null) {
+    const container = scrollContainer;
+    if (!container || !anchor) return;
+    if (anchor.id) {
+      const el = messageContent?.querySelector<HTMLElement>(
+        `[data-message-id="${CSS.escape(anchor.id)}"]`,
+      );
+      if (el) {
+        const newOffset =
+          el.getBoundingClientRect().top -
+          container.getBoundingClientRect().top;
+        container.scrollTop += newOffset - anchor.offset;
+        return;
+      }
+    }
+    container.scrollTop =
+      anchor.fallbackTop + (container.scrollHeight - anchor.fallbackHeight);
+  }
+
+  function maybeAutoLoadOlder() {
+    const session = activeSession;
+    if (
+      !guiPreferences.chat.paginateHistory ||
+      !scrollContainer ||
+      !session ||
+      messagesLoading ||
+      !session.history_cursor ||
+      session.history_loading_older ||
+      hasOpenModal()
+    ) {
+      return;
+    }
+    // 两条路：1) 内容还没撑满一屏（例如折叠后很矮的工具组），先把上方历史补到铺满容器；
+    // 2) 用户已离开底部跟随（!pinned）并滚到顶部附近（滚轮/拖滚动条/触摸/键盘均可落到此处）。
+    const underfilled =
+      scrollContainer.scrollHeight <= scrollContainer.clientHeight + 1;
+    if (underfilled || (!pinned && scrollContainer.scrollTop < 200)) {
+      void handleLoadOlder(underfilled && pinned);
+    }
+  }
+
+  // keepPin 仅用于欠屏补高且原本就在底部跟随的场景；手动翻页/上滚翻页保持锚点不释放跟随。
+  async function handleLoadOlder(keepPin = false) {
+    const session = activeSession;
+    if (
+      !guiPreferences.chat.paginateHistory ||
+      !session ||
+      session.history_loading_older ||
+      !session.history_cursor
+    ) {
+      return;
+    }
+    const sessionId = session.id;
+    if (!keepPin) {
+      releasePin();
+      isNearBottom = false;
+    }
+    const anchor = captureScrollAnchor();
+    try {
+      await loadOlderMessages(sessionId);
+    } catch (e) {
+      console.error("Failed to load older messages:", e);
+      return;
+    }
+    await tick();
+    if (activeSession?.id === sessionId) {
+      // 在飞期间用户若滚回底部重新建立了 pin，则直接吸底；否则按前插前元素锚点复原阅读位置。
+      if (pinned) {
+        glueToBottom();
+      } else {
+        restoreScrollAnchor(anchor);
+        syncGeomBaseline();
+      }
+    }
+  }
+
   // ── Find in chat (⌘F) ──────────────────────────────────────────────
   // Data-level match counting over the session's message text (cheap,
   // covers collapsed blocks); the active match is highlighted through
@@ -248,6 +366,83 @@
     clampActiveIndex(searchActiveIndex, searchMatches.length),
   );
 
+  // ⌘F searches should cover the whole transcript, not just the loaded
+  // window: once a non-empty query is open (and pagination is on), page
+  // older history in behind the scenes until the cursor runs out or the
+  // search closes/changes. Each batch restores the viewport anchor so
+  // background prepends never shove the user's reading position around.
+  $effect(() => {
+    const open = searchOpen;
+    const q = searchQuery.trim();
+    const sessionId = activeSession?.id;
+    const paginate = guiPreferences.chat.paginateHistory;
+    if (!open || !q || !sessionId || !paginate) return;
+    let cancelled = false;
+    const timer = setTimeout(() => {
+      const run = async () => {
+        for (let batch = 0; batch < 2000 && !cancelled; batch++) {
+          const hasCursor = untrack(() => {
+            const s = getActiveSession();
+            return !!s && s.id === sessionId && !!s.history_cursor;
+          });
+          if (!hasCursor) return;
+
+          const anchor = captureScrollAnchor();
+          const { prevCount, currentMatch } = untrack(() => {
+            const list = searchMatches;
+            const idx = clampActiveIndex(searchActiveIndex, list.length);
+            return {
+              prevCount: list.length,
+              currentMatch: list.length > 0 ? list[idx] : null,
+            };
+          });
+          let failed = false;
+          try {
+            await loadOlderMessages(sessionId, SEARCH_PAGE_LIMIT);
+          } catch (e) {
+            console.error("Failed to load older messages for search:", e);
+            failed = true;
+          }
+          // `searchMatches` 是纯数据派生，session.messages 前插后此处已能读到新列表。
+          const after = untrack(() => ({
+            list: searchMatches,
+            index: searchActiveIndex,
+          }));
+          if (!cancelled && currentMatch) {
+            const nextIdx = after.list.findIndex(
+              (m) =>
+                m.message_id === currentMatch.message_id &&
+                m.occurrence === currentMatch.occurrence,
+            );
+            if (nextIdx >= 0) searchActiveIndex = nextIdx;
+          }
+          const foundFirstFromEmpty =
+            !cancelled && prevCount === 0 && after.list.length > 0;
+          await tick();
+          if (!cancelled && activeSession?.id === sessionId) {
+            if (foundFirstFromEmpty && after.list.length > 0) {
+              // 初始 0 匹配时 `searchActiveIndex` 本来就是 0（没变），跳转 effect 不会重跑；
+              // 这里直接滚到新出现的第一批匹配中的当前项，并同步 lastJumpKey 防二次跳。
+              const m =
+                after.list[clampActiveIndex(after.index, after.list.length)];
+              lastJumpKey = `${m.message_id}#${m.occurrence}`;
+              scrollToMatch(m);
+            } else {
+              restoreScrollAnchor(anchor);
+              syncGeomBaseline();
+            }
+          }
+          if (failed) return;
+        }
+      };
+      void run();
+    }, 200);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  });
+
   function openSearch() {
     if (!activeSession) return;
     if (searchOpen) {
@@ -259,6 +454,7 @@
         ? document.activeElement
         : null;
     searchActiveIndex = 0;
+    lastJumpKey = "";
     searchOpen = true;
   }
 
@@ -311,14 +507,16 @@
   }
 
   // Jump on query edits (reset to the first match) and on explicit
-  // next/previous steps — but NOT on match-count churn from streaming,
-  // which would yank the view mid-read. The reset lives apart from the
-  // jump effect so stepping never re-fires it.
+  // next/previous steps — but NOT on match-count churn from streaming or
+  // background history prepends (the loop keeps `searchActiveIndex` on the
+  // same match; `lastJumpKey` dedupes by match identity rather than index).
   let searchLastQuery = "";
+  let lastJumpKey = "";
   $effect(() => {
     if (searchQuery !== searchLastQuery) {
       searchLastQuery = searchQuery;
       searchActiveIndex = 0;
+      lastJumpKey = "";
     }
   });
   $effect(() => {
@@ -327,10 +525,14 @@
     const index = searchActiveIndex;
     const matches = untrack(() => searchMatches);
     if (!query.trim() || matches.length === 0) {
+      lastJumpKey = "";
       clearSearchHighlight();
       return;
     }
     const match = matches[clampActiveIndex(index, matches.length)];
+    const key = `${match.message_id}#${match.occurrence}`;
+    if (key === lastJumpKey) return;
+    lastJumpKey = key;
     void tick().then(() => {
       // 回调落地时搜索可能已关、查询可能已改——过期跳转一律作废，
       // 否则关闭/换词后又被旧回调重新画上高亮。
@@ -490,6 +692,7 @@
       glueToBottom();
     }
     syncGeomBaseline();
+    maybeAutoLoadOlder();
   }
 
   // A return to the bottom counts as deliberate only with the follow
@@ -628,6 +831,7 @@
   // not re-pin — only a user scroll (or a new user message) does.
   let lastSeenUserMessageId: string | null = null;
   $effect(() => {
+    if (guiPreferences.chat.paginateHistory) return;
     const session = activeSession;
     const latestUserMessage = session?.messages.findLast(
       (message) => message.type === "user",
@@ -639,12 +843,63 @@
     glueToBottom();
   });
 
+  // A sent user message appended at the tail is an explicit request to resume
+  // following the latest output. Watch only `messages.at(-1)` so prepending older
+  // pages (which never changes the last element) can never re-engage the pin —
+  // e.g. when the initial tail page was all assistant/tool rows and had zero
+  // `type === "user"` items, later prepending a `user` must not pull to bottom.
+  let lastTailMessageId: string | null = null;
+  $effect(() => {
+    if (!guiPreferences.chat.paginateHistory) return;
+    const session = activeSession;
+    const tail = session?.messages.at(-1);
+    if (!session || !scrollContainer) return;
+    const tailId = tail?.id ?? null;
+    if (tailId === lastTailMessageId) return;
+    lastTailMessageId = tailId;
+    if (tail?.type === "user") {
+      engagePin();
+      glueToBottom();
+    }
+  });
+
+  // 偏好开关模式与当前窗口模式不一致时，重拉对应模式的尾页/全量对齐（开关在互斥的设置页里改，
+  // 切回 chat 重挂载时本 effect 立即生效，无需手动切会话）。初次未加载完交给 hydrateSession。
+  // 失败有限重试两次，避免失败后一直停在错误模式的窗口上。
+  $effect(() => {
+    const enabled = guiPreferences.chat.paginateHistory;
+    const s = activeSession;
+    if (!s || !s.messages_loaded || s.history_paginated === enabled) return;
+    const sessionId = s.id;
+    let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    const run = async (attempt: number) => {
+      try {
+        await loadLatestMessages(sessionId);
+      } catch (e) {
+        console.error(
+          "Failed to align history window with pagination setting:",
+          e,
+        );
+        if (!cancelled && attempt < 2) {
+          retryTimer = setTimeout(() => void run(attempt + 1), 1000);
+        }
+      }
+    };
+    void run(0);
+    return () => {
+      cancelled = true;
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
+    };
+  });
+
   // Honor scroll-to-message requests (e.g. jumping from Favorites). The
   // request stays pending until the target renders (session switches load
   // messages asynchronously and event replays keep mutating the list), so
   // the actual scroll is debounced until the DOM settles; otherwise
   // bottom-pinning scrolls would cancel it. Expires after a few seconds.
   $effect(() => {
+    if (guiPreferences.chat.paginateHistory) return;
     const id = scrollToMessageRequest.messageId;
     if (!id || !messageContent || !scrollContainer) return;
     // Re-run as rendered items change so late-arriving messages are found.
@@ -680,6 +935,94 @@
     return () => clearTimeout(timer);
   });
 
+  // 只在开启分页时执行。请求绑定目标会话 `scrollToMessageRequest.sessionId`（或发起时当前会话）：
+  // 当前激活会话不是目标会话时不往别的会话里翻历史；effect 追踪当前会话 id，切走即中止旧循环。
+  $effect(() => {
+    if (!guiPreferences.chat.paginateHistory) return;
+    const id = scrollToMessageRequest.messageId;
+    if (!id) return;
+    void scrollToMessageRequest.at; // 重复点同一收藏也重启一次定位
+    void scrollToMessageRequest.sessionId;
+    const container = scrollContainer;
+    const content = messageContent;
+    if (!container || !content) return;
+    const sessionId = activeSession?.id;
+    if (!sessionId) return;
+    const targetSessionId = scrollToMessageRequest.sessionId;
+    if (targetSessionId && targetSessionId !== sessionId) {
+      clearScrollToMessageRequest();
+      return;
+    }
+    const ctrl = new AbortController();
+
+    const run = async () => {
+      try {
+        const s = untrack(() => getActiveSession());
+        if (s && s.id === sessionId && !s.messages.some((m) => m.id === id)) {
+          const found = await loadUntilMessageLoaded(
+            sessionId,
+            id,
+            ctrl.signal,
+          );
+          if (!found && !ctrl.signal.aborted) {
+            if (scrollToMessageRequest.messageId === id) {
+              clearScrollToMessageRequest();
+            }
+            return;
+          }
+        }
+        if (ctrl.signal.aborted) return;
+
+        const deadline = Date.now() + 5000;
+        while (!ctrl.signal.aborted && Date.now() < deadline) {
+          await tick();
+          if (ctrl.signal.aborted) return;
+          if (untrack(() => getActiveSession())?.id !== sessionId) {
+            if (scrollToMessageRequest.messageId === id) {
+              clearScrollToMessageRequest();
+            }
+            return;
+          }
+          const el = content.querySelector<HTMLElement>(
+            `[data-message-id="${CSS.escape(id)}"]`,
+          );
+          if (el) {
+            clearScrollToMessageRequest();
+            releasePin();
+            isNearBottom = false;
+            // The smooth glide below may pass near the bottom; it is not a
+            // deliberate return.
+            suppressReengageUntil = Date.now() + REENGAGE_SUPPRESS_MS;
+            const containerTop = container.getBoundingClientRect().top;
+            const offset =
+              el.getBoundingClientRect().top -
+              containerTop +
+              container.scrollTop;
+            const reduceMotion = window.matchMedia(
+              "(prefers-reduced-motion: reduce)",
+            ).matches;
+            container.scrollTo({
+              top: Math.max(0, offset - container.clientHeight / 3),
+              behavior: reduceMotion ? "auto" : "smooth",
+            });
+            el.classList.add("message-flash");
+            setTimeout(() => el.classList.remove("message-flash"), 1800);
+            return;
+          }
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        if (!ctrl.signal.aborted) clearScrollToMessageRequest();
+      } catch (e) {
+        if (!ctrl.signal.aborted) {
+          console.error("Failed to jump to message:", e);
+          clearScrollToMessageRequest();
+        }
+      }
+    };
+    void run();
+    return () => ctrl.abort();
+  });
+
   onMount(() => {
     if (!messageContent || !scrollContainer) return;
     const container = scrollContainer;
@@ -699,6 +1042,7 @@
       lastGeometryChangeAt = performance.now(); // feed the settle window
       if (pinned) glueToBottom();
       else isNearBottom = distanceFromBottom() <= NEAR_BOTTOM_THRESHOLD;
+      maybeAutoLoadOlder();
     });
     resizeObserver.observe(messageContent);
     resizeObserver.observe(container);
@@ -777,6 +1121,19 @@
             <MessageListSkeleton />
           {:else}
             <div class="flex flex-col gap-3">
+              {#if guiPreferences.chat.paginateHistory && activeSession.history_cursor}
+                <button
+                  type="button"
+                  class="self-center rounded-md border border-border bg-card px-3 py-1 text-xs text-muted-foreground shadow-sm transition-colors hover:bg-secondary hover:text-foreground disabled:opacity-60"
+                  disabled={activeSession.history_loading_older}
+                  aria-label="Load earlier messages"
+                  onclick={() => void handleLoadOlder()}
+                >
+                  {activeSession.history_loading_older
+                    ? "Loading earlier messages…"
+                    : "Load earlier messages"}
+                </button>
+              {/if}
               <DisplayItemList
                 items={displaySections.stableItems}
                 session_id={activeSession.id}

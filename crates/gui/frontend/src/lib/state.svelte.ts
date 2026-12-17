@@ -398,6 +398,17 @@ export interface SessionState {
   message_rewrite_revision: number;
   /** True once the initial message history has been fetched from the backend. */
   messages_loaded: boolean;
+  /** Opaque cursor for the page immediately older than `messages`
+   *  (null = no older pages available / pagination disabled). */
+  history_cursor: string | null;
+  /** UI indicator that a manual older page is in flight (logic does not poll it). */
+  history_loading_older: boolean;
+  /** Monotonic counter bumped whenever the window is replaced wholesale
+   *  (initial load, session revisit, message_replaced) so in-flight pages
+   *  started against an older window are discarded. */
+  history_gen: number;
+  /** True when `messages` was loaded in paginated window mode; false when loaded as full history. */
+  history_paginated: boolean;
   phase: string;
   phase_revision: number;
   checkpoints: Checkpoint[];
@@ -698,15 +709,22 @@ export function purgeSessionLocalState(sessionId: string): void {
 export const scrollToMessageRequest = $state<{
   messageId: string | null;
   at: number;
-}>({ messageId: null, at: 0 });
+  /** Owning session of the target message, when known (prevents paging in another session). */
+  sessionId: string | null;
+}>({ messageId: null, at: 0, sessionId: null });
 
-export function requestScrollToMessage(messageId: string): void {
+export function requestScrollToMessage(
+  messageId: string,
+  sessionId?: string | null,
+): void {
   scrollToMessageRequest.messageId = messageId;
   scrollToMessageRequest.at = Date.now();
+  scrollToMessageRequest.sessionId = sessionId ?? null;
 }
 
 export function clearScrollToMessageRequest(): void {
   scrollToMessageRequest.messageId = null;
+  scrollToMessageRequest.sessionId = null;
 }
 
 // ── 任务账本 ────────────────────────────────────────────────────────────

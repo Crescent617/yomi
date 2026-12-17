@@ -79,8 +79,8 @@ impl Model {
 
         let session_id = SessionId::from(self.session_id.clone());
 
-        let messages = match self.kernel.list_messages(&session_id).await {
-            Ok(msgs) => msgs,
+        let messages = match self.kernel.list_messages(&session_id, None, None).await {
+            Ok(page) => page.messages,
             Err(e) => {
                 tracing::warn!("Failed to load session messages: {}", e);
                 Vec::new()

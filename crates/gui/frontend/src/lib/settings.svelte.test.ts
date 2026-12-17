@@ -73,6 +73,26 @@ describe("GUI preference normalization", () => {
     );
   });
 
+  test("defaults paginated history to disabled and keeps explicit true", () => {
+    expect(defaultGuiPreferences.chat.paginateHistory).toBe(false);
+    const missing = {
+      ...snapshotGuiPreferences(),
+      chat: {
+        ...snapshotGuiPreferences().chat,
+        paginateHistory: undefined,
+      },
+    } as unknown as GuiPreferences;
+    replaceGuiPreferences(missing);
+    expect(snapshotGuiPreferences().chat.paginateHistory).toBe(false);
+
+    const enabled = {
+      ...snapshotGuiPreferences(),
+      chat: { ...snapshotGuiPreferences().chat, paginateHistory: true },
+    } as GuiPreferences;
+    replaceGuiPreferences(enabled);
+    expect(snapshotGuiPreferences().chat.paginateHistory).toBe(true);
+  });
+
   test("defaults desktop pet to disabled", () => {
     expect(defaultGuiPreferences.desktop_pet).toEqual({
       enabled: false,
