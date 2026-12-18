@@ -1,7 +1,8 @@
 //! 账本的服务层：建任务、评论、改状态，全部经 [`TaskStore`] 落库。
 //!
-//! 投递与通知路由在 [`super::notify`]：人/owner/creator 的评论与重开投给
-//! assignee，assignee 的评论与状态变化回报有效 owner，非执行方结案定向取消该任务。
+//! 投递与通知路由在 [`super::notify`]：人/非执行方 owner/creator 的评论与重开投给
+//! assignee，assignee 的普通评论只记账、状态变化（review/blocked/终态）回报有效 owner，
+//! 结案定向取消该任务；改派执行会话（`assign`）给新会话投递信封并撤回旧会话未消费信封。
 
 use super::notify::{OwnerNotice, Trigger};
 use super::TurnTracker;
@@ -507,22 +508,34 @@ impl TaskService {
             task.depth = depth;
         }
 
+        let explicit_owner = task.owner_session_id.is_some();
         task.id = self.store.insert_task(&task).await?;
         self.notify_changed(task.id);
         if input.start {
-            return self.deliver(&task, None, false).await.map_err(|e| {
+            let task = self.deliver(&task, None, false).await.map_err(|e| {
                 KernelError::Task(format!(
                     "task {} was created, but handing it to the agent failed: {e}",
                     task.id
                 ))
-            });
+            })?;
+            if explicit_owner {
+                // 显式 owner 在建卡时即知会接手（自跳过 owner==执行方或 owner==建卡会话）。
+                self.notify_owner(&task, caller.session.as_ref(), OwnerNotice::OwnerChanged)
+                    .await;
+            }
+            return Ok(task);
+        }
+        if explicit_owner {
+            self.notify_owner(&task, caller.session.as_ref(), OwnerNotice::OwnerChanged)
+                .await;
         }
         Ok(task)
     }
 
     /// 写一句评论：人/owner/creator 写的直接 `Steer` 给 assignee（同任务运行中
     /// 纠偏当前轮，异任务或空闲起新轮；`blocked` / `review` 顺带解封回 `open`），
-    /// assignee 写的回报有效 owner，第三方 agent 写的只记账（终态只留字）。
+    /// assignee、持未收口轮旧会话与第三方 agent 写的都只记账、不唤醒 owner
+    /// （owner 被 `review`/`blocked` 唤醒后经 `task show` 或信封最近评论看到）。
     ///
     /// 投递失败时评论已经在账上——错误信息会说明这一点，免得调用方以为
     /// 整句丢了。
@@ -538,7 +551,7 @@ impl TaskService {
         // CAS 乐观守卫最多重试一次：读快照后别人写了评论/状态导致 `save_status`
         // 没落地时，重读最新状态决定「重新解封」「按普通评论投递」还是「只记账」，
         // 既不把晚到的修改意见漏投，也不把刚解封的任务盖回 review。
-        let (task, seq, reopened, to_assignee, report_to_owner, actor) = {
+        let (task, seq, reopened, to_assignee, actor) = {
             let mut attempt = 0;
             loop {
                 let expected_seq = self.store.max_activity_seq(id).await?;
@@ -555,7 +568,6 @@ impl TaskService {
                     roles.is_human || ((roles.is_creator || roles.is_owner) && !roles.is_assignee);
                 let reopen =
                     to_assignee && matches!(task.status, TaskStatus::Blocked | TaskStatus::Review);
-                let report_to_owner = roles.is_assignee || roles.is_open_turn;
                 let actor = Self::actor_label(
                     caller.author,
                     roles.is_assignee,
@@ -575,7 +587,7 @@ impl TaskService {
                     match self.store.save_status(&task, &logs, expected_seq).await? {
                         Some(seqs) => {
                             self.notify_changed(task.id);
-                            break (task, seqs[0], true, to_assignee, report_to_owner, actor);
+                            break (task, seqs[0], true, to_assignee, actor);
                         }
                         None => {
                             let latest = self.require_task(id).await?;
@@ -602,7 +614,7 @@ impl TaskService {
                 } else {
                     let seq = self.store.append_log(&comment_entry).await?;
                     self.notify_changed(task.id);
-                    break (task, seq, false, to_assignee, report_to_owner, actor);
+                    break (task, seq, false, to_assignee, actor);
                 }
             }
         };
@@ -622,14 +634,6 @@ impl TaskService {
                 .await;
             }
             return Ok(delivered);
-        }
-        if report_to_owner {
-            self.notify_owner(
-                &task,
-                caller.session.as_ref(),
-                OwnerNotice::Comment { body },
-            )
-            .await;
         }
         Ok(task)
     }
@@ -673,6 +677,17 @@ impl TaskService {
                 )));
             };
             self.notify_changed(task.id);
+            // 与 status open 一致：先把重开信封实际投给执行方，再知会 owner，避免投递失败时失实。
+            let delivered = self
+                .deliver(
+                    &task,
+                    Some(Trigger {
+                        seq: seqs[0],
+                        body: &note,
+                    }),
+                    true,
+                )
+                .await?;
             self.notify_owner(
                 &task,
                 None,
@@ -683,16 +698,7 @@ impl TaskService {
                 },
             )
             .await;
-            return self
-                .deliver(
-                    &task,
-                    Some(Trigger {
-                        seq: seqs[0],
-                        body: &note,
-                    }),
-                    true,
-                )
-                .await;
+            return Ok(delivered);
         }
 
         if task.is_terminal() {
@@ -940,10 +946,11 @@ impl TaskService {
         self.require_task(id).await
     }
 
-    /// 把任务改绑到另一个会话（或按模板新建一个）。
-    ///
-    /// 只改绑定，不投递：要不要跑由评论（或 `--start` 那种显式动作）决定，
-    /// 免得「换个会话」顺手把活又派一遍。
+    /// 把任务改绑到另一个会话（或按模板新建一个）。落库 `session_id` 与 `assign` 日志后，
+    /// 撤回原执行会话未消费的旧任务
+    /// 排队信封（`CancelTask` 水位撤回，`stop_running=false` 不停它在跑的轮、不唤醒模型），
+    /// 并把任务信封 `Steer` 投递给新执行会话（带最近评论与状态说明）。同值幂等返回不重复投递；
+    /// 操作者把任务指派给自己当前会话时不往自己正在跑的轮里塞重复信封。
     pub async fn assign(&self, id: &TaskId, target: AssignTarget, caller: Caller) -> Result<Task> {
         let caller = self.resolve_caller(caller).await?;
         let mut task = self.require_task(id).await?;
@@ -977,10 +984,13 @@ impl TaskService {
                 (session_id, "按模板新建会话".to_string(), true)
             }
         };
+        if task.session_id.as_ref() == Some(&session_id) {
+            return Ok(task);
+        }
         let previous = task.session_id.replace(session_id.clone());
         task.updated_at = Utc::now();
-        let mut note = match previous {
-            Some(previous) => format!("{note}（原 {previous}）"),
+        let mut note = match &previous {
+            Some(prev) => format!("{note}（原 {prev}）"),
             None => format!("{note}（此前没有会话）"),
         };
         // `assign` 不取消旧轮：把仍在跑本任务的旧会话写进日志，让看日志的人知道
@@ -1021,7 +1031,41 @@ impl TaskService {
             };
         }
         self.notify_changed(task.id);
-        self.require_task(id).await
+        let task = self.require_task(id).await?;
+
+        // 收回原执行会话尚未消费的旧任务信封（只撤排队项、不停它在跑的轮、不触发新模型轮），
+        // 避免新执行方已收到信封的同时，旧执行方又从队列里捡出旧信封重复开工。
+        if let Some(prev) = previous.filter(|p| p != &session_id) {
+            if self
+                .input_bus
+                .publish(
+                    prev.clone(),
+                    crate::agent::AgentInput::CancelTask {
+                        task_id: task.id,
+                        stop_running: false,
+                        cutoff: Utc::now(),
+                    },
+                )
+                .is_err()
+            {
+                tracing::warn!(
+                    task = %task.id,
+                    session = %prev,
+                    "assign: failed to retract queued envelopes from previous session"
+                );
+            }
+        }
+
+        // 改派给另一个会话时直接把任务信封投给新执行方（含最近评论与上次阻塞说明）。
+        if caller.session.as_ref() == Some(&session_id) {
+            return Ok(task);
+        }
+        self.deliver(&task, None, true).await.map_err(|e| {
+            KernelError::Task(format!(
+                "task {} reassigned to {session_id}, but handing it to the agent failed: {e}",
+                task.id
+            ))
+        })
     }
 
     /// 改派跟进/验收方（`set-owner`）：只改 `owner_session_id`，不改执行绑定、

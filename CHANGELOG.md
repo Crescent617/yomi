@@ -15,6 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `yomi task create --owner` 指定显式负责人且其不是执行方或建卡会话本身时，建卡后会收到负责人接手通知。
+- 执行方的普通评论改为只记入任务账本与时间线，不再拉起负责人会话跑一轮通知；负责人会在收到待验收或阻塞通知后通过 `yomi task show` 看到评论，需要负责人立即处理时应使用 `yomi task status review` 或 `yomi task status blocked`。
+- `yomi task assign` 改派执行会话改为立即把任务投递给新会话（含最近评论与状态说明），并撤回原执行会话尚未消费的旧任务排队消息（不停止原会话正在跑的轮次，也不单独通知负责人）；重复指派同一目标会话不再重复投递，指派给自己当前会话时不重复给自己发任务信封。
+
+### Fixed
+
+- 修复人重开已完成任务时，重开指令尚未投递成功就先给负责人发重开知会的问题。
+
 ## [0.13.21] - 2026-12-18
 
 ### Added

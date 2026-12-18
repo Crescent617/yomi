@@ -123,21 +123,41 @@ async fn create_records_valid_creator_and_rejects_stale_caller() {
 }
 
 #[tokio::test]
-async fn assignee_comment_steers_creator_without_task_origin() {
+async fn assignee_comment_only_logs_without_waking_owner() {
     let mut h = Harness::new().await;
     let (id, creator, assignee) = started_pair(&mut h, "修登录页").await;
 
+    // 执行方普通评论只记账：不往 creator/owner 邮箱塞 steer、不改状态、不占轮次。
     h.service
-        .comment(&id, comment_from("先用 mock 还是等网关？", assignee))
+        .comment(
+            &id,
+            comment_from("先用 mock 还是等网关？", assignee.clone()),
+        )
         .await
         .unwrap();
+    assert!(h.next_input().await.is_none(), "普通评论不唤醒 owner 模型");
+    let detail = h.service.show(&id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Open);
+    assert_eq!(detail.turns, 0);
+    assert!(detail
+        .log
+        .iter()
+        .any(|e| e.kind == LogKind::Comment && e.body == "先用 mock 还是等网关？"));
 
+    // 随后交 review 才唤醒 owner，通知引导先 task show（能看到上面的评论）。
+    h.service
+        .status(
+            &id,
+            StatusChange::Review {
+                note: Some("实现完成，细节见评论".into()),
+            },
+            Caller::from_session(Some(assignee)),
+        )
+        .await
+        .unwrap();
     let text = assert_steer_to(h.next_input().await, &creator);
-    assert!(text.contains(&format!("[task #{id}] 修登录页")), "{text}");
-    assert!(text.contains("先用 mock 还是等网关？"), "{text}");
-    assert!(text.contains("补充指示或要求修改"), "{text}");
-    assert!(!text.contains("非必要不回复"), "{text}");
-    assert!(!text.contains("执行方完成后会自行报"), "{text}");
+    assert!(text.contains("提交待验收（状态 → review）"), "{text}");
+    assert!(text.contains(&format!("yomi task show {id}")), "{text}");
     assert!(h.next_input().await.is_none());
 }
 
@@ -780,17 +800,16 @@ async fn subagent_acts_on_behalf_of_parent_session() {
         .unwrap();
     assert_eq!(by_sub.creator_session_id, Some(creator.clone()));
 
-    // 执行方子代理评论：归到执行方，回报 creator。
+    // 执行方子代理普通评论：归到执行方记账，不唤醒 creator。
     h.service
         .comment(&id, comment_from("子代理查到一半", assignee_sub.clone()))
         .await
         .unwrap();
-    let text = assert_steer_to(h.next_input().await, &creator);
     assert!(
-        text.contains("执行方评论") && text.contains("子代理查到一半"),
-        "{text}"
+        h.next_input().await.is_none(),
+        "执行方子代理普通评论不唤醒 owner"
     );
-    assert!(h.next_input().await.is_none());
+    assert!(h.log(&id).await.iter().any(|e| e.body == "子代理查到一半"));
 
     // 发起方子代理评论：归到发起方，steer 执行方。
     h.service
@@ -831,7 +850,7 @@ async fn subagent_acts_on_behalf_of_parent_session() {
     );
 
     // 直绑子代理会话（task.session_id = creator_sub，其父会话 creator 为有效 owner）：
-    // 子代理评论/交 review 回报父会话 owner（不被 caller.actor == owner 误吞，A5）。
+    // 子代理交 review 回报父会话 owner（不被 caller.actor == owner 误吞，A5）；普通评论只记账。
     let direct = h
         .service
         .create(NewTask {
@@ -851,9 +870,15 @@ async fn subagent_acts_on_behalf_of_parent_session() {
         )
         .await
         .unwrap();
-    let text = assert_steer_to(h.next_input().await, &creator);
-    assert!(text.contains("直绑子代理进展"), "{text}");
-    assert!(h.next_input().await.is_none(), "回报只发 owner 一次");
+    assert!(
+        h.next_input().await.is_none(),
+        "直绑子代理普通评论只记账、不唤醒 owner"
+    );
+    assert!(h
+        .log(&direct.id)
+        .await
+        .iter()
+        .any(|e| e.body == "直绑子代理进展"));
 
     // 信封的 assignee_can_done 与 status done 同口径（子代理 actor == owner/creator）：
     // 父会话写评论触发投递时，信封里应给直绑子代理 done 命令（A5 子项 3）。
@@ -968,13 +993,25 @@ async fn owner_transfer_routes_reports_and_keeps_creator_right() {
         "只给新 owner 发一条通知，不投递执行方"
     );
 
-    // 执行方回报去新 owner，不去 creator。
+    // 执行方普通评论只记账不唤醒；交 review 的状态通知去新 owner、不去 creator。
     h.service
         .comment(&id, comment_from("进展 50%", assignee.clone()))
         .await
         .unwrap();
+    assert!(h.next_input().await.is_none(), "普通评论不唤醒新 owner");
+    h.service
+        .status(
+            &id,
+            StatusChange::Review {
+                note: Some("进展 50% 交件".into()),
+            },
+            Caller::from_session(Some(assignee.clone())),
+        )
+        .await
+        .unwrap();
     let text = assert_steer_to(h.next_input().await, &owner);
-    assert!(text.contains("进展 50%"), "{text}");
+    assert!(text.contains("进展 50% 交件"), "{text}");
+    assert!(h.next_input().await.is_none(), "review 通知不去 creator");
 
     // 新 owner 的评论能直接 steer 执行方。
     h.service
@@ -991,17 +1028,25 @@ async fn owner_transfer_routes_reports_and_keeps_creator_right() {
         } if task_id == id
     ));
 
-    // 清空 owner：回报回到 creator；原 owner 变成第三方，只记账不投递。
+    // 清空 owner：状态通知回到 creator（caller==creator 的接手知会自跳过）；原 owner 变成第三方，只记账不投递。
     h.service
         .set_owner(&id, None, Caller::from_session(Some(creator.clone())))
         .await
         .unwrap();
+    assert!(h.next_input().await.is_none(), "owner 本人操作无接手自通知");
     h.service
-        .comment(&id, comment_from("回给 creator", assignee.clone()))
+        .status(
+            &id,
+            StatusChange::Review {
+                note: Some("回给 creator".into()),
+            },
+            Caller::from_session(Some(assignee.clone())),
+        )
         .await
         .unwrap();
     let text = assert_steer_to(h.next_input().await, &creator);
     assert!(text.contains("回给 creator"), "{text}");
+    assert!(h.next_input().await.is_none(), "只通知 creator 一次");
     h.service
         .comment(&id, comment_from("原 owner 说一句", owner))
         .await
@@ -1121,7 +1166,13 @@ async fn explicit_owner_missing_falls_back_to_creator_and_logs_when_all_dead() {
         })
         .await
         .unwrap();
-    h.next_input().await.unwrap(); // 首投给执行方
+    assert_eq!(
+        h.next_input().await.unwrap().0,
+        assignee,
+        "首投信封先给执行方"
+    );
+    assert_steer_to(h.next_input().await, &owner); // create 显式 owner 接手通知
+    assert!(h.next_input().await.is_none());
 
     // 显式 owner 会话被删：show 标出缺失与回退目标，交 review 回退通知 creator。
     h.sessions.delete(&owner).await.unwrap();
@@ -1218,7 +1269,9 @@ async fn owner_self_or_subagent_done_and_third_party_matrix() {
         })
         .await
         .unwrap();
-    h.next_input().await.unwrap();
+    assert_eq!(h.next_input().await.unwrap().0, assignee, "首投给执行方");
+    assert_steer_to(h.next_input().await, &owner); // create 显式 owner 接手通知
+    assert!(h.next_input().await.is_none());
 
     for change in [
         StatusChange::Review { note: None },
@@ -1371,7 +1424,7 @@ async fn b2_cross_role_comment_reopen_notifies_effective_owner_without_loop() {
         })
         .await
         .unwrap();
-    h.next_input().await.unwrap();
+    let _ = h.drain_inputs().await; // 首投信封 + create 显式 owner 接手通知
     h.service
         .status(
             &task.id,
@@ -1454,7 +1507,10 @@ async fn b5_comment_and_status_logs_carry_attribution_session_and_envelope_label
         .comment(&id, comment_from("执行方留一句", assignee.clone()))
         .await
         .unwrap();
-    h.next_input().await.unwrap(); // owner notice
+    assert!(
+        h.next_input().await.is_none(),
+        "执行方普通评论不推送 owner 通知"
+    );
 
     h.service
         .status(
@@ -1571,6 +1627,7 @@ async fn missing_owner_fallback_excludes_assignee_self_target_and_leaves_trace()
         })
         .await
         .unwrap();
+    let _ = h.drain_inputs().await; // 清掉 t2 create 发给 owner2 的接手通知
     h.sessions.delete(&owner2).await.unwrap();
     h.service
         .status(
@@ -1653,7 +1710,10 @@ async fn envelope_labels_bound_subagent_and_owner_subagent_comments_correctly() 
         )
         .await
         .unwrap();
-    let _ = assert_steer_to(h.next_input().await, &owner); // 回报 owner
+    assert!(
+        h.next_input().await.is_none(),
+        "直绑子代理普通评论只记账、不唤醒 owner"
+    );
 
     // 2. owner 的另一个子代理代 owner 写指示（触发投递给 bound_sub 的信封）。
     h.service
@@ -1850,4 +1910,186 @@ async fn status_open_while_already_running_skips_delivery_and_reopen_notice() {
     h.service.comment(&task.id, "人补充一句").await.unwrap();
     let (sid, _) = h.next_input().await.expect("通道健康、人评论正常投递");
     assert_eq!(sid, assignee);
+}
+
+#[tokio::test]
+async fn create_with_explicit_owner_notifies_owner_with_self_skip() {
+    // 1) 人建卡带显式 owner（不 --start）：执行方不收信封，owner 收到一条接手 TaskNotice。
+    let mut h = Harness::new().await;
+    let creator = h.seed_session().await;
+    let assignee = h.seed_session().await;
+    let owner = h.seed_session().await;
+    h.service
+        .create(NewTask {
+            title: "派给验收方".into(),
+            session_id: Some(assignee.clone()),
+            owner_session_id: Some(owner.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let text = assert_steer_to(h.next_input().await, &owner);
+    assert!(text.contains("你已被设为 owner"), "{text}");
+    assert!(text.contains("当前状态：open"), "{text}");
+    assert!(text.contains("普通评论只记在任务里"), "{text}");
+    assert!(
+        h.next_input().await.is_none(),
+        "只发 owner 一条，不投执行方"
+    );
+
+    // 2) 人建卡 --start + 显式 owner：先给执行方首投信封，再给 owner 发接手知会。
+    h.service
+        .create(NewTask {
+            title: "派给验收方并启动".into(),
+            session_id: Some(assignee.clone()),
+            owner_session_id: Some(owner.clone()),
+            start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (first_sid, first_input) = h.next_input().await.expect("首投执行方");
+    assert_eq!(first_sid, assignee);
+    assert!(matches!(
+        first_input,
+        AgentInput::User {
+            origin: Some(InputOrigin::Task { .. }),
+            ..
+        }
+    ));
+    let text = assert_steer_to(h.next_input().await, &owner);
+    assert!(text.contains("你已被设为 owner"), "{text}");
+    assert!(h.next_input().await.is_none());
+
+    // 3) owner == 执行方：自跳过接手通知。
+    h.service
+        .create(NewTask {
+            title: "owner 即执行方".into(),
+            session_id: Some(assignee.clone()),
+            owner_session_id: Some(assignee.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(h.next_input().await.is_none(), "owner==执行方自跳过");
+
+    // 4) owner == 建卡会话 caller.session：自跳过（建卡者自己已知道）。
+    h.service
+        .create(NewTask {
+            title: "自建自任 owner".into(),
+            session_id: Some(assignee.clone()),
+            owner_session_id: Some(creator.clone()),
+            caller: Caller::from_session(Some(creator.clone())),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        h.next_input().await.is_none(),
+        "owner==caller.session 自跳过"
+    );
+
+    // 5) 未指定显式 owner（跟随 creator）：建卡不发接手通知。
+    h.service
+        .create(NewTask {
+            title: "跟随 creator".into(),
+            session_id: Some(assignee.clone()),
+            caller: Caller::from_session(Some(creator)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(h.next_input().await.is_none(), "无显式 owner 不发接手通知");
+}
+
+#[tokio::test]
+async fn human_reopen_done_delivers_before_owner_notice() {
+    // 正常总线：先投递执行方信封，后发 owner Status 知会（用到达顺序区分先后）。
+    let mut h = Harness::new().await;
+    let creator = h.seed_session().await;
+    let assignee = h.seed_session().await;
+    let owner = h.seed_session().await;
+    let task = h
+        .service
+        .create(NewTask {
+            title: "重开顺序".into(),
+            session_id: Some(assignee.clone()),
+            owner_session_id: Some(owner.clone()),
+            caller: Caller::from_session(Some(creator)),
+            start: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let _ = h.drain_inputs().await; // create 的 OwnerChanged
+
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Done {
+                note: Some("先结案".into()),
+            },
+            Caller::default(),
+        )
+        .await
+        .unwrap();
+    let _ = h.drain_inputs().await; // done 的 CancelTask + owner Status
+
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Open {
+                note: Some("还需补回归测试".into()),
+            },
+            Caller::default(),
+        )
+        .await
+        .unwrap();
+
+    let (env_sid, env_input) = h.next_input().await.expect("第一条是执行方重开信封");
+    assert_eq!(env_sid, assignee);
+    let AgentInput::Steer { content, origin } = env_input else {
+        panic!("expected Steer envelope");
+    };
+    assert!(matches!(origin, Some(InputOrigin::Task { .. })));
+    assert!(text_of(&content).contains("还需补回归测试"));
+
+    let notice_text = assert_steer_to(h.next_input().await, &owner);
+    assert!(
+        notice_text.contains("open（人重开已结案任务）"),
+        "{notice_text}"
+    );
+    assert!(notice_text.contains("还需补回归测试"), "{notice_text}");
+    assert!(h.next_input().await.is_none());
+
+    // 总线关停（投递失败）：返回说明已落库的错误，任务已重开为 open，不 panic。
+    h.input_bus.shutdown();
+    let err = h
+        .service
+        .status(
+            &task.id,
+            StatusChange::Done { note: None },
+            Caller::default(),
+        )
+        .await;
+    assert!(err.is_ok(), "done 本身落库不依赖投递");
+    let err = h
+        .service
+        .status(
+            &task.id,
+            StatusChange::Open {
+                note: Some("总线关了也试试重开".into()),
+            },
+            Caller::default(),
+        )
+        .await
+        .expect_err("投递失败时重开接口报错");
+    assert!(
+        err.to_string().contains("saved"),
+        "错误说明状态已落库: {err}"
+    );
+    assert_eq!(
+        h.service.show(&task.id).await.unwrap().task.status,
+        TaskStatus::Open
+    );
 }

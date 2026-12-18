@@ -884,8 +884,8 @@ async fn test_task_wire_round_trip() {
     shutdown.cancel();
 }
 
-/// 新客户端经 wire 传 `caller_session_id`：creator 落库、assignee
-/// 评论路由到 creator、creator 评论直接带任务 origin `Steer` 给 assignee、
+/// 新客户端经 wire 传 `caller_session_id`：creator 落库、assignee 普通评论
+/// 只落账不推送、creator 评论直接带任务 origin `Steer` 给 assignee、
 /// `update` 也按会话记为 agent。
 #[tokio::test]
 async fn test_task_caller_wire_round_trip() {
@@ -947,15 +947,17 @@ async fn test_task_caller_wire_round_trip() {
         )
         .await
         .unwrap();
-    let (sid, input) = recv_input(&mut rx).await;
-    assert_eq!(sid, creator);
-    assert!(matches!(
-        input,
-        AgentInput::Steer {
-            origin: Some(crate::types::InputOrigin::TaskNotice { task_id }),
-            ..
-        } if task_id == task.id
-    ));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv())
+            .await
+            .is_err(),
+        "assignee 普通评论只落账，不向 owner 推送 Steer"
+    );
+    let detail = client.task_show(&task.id).await.unwrap();
+    assert!(detail
+        .log
+        .iter()
+        .any(|e| { e.kind == crate::storage::LogKind::Comment && e.body == "请确认口径" }));
 
     client
         .task_comment(
@@ -989,7 +991,10 @@ async fn test_task_caller_wire_round_trip() {
         .await
         .unwrap();
     let detail = client.task_show(&task.id).await.unwrap();
-    assert_eq!(detail.log[0].author, LogAuthor::Agent);
+    assert!(detail
+        .log
+        .iter()
+        .any(|e| { e.kind == crate::storage::LogKind::Edit && e.author == LogAuthor::Agent }));
 
     shutdown.cancel();
 }

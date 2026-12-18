@@ -302,7 +302,11 @@
                 <ArrowUpRight class="size-3"></ArrowUpRight>
               </button>
             {:else}
-              <span class="font-mono text-muted-foreground">human / panel</span>
+              <span
+                class="font-mono text-muted-foreground"
+                title="No owner session: review/blocked changes are not pushed to any session; handle them here in the panel"
+                >human / panel</span
+              >
             {/if}
             <button
               type="button"

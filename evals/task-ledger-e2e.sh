@@ -191,15 +191,25 @@ sleep 5
 [ "$(status_of "$T5")" = cancelled ] && ok "状态 cancelled" || bad "状态 ($(status_of "$T5"))"
 wait_for "日志出现 turn ended (cancelled)" 60 "log_has $T5 'turn ended (cancelled)'"
 
-echo "== 场景 6：assign 换绑会话（不投递）"
-T6=$("$YOMI" task create "E2E-6 换绑" --body "占位，不会被派发。" | awk 'NR==1 {print $1}' | tr -d '#')
-SID=$("$YOMI" session list 2>/dev/null | awk '$1 ~ /^sess_/ {print $1; exit}')
-if [ -n "$T6" ] && [ -n "$SID" ]; then
-  "$YOMI" task assign "$T6" --session "$SID" >/dev/null && ok "assign 到已有会话" || bad "assign"
+echo "== 场景 6：assign 换绑即投递新会话 + 同值幂等不重复投递"
+T6=$("$YOMI" task create "E2E-6 换绑" --body "收到本任务执行信封后，不要调用任何工具或 yomi 命令，只回复一句「6已收到改派」并结束本轮。" | awk 'NR==1 {print $1}' | tr -d '#')
+if [ -n "$T6" ]; then
+  OUT6A=$("$YOMI" task assign "$T6" --new)
+  SID6=$(field_of "$T6" session)
+  [[ $OUT6A == *"task envelope delivered to the new session"* ]] && ok "6 assign --new 输出说明已投递" || bad "6 assign 输出（$OUT6A）"
   log_has "$T6" "assigned" && ok "日志记了改绑" || bad "改绑日志"
-  [ "$(turns_of "$T6")" = 0 ] && ok "改绑没起轮次" || bad "改绑起了轮次"
+  [ -n "$SID6" ] && ok "assign --new 绑定了新会话" || bad "assign 后 session 为空"
+  wait_for "6 assign 后新会话开任务轮并跑完" 120 "[ \"\$(turns_of $T6)\" = 1 ] && log_has $T6 'turn ended (completed)'"
+  # 同值重复 assign：幂等返回，不写第二条改绑日志、不再起新一轮。
+  OUT6B=$("$YOMI" task assign "$T6" --session "$SID6")
+  [[ $OUT6B == *"already bound to this session"* ]] && ok "6 同值 assign 输出说明未重复投递" || bad "6 同值 assign 输出（$OUT6B）"
+  sleep 4
+  [ "$(turns_of "$T6")" = 1 ] && [ "$(log_of "$T6" | grep -c 'assigned')" = 1 ] \
+    && ok "6 同值重复 assign 幂等（不重复起轮/写日志）" || bad "6 同值 assign 不幂等（turns=$(turns_of "$T6")）"
+  env -u YOMI_SESSION_ID "$YOMI" task status cancelled "$T6" --note "场景6完成清理" >/dev/null \
+    && [ "$(status_of "$T6")" = cancelled ] && ok "6 收尾取消测试任务" || bad "6 收尾取消"
 else
-  bad "assign 前置（T6=${T6} SID=${SID}）"
+  bad "assign 前置（T6=${T6}）"
 fi
 
 echo "== 场景 7：daemon 被杀 → 重启补一条 turn ended(shutdown)"
@@ -286,7 +296,7 @@ ERR=$("$YOMI" task update "$T9" --body "$LONG_BODY" 2>&1 >/dev/null; )
 [[ $ERR == *"limit 800"* ]] && ok "超长正文报错并给出上限" || bad "超长正文（$ERR）"
 [ "$(field_of "$T9" status)" = open ] && ok "被拒的改动没落库" || bad "被拒的改动改了状态"
 
-echo "== 场景 11：creator 派单（--assignee / --json）+ 同会话多任务取消隔离 + 评论回报 creator"
+echo "== 场景 11：creator 派单（--assignee / --json）+ 同会话多任务取消隔离 + 评论落账与 review 回报"
 S1=$(field_of "$T1" session)
 J11A=$(YOMI_SESSION_ID="$S1" "$YOMI" task create "E2E-11a 多任务甲" --body "用 shell 运行 sleep 60，跑完再声明 review，不要提前结束。" --start --json)
 T11A=$(echo "$J11A" | sed -n 's/.*"id": \([0-9][0-9]*\).*/\1/p' | head -1)
@@ -311,7 +321,8 @@ wait_for "同会话排队的乙交 review" 180 "[ \"\$(status_of $T11B)\" = revi
 approve_by "$S1" "$T11B" && ok "creator 验收乙并结案" || bad "creator 验收乙"
 wait_for "乙转 done" 60 "[ \"\$(status_of $T11B)\" = done ]"
 [ "$(status_of "$T11A")" = cancelled ] && [ "$(turns_of "$T11A")" = 1 ] && ok "甲未复活、未多跑" || bad "甲状态异常 ($(status_of "$T11A") / $(turns_of "$T11A"))"
-wait_for "乙评论经 Steer 送达 creator 会话" 90 "session_has '$S1' '乙有疑问'"
+log_has "$T11B" "乙有疑问" && ok "乙的普通评论落在任务账本" || bad "乙的评论落账"
+wait_for "乙交 review 的通知送达 creator" 90 "session_has '$S1' '乙完成'"
 
 echo "== 场景 12：creator 评论直接纠偏执行方当前轮"
 # steer 在下一步模型调用前注入：让执行方反复跑短命令，下一次迭代即吃到纠偏。
@@ -361,7 +372,7 @@ wait_for "creator 收到执行方 review 回报" 60 "session_has $S1 '执行方�
 approve_by "$S1" "$T14" && ok "creator 验收 14" || bad "creator 验收 14"
 wait_for "14 转 done" 60 "[ \"\$(status_of $T14)\" = done ]"
 
-echo "== 场景 15：执行方不能直接 done + set-owner（不起轮，只看账本与 CLI）"
+echo "== 场景 15：执行方不能直接 done + set-owner / assign / 评论通知路由（CLI 与账本断言）"
 T15=$(YOMI_SESSION_ID="$S1" "$YOMI" task create "E2E-15 owner 改派" --assignee "$S2" | awk '{print $1}' | tr -d '#')
 ERR15=$(YOMI_SESSION_ID="$S2" "$YOMI" task status done "$T15" --note "自作主张" 2>&1)
 RC15=$?
@@ -384,7 +395,8 @@ ERR15C=$(YOMI_SESSION_ID="$S1" "$YOMI" task set-owner "$T15" --clear 2>&1)
 
 T15B=$(YOMI_SESSION_ID="$S1" "$YOMI" task create "E2E-15b assign 不动 owner" --assignee "$S2" | awk '{print $1}' | tr -d '#')
 YOMI_SESSION_ID="$S1" "$YOMI" task set-owner "$T15B" --session "$S2" >/dev/null
-YOMI_SESSION_ID="$S1" "$YOMI" task assign "$T15B" --session "$S1" >/dev/null
+OUT15B=$(YOMI_SESSION_ID="$S1" "$YOMI" task assign "$T15B" --session "$S1")
+[[ $OUT15B == *"bound to your current session"* ]] && ok "15b 指派给自己当前会话不重复投递" || bad "15b 自指派输出（$OUT15B）"
 [ "$(field_of "$T15B" session)" = "$S1" ] && [ "$(owner_of "$T15B")" = "$S2" ] \
   && ok "15b assign 只换执行方、不动 owner" || bad "15b assign 串列（session=$(field_of "$T15B" session) owner=$(field_of "$T15B" owner)）"
 YOMI_SESSION_ID="$S1" "$YOMI" task set-owner "$T15B" --clear >/dev/null
@@ -392,6 +404,20 @@ YOMI_SESSION_ID="$S1" "$YOMI" task set-owner "$T15B" --clear >/dev/null
   && ok "15b --clear 恢复跟随 creator" || bad "15b --clear 后 owner（$(field_of "$T15B" owner)）"
 ERR15D=$(YOMI_SESSION_ID="$S2" "$YOMI" task status review "$T15B" --note "非执行方交件" 2>&1)
 [ $? -ne 0 ] && [[ $ERR15D == *"assignee"* ]] && ok "15b 非执行方不能交 review" || bad "15b 非执行方 review（$ERR15D）"
+
+# 15c 普通评论不唤醒 owner（唯一 token 确定性验证；T15C 的 owner==建卡会话 S1，建卡接手通知自跳过，零初始输入）。
+T15C=$(YOMI_SESSION_ID="$S1" "$YOMI" task create "E2E-15c 评论不唤醒" --assignee "$S2" --owner "$S1" --body "纯 CLI 路由验证任务。" | awk '{print $1}' | tr -d '#')
+"$YOMI" session wait --session "$S1" --timeout 60 --interval 2 >/dev/null 2>&1 || true
+"$YOMI" session wait --session "$S2" --timeout 60 --interval 2 >/dev/null 2>&1 || true
+YOMI_SESSION_ID="$S2" "$YOMI" task comment "$T15C" "COMMENT_NOWAKE_15C_TOKEN" >/dev/null
+sleep 4
+log_has "$T15C" "COMMENT_NOWAKE_15C_TOKEN" && ok "15c 执行方普通评论落账" || bad "15c 评论落账"
+session_has "$S1" "COMMENT_NOWAKE_15C_TOKEN" && bad "15c 普通评论不应推送给 owner S1" || ok "15c 普通评论未推送 owner 会话"
+YOMI_SESSION_ID="$S2" "$YOMI" task status review "$T15C" --note "REVIEW_WAKE_15C_TOKEN" >/dev/null \
+  && ok "15c 随后交 review 成功" || bad "15c 交 review"
+wait_for "15c review 通知送达 owner S1" 90 "session_has '$S1' 'REVIEW_WAKE_15C_TOKEN'"
+env -u YOMI_SESSION_ID "$YOMI" task status done "$T15C" --note "15c 验证完验收" >/dev/null \
+  && [ "$(status_of "$T15C")" = done ] && ok "15c 人验收结案" || bad "15c 结案"
 
 echo "== 场景 16：create 真传 --owner 路由验收通知 + creator 双 done + review 收尾轮不被 done 打断"
 # 用 T3 自己的顶层会话（非 S1/S2）作显式 owner；先等它静止。
@@ -412,6 +438,7 @@ else
 fi
 [ -n "$T16" ] && [ "$(owner_of "$T16")" = "$S3" ] && ok "16 show 的 owner 是显式 owner S3" || bad "16 show owner"
 if [ -n "$S3" ]; then
+  wait_for "16 create 显式 --owner 即给 S3 发接手通知" 90 "session_has '$S3' '你已被设为 owner'"
   # S3 收到通知后会自己起模型轮（甚至可能自行 done），这里只断言「通知到 S3 且没到 S1」。
   wait_for "16 交件进 review 且通知送达显式 owner S3" 180 "[ \"\$(status_of $T16)\" = review ] && session_has $S3 'OWNER_ROUTE_16_TOKEN'"
   sleep 3
@@ -420,7 +447,7 @@ if [ -n "$S3" ]; then
   wait_for "16 进入终态" 30 "[ \"\$(status_of $T16)\" = done ] || [ \"\$(status_of $T16)\" = cancelled ]"
 fi
 
-# creator 双 done（显式 owner 是 S3、creator 是 S1）：不 --start 不起轮不通知 S3，零竞态验证 S1 有 done 权。
+# creator 双 done（显式 owner 是 S3、creator 是 S1）：不 --start 不起执行轮；owner 接手与结案知会不影响 S1 的 creator done 权。
 T16C=$(YOMI_SESSION_ID="$S1" "$YOMI" task create "E2E-16c 双done" --assignee "$S2" --owner "$S3" | awk '{print $1}' | tr -d '#')
 YOMI_SESSION_ID="$S1" "$YOMI" task status done "$T16C" --note "creator 双 done 权" >/dev/null 2>&1   && [ "$(status_of "$T16C")" = done ] && ok "16 creator 在显式 owner≠creator 时仍能 done（D3）" || bad "16 creator 双 done（$(status_of "$T16C")）"
 
