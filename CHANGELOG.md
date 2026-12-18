@@ -15,6 +15,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.23] - 2026-12-19
+
+### Changed
+
+- 任务信封尾部与负责人通知改为精简命令骨架，保留通知去向、停轮与纯文本回复不送达等关键提醒，完整规则改为引导模型用 `yomi doc tasks 执行方` 和 `yomi doc tasks owner` 按节查看。
+- `yomi doc tasks` 重组为执行方、owner 与 creator、状态与权限、命令参考四节并大幅压缩篇幅，其余内置手册同步精简与勘误。
+- `yomi task` 的 `create`、`assign`、`status`、`comment` 等子命令帮助与回执补充参数取值、省略任务编号的条件、投递与未投递原因说明；并发冲突或任务状态已变时的报错附带 `yomi task show` 重读指引。
+- `yomi task show` 日志行尾标注相关会话 ID 末 6 位（指派行仍显示目标完整 ID），方便在改派或多会话并存时区分记录归属。
+- `yomi cron` 的 `--schedule`、`--precheck`、`--command` 帮助与模型工具说明补齐 7 段带年份表达式、预检 60 秒超时、退出码 42 仅定时触发结案、工作目录取值与清除运行次数上限、过期时间、预检命令的参数写法说明。
+
+### Fixed
+
+- 修正 `yomi doc` 手册与相关命令帮助中多处与实现不符的说明，涉及 `yomi doc tasks`、`yomi doc hooks`、`yomi doc card-triggers`、`yomi doc wire`、`yomi doc ext-pkg`、`yomi doc cron`、`yomi doc channels`、`yomi doc sessions` 与 `yomi doc debug` 中的投递条件、超时、参数与命令用法，并消除只读取单节手册时指向其他章节的悬空引用。
+- 修复 `yomi task show` 在发起方会话已删除或无负责人可通知时负责人行仍显示正常跟随、以及无负责人时误显示面板专属说明的问题。
+- 修复预执行钩子示例中拦截危险 `rm` 命令的脚本因分两次读取标准输入而漏判参数的问题。
+
 ## [0.13.22] - 2026-12-18
 
 ### Changed

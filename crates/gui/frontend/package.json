@@ -1,6 +1,6 @@
 {
   "name": "yomi-gui-frontend",
-  "version": "0.13.22",
+  "version": "0.13.23",
   "description": "Yomi GUI frontend — SvelteKit + Svelte 5 + Tailwind v4",
   "type": "module",
   "scripts": {
