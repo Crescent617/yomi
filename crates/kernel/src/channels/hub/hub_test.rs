@@ -41,6 +41,8 @@ pub struct MockAdapter {
     thread_root_cache: tokio::sync::Mutex<std::collections::HashMap<String, String>>,
     /// Cards sent: (chat, card json, reply anchor).
     pub cards: tokio::sync::Mutex<Vec<(String, String, Option<String>)>>,
+    /// `update_card` calls: (message_id, card json).
+    pub card_patches: tokio::sync::Mutex<Vec<(String, String)>>,
     /// Gates `supports_status_card` (default false → text fallback).
     pub status_card_ok: std::sync::atomic::AtomicBool,
     /// When true, `send_message` returns synthetic ids (msg-1, msg-2, …)
@@ -65,6 +67,7 @@ impl MockAdapter {
             thread_root_calls: tokio::sync::Mutex::new(Vec::new()),
             thread_root_cache: tokio::sync::Mutex::new(std::collections::HashMap::new()),
             cards: tokio::sync::Mutex::new(Vec::new()),
+            card_patches: tokio::sync::Mutex::new(Vec::new()),
             status_card_ok: std::sync::atomic::AtomicBool::new(false),
             issue_ids: std::sync::atomic::AtomicBool::new(false),
             send_counter: std::sync::atomic::AtomicUsize::new(0),
@@ -200,6 +203,18 @@ impl PlatformAdapter for MockAdapter {
             reply_msg_id.map(str::to_string),
         ));
         Ok(Some("card-1".to_string()))
+    }
+
+    async fn update_card(
+        &self,
+        message_id: &str,
+        card_json: &str,
+    ) -> std::result::Result<(), crate::channels::ChannelError> {
+        self.card_patches
+            .lock()
+            .await
+            .push((message_id.to_string(), card_json.to_string()));
+        Ok(())
     }
 
     async fn download_message_image(
@@ -693,6 +708,214 @@ async fn settings_card_thread_scope() {
         .await
         .unwrap();
     assert_eq!(info.override_, None, "reset clears the thread ctx");
+
+    kernel.stop().await;
+}
+
+/// 开卡时无映射、回调冻结了 `thread_id` 键（或反向 root 键），随后首条
+/// 消息按另一种键建行：旧卡 `cfg_model` / 清覆盖与原地刷新都必须对齐
+/// 到已有 session，不得在别名键上另建第二个 session。
+#[tokio::test]
+async fn settings_card_stale_scope_key_does_not_fork_thread() {
+    let (_pool, store) = create_test_pool().await;
+    let store: Arc<dyn ChannelStore> = store;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut kconfig = crate::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        models: vec![
+            crate::provider::ModelConfig {
+                name: "m1".into(),
+                ..Default::default()
+            },
+            crate::provider::ModelConfig {
+                name: "m2".into(),
+                ..Default::default()
+            },
+        ],
+        ..crate::config::Config::default()
+    };
+    kconfig.finalize();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
+    let mock = Arc::new(MockAdapter::new("mock"));
+    let adapter: Arc<dyn PlatformAdapter> = mock.clone();
+    let config = ChannelConfig {
+        name: "mock".to_string(),
+        enabled: true,
+        platform: PlatformConfig::Feishu {
+            app_id: "fake".into(),
+            app_secret: "fake".into(),
+        },
+        admin_users: vec!["admin-1".to_string()],
+        require_mention: false,
+        reply_in_thread: true,
+        ..Default::default()
+    };
+    let msg = |msg_id: &str, raw: &str, thread: &str, root: Option<&str>| ChannelMessage {
+        external_chat_id: "oc_1".to_string(),
+        external_user_id: "admin-1".to_string(),
+        external_message_id: Some(msg_id.to_string()),
+        is_mention: true,
+        raw_text: Some(raw.to_string()),
+        content: vec![ContentBlock::Text {
+            text: raw.to_string(),
+        }],
+        image_keys: vec![],
+        thread_id: Some(thread.to_string()),
+        root_id: root.map(str::to_string),
+        parent_id: None,
+        is_group: true,
+        create_time: None,
+        doc_comment: None,
+    };
+    let obs = Arc::new(ObsTracker::new());
+    mock.thread_roots
+        .lock()
+        .await
+        .insert("omt_a".to_string(), "om_root_a".to_string());
+    mock.thread_roots
+        .lock()
+        .await
+        .insert("omt_b".to_string(), "om_root_b".to_string());
+    let card_action = |value: serde_json::Value| crate::channels::CardAction {
+        operator_open_id: "admin-1".to_string(),
+        operator_union_id: None,
+        chat_id: Some("oc_1".to_string()),
+        message_id: Some("card-1".to_string()),
+        token: None,
+        value,
+        inputs: None,
+    };
+
+    // A：开卡无 root_id（scope=omt_a）→ 首条带 root_id 消息建 om_root_a→S_a。
+    crate::channels::cards::settings::handle_settings_command(
+        "mock",
+        &config,
+        &kernel,
+        &store,
+        &adapter,
+        &msg("m_card_a", "/settings", "omt_a", None),
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(mock
+        .cards
+        .lock()
+        .await
+        .last()
+        .unwrap()
+        .1
+        .contains("\"scope\":\"omt_a\""));
+    handle_incoming_message(
+        "mock",
+        &config,
+        &store,
+        kernel.clone(),
+        msg("m_a1", "先跑起来", "omt_a", Some("om_root_a")),
+        &obs,
+        &adapter,
+    )
+    .await
+    .unwrap();
+    let sid_a = store
+        .find_mapping("mock", "om_root_a")
+        .await
+        .unwrap()
+        .expect("root-keyed session created");
+
+    // 旧卡设模型：写到 S_a，不建 omt_a 行，并把卡回调键刷新成 om_root_a。
+    crate::channels::cards::settings::handle_card_action(
+        "mock",
+        &config,
+        &kernel,
+        &store,
+        &adapter,
+        card_action(serde_json::json!({"action": "cfg_model", "scope": "omt_a", "container": "omt_a", "chat": "oc_1", "dm": false, "th": true, "option": "m1"})),
+    )
+    .await;
+    assert_eq!(
+        store.find_mapping("mock", "om_root_a").await.unwrap(),
+        Some(sid_a.clone())
+    );
+    assert_eq!(store.find_mapping("mock", "omt_a").await.unwrap(), None);
+    assert_eq!(kernel.get_session_model(&sid_a).await, "m1");
+    {
+        let patches = mock.card_patches.lock().await;
+        let (mid, card) = patches.last().expect("stale card refreshed in place");
+        assert_eq!(mid, "card-1");
+        assert!(card.contains("\"scope\":\"om_root_a\""), "{card}");
+    }
+
+    // 仍是旧键的卡执行 clear：read_state 命中 S_a 的覆盖（dirty=true），
+    // 清掉 S_a 的 model 而不在 omt_a 物化新会话。
+    crate::channels::cards::settings::handle_card_action(
+        "mock",
+        &config,
+        &kernel,
+        &store,
+        &adapter,
+        card_action(serde_json::json!({"action": "cfg_model", "scope": "omt_a", "container": "omt_a", "chat": "oc_1", "dm": false, "th": true, "option": "default (m1)"})),
+    )
+    .await;
+    let raw_a = kernel
+        .session_store()
+        .await
+        .get(&sid_a)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(raw_a.model_key, None, "clear hits the existing session");
+    assert_eq!(store.find_mapping("mock", "omt_a").await.unwrap(), None);
+
+    // B：反向——开卡带 root_id（scope=om_root_b）→ 首条无 root_id 消息建 omt_b→S_b。
+    crate::channels::cards::settings::handle_settings_command(
+        "mock",
+        &config,
+        &kernel,
+        &store,
+        &adapter,
+        &msg("m_card_b", "/settings", "omt_b", Some("om_root_b")),
+        None,
+    )
+    .await
+    .unwrap();
+    handle_incoming_message(
+        "mock",
+        &config,
+        &store,
+        kernel.clone(),
+        msg("m_b1", "先跑起来", "omt_b", None),
+        &obs,
+        &adapter,
+    )
+    .await
+    .unwrap();
+    let sid_b = store
+        .find_mapping("mock", "omt_b")
+        .await
+        .unwrap()
+        .expect("thread-keyed session created");
+    crate::channels::cards::settings::handle_card_action(
+        "mock",
+        &config,
+        &kernel,
+        &store,
+        &adapter,
+        card_action(serde_json::json!({"action": "cfg_model", "scope": "om_root_b", "container": "omt_b", "chat": "oc_1", "dm": false, "th": true, "option": "m1"})),
+    )
+    .await;
+    assert_eq!(
+        store.find_mapping("mock", "omt_b").await.unwrap(),
+        Some(sid_b.clone())
+    );
+    assert_eq!(store.find_mapping("mock", "om_root_b").await.unwrap(), None);
+    assert_eq!(kernel.get_session_model(&sid_b).await, "m1");
+    {
+        let patches = mock.card_patches.lock().await;
+        let (mid, card) = patches.last().expect("stale card refreshed in place");
+        assert_eq!(mid, "card-1");
+        assert!(card.contains("\"scope\":\"omt_b\""), "{card}");
+    }
 
     kernel.stop().await;
 }
@@ -2747,6 +2970,156 @@ async fn test_thread_command_one_shot_and_adoption() {
         Some(sid),
         "the follow-up kept the /thread session"
     );
+}
+
+/// 话题首条事件缺 `root_id`（映射落 `thread_id`）、后续事件带 `root_id`
+/// 时复用同一 session 同一行（真实 `handle_incoming_message` 链路），
+/// 且映射建行后 `/model` 与 `/subscribe` 的作用域键与投递行 `mapping_key` 一致。
+#[tokio::test]
+async fn inbound_thread_key_drift_reuses_session_and_aligns_commands() {
+    let (_pool, store) = create_test_pool().await;
+    let store: Arc<dyn ChannelStore> = store;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut kconfig = crate::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        models: vec![
+            crate::provider::ModelConfig {
+                name: "m1".into(),
+                ..Default::default()
+            },
+            crate::provider::ModelConfig {
+                name: "m2".into(),
+                ..Default::default()
+            },
+        ],
+        ..crate::config::Config::default()
+    };
+    kconfig.finalize();
+    let kernel = crate::build_kernel(&kconfig, false, None).await.unwrap();
+    let mock = Arc::new(MockAdapter::new("mock"));
+    let adapter: Arc<dyn PlatformAdapter> = mock.clone();
+    let obs = Arc::new(ObsTracker::new());
+    let config = ChannelConfig {
+        name: "mock".to_string(),
+        enabled: true,
+        platform: PlatformConfig::Feishu {
+            app_id: "fake".into(),
+            app_secret: "fake".into(),
+        },
+        require_mention: false,
+        reply_in_thread: true,
+        ..Default::default()
+    };
+    let msg = |msg_id: &str, raw: &str, root: Option<&str>| ChannelMessage {
+        external_chat_id: "oc_1".to_string(),
+        external_user_id: "ou_1".to_string(),
+        external_message_id: Some(msg_id.to_string()),
+        is_mention: true,
+        raw_text: Some(raw.to_string()),
+        content: vec![ContentBlock::Text {
+            text: raw.to_string(),
+        }],
+        image_keys: vec![],
+        thread_id: Some("omt_live".to_string()),
+        root_id: root.map(str::to_string),
+        parent_id: None,
+        is_group: true,
+        create_time: None,
+        doc_comment: None,
+    };
+
+    handle_incoming_message(
+        "mock",
+        &config,
+        &store,
+        kernel.clone(),
+        msg("om_first", "第一条", None),
+        &obs,
+        &adapter,
+    )
+    .await
+    .unwrap();
+    let sid = store
+        .find_mapping("mock", "omt_live")
+        .await
+        .unwrap()
+        .expect("first message maps under thread_id");
+
+    handle_incoming_message(
+        "mock",
+        &config,
+        &store,
+        kernel.clone(),
+        msg("om_second", "我就是说……", Some("om_root_live")),
+        &obs,
+        &adapter,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        store.find_mapping("mock", "omt_live").await.unwrap(),
+        Some(sid.clone())
+    );
+    assert_eq!(
+        store.find_mapping("mock", "om_root_live").await.unwrap(),
+        None,
+        "root-carrying follow-up must not open a parallel mapping"
+    );
+    let routing = store
+        .find_routing_by_session(&sid)
+        .await
+        .unwrap()
+        .expect("session routed");
+    assert_eq!(routing.mapping_key, "omt_live");
+    assert_eq!(routing.reply_msg_id.as_deref(), Some("om_second"));
+
+    let reply = handle_incoming_message(
+        "mock",
+        &config,
+        &store,
+        kernel.clone(),
+        msg("/model m2", "/model m2", Some("om_root_live")),
+        &obs,
+        &adapter,
+    )
+    .await
+    .unwrap()
+    .unwrap_or_default();
+    assert!(reply.contains("Switched to `m2`"), "{reply}");
+    assert_eq!(kernel.get_session_model(&sid).await, "m2");
+    assert_eq!(
+        store.find_mapping("mock", "om_root_live").await.unwrap(),
+        None
+    );
+
+    let reply = handle_incoming_message(
+        "mock",
+        &config,
+        &store,
+        kernel.clone(),
+        msg("om_sub", "/subscribe", Some("om_root_live")),
+        &obs,
+        &adapter,
+    )
+    .await
+    .unwrap()
+    .unwrap_or_default();
+    assert!(reply.contains("Subscribed to this thread"), "{reply}");
+    let subs = store
+        .list_matching_run_subscriptions("mock", &routing.mapping_key, "oc_1")
+        .await
+        .unwrap();
+    assert!(
+        subs.iter()
+            .any(|s| s.scope_key == routing.mapping_key && s.subscriber_open_id == "ou_1"),
+        "subscription scope matches routing.mapping_key"
+    );
+    assert_eq!(
+        store.find_mapping("mock", "om_root_live").await.unwrap(),
+        None
+    );
+
+    kernel.stop().await;
 }
 
 /// Private chat: in-thread follow-ups carry no `root_id` at all — the
@@ -9967,6 +10340,38 @@ async fn passive_receipt_records_in_thread() {
     let mut msg = channel_message(Some("t1"), true, true);
     msg.is_mention = false;
     msg.root_id = Some("root-1".to_string());
+    record_passive_receipt(&config.name, &config, &store, &obs, &msg, |_| true).await;
+
+    assert!(obs.has_mid_run_posts(&sid));
+}
+
+/// Session keyed by `thread_id` (seeded by a root-less event): a later
+/// non-addressed message carrying `root_id` still matches via `thread_id`.
+#[tokio::test]
+async fn passive_receipt_falls_back_to_thread_id_when_root_id_present() {
+    let (_pool, store) = create_test_pool().await;
+    let store: Arc<dyn ChannelStore> = store;
+    let obs = ObsTracker::new();
+    let config = ChannelConfig {
+        reply_in_thread: true,
+        ..feishu_gate_config()
+    };
+    let sid = SessionId::new();
+    store
+        .save_mapping(
+            &config.name,
+            "t1",
+            &sid,
+            "chat-1",
+            None,
+            MappingKind::Normal,
+        )
+        .await
+        .unwrap();
+
+    let mut msg = channel_message(Some("t1"), true, true);
+    msg.is_mention = false;
+    msg.root_id = Some("root-9".to_string());
     record_passive_receipt(&config.name, &config, &store, &obs, &msg, |_| true).await;
 
     assert!(obs.has_mid_run_posts(&sid));

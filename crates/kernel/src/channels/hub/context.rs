@@ -12,8 +12,8 @@ use crate::channels::hub_command::{
     consumes_history, is_command_text, parse_channel_command, ChannelCommand,
 };
 use crate::channels::hub_routing::{
-    effective_mapping_key, get_or_create_session, history_container, reply_anchor,
-    resolve_reply_in_thread, session_mapping_key, thread_refusal,
+    effective_mapping_key, find_first_mapping, get_or_create_session, history_container,
+    reply_anchor, resolve_reply_in_thread, session_mapping_key, thread_refusal,
 };
 
 use crate::channels::{
@@ -831,26 +831,21 @@ pub(crate) async fn record_passive_receipt(
         return;
     }
     let rit = resolve_reply_in_thread(store, config, msg).await;
-    // Passive path: never resolve roots via the platform (that would
-    // cost an API lookup for chatter the bot wasn't even addressed in).
-    // The plain key resolves rit=on threads (key == root); for other
-    // shapes a present `root_id` is a free database-only fallback.
-    let mapping_key = session_mapping_key(msg, &msg.external_chat_id, rit);
-    // A top-level group message in reply_in_thread mode keys by its own
-    // id — never mapped, never a mid-run post (it doesn't interleave
-    // with any thread's run).
-    let sid = match store.find_mapping(channel_name, &mapping_key).await {
-        Ok(Some(sid)) => sid,
-        Ok(None) => {
-            let Some(root_id) = msg.root_id.as_deref().filter(|r| *r != mapping_key) else {
-                return;
-            };
-            match store.find_mapping(channel_name, root_id).await {
-                Ok(Some(sid)) => sid,
-                _ => return,
-            }
-        }
-        Err(_) => return,
+    // DB-only candidates (no platform calls for unaddressed chatter):
+    // plain key, then payload root_id / thread_id aliases.
+    let plain_key = session_mapping_key(msg, &msg.external_chat_id, rit);
+    let Ok(Some((_key, sid))) = find_first_mapping(
+        store,
+        channel_name,
+        [
+            plain_key.as_str(),
+            msg.root_id.as_deref().unwrap_or(""),
+            msg.thread_id.as_deref().unwrap_or(""),
+        ],
+    )
+    .await
+    else {
+        return;
     };
     if !is_running(&sid) {
         return;

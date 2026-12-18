@@ -46,7 +46,8 @@ use crate::types::Result as KernelResult;
 
 use crate::channels::hub_deliver::info_card_envelope;
 use crate::channels::hub_routing::{
-    effective_mapping_key, get_or_create_session, read_mention_override, resolve_reply_in_thread,
+    effective_mapping_key, find_first_mapping, get_or_create_session, read_mention_override,
+    resolve_reply_in_thread,
 };
 use crate::channels::{
     CardAction, ChannelConfig, ChannelMessage, ChannelStore, MappingKind, PlatformAdapter,
@@ -57,7 +58,7 @@ use crate::channels::{
 /// 上三个键各不相同：
 /// - `chat`：真实 chat id——thread 无自身 session 时继承生效值的读
 ///   取对象、materialize 时继承的来源；
-/// - `session`：session mapping key（thread root id）——model/ctx 的
+/// - `session`：session mapping key（thread 映射键，root_id 或 thread_id）——model/ctx 的
 ///   读写目标；
 /// - `container`：mention 容器键（`thread_id`）——mention 行的读写目
 ///   标（与 `history_container` 同取法）。
@@ -525,7 +526,7 @@ async fn handle_card_action_inner(
     action: &CardAction,
 ) -> KernelResult<()> {
     let value = &action.value;
-    let Some(scope) = Scope::from_value(value, action.chat_id.as_deref()) else {
+    let Some(mut scope) = Scope::from_value(value, action.chat_id.as_deref()) else {
         warn!(value = %value, "settings card action missing scope");
         return Ok(());
     };
@@ -533,6 +534,8 @@ async fn handle_card_action_inner(
         crate::channels::approval::send_action_denial(adapter, action, deny).await;
         return Ok(());
     }
+    // 先对齐现存映射键，末尾原地刷新会写回卡面回调。
+    scope.session = resolve_card_session_key(channel_name, store, adapter, &scope).await?;
     match value["action"].as_str() {
         Some("cfg_set") => {
             let key = value["key"].as_str().unwrap_or_default();
@@ -654,15 +657,51 @@ async fn handle_card_action_inner(
     Ok(())
 }
 
+/// 陈旧卡的 `scope.session` 可能落后于话题已建行（开卡时无映射，
+/// 随后首条消息按另一别名键建行）。按 `scope.session` → `container`
+/// （`thread_id`）→ 平台根键解析现存映射；全未命中或解析失败时返回
+/// 原 `scope.session`（与 `effective_mapping_key` 的降级语义一致）。
+async fn resolve_card_session_key(
+    channel_name: &str,
+    store: &Arc<dyn ChannelStore>,
+    adapter: &Arc<dyn PlatformAdapter>,
+    scope: &Scope,
+) -> KernelResult<String> {
+    if !scope.thread {
+        return Ok(scope.session.clone());
+    }
+    if let Some((hit, _)) = find_first_mapping(
+        store,
+        channel_name,
+        [scope.session.as_str(), scope.container.as_str()],
+    )
+    .await?
+    {
+        return Ok(hit);
+    }
+    if !scope.container.is_empty() {
+        let root = adapter
+            .thread_root_id(&scope.container)
+            .await
+            .unwrap_or_else(|e| {
+                warn!(error = %e, "settings card thread root lookup failed");
+                None
+            });
+        if let Some(root) =
+            root.filter(|r| !r.is_empty() && r != &scope.session && r != &scope.container)
+        {
+            if store.find_mapping(channel_name, &root).await?.is_some() {
+                return Ok(root);
+            }
+        }
+    }
+    Ok(scope.session.clone())
+}
+
 /// thread scope 的写入锚点：无 session 的 thread 在写入时建行——继承
 /// （`overrides_for_new_channel_session`）在建行时先应用，随后的显式
-/// set/clear 覆盖之。读路径（渲染/Refresh）永不调用本函数。
-///
-/// 键漂移窗口：命令事件缺 `root_id` 且平台 `thread_root_id` 查询失败
-/// 时，`effective_mapping_key` 回落 `thread_id` 键——与后续对话的
-/// root 键不一致（孤儿 session）。对话/重试会在 root 键上另建并自
-/// 愈，孤儿由 gc 清理；Feishu 话题事件实测恒带 `root_id`，窗口只剩
-/// API 故障一瞬，接受。
+/// set/clear 覆盖之。读路径（渲染/Refresh）永不调用本函数。调用方
+/// 须先经 `resolve_card_session_key` 对齐 `scope.session` 到现存行。
 async fn materialize_scope_session(
     channel_name: &str,
     store: &Arc<dyn ChannelStore>,

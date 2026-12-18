@@ -2,9 +2,11 @@ use crate::channels::hub::tests::MockAdapter;
 use crate::channels::hub::{ChannelHub, ChannelInstance};
 use crate::channels::store::SqliteChannelStore;
 use crate::channels::{
-    ChannelConfig, ChannelStore, PlatformAdapter, PlatformConfig, ResolveChannelSessionRequest,
+    ChannelConfig, ChannelMessage, ChannelStore, MappingKind, PlatformAdapter, PlatformConfig,
+    ResolveChannelSessionRequest,
 };
 use crate::storage::migrations::run_migrations;
+use crate::types::ContentBlock;
 use sqlx::sqlite::SqlitePoolOptions;
 use std::sync::Arc;
 
@@ -247,5 +249,184 @@ async fn create_uses_inbound_reply_anchor_rules() {
         .unwrap()
         .unwrap();
     assert_eq!(routing.reply_msg_id, None);
+    kernel.stop().await;
+}
+
+fn in_thread_req(
+    thread_id: &str,
+    root_id: Option<&str>,
+    message_id: &str,
+    create: bool,
+) -> ResolveChannelSessionRequest {
+    ResolveChannelSessionRequest {
+        thread_id: Some(thread_id.to_string()),
+        root_id: root_id.map(str::to_string),
+        message_id: Some(message_id.to_string()),
+        create,
+        ..req(create)
+    }
+}
+
+fn in_thread_msg(thread_id: &str, root_id: Option<&str>, msg_id: &str) -> ChannelMessage {
+    ChannelMessage {
+        external_chat_id: "oc_group".to_string(),
+        external_user_id: "ou_1".to_string(),
+        external_message_id: Some(msg_id.to_string()),
+        is_mention: true,
+        raw_text: Some("hi".to_string()),
+        content: vec![ContentBlock::Text {
+            text: "hi".to_string(),
+        }],
+        image_keys: vec![],
+        thread_id: Some(thread_id.to_string()),
+        root_id: root_id.map(str::to_string),
+        parent_id: None,
+        is_group: true,
+        create_time: None,
+        doc_comment: None,
+    }
+}
+
+#[tokio::test]
+async fn native_thread_mixing_missing_and_present_root_id_keeps_one_session() {
+    let (_tmp, hub, kernel, mock) = setup(true).await;
+    mock.thread_roots
+        .lock()
+        .await
+        .insert("omt_native".to_string(), "om_root".to_string());
+
+    // First message in a native thread: thread_id only, no root mapping yet.
+    let first = hub
+        .resolve_channel_session(&kernel, in_thread_req("omt_native", None, "om_first", true))
+        .await
+        .unwrap();
+    assert!(first.created);
+    assert_eq!(first.mapping_key, "omt_native");
+    let sid = first.session_id.clone().expect("session created");
+
+    // Later message carries root_id: must fall back to the thread_id row.
+    let second = hub
+        .resolve_channel_session(
+            &kernel,
+            in_thread_req("omt_native", Some("om_root"), "om_second", true),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !second.created,
+        "follow-up must not create a second session"
+    );
+    assert_eq!(second.session_id, Some(sid.clone()));
+    assert_eq!(second.mapping_key, "omt_native");
+    assert_eq!(
+        hub.store().find_mapping("mock", "om_root").await.unwrap(),
+        None,
+        "no parallel root-keyed row"
+    );
+
+    // A later message without root_id still lands on the same session.
+    let third = hub
+        .resolve_channel_session(
+            &kernel,
+            in_thread_req("omt_native", None, "om_third", false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(third.session_id, Some(sid));
+    assert_eq!(
+        mock.thread_root_calls.lock().await.len(),
+        1,
+        "only the first root-less lookup needs the platform"
+    );
+    kernel.stop().await;
+}
+
+#[tokio::test]
+async fn thread_id_mapping_is_fallback_for_root_keyed_lookup_and_scope() {
+    let (_tmp, hub, kernel, mock) = setup(true).await;
+    // Platform root lookup unavailable at creation → mapping keyed by thread_id.
+    let first = hub
+        .resolve_channel_session(&kernel, in_thread_req("omt_legacy", None, "om_first", true))
+        .await
+        .unwrap();
+    let sid = first.session_id.clone().expect("session created");
+    assert_eq!(
+        hub.store()
+            .find_mapping("mock", "omt_legacy")
+            .await
+            .unwrap(),
+        Some(sid.clone())
+    );
+
+    let store = hub.store();
+    let adapter: Arc<dyn PlatformAdapter> = mock.clone();
+    let msg = in_thread_msg("omt_legacy", Some("om_root"), "om_second");
+    let scope = super::subscription_scope_key(&store, &adapter, "mock", &msg, "oc_group", true)
+        .await
+        .unwrap();
+    assert_eq!(scope, "omt_legacy");
+
+    let found = hub
+        .resolve_channel_session(
+            &kernel,
+            in_thread_req("omt_legacy", Some("om_root"), "om_second", false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(found.session_id, Some(sid.clone()));
+    assert_eq!(found.mapping_key, "omt_legacy");
+    assert_eq!(
+        mock.thread_root_calls.lock().await.len(),
+        1,
+        "root-carrying fallback resolves from DB without platform calls"
+    );
+    kernel.stop().await;
+}
+
+#[tokio::test]
+async fn already_split_rows_keep_existing_key_priority() {
+    let (_tmp, hub, kernel, _mock) = setup(true).await;
+    let sid_root = crate::types::SessionId::new();
+    let sid_thread = crate::types::SessionId::new();
+    let store = hub.store();
+    store
+        .save_mapping(
+            "mock",
+            "om_root",
+            &sid_root,
+            "oc_group",
+            None,
+            MappingKind::Normal,
+        )
+        .await
+        .unwrap();
+    store
+        .save_mapping(
+            "mock",
+            "omt_split",
+            &sid_thread,
+            "oc_group",
+            None,
+            MappingKind::Normal,
+        )
+        .await
+        .unwrap();
+
+    let with_root = hub
+        .resolve_channel_session(
+            &kernel,
+            in_thread_req("omt_split", Some("om_root"), "om_2", false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(with_root.session_id, Some(sid_root));
+    assert_eq!(with_root.mapping_key, "om_root");
+
+    let without_root = hub
+        .resolve_channel_session(&kernel, in_thread_req("omt_split", None, "om_3", false))
+        .await
+        .unwrap();
+    assert_eq!(without_root.session_id, Some(sid_thread));
+    assert_eq!(without_root.mapping_key, "omt_split");
     kernel.stop().await;
 }
