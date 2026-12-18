@@ -229,24 +229,31 @@ pub(crate) fn session_mapping_key(
     if let Some(dc) = &msg.doc_comment {
         return crate::channels::doc_comment_session_key(&dc.file_type, &dc.file_token);
     }
+    // 空串按缺失处理：Some("") 若直接落键会产出空 mapping key，让所有空 thread_id
+    // 调用方共用同一条映射行。
+    let thread_id = msg.thread_id.as_deref().filter(|t| !t.is_empty());
     if reply_in_thread {
-        if msg.thread_id.is_some() {
+        if thread_id.is_some() {
             // Inside a thread: key by the thread's root message so the whole
             // thread shares one session (fall back to thread_id for older
             // event shapes without root_id).
             msg.root_id
-                .clone()
-                .or_else(|| msg.thread_id.clone())
-                .unwrap_or_else(|| chat_id.to_string())
+                .as_deref()
+                .filter(|r| !r.is_empty())
+                .or(thread_id)
+                .unwrap_or(chat_id)
+                .to_string()
         } else {
             // Top-level trigger or plain quote-reply: a fresh session keyed
             // by the message itself.
             msg.external_message_id
-                .clone()
-                .unwrap_or_else(|| chat_id.to_string())
+                .as_deref()
+                .filter(|m| !m.is_empty())
+                .unwrap_or(chat_id)
+                .to_string()
         }
     } else {
-        msg.thread_id.clone().unwrap_or_else(|| chat_id.to_string())
+        thread_id.unwrap_or(chat_id).to_string()
     }
 }
 
