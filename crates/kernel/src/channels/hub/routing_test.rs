@@ -430,3 +430,46 @@ async fn already_split_rows_keep_existing_key_priority() {
     assert_eq!(without_root.mapping_key, "omt_split");
     kernel.stop().await;
 }
+
+#[test]
+fn session_mapping_key_treats_empty_ids_as_missing() {
+    let mut msg = in_thread_msg("", Some(""), "");
+    for rit in [true, false] {
+        assert_eq!(
+            super::session_mapping_key(&msg, "oc_group", rit),
+            "oc_group",
+            "all empty ids fall back to chat_id (rit={rit})"
+        );
+    }
+
+    msg.thread_id = Some("omt_real".to_string());
+    msg.root_id = Some("".to_string());
+    assert_eq!(
+        super::session_mapping_key(&msg, "oc_group", true),
+        "omt_real",
+        "empty root_id falls back to non-empty thread_id"
+    );
+    assert_eq!(
+        super::session_mapping_key(&msg, "oc_group", false),
+        "omt_real"
+    );
+
+    let quote = in_thread_msg("", Some("om_quoted"), "om_reply");
+    assert_eq!(
+        super::session_mapping_key(&quote, "oc_group", true),
+        "om_reply",
+        "empty thread_id with non-empty message id takes top-level branch, not root_id or empty key"
+    );
+    assert_eq!(
+        super::session_mapping_key(&quote, "oc_group", false),
+        "oc_group"
+    );
+
+    let mut top = in_thread_msg("omt_t", None, "");
+    top.thread_id = None;
+    assert_eq!(
+        super::session_mapping_key(&top, "oc_group", true),
+        "oc_group",
+        "empty external_message_id on top-level message falls back to chat_id"
+    );
+}

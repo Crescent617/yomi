@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - 修复人重开已完成任务时，重开指令尚未投递成功就先给负责人发重开知会的问题。
+- 修复接口传入空字符串话题或消息标识时可能生成空会话映射键、导致不同来源共用同一会话映射的问题。
 
 ## [0.13.21] - 2026-12-18
 
