@@ -263,9 +263,9 @@ async fn cancelled_orphan_is_not_forwarded() {
     assert!(got.is_err(), "cancelled run must not be forwarded");
 }
 
-/// Failed 完成带 ⚠ 标注转运（残留文本不静默丢弃）。
+/// Failed 完成带统一状态行转运（残留文本不静默丢弃）。
 #[tokio::test]
-async fn failed_orphan_forwards_with_warning_tag() {
+async fn failed_orphan_forwards_with_status_line() {
     let sub = SessionId::from("sub_failed");
     let h = orphan_harness(&sub, true).await;
     put_reply(&h.message_store, &sub, "半截答案").await;
@@ -291,11 +291,41 @@ async fn failed_orphan_forwards_with_warning_tag() {
         ContentBlock::Text { text } => text.clone(),
         _ => panic!("expected text block"),
     };
-    assert!(
-        text.starts_with(
-            "[From Agent: sub_failed] Follow-up reply\n⚠ run failed: model blew up\n半截答案"
-        ),
-        "unexpected forwarded text: {text}"
+    assert_eq!(
+        text,
+        "[From Agent: sub_failed] Follow-up reply\n[error: model blew up]\n\n半截答案"
+    );
+}
+
+/// Failed 且无残留文本时也要转运错误状态行，不能静默丢弃失败通知。
+#[tokio::test]
+async fn failed_orphan_without_text_forwards_error_line() {
+    let sub = SessionId::from("sub_failed_notext");
+    let h = orphan_harness(&sub, true).await;
+    let mut parent_rx = h.input_bus.subscribe(SessionId::from("sess_parent"));
+
+    h.conductor
+        .forward_orphan_reply(
+            &sub,
+            &StopReason::Failed {
+                error: "provider blew up".to_string(),
+            },
+        )
+        .await;
+
+    let (_sid, input) = tokio::time::timeout(std::time::Duration::from_secs(1), parent_rx.recv())
+        .await
+        .expect("failed status line was not forwarded")
+        .expect("input bus closed");
+    let AgentInput::Steer { content, .. } = input else {
+        panic!("expected Steer input");
+    };
+    assert_eq!(
+        content,
+        vec![ContentBlock::Text {
+            text: "[From Agent: sub_failed_notext] Follow-up reply\n[error: provider blew up]"
+                .to_string(),
+        }]
     );
 }
 
@@ -316,9 +346,9 @@ async fn orphan_without_parent_is_dropped() {
     );
 }
 
-/// 无文本答案（纯 `tool_calls` 中间轮结尾等病态边缘）：不转运。
+/// 无文本答案转运显式占位说明，避免父会话无限等一封被丢弃的回信。
 #[tokio::test]
-async fn orphan_without_text_reply_is_dropped() {
+async fn orphan_without_text_reply_forwards_placeholder() {
     let sub = SessionId::from("sub_notext");
     let h = orphan_harness(&sub, true).await;
     h.message_store
@@ -337,12 +367,60 @@ async fn orphan_without_text_reply_is_dropped() {
         )
         .await
         .unwrap();
-    let mut all_rx = h.input_bus.subscribe_all();
+    let mut parent_rx = h.input_bus.subscribe(SessionId::from("sess_parent"));
 
     h.conductor.forward_orphan_reply(&sub, &completed()).await;
 
-    let got = tokio::time::timeout(std::time::Duration::from_millis(200), all_rx.recv()).await;
-    assert!(got.is_err(), "empty reply must not be forwarded");
+    let (_sid, input) = tokio::time::timeout(std::time::Duration::from_secs(1), parent_rx.recv())
+        .await
+        .expect("empty completion placeholder was not forwarded")
+        .expect("input bus closed");
+    let AgentInput::Steer { content, .. } = input else {
+        panic!("expected Steer input");
+    };
+    assert_eq!(
+        content,
+        vec![ContentBlock::Text {
+            text: "[From Agent: sub_notext] Follow-up reply\n[completed with no text output]"
+                .to_string(),
+        }]
+    );
+}
+
+/// 终轮 assistant 为空文本时取最近一条非空 assistant 文本，与首轮路径一致。
+#[tokio::test]
+async fn orphan_skips_trailing_empty_assistant_text() {
+    let sub = SessionId::from("sub_trailing_empty");
+    let h = orphan_harness(&sub, true).await;
+    put_reply(&h.message_store, &sub, "先给出的结论").await;
+    h.message_store
+        .append(
+            &sub.0,
+            &[Message {
+                role: Role::Assistant,
+                content: vec![],
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+    let mut parent_rx = h.input_bus.subscribe(SessionId::from("sess_parent"));
+
+    h.conductor.forward_orphan_reply(&sub, &completed()).await;
+
+    let (_sid, input) = tokio::time::timeout(std::time::Duration::from_secs(1), parent_rx.recv())
+        .await
+        .expect("non-empty reply was not forwarded")
+        .expect("input bus closed");
+    let AgentInput::Steer { content, .. } = input else {
+        panic!("expected Steer input");
+    };
+    assert_eq!(
+        content,
+        vec![ContentBlock::Text {
+            text: "[From Agent: sub_trailing_empty] Follow-up reply\n先给出的结论".to_string(),
+        }]
+    );
 }
 
 /// run 循环全接线（复审 should-fix）：事件总线进 `MessageAdded`
@@ -482,9 +560,9 @@ async fn stopped_waits_for_slow_persist_before_forwarding() {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(3), run).await;
 }
 
-/// `MaxIterations` 完成带 ⚠ 标注转运。
+/// `MaxIterations` 完成带统一状态行转运。
 #[tokio::test]
-async fn max_iterations_orphan_forwards_with_warning_tag() {
+async fn max_iterations_orphan_forwards_with_status_line() {
     let sub = SessionId::from("sub_maxiter");
     let h = orphan_harness(&sub, true).await;
     put_reply(&h.message_store, &sub, "写到一半的答案").await;
@@ -505,12 +583,26 @@ async fn max_iterations_orphan_forwards_with_warning_tag() {
         ContentBlock::Text { text } => text.clone(),
         _ => panic!("expected text block"),
     };
-    assert!(
-        text.starts_with(
-            "[From Agent: sub_maxiter] Follow-up reply\n⚠ run hit max iterations (12)\n写到一半的答案"
-        ),
-        "unexpected forwarded text: {text}"
+    assert_eq!(
+        text,
+        "[From Agent: sub_maxiter] Follow-up reply\n[max iterations reached: 12; break the work into smaller steps or raise the iteration limit]\n\n写到一半的答案"
     );
+}
+
+/// Shutdown 的无主完成与取消一样不转运半成品。
+#[tokio::test]
+async fn shutdown_orphan_is_not_forwarded() {
+    let sub = SessionId::from("sub_shutdown");
+    let h = orphan_harness(&sub, true).await;
+    put_reply(&h.message_store, &sub, "关停前产出").await;
+    let mut parent_rx = h.input_bus.subscribe(SessionId::from("sess_parent"));
+
+    h.conductor
+        .forward_orphan_reply(&sub, &StopReason::Shutdown)
+        .await;
+
+    let got = tokio::time::timeout(std::time::Duration::from_millis(200), parent_rx.recv()).await;
+    assert!(got.is_err(), "shutdown run must not be forwarded");
 }
 
 /// 子代理 spawn 经 conductor 解析上下文：沿 parent_id 继承通道路由变量，

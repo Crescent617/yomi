@@ -697,8 +697,9 @@ impl Conductor {
     /// 主通道打满时 `EventSink` 的 `try_send().ok()` 会静默丢
     /// `MessageAdded`/`Stopped`，此时可能读到上一轮旧答案。
     async fn forward_orphan_reply(&self, sid: &SessionId, reason: &StopReason) {
-        // Cancelled 多半是 parent 自己 /stop 的；Shutdown 是 daemon
-        // 关停打断——半成品答案都不转运。
+        use crate::tools::subagent::{last_assistant_text, SubagentOutcome};
+
+        // 取消与关停不转运半成品
         if matches!(reason, StopReason::Cancelled { .. } | StopReason::Shutdown) {
             return;
         }
@@ -708,38 +709,20 @@ impl Conductor {
         ) else {
             return;
         };
-        let reply = messages
-            .get(&sid.0)
-            .await
-            .ok()
-            .and_then(|msgs| {
-                msgs.iter()
-                    .rev()
-                    .find(|m| m.role == crate::types::Role::Assistant)
-                    .map(|m| {
-                        m.content
-                            .iter()
-                            .filter_map(|b| b.as_text())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-            })
-            .unwrap_or_default();
-        // 无可转运文本（Failed 且无残留、纯 thinking 终答案等病态边
-        // 缘）——留 warn。
-        if reply.is_empty() {
-            tracing::warn!(
-                session_id = %sid.0,
-                "orphan subagent completion has no text reply to forward"
-            );
-            return;
-        }
-        let parent = sessions
-            .get(sid)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|info| info.parent_id);
+        let reply = match messages.get(&sid.0).await {
+            Ok(msgs) => last_assistant_text(&msgs),
+            Err(error) => {
+                tracing::warn!(session_id = %sid.0, error = %error, "failed to read orphan reply");
+                return;
+            }
+        };
+        let parent = match sessions.get(sid).await {
+            Ok(info) => info.and_then(|info| info.parent_id),
+            Err(error) => {
+                tracing::warn!(session_id = %sid.0, error = %error, "failed to read parent session");
+                return;
+            }
+        };
         let Some(parent) = parent else {
             tracing::warn!(
                 session_id = %sid.0,
@@ -747,21 +730,11 @@ impl Conductor {
             );
             return;
         };
-        let body = match reason {
-            StopReason::Completed { .. } => reply,
-            StopReason::Failed { error } => format!("⚠ run failed: {error}\n{reply}"),
-            StopReason::MaxIterations { reached } => {
-                format!("⚠ run hit max iterations ({reached})\n{reply}")
-            }
-            StopReason::ToolLoop { tool, count } => {
-                format!("⚠ run stopped: `{tool}` looped with identical results (×{count})\n{reply}")
-            }
-            StopReason::Cancelled { .. } | StopReason::Shutdown => {
-                unreachable!("cancelled/shutdown filtered above")
-            }
+        let outcome = SubagentOutcome {
+            text: reply,
+            reason: reason.clone(),
         };
-        let steer =
-            crate::tools::format_agent_message(&sid.0, format_args!("Follow-up reply\n{body}"));
+        let steer = outcome.to_follow_up_text(sid);
         if let Err(error) = self.input_bus.publish(
             parent,
             AgentInput::steer(vec![crate::types::ContentBlock::Text { text: steer }]),

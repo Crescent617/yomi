@@ -1,4 +1,7 @@
-use super::{agent_prefix, subagent_prompt, SubagentTool, SUBAGENT_TOOL_NAME};
+use super::{
+    agent_prefix, last_assistant_text, subagent_prompt, SubagentOutcome, SubagentTool,
+    SUBAGENT_TOOL_NAME,
+};
 use crate::agent::{AgentShared, SubAgentMode};
 use crate::comms::{EventBus, InputBus};
 use crate::permission::{Level, PermissionState};
@@ -737,14 +740,14 @@ async fn sync_failure_is_tool_error_with_or_without_partial_output() {
         ),
         (
             crate::event::StopReason::MaxIterations { reached: 10 },
-            "allowed iterations",
+            "max iterations reached",
         ),
         (
             crate::event::StopReason::ToolLoop {
                 tool: "read".to_string(),
                 count: 4,
             },
-            "`read` was called 4 times",
+            "tool loop",
         ),
     ];
     for (reason, expected_error) in reasons {
@@ -758,6 +761,261 @@ async fn sync_failure_is_tool_error_with_or_without_partial_output() {
             }
         }
     }
+}
+
+#[test]
+fn outcome_renderers_share_one_body_across_channels() {
+    let outcome = SubagentOutcome {
+        text: "半截产出".to_string(),
+        reason: crate::event::StopReason::Failed {
+            error: "boom".to_string(),
+        },
+    };
+    let sid = SessionId::from("sub_shared");
+    let body = "[error: boom]\n\n半截产出";
+
+    let tool_out = outcome.to_tool_output(&sid);
+    assert!(tool_out.is_error);
+    assert_eq!(
+        output_text(&tool_out),
+        format!("[From Agent: sub_shared] {body}")
+    );
+    assert_eq!(
+        outcome.to_async_text(&sid, "review"),
+        format!("[From Agent: sub_shared] Subagent 'review' failed:\n{body}")
+    );
+    assert_eq!(
+        outcome.to_follow_up_text(&sid),
+        format!("[From Agent: sub_shared] Follow-up reply\n{body}")
+    );
+}
+
+#[test]
+fn outcome_completed_and_cancelled_are_not_tool_errors() {
+    let sid = SessionId::from("sub_status");
+    for reason in [
+        crate::event::StopReason::Completed {
+            finish_reason: None,
+        },
+        crate::event::StopReason::Cancelled { operation: None },
+    ] {
+        let outcome = SubagentOutcome {
+            text: "正文".to_string(),
+            reason,
+        };
+        assert!(!outcome.to_tool_output(&sid).is_error);
+    }
+}
+
+#[test]
+fn outcome_empty_completed_output_uses_placeholder() {
+    let outcome = SubagentOutcome {
+        text: String::new(),
+        reason: crate::event::StopReason::Completed {
+            finish_reason: None,
+        },
+    };
+    let sid = SessionId::from("sub_empty");
+    let out = outcome.to_tool_output(&sid);
+    assert!(!out.is_error);
+    assert_eq!(
+        output_text(&out),
+        "[From Agent: sub_empty] [completed with no text output]"
+    );
+    assert_eq!(
+        outcome.to_follow_up_text(&sid),
+        "[From Agent: sub_empty] Follow-up reply\n[completed with no text output]"
+    );
+}
+
+#[test]
+fn outcome_failure_without_partial_output_has_no_blank_shell() {
+    let outcome = SubagentOutcome {
+        text: String::new(),
+        reason: crate::event::StopReason::Failed {
+            error: "boom".to_string(),
+        },
+    };
+    let sid = SessionId::from("sub_failed_empty");
+    let out = outcome.to_tool_output(&sid);
+    assert!(out.is_error);
+    assert_eq!(
+        output_text(&out),
+        "[From Agent: sub_failed_empty] [error: boom]"
+    );
+    assert_eq!(
+        outcome.to_async_text(&sid, "review"),
+        "[From Agent: sub_failed_empty] Subagent 'review' failed:\n[error: boom]"
+    );
+    assert_eq!(
+        outcome.to_follow_up_text(&sid),
+        "[From Agent: sub_failed_empty] Follow-up reply\n[error: boom]"
+    );
+}
+
+#[test]
+fn last_assistant_text_skips_empty_trailing_assistant_messages() {
+    let messages = vec![
+        crate::types::Message {
+            role: crate::types::Role::Assistant,
+            content: vec![crate::types::ContentBlock::Text {
+                text: "有效答案".to_string(),
+            }],
+            ..Default::default()
+        },
+        crate::types::Message {
+            role: crate::types::Role::Assistant,
+            content: vec![],
+            ..Default::default()
+        },
+        crate::types::Message {
+            role: crate::types::Role::User,
+            content: vec![crate::types::ContentBlock::Text {
+                text: "后续用户消息".to_string(),
+            }],
+            ..Default::default()
+        },
+    ];
+    assert_eq!(last_assistant_text(&messages), "有效答案");
+}
+
+async fn closed_input_bus() -> Arc<InputBus> {
+    let bus = InputBus::new();
+    bus.shutdown();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let probe = bus.publish(
+            SessionId::from("shutdown_probe"),
+            crate::agent::AgentInput::steer(vec![]),
+        );
+        if probe.is_err() {
+            return bus;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "input bus did not close"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test]
+async fn sync_queue_publish_failure_is_tool_error_and_reclaims_claim() {
+    let parent_id = SessionId::from("parent_session");
+    let shared = Arc::new(
+        AgentShared::new(
+            Default::default(),
+            String::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
+        .with_event_bus(EventBus::new()),
+    );
+    let claims = Arc::clone(&shared.subagent_claims);
+    let input_bus = closed_input_bus().await;
+    let tool = SubagentTool::new(shared, input_bus, parent_id.clone());
+
+    let out = tool
+        .exec(
+            serde_json::json!({
+                "description": "queue failure",
+                "prompt": "work",
+                "wait_for_completion": true,
+            }),
+            ToolExecCtx::new("call_1", ".", parent_id.as_str()),
+        )
+        .await
+        .unwrap();
+
+    assert!(out.is_error, "queue failure must be a tool error: {out:?}");
+    assert!(
+        output_text(&out).contains("Failed to queue subagent"),
+        "{:?}",
+        output_text(&out)
+    );
+    assert!(claims.is_empty(), "failed publish must reclaim claim");
+}
+
+#[tokio::test]
+async fn sync_shutdown_keeps_partial_output_and_hints_resume() {
+    let out = run_sync_until_stop(Some("中断前产出"), crate::event::StopReason::Shutdown).await;
+    assert!(out.is_error, "shutdown must be flagged as error: {out:?}");
+    let text = output_text(&out);
+    assert!(text.contains("中断前产出"), "{text}");
+    assert!(text.contains("daemon shutdown"), "{text}");
+    assert!(text.contains("post_message"), "{text}");
+    assert!(!text.contains("cancelled by the user"), "{text}");
+}
+
+#[tokio::test]
+async fn sync_event_stream_closed_without_stopped_is_not_completed() {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    let session_store: Arc<dyn SessionStore> = Arc::new(SqliteSessionStore::new(pool));
+    let parent_id = SessionId::from("parent_session");
+    session_store
+        .create(NewSession::new(parent_id.clone()))
+        .await
+        .unwrap();
+
+    let event_bus = EventBus::new();
+    let shared = Arc::new(
+        AgentShared::new(
+            Default::default(),
+            String::new(),
+            None,
+            None,
+            Some(session_store),
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
+        .with_event_bus(Arc::clone(&event_bus)),
+    );
+    let input_bus = InputBus::new();
+    let tool = SubagentTool::new(shared, input_bus.clone(), parent_id.clone());
+    let mut input_subscriber = input_bus.subscribe_all();
+
+    let exec = tokio::spawn(async move {
+        tool.exec(
+            serde_json::json!({
+                "description": "stream close",
+                "prompt": "work",
+                "wait_for_completion": true,
+            }),
+            ToolExecCtx::new("call_1", ".", parent_id.as_str()),
+        )
+        .await
+    });
+    input_subscriber.recv().await.unwrap();
+    event_bus.shutdown();
+
+    let out = tokio::time::timeout(std::time::Duration::from_secs(3), exec)
+        .await
+        .expect("exec must not hang on closed event bus")
+        .unwrap()
+        .unwrap();
+    assert!(
+        out.is_error,
+        "stream close without Stopped is not success: {out:?}"
+    );
+    assert!(
+        output_text(&out).contains("daemon shutdown"),
+        "{:?}",
+        output_text(&out)
+    );
 }
 
 /// sync 取消的返回必须指出：会话保留、可用 `post_message` 以同一

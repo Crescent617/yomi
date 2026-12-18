@@ -2,18 +2,17 @@ use crate::agent::{AgentShared, SubAgentMode};
 use crate::comms::InputBus;
 use crate::event::{AgentEvent, AgentStatus, Event, StopReason};
 use crate::tools::{format_agent_message, Tool, ToolExecCtx};
-use crate::types::{ContentBlock, EventId, KernelError, Result, SessionId, ToolOutput};
+use crate::types::{
+    ContentBlock, EventId, KernelError, Message, Result, Role, SessionId, ToolOutput,
+};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
 
 pub const SUBAGENT_TOOL_NAME: &str = "agent";
 
-/// sync/async 取消返回的统一提示：取消 ≠ 失败（e2e 实证：不点明是用户
-/// 打断时 parent 会虚构任务级原因并当真汇报），会话与上下文保留，
-/// parent 可用 `post_message` 以同一 agent id 唤醒续做（2026-09-13）。
-const RESUME_HINT: &str = "cancelled by the user — session preserved; \
-    use `post_message` with this agent's ID to resume or redirect it";
+const RESUME_SUFFIX: &str =
+    "session preserved; use `post_message` with this agent's ID to resume or redirect it";
 
 /// Tool for spawning sub-agents to handle specific tasks
 #[derive(Clone)]
@@ -34,6 +33,107 @@ struct RunSubagentParams {
 /// Prefix `text` with the subagent session id so callers can correlate results.
 fn agent_prefix(sid: &SessionId, text: impl std::fmt::Display) -> String {
     format_agent_message(sid, text)
+}
+
+/// 子代理运行结局（终因 + 文本）
+#[derive(Debug)]
+pub(crate) struct SubagentOutcome {
+    pub(crate) text: String,
+    pub(crate) reason: StopReason,
+}
+
+impl SubagentOutcome {
+    /// 对齐 cron：关停算错，取消不算
+    fn is_error(&self) -> bool {
+        !matches!(
+            self.reason,
+            StopReason::Completed { .. } | StopReason::Cancelled { .. }
+        )
+    }
+
+    fn state_word(&self) -> &'static str {
+        match &self.reason {
+            StopReason::Completed { .. } => "completed",
+            StopReason::Failed { .. }
+            | StopReason::MaxIterations { .. }
+            | StopReason::ToolLoop { .. } => "failed",
+            StopReason::Cancelled { .. } => "cancelled",
+            StopReason::Shutdown => "interrupted",
+        }
+    }
+
+    fn status_line(&self) -> Option<String> {
+        match &self.reason {
+            StopReason::Completed { .. } => None,
+            StopReason::Failed { error } => Some(format!("[error: {error}]")),
+            StopReason::MaxIterations { reached } => Some(format!(
+                "[max iterations reached: {reached}; break the work into smaller steps or raise the iteration limit]"
+            )),
+            StopReason::ToolLoop { tool, count } => Some(format!(
+                "[tool loop: `{tool}` called {count} times with identical arguments and results; change approach or narrow the goal]"
+            )),
+            StopReason::Cancelled { .. } => Some(format!("[cancelled by the user; {RESUME_SUFFIX}]")),
+            StopReason::Shutdown => Some(format!("[daemon shutdown; {RESUME_SUFFIX}]")),
+        }
+    }
+
+    fn body(&self) -> String {
+        let mut parts = Vec::with_capacity(2);
+        if let Some(line) = self.status_line() {
+            parts.push(line);
+        }
+        if !self.text.is_empty() {
+            parts.push(self.text.clone());
+        }
+        if parts.is_empty() {
+            parts.push("[completed with no text output]".to_string());
+        }
+        parts.join("\n\n")
+    }
+
+    fn to_tool_output(&self, sid: &SessionId) -> ToolOutput {
+        let text = agent_prefix(sid, self.body());
+        if self.is_error() {
+            ToolOutput::error(text)
+        } else {
+            ToolOutput::text(text)
+        }
+    }
+
+    fn to_async_text(&self, sid: &SessionId, description: &str) -> String {
+        agent_prefix(
+            sid,
+            format!(
+                "Subagent '{description}' {}:\n{}",
+                self.state_word(),
+                self.body()
+            ),
+        )
+    }
+
+    pub(crate) fn to_follow_up_text(&self, sid: &SessionId) -> String {
+        agent_prefix(sid, format!("Follow-up reply\n{}", self.body()))
+    }
+}
+
+fn assistant_text(message: &Message) -> String {
+    message
+        .content
+        .iter()
+        .filter_map(|b| b.as_text())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 最近一条非空 assistant 文本
+pub(crate) fn last_assistant_text(messages: &[Message]) -> String {
+    messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == Role::Assistant)
+        .map(assistant_text)
+        .find(|text| !text.is_empty())
+        .unwrap_or_default()
 }
 
 fn subagent_prompt(prompt: String, mode: SubAgentMode, parent_session_id: &SessionId) -> String {
@@ -59,19 +159,19 @@ impl SubagentTool {
         }
     }
 
-    /// Run a sub-agent and wait for it to finish via the event bus.
-    /// No intermediate progress is collected; the final output is read from the message store.
-    async fn run_subagent(&self, params: RunSubagentParams) -> (String, SubAgentStatus) {
+    /// 订阅事件流等终态；Err 表示投递失败
+    async fn run_subagent(
+        &self,
+        params: RunSubagentParams,
+    ) -> std::result::Result<SubagentOutcome, String> {
         let RunSubagentParams { session_id, prompt } = params;
 
         let session_id_str = session_id.as_str();
 
-        // 声明本次完成的回信所有权（sync/async 都经此）：conductor 的
-        // Stopped 分支消费 claim 后跳过转运；未声明的（post-completion
-        // follow-up、重启恢复的无主完成）才由 conductor 转运给 parent。
+        // 声明回信所有权，避免重复转运
         self.shared.subagent_claims.insert(session_id.clone());
 
-        // Subscribe to the event bus and wait for the subagent to finish.
+        // 先订阅再投递，避免漏掉早到的事件
         let event_bus = self
             .shared
             .event_bus
@@ -79,75 +179,45 @@ impl SubagentTool {
             .expect("event_bus must be configured");
         let mut subscriber = event_bus.subscribe(session_id.clone());
 
-        // Send the task to the subagent session via the input bus.
-        // The Conductor will create the agent if it doesn't exist yet.
         if let Err(e) = self.input_bus.publish(
             session_id.clone(),
             crate::agent::AgentInput::steer(vec![ContentBlock::Text { text: prompt }]),
         ) {
-            // 任务未发出，回收刚声明的 claim（避免残留吞掉下一次转运）。
             self.shared.subagent_claims.remove(&session_id);
             tracing::warn!("Failed to publish subagent input: {}", e);
-            return (
-                format!("Failed to queue the subagent: {e}"),
-                SubAgentStatus::Failed(format!("InputBus full: {e}")),
-            );
+            return Err(format!("Failed to queue subagent: {e}"));
         }
 
-        let mut status = SubAgentStatus::Completed;
-        // 从事件流直接捕获最终答案（"流即现实"）：Stopped 后再读
-        // store 与 conductor 的异步落盘是同 bus 独立 listener 竞态
-        // （sync 首轮返回偶发为空的既有 bug，2026-08-21 e2e 实锤）；
-        // MessageAdded 携带消息本体，订阅又在 publish 之前，零竞态。
-        // 取最后一条**非空**文本（中间轮空文本不覆盖）——与 conductor
-        // 的 orphan 转运（取最后一条 assistant、空则 warn 丢弃）在
-        // "文本为空的终答案"病态边缘行为有意分歧：这里要返回内容，
-        // 那里要避免转运空壳。
+        // 事件流优先取正文，store 仅兜底
         let mut last_answer = String::new();
-
-        while let Some((sid, envelope)) = subscriber.recv().await {
+        let reason = loop {
+            let Some((sid, envelope)) = subscriber.recv().await else {
+                // 未收到 Stopped 的流关闭不算成功
+                break StopReason::Shutdown;
+            };
             if sid.0 != session_id.0 {
                 continue;
             }
             let event = envelope.event;
 
             if let Event::Internal(crate::event::InternalEvent::MessageAdded { message }) = &event {
-                if message.role == crate::types::Role::Assistant {
-                    let text = message
-                        .content
-                        .iter()
-                        .filter_map(|b| b.as_text())
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                if message.role == Role::Assistant {
+                    let text = assistant_text(message);
                     if !text.is_empty() {
                         last_answer = text;
                     }
                 }
             }
 
-            // Forward ask_user and permission events to the parent session so
-            // UI layers (TUI/GUI) can display them in the same event stream.
-            // Also forward acks so the parent can clean up stale pending requests.
-            match &event {
+            // 权限与提问事件转发给父会话展示并回 ack
+            let forward = match &event {
                 Event::Agent(AgentEvent::AskUserQuestion {
                     req_id, questions, ..
-                }) => {
-                    if let Some(ref bus) = self.shared.event_bus {
-                        let _ = bus.publish(
-                            self.parent_session_id.clone(),
-                            crate::event::Envelope {
-                                session_id: self.parent_session_id.clone(),
-                                event_id: EventId::new(),
-                                event: Event::Agent(AgentEvent::AskUserQuestion {
-                                    req_id: req_id.clone(),
-                                    session_id: session_id.0.to_string(),
-                                    questions: questions.clone(),
-                                }),
-                            },
-                        );
-                    }
-                    continue;
-                }
+                }) => Some(AgentEvent::AskUserQuestion {
+                    req_id: req_id.clone(),
+                    session_id: session_id.0.to_string(),
+                    questions: questions.clone(),
+                }),
                 Event::Agent(AgentEvent::PermissionRequest {
                     req_id,
                     tool_id,
@@ -156,58 +226,35 @@ impl SubagentTool {
                     tool_level,
                     reason,
                     ..
-                }) => {
-                    if let Some(ref bus) = self.shared.event_bus {
-                        let _ = bus.publish(
-                            self.parent_session_id.clone(),
-                            crate::event::Envelope {
-                                session_id: self.parent_session_id.clone(),
-                                event_id: EventId::new(),
-                                event: Event::Agent(AgentEvent::PermissionRequest {
-                                    req_id: req_id.clone(),
-                                    session_id: session_id.0.to_string(),
-                                    tool_id: tool_id.clone(),
-                                    tool_name: tool_name.clone(),
-                                    tool_args: tool_args.clone(),
-                                    tool_level: tool_level.clone(),
-                                    reason: reason.clone(),
-                                }),
-                            },
-                        );
-                    }
-                    continue;
-                }
+                }) => Some(AgentEvent::PermissionRequest {
+                    req_id: req_id.clone(),
+                    session_id: session_id.0.to_string(),
+                    tool_id: tool_id.clone(),
+                    tool_name: tool_name.clone(),
+                    tool_args: tool_args.clone(),
+                    tool_level: tool_level.clone(),
+                    reason: reason.clone(),
+                }),
                 Event::Agent(AgentEvent::PermissionAck { req_id }) => {
-                    if let Some(ref bus) = self.shared.event_bus {
-                        let _ = bus.publish(
-                            self.parent_session_id.clone(),
-                            crate::event::Envelope {
-                                session_id: self.parent_session_id.clone(),
-                                event_id: EventId::new(),
-                                event: Event::Agent(AgentEvent::PermissionAck {
-                                    req_id: req_id.clone(),
-                                }),
-                            },
-                        );
-                    }
-                    continue;
+                    Some(AgentEvent::PermissionAck {
+                        req_id: req_id.clone(),
+                    })
                 }
-                Event::Agent(AgentEvent::AskUserAck { req_id }) => {
-                    if let Some(ref bus) = self.shared.event_bus {
-                        let _ = bus.publish(
-                            self.parent_session_id.clone(),
-                            crate::event::Envelope {
-                                session_id: self.parent_session_id.clone(),
-                                event_id: EventId::new(),
-                                event: Event::Agent(AgentEvent::AskUserAck {
-                                    req_id: req_id.clone(),
-                                }),
-                            },
-                        );
-                    }
-                    continue;
-                }
-                _ => {}
+                Event::Agent(AgentEvent::AskUserAck { req_id }) => Some(AgentEvent::AskUserAck {
+                    req_id: req_id.clone(),
+                }),
+                _ => None,
+            };
+            if let Some(forward_event) = forward {
+                let _ = event_bus.publish(
+                    self.parent_session_id.clone(),
+                    crate::event::Envelope {
+                        session_id: self.parent_session_id.clone(),
+                        event_id: EventId::new(),
+                        event: Event::Agent(forward_event),
+                    },
+                );
+                continue;
             }
 
             if let Event::Agent(AgentEvent::Lifecycle {
@@ -215,65 +262,20 @@ impl SubagentTool {
                 ..
             }) = event
             {
-                match &reason {
-                    StopReason::Completed { .. } => {
-                        status = SubAgentStatus::Completed;
-                        break;
-                    }
-                    StopReason::Cancelled { .. } | StopReason::Shutdown => {
-                        status = SubAgentStatus::Cancelled;
-                        break;
-                    }
-                    StopReason::Failed { error } => {
-                        status = SubAgentStatus::Failed(error.clone());
-                        break;
-                    }
-                    StopReason::MaxIterations { .. } => {
-                        status = SubAgentStatus::Failed(
-                            "The subagent did not finish within the allowed iterations. \
-                             Consider: 1) Breaking the work into smaller steps, \
-                             or 2) Adjusting the iteration limit if needed."
-                                .to_string(),
-                        );
-                        break;
-                    }
-                    StopReason::ToolLoop { tool, count } => {
-                        status = SubAgentStatus::Failed(format!(
-                            "Stopped: `{tool}` was called {count} times in a row with \
-                             identical arguments and identical results. Change approach \
-                             or give it a narrower goal."
-                        ));
-                        break;
-                    }
-                }
+                break reason;
             }
-        }
+        };
 
-        // 优先用事件流捕获的答案；store 读取只做兜底（订阅前的事件
-        // 或 MessageAdded 缺失的异常路径）。
-        let output_text = if !last_answer.is_empty() {
+        let text = if !last_answer.is_empty() {
             last_answer
         } else if let Some(ref store) = self.shared.message_store {
-            // 兜底读前显式排空持久化池：已 dispatch 的落盘写必完
-            // 成（收敛"答案在飞"窗口；conductor 尚未分发到的事件不
-            // 在此保证内——主路径是事件流捕获，store 仅异常兜底）。
+            // 读前显式排空持久化池，收敛答案在飞窗口
             if let Some(ref pool) = self.shared.persist_pool {
                 crate::kernel::persist_pool::wait_drained(pool, &session_id, "subagent fallback")
                     .await;
             }
             match store.get(session_id_str).await {
-                Ok(msgs) => msgs
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == crate::types::Role::Assistant)
-                    .map(|m| {
-                        m.content
-                            .iter()
-                            .filter_map(|b| b.as_text())
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    })
-                    .unwrap_or_default(),
+                Ok(msgs) => last_assistant_text(&msgs),
                 Err(e) => {
                     tracing::warn!("failed to get subagent final output: {}", e);
                     String::new()
@@ -283,16 +285,8 @@ impl SubagentTool {
             String::new()
         };
 
-        (output_text, status)
+        Ok(SubagentOutcome { text, reason })
     }
-}
-
-/// Sub-agent completion status
-#[derive(Debug)]
-enum SubAgentStatus {
-    Completed,
-    Failed(String),
-    Cancelled,
 }
 
 #[async_trait]
@@ -569,84 +563,42 @@ Brief the agent like a smart colleague who just walked in — it has no context.
                 );
                 let self_clone = self.clone();
                 tokio::spawn(async move {
-                    let tracker_guard = tracker_guard;
-                    let (output, status) = tokio::select! {
+                    let result = tokio::select! {
                         biased;
                         () = cancel.cancelled() => {
-                            // 等待被取消：run_subagent 随之丢弃，回收
-                            // 它声明的 claim——否则 subagent 若幸存并
-                            // 随后自行完成，conductor 会消费残留
-                            // claim 跳过转运，最终答案蒸发（发版评审
-                            // should-fix；sync 路径无此问题——父代理
-                            // 取消经 child token 级联取消 subagent，
-                            // claim 会被 Stopped(Cancelled) 正常消费）。
+                            // 回收 claim，幸存子代理由无主转运接管
                             self_clone.shared.subagent_claims.remove(&session_id);
-                            (String::new(), SubAgentStatus::Cancelled)
+                            Ok(SubagentOutcome {
+                                text: String::new(),
+                                reason: StopReason::Cancelled { operation: None },
+                            })
                         }
                         result = self_clone.run_subagent(params) => result,
                     };
-                    drop(tracker_guard);
-                    let steer = match &status {
-                        SubAgentStatus::Completed => agent_prefix(
+                    let text = match result {
+                        Ok(outcome) => outcome.to_async_text(&session_id, &description),
+                        Err(error) => agent_prefix(
                             &session_id,
-                            format!("Subagent '{description}' completed:\n{output}"),
+                            format!("Subagent '{description}' failed to start:\n[error: {error}]"),
                         ),
-                        SubAgentStatus::Failed(e) => agent_prefix(
-                            &session_id,
-                            format!("Subagent '{description}' failed:\n{output}\n[error: {e}]"),
-                        ),
-                        SubAgentStatus::Cancelled => {
-                            if output.is_empty() {
-                                agent_prefix(
-                                    &session_id,
-                                    format!("Subagent '{description}' {RESUME_HINT}"),
-                                )
-                            } else {
-                                agent_prefix(
-                                    &session_id,
-                                    format!(
-                                        "Subagent '{description}' cancelled:\n{output}\n[{RESUME_HINT}]"
-                                    ),
-                                )
-                            }
-                        }
                     };
-                    if let Err(e) = self_clone.input_bus.publish(
+                    let published = self_clone.input_bus.publish(
                         self_clone.parent_session_id.clone(),
-                        crate::agent::AgentInput::steer(vec![ContentBlock::Text { text: steer }]),
-                    ) {
+                        crate::agent::AgentInput::steer(vec![ContentBlock::Text { text }]),
+                    );
+                    // 回信入队后再撤后台计数
+                    drop(tracker_guard);
+                    if let Err(e) = published {
                         tracing::warn!("Failed to publish subagent async result: {}", e);
                     }
                 });
 
                 ToolOutput::text(result_text)
             }
-            SubAgentMode::Sync => {
-                let (output, status) = self.run_subagent(params).await;
-                match status {
-                    SubAgentStatus::Completed => {
-                        ToolOutput::text(agent_prefix(&session_id, &output))
-                    }
-                    SubAgentStatus::Failed(e) => {
-                        let text = if output.is_empty() {
-                            e
-                        } else {
-                            format!("{output}\n\n[error: {e}]")
-                        };
-                        ToolOutput::error(agent_prefix(&session_id, text))
-                    }
-                    SubAgentStatus::Cancelled => {
-                        if output.is_empty() {
-                            ToolOutput::text(agent_prefix(&session_id, RESUME_HINT))
-                        } else {
-                            ToolOutput::text(agent_prefix(
-                                &session_id,
-                                format!("{output}\n\n[{RESUME_HINT}]"),
-                            ))
-                        }
-                    }
-                }
-            }
+            SubAgentMode::Sync => match self.run_subagent(params).await {
+                Ok(outcome) => outcome.to_tool_output(&session_id),
+                Err(error) => ToolOutput::error(agent_prefix(&session_id, error)),
+            },
         };
 
         Ok(result)
