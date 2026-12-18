@@ -19,6 +19,8 @@ fn params(pattern: &str) -> SearchParams<'_> {
         file_type: None,
         deadline: None,
         cancel: None,
+        max_files: 0,
+        max_bytes: 0,
     }
 }
 

@@ -15,6 +15,18 @@
           "description": "Allow the agent to spawn sub-agents",
           "type": "boolean"
         },
+        "grep_max_bytes": {
+          "description": "`grep` 目录搜索最多读取的候选文件总字节数（默认 512 MiB；0 = 不限；显式单文件不受限）",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "grep_max_files": {
+          "description": "`grep` 目录搜索最多读取的候选文件数（默认 50,000，0 = 不限；超限返回已搜部分并提示未搜完）",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
         "max_iterations": {
           "description": "Maximum number of iterations per agent run",
           "format": "uint",

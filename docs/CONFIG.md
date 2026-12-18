@@ -97,6 +97,8 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 | `system_prompt` | string | 自定义系统提示模板（Jinja2：`{{name}}`、`{{builtin_sp}}`、`{% if is_watch_mode %}` 等，见 `yomi doc config`） | 内置 |
 | `tool_blocklist` | string[] | 工具禁用列表（正则） | `[]` |
 | `max_tool_output_length` | integer | 最大工具输出（字节），超限先落盘再保留头尾（`read`/`shell` 自管分页与日志） | `16000` |
+| `grep_max_files` | integer | `grep` 目录搜索最多读取的候选文件数（`0` 不限）；超限后停止读取后续文件、返回已搜部分结果并在末尾提示未搜完（显式指定单个文件不受限） | `50000` |
+| `grep_max_bytes` | integer | `grep` 目录搜索最多读取的候选文件累计字节数，规则同 `grep_max_files`（`0` 不限） | `536870912` |
 
 **`[agent.compactor]` — 上下文压缩（新起的 run 用新值，进行中的 run 不变）：**
 
