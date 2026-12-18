@@ -1,115 +1,81 @@
 # 飞书卡片触发器契约
 
-相关：`yomi doc channels`（飞书通道）、`yomi doc extensions`（总览）。
+相关：`yomi doc channels`、`yomi doc extensions`。
 
-`$YOMI_DATA_DIR/channels/feishu_card_triggers/<名>` 一个带执行位的文件
-就是一只触发器，按名路由。执行位开关与符号链接跟随同 hook 约定；名字
-字母开头、仅 `[a-zA-Z0-9_-]`、≤128（拼进文件路径，此校验挡穿越）；点击
-未注册的名字回一条 "Unknown card trigger"（非法名不 echo 原文）。无
-reload，`chmod ±x` 即时生效。`ext_` 是预留命名空间（内建：`ask_ mb_
-act_ bg_ pg_ cfg_ cron_`；无前缀归审批），点击不过 channel 用户闸
-（`blocked_users`/`allowed_users`/`chat_users`）——权限归脚本，拿
-`operator_open_id` 自行判断。
+## 注册与路由
 
-```
-$YOMI_DATA_DIR/channels/feishu_card_triggers/
-├── mark_done                        # 带执行位即生效
-└── publish -> /opt/triggers/publish # 跟随符号链接
-```
+`$YOMI_DATA_DIR/channels/feishu_card_triggers/<名>` 的**带执行位裸文件**（无 `<名>/run` 目录形态）即触发器：跟随符号链接（破损视为未注册），执行位即开关，`chmod ±x` 即时生效（每次点击实时解析，无 reload）。
 
-## 发卡与触发
+- 命名：字母开头、`[a-zA-Z0-9_-]`、≤128 字符。非法名回 `Unknown card trigger.`（不回显原名），未注册回 ``Unknown card trigger: `<名>`.``（向 `chat_id` 发聊天消息，发送失败或无 `chat_id` 仅 warn）。
+- `value.action` 前缀路由：`ext_` 进触发器（剥离 `ext_` 作名）；`ask_`/`mb_`/`act_`/`bg_`/`pg_`/`cfg_`/`cron_` 归内建卡片；其余动作（不限无前缀，`else` 兜底）归审批路由。
+- **`ext_` 点击不过 channel 用户闸**（`blocked_users`/`allowed_users`/`chat_users` 不拦）：脚本须拿 `operator_open_id` 自行鉴权。
 
-同一 bot 任意方式发卡（lark-cli，或 `POST /open-apis/im/v1/messages`，
-`msg_type=interactive`，`content` 是卡片 JSON 字符串），回调按应用投递回
-daemon。回调挂在组件的 `behaviors` 上：
+## 发卡与回调
+
+用 daemon 接入的同一 bot 发卡（lark-cli 或 `POST /open-apis/im/v1/messages`，`msg_type=interactive`，`content` 为卡片 JSON 字符串），回调按该应用回 daemon。组件用 `behaviors` 挂回调：
 
 ```json
-"behaviors": [{"type": "callback", "value": {"action": "ext_<名>"}}]
+{"behaviors": [{"type": "callback", "value": {"action": "ext_<名>"}}]}
 ```
 
-| 组件 | 怎么触发 | 用户的值在 |
+| 组件 | 触发方式 | 用户输入位置 |
 |---|---|---|
-| 表单 | 组件放进 `form`，提交按钮加 `form_action_type: "submit"` + `behaviors` | `inputs.form_value`（键是组件 `name`） |
-| 独立输入框 | `behaviors` + 回车提交 | `inputs.input_value` |
-| 下拉 / 勾选框 / 日期时间选择器 | 组件自己的 `behaviors` | `inputs.option`（多选 `options`、勾选框 `checked`，选择器另带 `timezone`） |
+| 表单 | 放进 `form`，按钮加 `form_action_type: "submit"` + `behaviors` | `inputs.form_value`（键为组件 `name`） |
+| 独立输入框 | `behaviors` 后回车 | `inputs.input_value` |
+| 下拉 / 勾选框 / 日期时间选择器 | 组件自身 `behaviors` | `inputs.option`（多选 `options`、勾选 `checked`，选择器另带 `timezone`） |
 
-组件顶层的 `value` 不触发回调，只随回调原样捎带；独立输入框写它会多渲染
-一个点了没反应的提交按钮。回调里 `value` 为空的内核不转发，只留一条
-warn。最小可用卡片（form + 密码框 + 提交按钮，实测）：
+静态 `value` 不触发回调只捎带：为对象时内核把 `inputs`（回调 `action`）顶层的 `option`（字符串）/`checked`（布尔）覆盖写入 `value` 同名字段供旧内建卡片读（多选 `options` 不折叠）。独立输入框写 `value` 多渲染一个无效提交按钮。`value` 为 `null` 或 `operator_open_id` 为空时不转发只记 warn（只记 `chat_id`/`message_id`/`inputs` 键名）。
+
+最小可用卡片（form + 密码框 + 提交按钮）：
 
 ```json
-{
-  "schema": "2.0",
-  "config": {"update_multi": true},
-  "header": {"title": {"tag": "plain_text", "content": "🔑 填个值"}},
-  "body": {"elements": [
-    {"tag": "markdown", "content": "在密码框里填值后提交。"},
-    {"tag": "form", "name": "f", "elements": [
-      {"tag": "input", "name": "token", "input_type": "password", "required": true,
-       "placeholder": {"tag": "plain_text", "content": "粘贴 token"},
-       "label": {"tag": "plain_text", "content": "Token"}},
-      {"tag": "button", "name": "submit", "type": "primary",
-       "text": {"tag": "plain_text", "content": "提交"},
-       "form_action_type": "submit",
-       "behaviors": [{"type": "callback", "value": {"action": "ext_collect"}}]}
-    ]}
-  ]}
-}
+{"schema":"2.0","config":{"update_multi":true},"header":{"title":{"tag":"plain_text","content":"填值"}},
+ "body":{"elements":[{"tag":"form","name":"f","elements":[
+   {"tag":"input","name":"token","input_type":"password","required":true,
+    "placeholder":{"tag":"plain_text","content":"粘贴 token"},"label":{"tag":"plain_text","content":"Token"}},
+   {"tag":"button","name":"submit","type":"primary","text":{"tag":"plain_text","content":"提交"},
+    "form_action_type":"submit","behaviors":[{"type":"callback","value":{"action":"ext_collect"}}]}]}]}}
 ```
 
 ## stdin schema
 
-单行 compact JSON（`snake_case`，稳定契约只增不改）：
+单行 compact JSON（`snake_case`，契约只增不改）：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `v` | number | spawn 契约版本（当前 1；只增不改承诺的协商通道） |
+| `v` | number | spawn 契约版本（当前 1） |
 | `event` | string | 恒 `"card_trigger"` |
-| `name` | string | 触发器名（`ext_` 已剥离） |
-| `channel` | string | channel 名（多 channel 时分辨来源） |
-| `operator_open_id` | string | 操作者 open_id（**不过** channel 用户闸，权限脚本自管） |
+| `name` | string | 触发器名（已去 `ext_`） |
+| `channel` | string | channel 实例名 |
+| `operator_open_id` | string | 操作者 open_id（非空，未过用户闸） |
 | `operator_union_id` | string\|null | 操作者 union_id |
-| `chat_id` | string\|null | 回调所在聊天 |
-| `message_id` | string\|null | 卡片消息 id（改卡定位） |
-| `token` | string\|null | 回调 token（延时更新卡片，30 分钟有效） |
-| `value` | object | 组件 value 全文（发卡方自定义，含 `action` 键本身） |
-| `inputs` | object\|null | 回调 `action` 对象原文（畸形回调时为 `null`） |
+| `chat_id` | string\|null | 回调聊天 id |
+| `message_id` | string\|null | 卡片消息 id |
+| `token` | string\|null | 回调 token（30 分钟内可延时改卡） |
+| `value` | object | 静态 `value`（含 `action`，`option`/`checked` 已覆盖折叠） |
+| `inputs` | object\|null | 回调 `action` 原文（含未折叠 `value` 与输入；类型可空，实际到触发器必为对象） |
 
-`inputs` 的形状归飞书、内核不解读，飞书新增组件类型不用改内核；`tag` 与
-`name` 标明触发它的组件。里面含一份原始 `value`，顶层 `value` 是内核
-处理过的一份（多出早期折叠的 `option`/`checked`，内建卡片在读），要原样
-核对取 `inputs`。
+`inputs` 形状归飞书、内核不解读（新组件类型不改内核），核对原始回调取 `inputs`。
 
-**凭证**：Token 之类可以经 `inputs` 进 stdin（发卡方把密码框放进卡片
-即可）。内核不把它写进日志（只记键名），脚本自己保证不打印、不落明文：
-脚本 stdout/stderr 会进触发器日志（stderr 截 64KB），别 `echo` stdin；
-组件的 `value` 也别放凭证。`inputs` 与 `value` 都是聊天成员可填的内容，
-非可信输入，别直接拼进 shell 命令或 SQL。
+**安全**：`inputs` 可含凭证，内核只记键名，但非零退出会把 stderr 写进 warn——脚本勿打印/落明文，`value` 也别放（非法名会把 `value` 记进 warn）。`inputs`/`value` 皆不可信，勿直接拼 shell 或 SQL。
 
-## 环境变量
+## 环境变量与改卡
 
-| env | 值 | 用途 |
+| env | 值 / 路径 | 说明 |
 |---|---|---|
-| `YOMI_EVENT` | `card_trigger` | 一脚本多用途时分辨 |
-| `YOMI_DATA_DIR` | 数据目录 | 定位 yomi 资产 |
-| `YOMI_STATE_DIR` | `<data_dir>/state/channels/feishu_card_triggers/<名>/` | 持久状态目录，daemon 惰性创建 |
+| `YOMI_EVENT` | `card_trigger` | `YOMI_HOOK_EVENT` 同时显式移除 |
+| `YOMI_DATA_DIR` | 数据目录 | 进程 cwd 同此（`<data_dir>/bin` 进 PATH） |
+| `YOMI_STATE_DIR` | `<data_dir>/state/channels/feishu_card_triggers/<名>/` | 持久状态目录（运行前创建，跨点击共享） |
 
-无会话语义：`YOMI_SESSION_ID` 显式移除；进程 cwd = 数据目录。要驱动
-agent 走 `yomi session send`（sid 由发卡方自行塞进 value）。
+`YOMI_SESSION_ID` 显式移除（防残留）；驱动 agent 用 `yomi session send -s <sid> <文本>`（sid 由发卡方放进 `value`）。各次点击并发执行、无锁，共享 `YOMI_STATE_DIR` 须防并发写冲突。
 
-## 改卡
+改卡两条路（`token`/`message_id` 可空，先判非空；调用身份脚本自备，内核不注入）：
 
-| 路径 | 条件 | 接口 |
-|---|---|---|
-| 回调 token | 点击后 30 分钟内 | 延时更新消息卡片（token 即本次交互授权） |
-| message_id | 任意时刻，卡未撤回 | `PATCH /open-apis/im/v1/messages/<id>` |
-
-message_id 路径要求调用身份是消息发送者：bot 发的卡只能 `--as bot` 改，
-且 lark-cli profile 必须指向发卡那个 app（多 profile 环境
-`lark-cli --profile <名> api …` 显式选）。应用身份由脚本自备，内核不注入。
+- `token`：点击后 30 分钟内调飞书延时更新卡片接口（`token` 即本次授权）。
+- `message_id`：卡未撤回时 ``lark-cli [--profile <名>] api PATCH /open-apis/im/v1/messages/<message_id> --as bot --data '<body>'``（`[...]` 可选；profile 指向发卡 app 且放 `api` 前；`<body>` 为 `{"content":"<卡片 JSON 字符串>"}`）。调用身份须为消息发送者（bot 卡 `--as bot`，否则用发卡用户身份）；接口失败只进 warn 不通知点击者。
 
 ## 退出码
 
-通知型无否决：`0` 成功；非零 / 超时 30s / spawn 失败只记 warn 日志
-（stderr 随日志，捕获上限 64KB）。at-least-once：重投或恢复后同一点击
-可能再执行，有副作用的脚本自行幂等。
+无否决，结果不回流点击者：`0` 成功（stdout/stderr 丢弃）；非零或信号终止记 warn（含 stderr，捕获 ≤64KB，头尾各 32KB，超出丢中间）；超时（30s，进程组 SIGTERM 3s 后 SIGKILL）与 spawn 失败记 warn（不含 stderr），均不影响 daemon。
+
+不保证必达，也不保证只执行一次：回调先 ACK 再入内存队列、不持久化，ACK 后崩溃可丢（一次不跑），ACK 前平台重投/重试可重复——副作用须幂等。

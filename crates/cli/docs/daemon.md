@@ -1,20 +1,20 @@
 # daemon
 
-相关：`yomi doc config`（reload 的分段规则）、`yomi doc debug`（headless 与日志内容）。
+相关：`yomi doc config`（reload 规则与 auth-hash）、`yomi doc debug`（日志与隔离测试）、`yomi doc deployment`（探针）。
 
-- `yomi daemon status` / `restart` / `stop`（`start` 仅供内部调用）。
-- `yomi daemon reload`：重读 `config.toml` 并应用到运行中的 daemon，不重启、不断会话。命中进程启动时已构建的字段则整份拒绝并点名，改完走 `yomi daemon restart`；具体哪些字段算资源类、有没有部分生效，见 `yomi doc config`。
-- `yomi daemon config`：盘上配置与运行中的差异——哪些段 reload 即可生效、哪些要重启、盘上那份解析不了的原因、上次 reload 失败原因。
-- 重启路径：CLI `yomi daemon restart`、IM `/restart`（限 `admin_users`）、GUI 配置页的 Restart——只有资源类字段改动才需要；值类字段在配置页点 Apply 即可（`yomi daemon reload` 同义）。**进行中的轮次会被打断**——先 `yomi rpc list_running_sessions` 确认没在跑。
-- **自杀式重启**（agent 重启自己）：restart 生效时本进程即死——命令必须**立即 exit 0**，不在同一条命令里 `sleep` + 验证（必误报，诱导重试）。先排一次性 cron 自检（重启后照跑），再 `nohup sh -c 'sleep 8; yomi daemon restart' >/dev/null 2>&1 &` 直接结束：
+- `yomi daemon status|stop|restart|lock-path`（`start` 内部命令）：unix `stop` 按 `data_dir` 锁找进程（不看 `YOMI_SOCKET`）；`restart` 先按 `YOMI_SOCKET`（缺省默认 socket）发 wire `restart`，失败或未停妥才回退 `stop` 再拉起。
+- 另开 socket 的实例须同时设对 `YOMI_SOCKET` 与 `YOMI_DATA_DIR`：只漏前者，`restart` 连默认 socket，默认实例在跑且 wire 成功即误重启它；只漏后者，wire `restart` 仍命中目标，但 `stop` 与回退路径按默认 `data_dir` 锁停进程（默认实例在跑即误停）。
+- `yomi daemon reload`：应用盘上 `config.toml`（不重启不断会话，命中资源类则整份拒绝）；资源类改动须 `restart`。
+- `yomi daemon config`：盘上与运行中差异、生效方式、上次 reload/解析失败原因。
+- `restart` 打断在跑轮次，先 `yomi rpc list_running_sessions` 确认。IM `/restart` 限 `admin_users`；GUI Restart 同为重启（限 GUI 托管 daemon）。
+- `yomi daemon auth-hash [密码]` / `--generate`：用法与配置指引见 `yomi doc config`。
+- **自杀式重启（agent 重启自己）**：`restart` 生效时本进程即死——命令须立即 exit 0，别在同条命令里 `sleep` + 验证（会误报诱发重试）。先建一次性 cron 自检（重启后照跑），再后台延迟 restart 并结束本轮：
 
-  ```
+  ```bash
   yomi cron create --name restart-self-check-<版本号> --session <本会话id> --max-runs 1 \
     --schedule "$(date -v+2M '+%-M %-H %-d %-m *')" \
     --message '自检重启：yomi doctor + yomi --version，简报结果'
+  nohup sh -c 'sleep 8; yomi daemon restart' >/dev/null 2>&1 &
   ```
 
-  上例 `date -v+2M` 是 macOS 写法；Linux 换成 `date -d '+2 min'`。
-
-- `yomi daemon auth-hash [密码]`：算 socket 密码哈希；`--generate` 生成随机 token + 哈希 + 配置指引（详见 `yomi doc config`）。
-- 容器/K8s 部署与 readiness 探针：`yomi doc deployment`。
+  `date -v+2M` 是 macOS 写法，Linux 换 `date -d '+2 min'`。

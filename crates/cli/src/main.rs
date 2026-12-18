@@ -348,11 +348,12 @@ struct TaskArgs {
 enum TaskCommands {
     /// Create a task
     ///
-    /// The task's session runs in `-d/--dir` (omitted = the agent's default
-    /// working directory). Without `--start` the task waits for a comment.
+    /// The task's session runs in `-d/--dir` (omitted = default working directory).
+    /// Without `--start` nothing is delivered yet (a comment from a human or
+    /// non-assignee owner/creator triggers delivery).
     ///
-    /// Keep it short: the body holds the goal, acceptance and constraints,
-    /// plus the path to any long material.
+    /// Body holds goal, acceptance and constraints; put long material in files
+    /// and reference paths. See `yomi doc tasks`.
     Create {
         /// Task title (one line)
         title: String,
@@ -403,26 +404,28 @@ enum TaskCommands {
         /// Task id
         id: String,
     },
-    /// Write a comment (a human comment, or an owner/creator comment when not the
-    /// assignee, steers the assignee and reopens a blocked or review task back to
-    /// open; assignee and third-party comments only log (owner is not woken; it reads them via `task show`))
+    /// Write a comment on a task
     ///
-    /// Omitting the id uses this shell's $YOMI_SESSION_ID to find the running task turn
-    /// (falling back to its single bound open/blocked/review task). Only omit inside an
-    /// assignee's task turn; owners, creators and humans must always pass the task id
-    /// explicitly (subagents must pass the id of a task bound to their parent session).
+    /// Human and non-assignee owner/creator comments steer the bound assignee (reopening
+    /// blocked/review to open); assignee, third-party and closed-task comments only log
+    /// and never wake the owner.
+    ///
+    /// Omitting `<id>` uses $YOMI_SESSION_ID for the running task turn (else its single
+    /// bound open/blocked/review task); only the bound task session may omit it
+    /// (non-assignee owners/creators, humans and other sessions must pass `<id>`). See `yomi doc tasks`.
     Comment {
-        /// `"text"` inside a task turn, else `<id> "text"`; with --file, just the id.
-        /// Always pass `<id>` explicitly unless you are the assignee inside its task turn.
+        /// [<id>] "text", or [<id>] with --file (omit <id> only for bound task session)
         #[arg(num_args = 0..=2)]
         args: Vec<String>,
         /// Read the comment from a file instead of the positional text
         #[arg(long)]
         file: Option<String>,
     },
-    /// Move a task's assignee session (or a fresh one); keeps owner, delivers the task envelope
-    /// to the new session (skipped when claiming into your own current session) and retracts
-    /// queued envelopes on the previous session without stopping its running turns
+    /// Reassign a task's executor session (or a fresh one)
+    ///
+    /// Keeps status and owner; best-effort retracts queued envelopes on the previous session without
+    /// stopping its running turns. Delivers via Steer when the task is `open` and target is
+    /// not your current session; otherwise updates binding only. Same target is a no-op.
     Assign {
         /// Task id
         id: String,
@@ -433,8 +436,10 @@ enum TaskCommands {
         #[arg(long)]
         new: bool,
     },
-    /// Set who receives updates and can mark Done (owner, not the executor); does not
-    /// deliver to the assignee. Allowed for owner, creator or a human; notifies the new owner
+    /// Set who receives updates and can mark Done (owner, not executor)
+    ///
+    /// Allowed for current owner, creator or human on non-closed tasks; does not deliver
+    /// to the assignee; notifies new effective owner (same value is a no-op).
     SetOwner {
         /// Task id
         id: String,
@@ -458,28 +463,28 @@ enum TaskCommands {
     },
     /// Change a task's status
     ///
-    /// `review` submits deliverables for sign-off (assignee or human) and keeps the
-    /// task non-terminal; `done` is limited to the owner, the creator or a human;
-    /// `open` reopens a blocked or review task (owner, creator, assignee or human);
-    /// delivered via Steer unless the caller session is already running this task.
-    /// A human (no session id) can also reopen a `done` task with `open --note "reason"`;
-    /// `cancelled` is never reversible.
+    /// `review` submits deliverables for sign-off (non-terminal); `done` is limited to
+    /// owner/creator/human; `cancelled` is irreversible; `open` reopens `blocked`/`review`
+    /// (owner/creator/assignee/human; errors if already `open`) and delivers via Steer
+    /// unless the caller session is already running this task. A human can reopen `done`
+    /// with `open --note "reason"`. See `yomi doc tasks`.
     ///
-    /// Omitting the id uses $YOMI_SESSION_ID to find the running task turn (falling back to its
-    /// single bound open/blocked/review task). Only omit inside an assignee's task turn; owners,
-    /// creators and humans must always pass the task id explicitly.
+    /// `blocked` takes `--reason` (not `--note`), `--on` defaults to `human`; other
+    /// statuses take `--note` and reject `--on`/`--reason`. Omitting `<id>` uses
+    /// $YOMI_SESSION_ID for the running task turn (else single bound open/blocked/review
+    /// task); only the bound task session may omit it, others must pass `<id>`.
     Status {
-        /// open / blocked / review / done / cancelled (`open` reopens blocked/review, or done for humans with --note)
+        /// open / blocked / review / done / cancelled (`blocked` uses `--reason`; others `--note`)
         status: String,
-        /// Task id (omit only inside your own task turn; always pass it when acting as owner/creator/human)
+        /// Task id (omit only when bound to this task; otherwise required)
         id: Option<String>,
-        /// The conclusion stored with the change; several lines are fine
+        /// Conclusion note (for review/done/cancelled/open; rejected by blocked)
         #[arg(long)]
         note: Option<String>,
-        /// For `blocked`: what it waits on (human / dependency / environment; default: human)
+        /// For `blocked`: human / dependency / environment (default: human)
         #[arg(long)]
         on: Option<String>,
-        /// For `blocked`: why
+        /// For `blocked`: why (use instead of --note)
         #[arg(long)]
         reason: Option<String>,
     },
@@ -515,13 +520,13 @@ enum CronCommands {
         /// Job name
         #[arg(long)]
         name: String,
-        /// Cron expression (5 or 6 fields, interpreted in local time)
+        /// Cron expression: 5 fields, 6 with leading seconds, or 7 with year (local time)
         #[arg(long)]
         schedule: String,
         /// Action: send a message to a session (the agent responds)
         #[arg(long, conflicts_with = "command", required_unless_present = "command")]
         message: Option<String>,
-        /// Action: run a shell command (exit 42 marks the job completed)
+        /// Action: run a shell command (exit 42 on scheduled runs marks completed)
         #[arg(long)]
         command: Option<String>,
         /// Target session for --message (default: a fresh session per run)
@@ -536,9 +541,8 @@ enum CronCommands {
         /// Expire at this time, RFC 3339 (default: never)
         #[arg(long)]
         expires_at: Option<String>,
-        /// Sensor gate: run this shell command before each scheduled trigger;
-        /// exit 0 lets the run proceed (message jobs also get its stdout),
-        /// non-zero skips the run silently
+        /// Sensor gate before scheduled runs (60s timeout): exit 0 proceeds
+        /// (message jobs append stdout); non-zero/timeout/error skips silently
         #[arg(long)]
         precheck: Option<String>,
     },
@@ -555,7 +559,7 @@ enum CronCommands {
         /// Replace the action with a session message
         #[arg(long, conflicts_with = "command")]
         message: Option<String>,
-        /// Replace the action with a shell command (exit 42 marks the job completed)
+        /// Replace the action with a shell command (exit 42 on scheduled runs marks completed)
         #[arg(long)]
         command: Option<String>,
         /// Target session for --message (omit for a fresh session per run)

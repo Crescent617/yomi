@@ -1316,8 +1316,8 @@ async fn envelope_keeps_the_trigger_apart_and_reports_only_abnormal_turn_end() {
     );
     assert!(text.contains("--on human --reason"));
     assert!(
-        text.contains("human / dependency / environment"),
-        "取值的说明还在，只是不再写成 shell 管道的形状"
+        text.contains("yomi doc tasks 执行方"),
+        "flag 取值引导到按节文档: {text}"
     );
 }
 
@@ -1352,8 +1352,8 @@ async fn envelope_carries_explicit_task_id_commands() {
         "信封给出联系发起方的评论命令: {text}"
     );
     assert!(
-        text.contains("yomi task list --session --active"),
-        "信封附同会话待办查询: {text}"
+        !text.contains("yomi task list --session"),
+        "信封不再重复附同会话待办查询命令: {text}"
     );
     assert!(text.contains("交付内容与验证结果"), "{text}");
 }

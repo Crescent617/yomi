@@ -215,10 +215,13 @@ owner，不向执行方投递），`status open` 把 `blocked` / `review` 拉回
 owner / creator / 人 / 系统」），再附最近一条非空状态说明（`last_status_note`，排除本轮
 trigger）、仅非 `completed` 时输出的上次已收口异常轮次结局（`last_turn_end` 过滤
 `completed`，避免轮内 steer 时误示当前轮已结束，文案为「上一次已收口轮次的异常结局」），
-以及按 `resolve_notify_target` 真实结果生成的 `review`/`blocked`/`comment` 通知效果说明
-（尾段不再输出 `turn_count` 的「此前已跑 N 轮」，改为固定「一轮结束不等于任务结案」，
-并附 `yomi doc tasks` 指针）。普通执行方（`session_can_done` 为假）的信封不出现
-`yomi task status done` 完整命令串，防模型照抄。CLI `list` 输出五列
+以及按 `resolve_notify_target` 真实结果生成的 `review` 通知效果说明
+（`review_effect`：通知 owner / creator（发起方）/ owner 是自己不另发 / 不通知任何会话）。
+尾段只保留「一轮结束不等于任务结案」首句、`review`/`blocked`/`comment` 三行最小命令
+骨架（`session_can_done` 为真时多给一行 `done` 命令骨架）与无 CLI 报错兜底的短护栏，
+不再输出 `turn_count` 轮次计数、`--on` 取值枚举或同会话任务查询命令；flag 取值与完整
+规则统一指向 `yomi doc tasks 执行方` 按节读取。普通执行方（`session_can_done` 为假）的
+信封不出现 `yomi task status done` 完整命令串，防模型照抄。CLI `list` 输出五列
 `ID / STATUS / AGE / TITLE / LAST`，`last` 与排序都取最近一条非轮次、非 system 评论
 日志（没有则 `last` 为 `None`，展示层回退正文与 `updated_at`，排序键回退 `updated_at`），
 纯轮次开关账不把卡片顶到最前。
@@ -227,10 +230,9 @@ trigger）、仅非 `completed` 时输出的上次已收口异常轮次结局（
 讲的是「agent 怎么工作」这类长期不变的东西。一条规则只写一处，政策变了不会
 出现两版说法。
 
-信封示例命令固定带 `#id`（同会话多任务不歧义），并附
-`yomi task list --session --active`；note 是给人读的结论（几行都行，与评论
-同一个 2000 字上限），长材料写文件、note 里给路径。信封与投递路由的原文在
-`tasks/notify.rs`。
+信封示例命令显式带任务编号（`{id}`，`parse_id` 兼容 `12`/`#12`，同会话多任务不歧义）；
+note 是给人读的结论（几行都行，与评论同一个 2000 字上限），长材料写文件、note 里给路径。
+信封与投递路由的原文在 `tasks/notify.rs`。
 
 ## 界面
 

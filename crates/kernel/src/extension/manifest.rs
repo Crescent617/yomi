@@ -45,7 +45,7 @@ pub struct ExtMeta {
 pub struct CronEntry {
     /// 条目名（≤48）：cron 全名的末段。
     pub name: String,
-    /// 5/6 段 cron 表达式，本地时区（cron 子系统既有语义）。
+    /// 5–7 段 cron 表达式（6 前导秒、7 带年），本地时区（cron 子系统既有语义）。
     pub schedule: String,
     /// 内联消息文本。与 `message_file` 二选一。
     pub message: Option<String>,

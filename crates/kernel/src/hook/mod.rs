@@ -10,7 +10,7 @@
 //!
 //! stdin 契约（全项目统一 `snake_case`）：
 //! ```json
-//! {"session_id":"sess_...","cwd":"/work/dir","hook_event_name":"pre_tool_use",
+//! {"v":1,"session_id":"sess_...","cwd":"/work/dir","hook_event_name":"pre_tool_use",
 //!  "tool_name":"shell","tool_input":{"command":"..."}}
 //! ```
 //! 退出码语义（对齐 Claude Code `PreToolUse`）：`0`=放行；`2`=否决，stderr
@@ -23,16 +23,17 @@
 //! # 与 Claude Code 的已知差异（移植 hook 前必读）
 //!
 //! - 无 `transcript_path` 字段（yomi 消息在 sqlite；要历史用
-//!   `yomi session cat "$YOMI_SESSION_ID"`）
-//! - 超时固定 30s（CC 默认 60s）：30–60s 的慢 guard 在 CC 是否决、在此被
-//!   SIGKILL 后 fail-open 放行——语义反转，慢 hook 必须自行提速
+//!   `yomi session cat -s "$YOMI_SESSION_ID"`）
+//! - 超时阈值固定 30s（CC 默认 60s；超时先 SIGTERM 3s 宽限再 SIGKILL）：30–60s
+//!   慢 guard 在 CC 超时否决、在此 fail-open 放行——慢 hook 必须自行提速
 //! - 不支持 CC 的 stdout JSON 高级协议（`permissionDecision`）；stdout 丢弃
 //! - 非 0/2 退出码：CC 把 stderr 展示给用户，此处只进 tracing
 //!
 //! # 其他语义边界
 //!
-//! - **at-least-once**：进程在 hook 闸与结果落盘之间被杀，恢复后同一批
-//!   call 会重过 hook——有副作用的 hook 须自行幂等
+//! - **无持久重投**：进程崩溃/重启不重放未落盘工具调用（启动时缺口批补
+//!   `cancelled` 结果）；`pre_tool_use` 跑完后工具仍可能被后续 hook、权限、
+//!   取消或崩溃拦下，模型重发会再过闸——有副作用的 hook 须自行幂等
 //! - **fail-open 的唯一观测渠道是 tracing 日志**（warn 级）：gate 失效
 //!   （shebang 坏→spawn 失败→全放行）不在事件流上可见（MVP 拍板，一期
 //!   不发诊断事件）
@@ -71,7 +72,7 @@ pub(crate) const POINT_DAEMON_DOWN: &str = "daemon_down";
 /// - `turn_end`：turn 关闭时触发（任何非 Idle 态 → Idle，外加 rewind
 ///   取消与 loop 退出防御）。**不变量：每次 `turn_start` 恰好配一次
 ///   `turn_end`**，`stop_reason` 区分出路（`completed`/`failed`/
-///   `cancelled`/`shutdown`/`max_iterations`/`rewound`；`unknown` 为防御
+///   `cancelled`/`shutdown`/`max_iterations`/`tool_loop`/`rewound`；`unknown` 为防御
 ///   兜底，出现即内核漏了路径，带 warn 日志）。进程被杀（SIGKILL/崩溃）
 ///   例外：`turn_end` 不保证——`turn_start` 才是持久标记。
 ///
@@ -142,7 +143,7 @@ pub struct TurnEndInput {
     pub hook_event_name: &'static str,
     pub user_msg_id: String,
     /// `completed`/`failed`/`cancelled`/`shutdown`/`max_iterations`/
-    /// `rewound`（`unknown` = 内核路径遗漏的防御兜底）。
+    /// `tool_loop`/`rewound`（`unknown` = 内核路径遗漏的防御兜底）。
     pub stop_reason: String,
     pub duration_ms: u64,
     /// 本 turn 经历的 agent loop 迭代数（模型回合+工具回合合计）。
@@ -482,9 +483,9 @@ pub async fn run_daemon_point(data_dir: &Path, point: &str) {
 
 /// 跑一个会话级通知 hook point（`turn_start`/`turn_end`）：与 daemon
 /// 通知点同一套语义——按条目名字典序串行、无否决（退出码只留痕）、
-/// fail-open、单条 30s 硬顶不接取消；差异在会话语义：进程 cwd = 会话
+/// fail-open、单条 30s 超时阈值不接取消；差异在会话语义：进程 cwd = 会话
 /// 工作目录，注入 `YOMI_SESSION_ID`（hook 可回连 CLI，如
-/// `yomi session cat "$YOMI_SESSION_ID"`）。
+/// `yomi session cat -s "$YOMI_SESSION_ID"`）。
 ///
 /// **同 session 的链串行是结构保证**（不是时序巧合）：/stop 后旧
 /// agent 的 `turn_end` 链与 respawn 新 agent 的 `turn_start` 可能并发

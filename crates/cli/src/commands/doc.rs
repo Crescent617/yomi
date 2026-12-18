@@ -50,7 +50,7 @@ const TOPICS: &[Topic] = &[
     Topic {
         name: "tasks",
         aliases: &["task"],
-        summary: "任务账本与验收：create/comment/status(review/done/blocked)、owner 与 creator 分工、投递与轮次、GUI",
+        summary: "任务账本与验收：create/comment、status(open/blocked/review/done/cancelled)、assign、owner 与 creator 分工、投递与轮次、权限",
         content: include_str!("../../docs/tasks.md"),
     },
     Topic {
@@ -418,6 +418,33 @@ mod tests {
                 }
                 rest = after;
             }
+        }
+    }
+
+    #[test]
+    fn task_prompt_section_pointers_resolve_uniquely() {
+        // 信封与 owner 通知尾段引导模型按节查询这两条命令：改节名或加同名
+        // 子标题会让引导失效或一次吐出多节，这里锁死唯一命中与移交内容。
+        let topic = lookup("tasks").expect("tasks topic");
+        let exec = render_section(topic, "执行方");
+        assert_eq!(exec.len(), 1, "执行方节须唯一命中: {}", exec.len());
+        for needle in [
+            "--reason",
+            "dependency",
+            "environment",
+            "yomi task status review",
+        ] {
+            assert!(exec[0].contains(needle), "执行方节缺 {needle}");
+        }
+        let owner = render_section(topic, "owner");
+        assert_eq!(owner.len(), 1, "owner 节须唯一命中: {}", owner.len());
+        for needle in [
+            "post_message",
+            "agent_id",
+            "yomi task status done",
+            "纯文本回复",
+        ] {
+            assert!(owner[0].contains(needle), "owner 节缺 {needle}");
         }
     }
 

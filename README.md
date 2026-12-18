@@ -205,7 +205,7 @@ In groups, every slash command requires an @mention of the bot. Commands sent in
 - **Watch mode** — `@Yomi /watch on` (admin, top-level) mirrors all group messages and reactions (no @ needed) into one silent observer session, batched every 3s or 50 messages, with no cards or auto-replies. Yomi replies only via the `lark` skill; `/watch off` restores normal mode on the same session with its memory intact.
 - **Reactions & automation** — Emoji reactions steer the running turn (`wake_on_reaction = true` also wakes idle sessions). `/subscribe` (`-r` for threads) DMs on completion; `/cron` manages scheduled jobs; `/permits`, `/approve <id> [view|edit|full_access]`, `/deny <id>` handle cloud-doc permission requests.
 
-Full command table and rules files: [`crates/cli/docs/channels.md`](crates/cli/docs/channels.md) (also `yomi doc channels`).
+Full command table: [`crates/cli/docs/channels.md`](crates/cli/docs/channels.md) (`yomi doc channels`); rules files: [`crates/cli/docs/sessions.md`](crates/cli/docs/sessions.md) (`yomi doc sessions`).
 
 ```bash
 yomi daemon restart   # start or restart the daemon (the GUI runs an embedded daemon)

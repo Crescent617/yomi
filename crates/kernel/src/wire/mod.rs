@@ -318,8 +318,9 @@ pub enum ReqMethod {
         /// If provided, the server will first replay all buffered events
         /// with an `event_id` strictly greater than this value, then switch
         /// to real-time push. If the id is not found in the buffer (e.g.
-        /// it was cleared by a `MessageAdded` event), the server replays
-        /// the entire current buffer.
+        /// it was cleared by a `MessageAdded` event), replay starts at its
+        /// binary-search position in the current buffer slice (buffer order,
+        /// not a strict `event_id > after` filter; empty if past the end).
         #[serde(default)]
         #[schemars(with = "Option<String>")]
         after_event_id: Option<crate::types::EventId>,

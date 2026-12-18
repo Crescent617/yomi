@@ -7,29 +7,33 @@
 //! 链接，破损链接按未注册处理。
 //!
 //! 触发：卡片按钮 value 带 `{"action":"ext_<名>", ...}` 时由 hub 路由
-//! 到此，value 全文 opaque 透传给脚本。非法名/未知名回一条拒绝提示。
-//! 点击不过 channel 用户闸（`blocked_users`/`allowed_users`/`chat_users`
-//! 不拦 `ext_`）——权限归脚本自管，拿 stdin 里的 `operator_open_id` 自查。
+//! 到此。stdin `value` 为按钮 value 对象（回调 `option`/`checked` 已并入
+//! 同名字段），`inputs` 为回调 `action` 对象原文。非法名/未知名向
+//! `chat_id` 发拒绝聊天消息（非弹窗）。点击不过 channel 用户闸
+//! （`blocked_users`/`allowed_users`/`chat_users` 不拦 `ext_`）——权限归
+//! 脚本自管，拿 stdin 里的 `operator_open_id` 自查。
 //!
-//! stdin 契约（单行 JSON）：
+//! stdin 契约（单行 JSON；`Option` 字段可空）：
 //! ```json
-//! {"event":"card_trigger","name":"publish","channel":"feishu",
+//! {"v":1,"event":"card_trigger","name":"publish","channel":"feishu",
 //!  "operator_open_id":"ou_...","operator_union_id":null,
 //!  "chat_id":"oc_...","message_id":"om_...","token":"c-...",
 //!  "value":{"action":"ext_publish","id":1},
 //!  "inputs":{"tag":"button","form_value":{"reason":"..."}}}
 //! ```
-//! `token` 是回调 token（飞书延时更新卡片用，30 分钟有效，可能为
-//! null）；窗口期外改卡用 `message_id` + im API（须发卡应用身份）。
-//! `inputs` 是平台回调的 `action` 对象原文：表单值、输入框文本、
-//! 选择项都在里面，形状归飞书，内核不解读。凭证可以经它进 stdin
-//! （取决于发卡方怎么设计卡片）——内核保证它不进日志，脚本自行保证
+//! `token` 是回调 token（延时改卡用，30 分钟有效，可能为 null）；窗口期
+//! 外改卡用 `message_id` + im API（须发卡应用身份）。`inputs` 形状归飞书。
+//! 凭证可经 `inputs`/`value` 进 stdin：`inputs` 不进内核日志，但非法触发
+//! 器名的 warn 会打完整 `action.value`（凭证别放 `value`）；脚本自行保证
 //! 不打印、不落明文、不拼进命令行。
 //!
-//! 语义：通知型，无否决。exit 0 成功；非零/超时/spawn 故障只 warn
-//! 留痕。30s 固定超时，at-least-once（副作用脚本自行幂等）。无会话
-//! 语义：`YOMI_SESSION_ID` 显式移除，cwd 为数据目录；要驱动 agent
-//! 走 `yomi session send`。`YOMI_STATE_DIR` =
+//! 语义：通知型，无否决。exit 0 成功（stdout 丢弃）；非零 warn 含 stderr
+//! （捕获 ≤64KB），超时/spawn 失败 warn 不含 stderr。30s 超时阈值（进程组
+//! 先 SIGTERM 3s 宽限再 SIGKILL）。投递不持久化：飞书帧先 ACK 再入内存
+//! 队列，ACK 后崩溃/解析失败可一次不跑，ACK 前平台重投可重复——脚本须
+//! 自行幂等。无会话语义：`YOMI_SESSION_ID`/`YOMI_HOOK_EVENT` 显式移除，
+//! cwd 为数据目录；驱动 agent 用 `yomi session send -s <id>`（勿省 `-s`
+//! 误投目录最近会话）。`YOMI_STATE_DIR` =
 //! `state/channels/feishu_card_triggers/<名>/`。
 
 use std::path::{Path, PathBuf};

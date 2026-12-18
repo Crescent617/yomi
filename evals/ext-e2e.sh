@@ -51,14 +51,16 @@ export YOMI_CONFIG="$E2E/config.toml"
 export YOMI_SOCKET="unix://$SOCK"
 
 nohup "$YOMI" daemon start >"$E2E/daemon.log" 2>&1 &
+# 就绪以 wire 往返（cron list）为准：daemon status 未就绪也退出 0，
+# 不能拿它的退出码当就绪信号（同 harness-e2e.sh / daemon-lock-e2e.sh）。
 # 等待上限放宽到 120s：macOS 对全新 debug 二进制逐个做安全评估
 # （syspolicyd，实测每文件数百毫秒且系统级串行），刚 cargo build 完
 # 的首跑可能远超旧的 30s 上限（2026-10-01 实测偶发失败、重跑即过）。
 for _ in $(seq 1 120); do
-  YOMI_SOCKET="unix://$SOCK" "$YOMI" daemon status >/dev/null 2>&1 && break
+  "$YOMI" cron list >/dev/null 2>&1 && break
   sleep 1
 done
-YOMI_SOCKET="unix://$SOCK" "$YOMI" daemon status >/dev/null 2>&1 || { echo "isolated daemon failed to start"; cat "$E2E/daemon.log"; exit 2; }
+"$YOMI" cron list >/dev/null 2>&1 || { echo "isolated daemon failed to start"; cat "$E2E/daemon.log"; exit 2; }
 ok "isolated daemon up"
 
 # ── 1. 造 demo 包：全资源（manifest + cron×2 + hook + bin + snippet）──

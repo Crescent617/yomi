@@ -8,6 +8,9 @@
 > **信封与 owner 通知文案精简修订（2026-12-18 后续，未改 wire/schema）**：
 > 在下方第三轮修订基础上再做文案收敛：① 信封尾段删去 `此前已跑 {turns} 轮`（`turn_count` 含未收口轮与跨会话轮，轮内 steer 时会虚高），固定写「一轮结束不等于任务结案；{headline}」；② 「上一轮结束于」改为仅在非 `completed` 异常结局时输出「上一次已收口轮次的异常结局：…（非任务结案，供参考）」，避免轮内 steer 误示当前轮已结束；③ 尾段补 `yomi doc tasks` 指针；④ Review/Blocked 的 `OwnerNotice` 统一「投给当前绑定的执行方」「纯文本回复不进账本也不送执行方」，并把「最终回复写待确认问题」限定在有绑定聊天时（无绑定聊天改用 `post_message` 联系 creator）；⑤ `task show` 非 `assign` 日志行尾附会话 id 后 6 位；⑥ `crates/cli/docs/tasks.md` 瘦身为纯 CLI/agent 手册（GUI 与内核实现细节以 `task-system.md` / `task-communication.md` 为准，不再在 CLI 文档重复）。下文历史模板原文保留作溯源，冲突处以本块为准。
 
+> **短消息与按节文档引导修订（2026-12-19，未改 wire/schema）**：
+> 在上一轮精简基础上再收敛模型可见 prompt：① 信封尾段压成最小命令骨架 + 动态 `review_effect` + 静默坑护栏（勿 `comment` 提问后停等、报完 `review`/`blocked` 结束本轮），删去 `--on` 取值说明与 `yomi task list --session --active` 尾注，规则指针改为按节查询 `yomi doc tasks 执行方`（未读过请先读）；② `OwnerNotice::Review` 保留 `done`/`comment` 骨架与「退回 open」「纯文本回复不会送达执行方」提醒，`post_message` 拍板细节移交 `yomi doc tasks owner` 节；`OwnerChanged` 不再整段抄命令模板，统一指向 `yomi doc tasks owner`；③ 任务 CLI `status`/`assign` 回执删同义反复与 GUI `Tasks panel` 字样（保留 `end this turn now` 停轮提醒与 `binding updated only` 等脚本依赖子串），`main.rs` `--help` 子命令摘要改单行短句并在 `status --help` 写明 `--note`/`--reason` 互斥；④ `service.rs` 并发/结案重读报错直接给出 `yomi task show {id}`。下文历史模板原文保留作溯源，冲突处以本块与 `tasks/notify.rs` 现行代码为准。
+
 > **第三轮修订（2026-12-18，设计复盘后最小收口，未发版仍搭 wire 36）**：
 > 本节覆盖下文及第二轮修订块中与之冲突的条目（尤其是下文 `OwnerNotice::Comment`、`assign` 不投递/不改语义、§696「不改 `assign` 语义」与「执行方评论回报 owner」相关表述）：
 >
@@ -50,7 +53,7 @@
 >    - owner 通知仍用 `origin: None` 的 `AgentInput::steer`（`InputOrigin::TaskNotice` 隔离留后续独立 PR）。
 > 7. **owner 可达性与信封（覆盖 §2、§5.1、§5.3）**：
 >    - `resolve_notify_target`：显式 owner 会话存在用它；不存在则回退仍存活的 `creator`（不等时），通知开头加横幅注明原 owner 已不存在并给出 `set-owner` 命令，打 `warn!`；都没有返回 `None`（不重建空白会话）。`review`/`blocked`（`is_actionable_status`）在 `None` 时往账本写一条 `LogAuthor::System` 的 `comment` 说明未推送并提示 `set-owner`；其他类型只 `warn`。
->    - `TaskDetail` 新增带 `#[serde(default)]` 字段：`owner_session_missing`、`resolved_owner_session_id`、`running_sessions`（wire 36 内增量不升版）。`task show` 的 `owner` 行恒打，首 token 为 owner id（或 creator / `(none — panel review only)`），失效回退放括号后缀（如 `(missing — falling back to creator …)`），便于脚本取 `$2` 首词。
+>    - `TaskDetail` 新增带 `#[serde(default)]` 字段：`owner_session_missing`、`resolved_owner_session_id`、`running_sessions`（wire 36 内增量不升版）。`task show` 的 `owner` 行恒打，首 token 为 owner id（或 creator；无 owner/creator id 时为 `(none …)`，不再写面板指引），失效回退放括号后缀（如 `(missing — falling back to creator …)`），便于脚本取 `$2` 首词。
 >    - 信封 `envelope()`：评论改走 `list_comments` 专查（不被轮次日志挤掉），归属标签按 `entry.session_id` 比对 `task.session_id`/`effective_owner()`/`creator_session_id`（标注「你（执行方）/ owner / creator / agent」，人/系统另标）；新增 `last_status_note` 段（排除 trigger seq，跨会话/压缩找回交付说明与阻塞原因）与 `last_turn_end` 上一轮结局；`review`/`blocked`/`comment` 后缀按 `resolve_notify_target` 与 `session_can_done` 写**真实通知效果**（通知 owner / creator（发起方）/ owner 是自己不另发 / 不通知任何会话）。`session_can_done` 走完整角色口径（子代理经 `actor` 匹配父会话 creator/owner）。
 > 8. **列表与 GUI（覆盖 §7.3 第 2–4 条）**：
 >    - `list_tasks` 排序与 `activity()` 的 `last` 取最近一条**非轮次**日志（无则回退最新日志 / `updated_at`），同刻 `id DESC`；`last_turn` 仍按 `task_open_turn`/`turn_ended` 另算。CLI `task list` 五列 `ID / STATUS / AGE / TITLE / LAST`，`AGE` 取 `running_since` 或 `last.created_at`。

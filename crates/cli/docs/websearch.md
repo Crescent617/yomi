@@ -1,15 +1,13 @@
 # web_search 工具
 
-相关：`yomi doc config`（`[env]` 注入 KEY）。
+相关：`yomi doc config`（`[env]` 注入与 restart 规则）。
 
-内建 `web_search`（feature `websearch` 默认开；`WEBSEARCH_TOOL_NAME` 不门控，权限解析对扩展提供的同名工具仍生效）。引擎按优先级**串行 fallback**，第一个返回非空结果的胜出；全失败时报错拼接各引擎原因（首要诊断入口）。
+## 引擎与配置
 
-## 引擎与启用
-
-启用 = 设对应 env，优先级从高到低：
+内建 `web_search`（feature `websearch` 默认开；同名外挂工具按其自声明 `level` 判权限，不强制 `Safe`）。前四引擎设非空 env 启用，按优先级串行 fallback（DuckDuckGo/Bing 无需 env 恒在兜底）：
 
 | 优先级 | 引擎 | env | 备注 |
-| --- | --- | --- | --- |
+|---|---|---|---|
 | 1 | SearXNG | `SEARXNG_URL` | 自托管，推荐 |
 | 2 | Kimi | `KIMI_AGENT_API_KEY` | 可选 `KIMI_SEARCH_ENDPOINT` 换端点 |
 | 3 | Serper | `SERPER_API_KEY` | 付费 Google Search API |
@@ -17,17 +15,13 @@
 | 5 | DuckDuckGo | — | 免费 HTML 抓取兜底 |
 | 6 | Bing | — | 免费 HTML 抓取兜底 |
 
-## 配置路径
+首个非空结果集胜出；报错（含 429）或空结果落到下一引擎，无内建限流或 429 重试。因引擎数恒 ≥2，全失败恒报 `All sources failed: …` 拼接各引擎原因（首要诊断）。
 
-- daemon/CLI：`yomi config set env.SEARXNG_URL http://127.0.0.1:8080`（写入 `[env]`，覆盖宿主同名变量；改与删都须 `daemon restart`，见 `yomi doc config`）。
-- GUI：启动时读 `~/.env`（Windows 为 `%USERPROFILE%\.env`），改后重启 GUI。
+- 参数：`query` 必填非空且 ≤1000 字节（按字节非字符）；`num_results` 默认 5（schema 标 1–10 但无 `maximum` 也不截断；Brave/Kimi 请求参数 `count`/`limit` 截到 20，结果解析仍按原 `num_results` 截，故二者实际返回通常至多 20 条）；`fetch_content` 默认 `true`。
+- 配置：`yomi config set env.SEARXNG_URL http://127.0.0.1:8080` 写 `[env]`（覆盖宿主变量），增删改须 `yomi daemon restart`（reload 不行）。GUI 启动读 `~/.env`（Windows `%USERPROFILE%\.env`，不覆盖已有进程变量）后注入 `[env]`，改 `~/.env` 须重启 GUI。
 
-## 坑
+## 注意事项
 
-- SearXNG：yomi 请求 `format=json`，而 SearXNG 默认只开 HTML——`settings.yml` 须加 `formats: [html, json]` 并重启容器，否则该引擎静默失败、落到下一个。docker compose 搭建见仓库 `README.md`「Web Search」节。
-- `fetch_content=true`（默认）只抓 top 3 正文、每页截 5K。结果每行带 `Source: <引擎名>`，可据此确认实际命中哪个引擎。
-- 抓完整网页走 shell curl 落盘——内建 `web_fetch` 已移除，理由见仓库 `docs/design/webfetch-removal.md`。
-
-## 冒烟测试
-
-`yomi run --yolo "用 web_search 查 <词>，报告结果来源引擎"`
+- SearXNG JSON 格式：yomi 请求 `format=json`，SearXNG 默认只开 HTML——`settings.yml` 加 `formats: [html, json]` 并重启容器，否则 SearXNG 失败落到下一引擎。
+- `fetch_content=true`：自带非空白正文全附（仅 Kimi 服务端爬取提供正文，其余引擎只有摘要 snippet），另对无正文结果按序最多补抓 3 条网页（每页 15s 总超时，失败略过该条不换引擎）。自带与补抓正文每条均 ≤2000 字节（含截断后缀）且最多 30 行（超行补 `[...]`）。结果带 `Source: <引擎名>` 标明命中引擎。
+- 抓完整网页用 shell `curl` 落盘（`web_fetch` 已移除）。冒烟：`yomi run --yolo "用 web_search 查 <词>，报告结果来源引擎"`。
