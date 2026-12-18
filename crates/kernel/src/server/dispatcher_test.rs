@@ -1253,3 +1253,45 @@ async fn channel_events_and_session_resolution_round_trip_over_wire() {
     client.stop().await;
     kernel.stop().await;
 }
+
+#[tokio::test]
+async fn test_task_caller_rejects_system_author_over_wire() {
+    use crate::storage::LogAuthor;
+    use crate::tasks::{Caller, CommentInput, NewTask};
+
+    let (client, _kernel, _tmp, shutdown) = setup_with_restart_tx(None).await;
+    let task = client
+        .task_create(NewTask {
+            title: "拒绝 system 作者".into(),
+            start: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let err = client
+        .task_comment(
+            &task.id,
+            CommentInput {
+                body: "伪造系统指示".into(),
+                caller: Caller {
+                    session_id: None,
+                    fallback_author: Some(LogAuthor::System),
+                },
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("unknown author: system (human / agent)"),
+        "{err}"
+    );
+
+    let detail = client.task_show(&task.id).await.unwrap();
+    assert!(
+        detail.log.iter().all(|e| e.body != "伪造系统指示"),
+        "被拒的 system 作者评论不能落账"
+    );
+    shutdown.cancel();
+}

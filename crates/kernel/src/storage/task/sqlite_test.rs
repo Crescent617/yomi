@@ -836,3 +836,67 @@ async fn open_turn_session_survives_reassign_until_turn_closes() {
         .await
         .unwrap());
 }
+
+#[tokio::test]
+async fn system_note_comments_stay_in_timeline_but_not_cas_comments_or_recency() {
+    let store = store().await;
+    let first = insert(&store, task("甲")).await;
+    let second = insert(&store, task("乙")).await;
+
+    store
+        .append_log(&TaskLog::comment(first.id, LogAuthor::Human, "甲的人评论"))
+        .await
+        .unwrap();
+    let expected = store.max_activity_seq(&first.id).await.unwrap();
+    let before_list = store.list_tasks(&TaskFilter::default()).await.unwrap();
+    assert_eq!(before_list[0].id, first.id, "刚有人评论的甲排在最前");
+
+    // 内核 System 说明评论：seq 自增但不推进 CAS 水位、不进评论窗口、不顶榜。
+    store
+        .append_log(&TaskLog::comment(
+            first.id,
+            LogAuthor::System,
+            "本次状态回报未推送给任何会话（测试说明）",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(store.max_activity_seq(&first.id).await.unwrap(), expected);
+
+    // 用系统说明前的 expected_seq 做 CAS 状态写入不应误报冲突。
+    let mut review = first.clone();
+    review.set_status(TaskStatus::Review);
+    let saved = store
+        .save_status(
+            &review,
+            &[TaskLog::status(first.id, LogAuthor::Agent, "review", "")],
+            expected,
+        )
+        .await
+        .unwrap();
+    assert!(saved.is_some(), "System 说明不阻塞并发 CAS");
+
+    let comments = store.list_comments(&first.id, 10).await.unwrap();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].body, "甲的人评论");
+    let timeline = store.list_log(&first.id, 20).await.unwrap();
+    assert!(
+        timeline
+            .iter()
+            .any(|e| e.author == LogAuthor::System && e.body.contains("测试说明")),
+        "System 说明仍在完整时间线可见"
+    );
+
+    // 乙刚有人评论：甲即使刚落了 System 说明，也不能靠它压过乙。
+    store
+        .append_log(&TaskLog::comment(second.id, LogAuthor::Human, "乙刚说的"))
+        .await
+        .unwrap();
+    let after_list = store.list_tasks(&TaskFilter::default()).await.unwrap();
+    assert_eq!(after_list[0].id, second.id);
+    let acts = store.activity(&[first.id, second.id]).await.unwrap();
+    let last = &acts.get(&first.id).expect("activity of first").last;
+    assert!(
+        last.kind == LogKind::Status && last.reason.as_deref() == Some("review"),
+        "列表最近动静取 status 记录而非 System 说明: {last:?}"
+    );
+}

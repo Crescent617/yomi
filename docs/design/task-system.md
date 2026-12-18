@@ -58,8 +58,9 @@
 | `assign` | 人 / agent / 内核 | 改绑会话，`session_id` 是新绑的那个（绑定的会话被回收后由内核重建时也记这条） |
 | `edit` | 人 / agent | 改了标题、正文或 owner，`reason` 是被改的字段或 `owner → …` |
 
-`comment` 与 `status` 日志的 `session_id` 写 `caller.actor`（调用方归属会话，人操作
-为 `None`）；`turn_started` 写实际跑轮会话；`assign` 写新绑定的执行会话。
+`comment` 与 `status` 日志的 `session_id` 写实际操作会话 `caller.session`（子代理记
+子代理会话本身；无会话人操作为 `None`；`comment` 自动解封附带的 System `status(open)`
+行 `session_id` 为 `None`）；`turn_started` 写实际跑轮会话；`assign` 写新绑定的执行会话。
 
 任务编号是 `tasks.id` 的自增主键，不是 ULID：它要给人看、给人敲（`yomi task
 show 12`、界面上 `#12`），31 个字符的 `task_01M9…` 在列表里挤掉标题、在聊天
@@ -79,8 +80,8 @@ creator 不能重开 `done`）。`blocked` 和 `review` 的非终态重开走 `s
 是纯内存状态：由 `Conductor` 实现 `TaskRuntime`，看活跃 agent 当前持有的
 轮次来源（出队即认领、`Stopped` 发射时清空）。daemon 重启后没有活跃 agent，
 `running` 全为 `false`，不等历史轮次收口。落库的 `turn_started` / `turn_ended`
-只作轮次历史账：`last_turn` 给「跑过但没结案」用（最近一轮未收口 =
-`turn_started`，已收口 = `turn_ended`），轮次数 = `turn_started` 的条数。
+只作轮次历史账：轮次数 = `turn_started` 的条数；`last_turn` 只表示最近一条轮次
+开关日志类型，自移除「跑过没结案」黄标后仅作兼容字段保留，界面不再读它判断状态。
 
 `blocked` 是唯一带阻塞信息的状态：`blocked_on` 说卡在谁身上
 （`human` / `dependency` / `environment`），`blocked_reason` 说卡在什么上。
@@ -154,14 +155,15 @@ mailbox / turn，`AgentStatus::Stopped` 原样带回。三个用处：
   轮**：同一会话连跑两轮时，前一轮晚到的收尾关它自己，既不会关掉后一轮，也
   不会因为「已经不是最新一轮」被丢掉。认不出是哪一轮（记开始那笔失败/超时）
   就不猜，留着让启动对账收拾；
-- 非执行方结案（`!is_assignee`）时发 `AgentInput::CancelTask { task_id, stop_running }`
+- 结案时调 `cancel_task_turn` 发 `AgentInput::CancelTask { task_id, stop_running, cutoff }`
   （发往内存中正在跑该任务的会话、mailbox 里还有该任务未消费信封的会话，以及当前
-  绑定会话）：总是先撤回该任务在 mailbox 里的排队信封（保留同会话其他任务的排队项、
-  不中止旁问）；`stop_running = true`（`open`/`blocked` → `done`/`cancelled`）且当前
-  在跑轮次属于该任务时才停轮，`review → done` 传 `stop_running = false`，只撤排队
-  信封、让执行方收尾轮正常按 `completed` 收口。执行方自己标 `done`/`cancelled` 不发
-  `CancelTask`。agent 取到迟到旧信封时若任务已是终态或 `review`，按 `TurnStart::Closed`
-  丢弃（打 `warn!`），不起轮。
+  绑定会话，排除发起本次状态变更的 `caller.session` 自身——子代理代父会话操作只排除
+  子代理自身）：先撤回入队时间不晚于 `cutoff` 的本任务排队信封（保留其他任务排队项、
+  保留 `cutoff` 后新投的复工信封、不中止旁问）；`stop_running = true`（非 `review → done`）
+  且当前在跑轮次属于该任务、认领时间不晚于 `cutoff` 时才停轮；`review → done` 传
+  `stop_running = false`，只撤水位前排队信封、让执行方收尾轮正常按 `completed` 收口。
+  水位 `cutoff` 保证 `done` 后立即重开的新信封与新轮不被迟到的旧 `CancelTask` 误撤/误停。
+  agent 取到迟到旧信封时若任务已是终态或 `review`，按 `TurnStart::Closed` 丢弃（打 `warn!`），不起轮。
 
 **身份看调用方（fail-closed）**：agent 的 shell 带着内核注入的 `YOMI_SESSION_ID`，
 人从终端敲命令没有；带了非空 `caller_session_id` 就必须是本 daemon 存在的会话，

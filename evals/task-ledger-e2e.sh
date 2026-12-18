@@ -483,6 +483,18 @@ ERR=$(env -u YOMI_SESSION_ID "$YOMI" task set-owner "$T17C" --session 2>&1)
 # 人带原因重开 done 成功，随后取消清理（停掉可能刚起的执行轮，不留后台模型轮）
 env -u YOMI_SESSION_ID "$YOMI" task status open "$T17" --note "重开补一个边界用例" >/dev/null \
   && [ "$(status_of "$T17")" = open ] && ok "17 人带原因重开 done 回 open（D2）" || bad "17 人重开 done"
+
+# M1 复审回归：连跑「done → 立即带 note 重开」多轮，迟到的旧 CancelTask 不能撤掉或停掉新复工信封。
+M1_OK=1
+for i in 1 2 3 4; do
+  env -u YOMI_SESSION_ID "$YOMI" task status done "$T17" --note "循环结案$i" >/dev/null 2>&1 || M1_OK=0
+  env -u YOMI_SESSION_ID "$YOMI" task status open "$T17" --note "循环重开指令M1R${i}" >/dev/null 2>&1 || M1_OK=0
+done
+[ "$M1_OK" = 1 ] && [ "$(status_of "$T17")" = open ] && ok "17 done 后立即重开多轮状态保持 open" || bad "17 done 后立即重开循环状态异常"
+for i in 1 2 3 4; do
+  wait_for "17 第 $i 轮重开指令进入执行会话上下文（未被旧取消吞掉）" 60 "session_has '$S2' '循环重开指令M1R${i}'"
+done
+
 env -u YOMI_SESSION_ID "$YOMI" task status cancelled "$T17" --note "测试收尾清理" >/dev/null \
   && [ "$(status_of "$T17")" = cancelled ] && ok "17 清理取消测试任务" || bad "17 清理取消"
 env -u YOMI_SESSION_ID "$YOMI" task status open "$T17" --note "想重开 cancelled" >/dev/null 2>&1 \

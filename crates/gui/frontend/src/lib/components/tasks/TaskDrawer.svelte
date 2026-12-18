@@ -93,6 +93,11 @@
   const effectiveOwner = $derived(
     task?.owner_session_id ?? task?.creator_session_id ?? null,
   );
+  const openOwnerTarget = $derived(
+    detail?.owner_session_missing
+      ? (detail.resolved_owner_session_id ?? null)
+      : effectiveOwner,
+  );
   const closed = $derived(
     task?.status === "done" || task?.status === "cancelled",
   );
@@ -126,7 +131,8 @@
     sending = true;
     try {
       await oncomment(text);
-      reply = "";
+      // 等待 RPC 期间新敲的内容不能一并抹掉。
+      if (reply.trim() === text) reply = "";
       actionHint = null;
     } catch {
       // 失败提示由调用方给，草稿留着让人重发。
@@ -287,7 +293,8 @@
               {/if}
               <button
                 type="button"
-                onclick={() => effectiveOwner && onopenchat(effectiveOwner)}
+                disabled={!openOwnerTarget}
+                onclick={() => openOwnerTarget && onopenchat(openOwnerTarget)}
                 title="Open owner session"
                 aria-label="Open owner session"
                 class="text-muted-foreground transition-colors hover:text-foreground"
@@ -534,8 +541,13 @@
             disabled={busy || sending}
             onclick={() => {
               const text = reply.trim();
-              if (text && countChars(text) <= COMMENT_MAX) void submit();
-              else onstatus(task, "open", undefined);
+              if (!text) {
+                onstatus(task, "open", undefined);
+              } else if (countChars(text) > COMMENT_MAX) {
+                actionHint =
+                  "Shorten this note before reopening — it is too long to send as a comment.";
+                replyEl?.focus();
+              } else void submit();
             }}
             class="inline-flex h-7 items-center gap-1.5 rounded-md border border-primary/30 bg-primary/10 px-2.5 text-xs font-medium text-primary transition-colors hover:bg-primary/15 disabled:opacity-50"
           >
@@ -594,7 +606,8 @@
           <button
             type="button"
             disabled={busy}
-            onclick={() => onstatus(task, "cancelled")}
+            onclick={() =>
+              onstatus(task, "cancelled", reply.trim() || undefined)}
             class="ml-auto inline-flex h-7 items-center gap-1.5 rounded-md px-2 text-xs text-muted-foreground transition-colors hover:text-error disabled:opacity-50"
           >
             <Ban class="size-3.5" />

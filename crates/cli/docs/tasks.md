@@ -78,7 +78,7 @@
 最新状态与日志，再决定下一步。`comment` 触发解封时遇并发冲突会自动重读重试一次；
 第二次仍冲突会先把评论记账保住，再报 `comment saved, but task ... changed concurrently`
 ——这时**不要原样重发同一条评论**，先 `task show` 看状态，必要时再补 `status open`。
-内核自己的轮次开始/结束日志不算冲突。
+内核自己的轮次开始/结束日志与系统说明评论不算冲突（系统说明只进时间线，不顶并发冲突、不进信封评论窗口、不顶列表最近动静）。
 
 ## 命令
 
@@ -113,9 +113,9 @@ agent 的默认工作目录。`--start` 表示建完立刻交给 agent（走普�
 
 `show` 的 `owner` 行总是打印：显式 owner 存活时就是它的会话 id；未指定显式
 owner 时打印 `{creator} (follows creator)` 或 `(none — panel review only)`；显式
-owner 会话已不存在时附 `(missing — falling back to creator …)` 或
-`(missing — not notified)`。脚本取会话 id 用第一个空白分隔字段（如
-`awk '{print $2}'` 后再取首词）。
+owner 会话已不存在时附 `(missing — falling back to creator …)`（回退要求 creator
+存活、非该 owner 且不是任务执行方自身）或 `(missing — not notified)`。脚本取显式
+owner 会话 id 用 `awk -F': *' '$1=="owner"{print $2}' | awk '{print $1}'`。
 
 `list --session` 只看一个会话挂着的事：`--session <id>` 指定会话，裸 `--session`
 在 agent shell 认 `$YOMI_SESSION_ID`、在人的终端回退到当前目录最后用过的会话；
@@ -275,10 +275,13 @@ owner / creator 收到 review 通知后：
    写明待确认问题（绑定了聊天渠道的会话会发到该聊天）或用 `post_message` 请 creator
    转达；没确认前保持 `review`。
 
-非执行方把 `open` / `blocked` 任务改成 `done` / `cancelled` 时，会撤回该任务在队列
-里还没消费的信封，并且只在当前正在跑的那一轮属于该任务时才停轮（`CancelTask`
-带停轮标志），同一会话里排队的其他任务不受影响。执行方自己报 `done`
-（自派/owner 就是自己）不发取消；`review → done` 只撤排队信封、不停在跑轮。
+任务改成 `done` / `cancelled` 时，会向除操作者当前会话外的相关目标会话发定向取消
+（`CancelTask`）：撤回该任务在这次取消签发前已入队、还没消费的信封，并且只在
+`open` / `blocked`（非 `review`）结案时停掉签发前已在跑、属于该任务的轮次；同一会话
+里排队的其他任务不受影响。操作者自己的当前会话不给自己发取消（由它正常说完收尾话）；
+子代理代父会话取消时只跳过子代理自身，仍停父会话的执行轮。`review → done` 只撤排队
+信封、不停在跑轮。因为定向取消只认「签发前已入队/已认领」的部分，所以刚 `done` 又立刻
+重开 `open` 时，晚到的旧取消不会撤掉新投的复工信封、也不会停掉新起的轮次。
 若因极端并发仍有旧信封被 agent 从邮箱取出，内核会按 `review`/终态守卫丢弃它
 （不执行），并打 `warn` 日志；旧信封里的指令若已被写成评论或状态说明，仍可在
 账本与后续解封信封里看到。
@@ -357,11 +360,11 @@ Review / Done / Cancelled 各占一格，共六格。每格一页 200 条，到�
 `Done` / `Cancel` 弹窗带可选说明输入框（`Status note`）：若抽屉评论框里有草稿，会自动
 带进弹窗说明框（可改可清空），确认成功后作为 `--note` 写进状态日志并清空抽屉草稿与
 弹窗说明；`done` 的 `Reopen` 弹窗同样会把草稿带进原因框（原因必填，确认按钮文案
-`Reopen task`）。若提交失败（例如并发冲突 `changed concurrently` 或权限报错），
+`Reopen task`）。`blocked` 的 `Reopen` 在草稿非空但超过字数上限时不执行重开并保留草稿（底部提示超限），空草稿才走无说明重开。若提交失败（例如并发冲突 `changed concurrently` 或权限报错），
 弹窗保持打开、说明与草稿都保留，可修改后直接重试。`Done` 弹窗文案说明正在收尾的
 review 轮不会被掐断。
 
 会话和任务之间两个方向跳转：宽屏会话右侧「This session」栏第一段列出本会话任务
 （最多 5 条，多出来的走「All N tasks →」），窄屏是标题旁任务气泡（最多 20 条），点一行
-切到 Tasks 面板并打开它；抽屉头部会话按钮点回那个会话。改执行绑定在 CLI 用 `yomi task assign`，
+切到 Tasks 面板并打开它；抽屉头部会话按钮点回那个会话（显式 owner 已失效时「打开负责人会话」跳到回退接收方，无回退时禁用）。改执行绑定在 CLI 用 `yomi task assign`，
 改 owner 在 CLI 用 `yomi task set-owner` 或在详情页头部直接改。

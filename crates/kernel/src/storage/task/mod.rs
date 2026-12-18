@@ -434,8 +434,8 @@ pub trait TaskStore: Send + Sync {
     async fn append_log(&self, entry: &TaskLog) -> Result<i64>;
     /// 一个任务的日志，新 → 旧。`limit` 为 0 时取 100 条。
     async fn list_log(&self, task_id: &TaskId, limit: usize) -> Result<Vec<TaskLog>>;
-    /// 最近的用户/agent 评论（不含系统轮次与状态日志），新 → 旧，不受窗口里
-    /// 其它日志挤占。
+    /// 最近的人/agent 评论（`author` 非 `system`；不含内核系统说明、轮次与状态日志），
+    /// 新 → 旧，不受窗口里其它日志挤占。内核 System 说明仍在 `list_log` 时间线可见。
     async fn list_comments(&self, task_id: &TaskId, limit: usize) -> Result<Vec<TaskLog>>;
     /// 最近一条带说明的状态日志（`body` 非空），新 → 旧取一条；`exclude_seq`
     /// 用于排除本次触发日志本身，避免信封重复打印同一句话。
@@ -444,8 +444,9 @@ pub trait TaskStore: Send + Sync {
         task_id: &TaskId,
         exclude_seq: Option<i64>,
     ) -> Result<Option<TaskLog>>;
-    /// 最大非轮次日志 `seq`（`comment` / `status` / `assign` / `edit`），没有则 0。
-    /// 轮次开始/结束是内核记账，不该让并发的 `status` 更新误报冲突。
+    /// 最大外部动静日志 `seq`（人/agent 的 `comment`、`status`、`assign`、`edit`），没有则 0。
+    /// 轮次开始/结束与 `author = system` 的系统说明评论都是内核记账/留痕，不推进该水位，
+    /// 不让并发的 `status` / 解封 `comment` 更新误报 CAS 冲突。
     async fn max_activity_seq(&self, task_id: &TaskId) -> Result<i64>;
     /// 给定会话里是否有这个任务尚未收口的轮次（改绑后旧执行会话仍有交件资格）。
     async fn has_open_turn_for_session(

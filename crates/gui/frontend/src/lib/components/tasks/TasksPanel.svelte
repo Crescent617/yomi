@@ -55,7 +55,7 @@
 
   let { onToggleLeftPanel }: Props = $props();
 
-  /** 默认那一格只看没结案的（open + blocked）；Done / Cancelled 各自一格。 */
+  /** 默认那一格只看没结案的（open + blocked + review）；Done / Cancelled 各自一格。 */
   type Filter = "active" | TaskStatus;
   type ViewMode = "cards" | "rows";
   type Pending = null | {

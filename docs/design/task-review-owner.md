@@ -30,10 +30,10 @@
 >    - `comment` 解封 CAS 失败自动重读重试最多 1 次；第二次仍失败时**先把评论 `append_log` 落库**再返回 `comment saved, but task ... changed concurrently ...; reload it and decide whether to deliver`（不再静默把评论当普通评论投给执行方）。
 >    - `review → review` 幂等短路：已在 `review` 时，`--note` trim 后为空**或**与最近一条 `reason = "review"` 日志 body（trim）相同 → 直接返回，不写日志、不重复唤醒 owner（带新说明的正常记录并通知）。
 > 5. **终态取消粒度（覆盖 §4.4 `done` 行、§7.3 `ConfirmDialog` 文案）**：
->    - `AgentInput::CancelTask` 改为 `{ task_id, stop_running: bool }`。conductor 总是先 `retract_task` 撤掉 mailbox 里该任务的排队信封；仅当 `stop_running && running_this`（当前活跃轮 `task_id` 匹配）才 `cancel_active`。
->    - `TaskService::status` 只在 `!is_assignee` 时调 `cancel_task_turn`：`review → done` 传 `stop_running = false`（**只撤排队信封，不打断执行方收尾轮**，按原轮 `completed` 收口）；`open`/`blocked` → `done`/`cancelled` 传 `true`。执行方自己（含自派 `is_assignee`）标 `done`/`cancelled` 不发 `CancelTask`。
+>    - `AgentInput::CancelTask` 改为 `{ task_id, stop_running: bool, cutoff: DateTime<Utc> }`（复审补充 `cutoff`）。conductor 只 `retract_task` 撤入队 `enqueued_at <= cutoff` 的本任务信封；仅当 `stop_running && running_this`（当前活跃轮 `task_id` 匹配且 `claimed_at <= cutoff`）才 `cancel_active`。
+>    - `TaskService::status` 终态时调 `cancel_task_turn` 但**排除 `caller.session` 自身**（不再按 `is_assignee` 整体跳过——子代理代父会话结案时仍停父会话轮）：`review → done` 传 `stop_running = false`（**只撤排队信封，不打断执行方收尾轮**，按原轮 `completed` 收口）；`open`/`blocked` → `done`/`cancelled` 传 `true`。操作者自己的会话不收 `CancelTask`，正常结束本轮。
 > 6. **重开投递与知会（覆盖 §4.2.6、§4.4 `status open` 行、§5.1 `OwnerNotice` 枚举）**：
->    - `OwnerNotice` 共 6 个变体：`Comment`、`Review`、`Blocked`（从 `Status` 拆出，文案带 `报阻塞（状态 → blocked:…）` 与解锁指引）、`Status`（`done`/`cancelled`/人重开 `done`，无回复引导）、`Reopen { body, actor }`（非 owner 本人解封时知会有效 owner，自跳过生效）、`OwnerChanged`。
+>    - `OwnerNotice` 共 6 个变体：`Comment`、`Review`、`Blocked`（从 `Status` 拆出，文案带 `报阻塞（状态 → blocked:…）` 与解锁指引）、`Status`（`done`/`cancelled`/人重开 `done`，无回复引导）、`Reopen { body, actor }`（非 owner 本人解封且实际投递成功后知会有效 owner，自跳过生效；未投递不发）、`OwnerChanged`。
 >    - `status open`（`blocked`/`review` → `open`）改用 **`deliver(..., steer = true)`（`Steer` + `Task` origin）** 而非初版的 `User`（`User` 只留 `create --start`），可唤醒 `sleep`；若 `caller.session` 正在跑本任务轮（`running_task_of` 命中）则不重复投递；无 note 时 fallback 带回上次 `blocked_on`/`blocked_reason`（`review` 无阻塞信息为 `继续处理。`）。
 >    - `notify_owner` 自跳过比较 `task.session_id` 与传入的 **`caller.session`**（不是初版写的 `caller.actor`），避免子代理向父会话 owner 交件被误吞。`actor_label` 第 6 档返回 `"agent"`。
 >    - owner 通知仍用 `origin: None` 的 `AgentInput::steer`（`InputOrigin::TaskNotice` 隔离留后续独立 PR）。
@@ -229,7 +229,7 @@ pub(super) fn matches_session(target: Option<&SessionId>, caller: &ResolvedCalle
 | `status done --note ...` | `caller.author == Human` **或** `is_owner` **或** `is_creator`（含对应会话的子代理经 `actor` 匹配）。其余一律拒绝 | 任意非终态→`done`，`closed_at` 写入；写 `status` 日志（`reason="done"`） | 非执行方（`!is_assignee`）照旧 `cancel_task_turn` 定向停/撤本任务轮次与排队信封；再向有效 owner 发状态通知（收件方等于本次操作者本人时不发） |
 | `status cancelled` | **保持现状**（所有调用方可） | 非终态→`cancelled` | 非执行方 `cancel_task_turn`；状态通知发给有效 owner（不是写死 creator） |
 | `status blocked` | **保持现状**（所有调用方可） | →`blocked` | 状态通知发给有效 owner |
-| `status open` | 所有非终态校验照旧，但当前状态必须是 `blocked` 或 `review` | `blocked`/`review`→`open` | `!is_assignee` 时 `deliver(steer=false)` 投复工信封（`User` + Task origin）给执行方；`is_assignee` 自己调只改账不投递（保持现状） |
+| `status open` | 所有非终态校验照旧，但当前状态必须是 `blocked` 或 `review` | `blocked`/`review`→`open` | `caller.session` 未在跑本任务轮时 `deliver(steer=true)` 投复工信封（`Steer` + Task origin）给执行方；已在跑本任务轮时不重复投递（现行口径以顶部修订块与 `task-communication.md` 为准） |
 | `comment`（`open`/`review`/`blocked`） | 见下表拆分 | 终态只记 `comment`（不动）；其余按 `to_assignee` / `is_assignee` 走 | 见下 |
 
 `comment()` 的精确布尔逻辑（替换 `service.rs` 现有 `is_creator` / `to_assignee` / `reopen` 三行）：
@@ -645,7 +645,7 @@ Tauri 命令（`crates/gui/src/commands/task.rs`，均在 `crates/gui/src/main.r
   - `review` 进出全流程：
     - `open` → 执行方 `status review` → `review` 非终态、`closed_at` 为 None、`blocked_*` 为 None、`running` 在轮次结束后变 false、有效 owner 收到一条且仅一条含 `yomi task status done` 和 `yomi task comment` 的 `Steer`（无 Task origin）；
     - 在 `review` 上人/creator/owner `comment`：状态同事务回 `open`、日志有 `comment` 和 `status(open)`、执行方收到 `Steer` + Task origin 且信封含「这一轮的输入」；
-    - 在 `review` 上非执行方 `status open --note "..."`：`open` 且执行方收到 `User` + Task origin 复工信封；无 `note` 时含 `"继续处理。"`；
+    - 在 `review` 上非执行方 `status open --note "..."`：`open` 且执行方收到 `Steer` + Task origin 复工信封；无 `note` 时含 `"继续处理。"`；
     - `review` 保持非终态、不进 `done`（`TaskStatus::is_terminal()` 为 false，面板归 Active/Review 不进 Done）；轮次结束 `record_turn_ended` 不改 `review` 状态；
     - `review` 状态下直接塞一条旧的排队 Task 信封：agent 调 `turn_started` 拿到 `TurnStart::Closed`（不开轮、不记新 `turn_started`）；
       而正常走 `comment` 解封后，因落库先改 `open`，后续投递不被拦截（专门测这个顺序）。

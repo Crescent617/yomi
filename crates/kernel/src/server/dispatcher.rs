@@ -1484,8 +1484,9 @@ fn rpc_error(code: &str, message: impl Into<String>) -> RespBody {
     }
 }
 
-/// 任务写入口的调用方：会话 id 交服务层校验，旧客户端显式传的 `author`/`by`
-/// 作为未传会话时的回退身份。
+/// 任务写入口的调用方：会话 id 交服务层校验，显式传的 `author`/`by`
+/// 作为未传会话时的回退身份（只接受 `human` / `agent`，拒绝 `system`——
+/// `System` 是内核自己的账本作者，外部不能伪造）。
 fn parse_task_caller(
     caller_session_id: Option<String>,
     author: Option<String>,
@@ -1493,8 +1494,10 @@ fn parse_task_caller(
 ) -> std::result::Result<crate::tasks::Caller, RespBody> {
     let fallback_author = match author {
         Some(raw) => match crate::storage::LogAuthor::parse(&raw) {
-            Some(author) => Some(author),
-            None => {
+            Some(
+                author @ (crate::storage::LogAuthor::Human | crate::storage::LogAuthor::Agent),
+            ) => Some(author),
+            _ => {
                 return Err(rpc_error(
                     code,
                     format!("unknown author: {raw} (human / agent)"),

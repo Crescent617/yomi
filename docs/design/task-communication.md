@@ -19,7 +19,7 @@
 - **assignee（执行方）**：`tasks.session_id` 列（RPC/DB 字段名不变）。`assign` 可改绑，但**只改绑定、不改状态、不投递、不取消旧轮**；未绑会话的卡首次投递时按模板新建会话（不记 `assign`），原绑定会话被删后重建才记 `assign`。
 - **身份解析（`resolve_caller`，fail-closed）**：
   - 传了非空 `caller_session_id`：必须是本 daemon 存在的会话，否则直接报错拒写（不会降级成 `Human` 放行）。CLI/dispatcher/`Caller::from_session` 统一 trim 并过滤空串，空串视同未传。
-  - 未传 `caller_session_id`：按 `fallback_author`（缺省 `Human`），即 GUI / 人的终端。旧客户端只传 `author=agent` 而无会话 id 时按执行方处理（`is_assignee` 为 true，但它没有 `done` 权，只能交 `review` 或写评论）。
+  - 未传 `caller_session_id`：按 `fallback_author`（缺省 `Human`），即 GUI / 人的终端。显式传 `author`/`by` 只接受 `human`/`agent`（`system` 拒绝，防外部伪造内核系统说明）；`author=agent` 但不带会话 id 时**不算执行方**（`is_assignee` 为 false，按无会话第三方 agent 只记账，不享有执行方/相关方权限）。
   - `ResolvedCaller` 含 `session`（实际操作会话）与 `actor`（归属会话：子代理归父会话，普通会话等于 `session`）。`matches_session` 同时匹配 `actor` 与 `session`，且要求目标非 `None`。
   - **子代理**：创建归属（`creator`）、`done`/`cancelled` 权限、`is_creator`/`is_owner` 判定按 `actor`（父会话）；`is_assignee` 另认 `session` 本人（任务直绑子代理会话时子代理也是执行方）；`notify_owner` 自跳过比较 `task.session_id` 与 `caller.session`（不折算父会话——直绑子代理的任务，子代理操作时父会话 owner 仍能收到通知）。
   - CLI 写操作的 `--session`（`assign`/`set-owner` 裸 `--session`）只认 `$YOMI_SESSION_ID`，没有则报错，不回退目录最近会话；只读的 `list --session` 保留目录回退。本权限体系是**协作护栏而非安全沙箱**（本机进程可显式不传会话身份以人身份调用）。
@@ -33,7 +33,7 @@
 | `AgentInput::User` + `InputOrigin::Task`（`deliver(steer=false)`） | 仅 `create --start` | 排普通队列逐件独立起轮，记 `turn_started`/`turn_ended` 与 `running`，可按件撤回；**不提前唤醒 `sleep`**。 |
 | `AgentInput::Steer` + `InputOrigin::Task`（`deliver(steer=true)`） | 人/非执行方 owner/creator 的评论、`status open` 重开（含人重开 `done`） | 同任务运行中：下一步模型调用前注入当前轮纠偏（不覆盖当前轮 origin）；异任务运行中或空闲：留在 steer 队列，空闲起独立轮并记轮次；**能唤醒 `sleep`**。 |
 | `AgentInput::steer`（`AgentInput::Steer`，无任务 origin，`origin: None`） | `notify_owner` 给有效 owner 的通知 | 不在 owner 会话记任务轮次；忙时注入当前轮，闲时唤醒起普通回合；在当前版本 GUI 里显示为用户气泡（后续用 `InputOrigin::TaskNotice` 隔离，见 §6）。 |
-| `AgentInput::CancelTask { task_id, stop_running }` | 非执行方标 `done`/`cancelled` | 见 §5「终态取消」。 |
+| `AgentInput::CancelTask { task_id, stop_running, cutoff }` | 标 `done`/`cancelled` 后向 `caller.session` 以外的目标会话发 | 见 §5「终态取消」。 |
 
 mailbox 消费 steer 时按来源隔离：空闲起轮只合并同一来源的连续 steer；运行中只消费无来源 steer 或与当前轮同任务的 steer，异任务评论留待空闲起轮，不会被吞进当前轮或丢掉 origin。
 
@@ -51,11 +51,11 @@ mailbox 消费 steer 时按来源隔离：空闲起轮只合并同一来源的�
 | `status open`（重开 `done`） | **仅限人**（`author == Human && session.is_none()`）且 `--note` 非空 | agent（含 owner/creator）一律拒；走专用窄写 `reopen_done`（SQL `WHERE status = 'done'`），不动通用终态守卫。 |
 | `comment` 解封并投递（`to_assignee`） | 人，或「自己不是执行方」的 owner / creator（`is_human || ((is_creator || is_owner) && !is_assignee)`） | 任务为 `blocked` 或 `review` 时同事务退回 `open`（记 `comment` + `status(open)` 两条日志）再 `Steer` 投递；否则只记 `comment` 后 `Steer` 投递。 |
 | `comment` 回报 owner | 执行方或 `is_open_turn` 会话 | 只记 `comment`，发 `OwnerNotice::Comment` 给有效 owner，不改状态、不投递执行方。 |
-| `comment` 只记账 | 第三方 agent、终态任务上的任何评论 | 只追加 `comment` 日志（`session_id = caller.actor`），不改状态、不投递、不通知。执行方本人（兼 owner/creator）写评论也属于此类（`to_assignee` 因 `is_assignee` 为 false）。 |
+| `comment` 只记账 | 第三方 agent（含无会话匿名 `author=agent`）、终态任务上的任何评论 | 只追加 `comment` 日志（`session_id = caller.session`），不改状态、不投递、不通知。执行方本人（兼 owner/creator）写评论也属于此类（`to_assignee` 因 `is_assignee` 为 false）。 |
 | `assign` | `is_participant`，或未绑执行会话（`session_id` 为空）的卡允许任何 agent 自认领 | 终态拒；目标会话必须存在（或 `--new` 按模板新建）。 |
 | `set-owner` | 人、当前有效 owner、creator（守卫在幂等短路**之前**） | 非终态限定；目标须存在且为顶层会话；`None` 清空显式 owner 恢复跟随 creator；同值幂等不写日志不通知。 |
 
-**并发控制（CAS）**：`status` 与 `comment` 解封读取 `max_activity_seq`（`MAX(seq)`，只算 `kind NOT IN ('turn_started','turn_ended')` 的非轮次日志）作为 `expected_seq`，`save_status` 在 SQL `WHERE` 里同时要求非终态与 `max_activity_seq = expected_seq`。纯 `turn_started`/`turn_ended` 写入不触发伪冲突；评论、状态、`assign`、`update`、`set-owner` 写入都会推进序号。冲突时：
+**并发控制（CAS）**：`status` 与 `comment` 解封读取 `max_activity_seq` 作为 `expected_seq`，`save_status` 在 SQL `WHERE` 里同时要求非终态与 `max_activity_seq = expected_seq`。水位只统计外部动静（人/agent 的 `comment`、`status`、`assign`、`edit` 等），排除 `turn_started`/`turn_ended` 轮次开关账与 `kind = 'comment' AND author = 'system'` 的内核系统说明评论——这两类都是内核记账/留痕，不让异步落地的系统说明把并发 `status` 或解封 `comment` 顶出伪冲突。同理，`list_comments` 只取 `kind = 'comment' AND author != 'system'`（信封评论窗口不被系统说明挤占），`list_tasks` 最近动静排序与 `activity()` 也排除系统说明；系统说明仍在 `list_log`（`task show` 时间线与 GUI 详情）完整可见。冲突时：
 - `status`：直接报错（已结案报 `task {id} was closed meanwhile; reload it and decide again`，否则报 `task {id} changed concurrently (now ...); reload it and retry`），由调用方重读后重试。
 - `comment` 解封：最多自动重读重试 1 次；第二次仍冲突时先把评论落库（不丢正文），返回 `comment saved, but task {id} changed concurrently (now ...); reload it and decide whether to deliver`——调用方不应盲目重发同一条评论。
 
@@ -69,36 +69,36 @@ mailbox 消费 steer 时按来源隔离：空闲起轮只合并同一来源的�
 | `Review { note, actor }` | `status review` 落库（非幂等短路） | `{actor}提交待验收（状态 → review）` + note（空则不附）+ 先 `yomi task show <id>` 核对完成标准、`done`/`comment` 命令、完成标准不清时的处理边界（缺交付细节 comment 执行方；需人拍板的验收标准在最终回复里写明或用 `post_message` 请 creator 转达，不直接 comment 触发返工）。 |
 | `Blocked { label, reason, actor }` | `status blocked` 落库 | `{actor}报阻塞（状态 → blocked:…）` + reason + 用 `yomi task comment` 解锁（直接在当前聊天回复不会送达执行方）。 |
 | `Status { label, note, actor }` | `done`/`cancelled` 落库、人重开 `done` | 纯状态回报（`状态 → {label}` + note），**不带回复引导**；人重开 `done` 的 label 写 `open（人重开已结案任务）`。 |
-| `Reopen { body, actor }` | 非 owner 本人把 `review`/`blocked` 退回 `open`（`status open` 或 `comment` 解封） | `{actor}退回继续处理（状态 → open）` + 退回说明 + 已重新投给执行方的知会（不用回复）。有效 owner 本人退回时自跳过。 |
+| `Reopen { body, actor }` | 非 owner 本人把 `review`/`blocked` 退回 `open`（`status open` 或 `comment` 解封）且**已实际 `deliver` 成功** | `{actor}退回继续处理（状态 → open）` + 退回说明 + 已重新投给执行方的知会（不用回复）。`deliver` 失败不发；`caller.session` 正在跑本任务轮而未重复投递时不发；有效 owner 本人退回时自跳过。 |
 | `OwnerChanged` | `set-owner` 改派成功 | 告知被设为有效 owner 与当前状态；`review`/`blocked` 时附对应处理命令，其余状态说明后续回报会发给它。 |
 
 **目标解析（`resolve_notify_target`）与自跳过**：
 1. 显式 `owner_session_id` 非空且会话仍存在 → 发给该 owner。
-2. 显式 `owner_session_id` 会话已不存在 → 若 `creator_session_id` 存活且不等于该 owner，**回退发给 creator**，通知开头加一行横幅注明原 owner 会话已不存在、暂发 creator 并给出 `set-owner` 改派命令，同时打 `warn!`。
+2. 显式 `owner_session_id` 会话已不存在 → 若 `creator_session_id` 存活、不等于该 owner、**且不等于任务执行会话 `task.session_id`**（回退给执行方自己只会再被自跳过），**回退发给 creator**，通知开头加一行横幅注明原 owner 会话已不存在、暂发 creator 并给出 `set-owner` 改派命令，投递成功后打一次 `warn!`。
 3. 未指定显式 owner → 发给存活的 `creator_session_id`。
-4. 以上都不存活 → 返回 `None`（**不做空白会话重建**，重建出的会话没有原渠道绑定与上下文）。`review`/`blocked` 这类等人处理的状态回报（`is_actionable_status`）会在账本追加一条 `LogAuthor::System` 的 `comment` 说明未推送给任何会话并提示用 `set-owner` 或面板处理；日常评论与终态知会只打 `warn`，不刷账本。
+4. 以上都不满足 → 返回 `None`（**不做空白会话重建**，重建出的会话没有原渠道绑定与上下文）。`review`/`blocked` 这类等人处理的状态回报（`is_actionable_status`）在目标为 `None` 或 `input_bus.publish` 投递通道失败时，会在账本追加一条 `LogAuthor::System` 的 `comment` 说明未推送给任何会话（附具体原因）并提示用 `set-owner` 或面板处理；日常评论与终态知会只打 `warn`，不刷账本。`resolve_notify_target` 本身纯解析不打 `warn!`（只读 `show`/`envelope` 也调它），回退成功的 `warn!` 在 `notify_owner` 实际投递处打一次。
 
-自跳过条件：`target.session_id == task.session_id`（owner 就是执行会话）**或** `Some(target.session_id) == caller.session`（收件人就是本次实际操作会话）。注意自跳过只比较这两个，不用 `caller.actor`——否则子代理向父会话 owner 交件会被误跳过。`notify_owner` 投递失败只打 `warn!`，不回滚已落库的状态。
+自跳过条件：`target.session_id == task.session_id`（owner 就是执行会话）**或** `Some(target.session_id) == caller.session`（收件人就是本次实际操作会话）。注意自跳过只比较这两个，不用 `caller.actor`——否则子代理向父会话 owner 交件会被误跳过。`notify_owner` 投递失败打 `warn!`（状态类回报另落上述系统说明），不回滚已落库的状态。
 
-`TaskDetail` 另带三个带 `#[serde(default)]` 的增量字段（wire 36 内不升版）：`owner_session_missing`（显式 owner 非空但会话已不存在）、`resolved_owner_session_id`（`resolve_notify_target` 当前实际会通知到的会话，可能为 `None`）、`running_sessions`（内存中当前持有本任务活跃轮次的会话列表，改绑后旧轮未结束时可能不止一个）。CLI `task show` 的 `owner` 行首 token 恒为显式 owner 会话 id（或 creator / `(none …)`），失效回退说明放括号后缀里，方便脚本 `awk` 取第一字段。
+`TaskDetail` 另带三个带 `#[serde(default)]` 的增量字段（wire 36 内不升版）：`owner_session_missing`（显式 owner 非空但会话已不存在）、`resolved_owner_session_id`（`resolve_notify_target` 解析出的目标会话：显式 owner 存活时为显式 owner，显式 owner 缺失且回退满足条件时为 creator，显式 owner 缺失且无回退时为 `None`；无显式 owner 的自派卡为 creator 但发送时按自跳过不推）、`running_sessions`（内存中当前持有本任务活跃轮次的会话列表，改绑后旧轮未结束时可能不止一个）。CLI `task show` 的 `owner` 行格式为 `owner    : <显式 owner id>`（冒号后首 token 恒为显式 owner id），失效回退说明放括号后缀里；脚本取 id 用 `awk -F': *' '$1=="owner"{print $2}' | awk '{print $1}'`。
 
 ## 5. 状态迁移后的执行方投递与取消
 
 - **`review` 拦旧轮**：`turn_started`（`TurnTracker`）与 `record_turn_started` 在任务终态或 `review` 时拒绝开轮；前者返回 `TurnStart::Closed` 并打 `warn!`（`drop queued task input: task is closed` / `task is in review`），`agent.rs` 收到 `Closed` 后清掉 turn origin 并直接丢弃该条输入（返回 `false` 不起轮、不记新 `turn_started`）。正常解封（`comment` 解封、`status open`、人重开 `done`）都**先在事务里把状态改回 `open` 再投递**，所以不会被这道守卫误拦。守卫只防「`review`/结案前已排进 mailbox 的旧信封」；被丢弃信封若带来新指令且未落成评论/状态说明，当前不做自动重排队（见 §6）。
-- **`status open`（`blocked`/`review` → `open`）**：落库后用 `Steer` + `Task` origin 投复工信封。无 `--note` 时带回上次阻塞原因（`继续处理。上次阻塞原因：{reason}`；有 `on` 无 reason 时写 `继续处理（上次阻塞于 {on}，未注明原因）`；`review` 无阻塞信息则为 `继续处理。`）。若 `caller.session` 本身正在跑本任务轮（`running_task_of(sid) == Some(task.id)`，如执行方自解封），不再往自己当前轮塞重复信封（状态与日志照写）。非 owner 本人解封另发 `OwnerNotice::Reopen`（自跳过由 `notify_owner` 处理）。
-- **`comment` 解封**：`reopen` 分支在同事务里写 `[comment, status(open, "")]` 两条日志并 `Steer` 投递（trigger 为原评论正文，`seq` 取 `comment` 那条日志的 seq 用于信封去重）；跨角色解封先发 `OwnerNotice::Reopen` 再 `deliver`，不再额外发 `Review` 提醒。
-- **终态取消（`done` / `cancelled`）**：先 `save_status` 落终态与 `notify_changed`，然后仅当 `!is_assignee` 时调 `cancel_task_turn`：
-  - `stop_running`：`prior_status == Review && change == Done` 时为 `false`（`review → done` 只撤排队信封，让执行方收尾轮正常说完，按原轮结局收口为 `completed`，不写 `cancelled`）；其余非执行方终态（`open`/`blocked` → `done`/`cancelled`）为 `true`。
-  - `cancel_task_turn` 的目标集合 = `runtime.cancel_targets(&task.id)`（内存中正在跑该任务的会话 + mailbox 里还有该任务未消费信封的会话）∪ 当前 `task.session_id` 兜底。向每个目标发 `AgentInput::CancelTask { task_id, stop_running }`。
-  - conductor 处理 `CancelTask`：总是先 `mb.retract_task(task_id)` 撤回该任务所有未消费信封（含 steer，保留其他任务排队项，并 `emit_mailbox_changed`）；仅当 `stop_running == true` 且该会话 `active_task()` 正是 `task_id` 时才 `cancel_active(&sid, mailbox, false, false)` 停当前轮（不清 mailbox 其余项、不中止 `/btw` 旁问）。`stop_running == false` 时不停轮。
-  - 执行方自己（`is_assignee`）标 `done` 或 `cancelled` 不发 `CancelTask`，由它正常结束本轮。
+- **`status open`（`blocked`/`review` → `open`）**：落库后用 `Steer` + `Task` origin 投复工信封。无 `--note` 时带回上次阻塞原因（`继续处理。上次阻塞原因：{reason}`；有 `on` 无 reason 时写 `继续处理（上次阻塞于 {on}，未注明原因）`；`review` 无阻塞信息则为 `继续处理。`）。若 `caller.session` 本身正在跑本任务轮（`running_task_of(sid) == Some(task.id)`，如执行方自解封），不再往自己当前轮塞重复信封，也不发 `OwnerNotice::Reopen`（状态与日志照写）；其余情况先 `deliver` 成功后再发 `OwnerNotice::Reopen`（非 owner 本人解封且满足自跳过条件时不发）。
+- **`comment` 解封**：`reopen` 分支在同事务里写 `[comment, status(open, "")]` 两条日志（`comment` 的 `session_id` 写实际操作会话 `caller.session`，自动解封的 System `status(open)` 行 `session_id` 为 `None`）并 `Steer` 投递（trigger 为原评论正文，`seq` 取 `comment` 那条日志的 seq 用于信封去重）；跨角色解封在 `deliver` 成功后再发 `OwnerNotice::Reopen`（投递失败直接返回错误、不发「已重新投」知会），不再额外发 `Review` 提醒。
+- **终态取消（`done` / `cancelled`）**：先 `save_status` 落终态与 `notify_changed`，然后调 `cancel_task_turn`：
+  - `stop_running`：`prior_status == Review && change == Done` 时为 `false`（`review → done` 只撤排队信封，让执行方收尾轮正常说完，按原轮结局收口为 `completed`，不写 `cancelled`）；其余终态（`open`/`blocked` → `done`/`cancelled`）为 `true`。
+  - `cancel_task_turn` 在函数入口取签发水位 `cutoff = Utc::now()`；目标集合 = `runtime.cancel_targets(&task.id)`（内存中正在跑该任务的会话 + mailbox 里还有该任务未消费信封的会话）∪ 当前 `task.session_id` 兜底，**排除 `caller.session` 自身**（发起这次 RPC 的会话当前轮不自停，由它正常说完收尾话；子代理代父会话结案时只排除子代理自身，仍向父会话发 `CancelTask` 停父会话执行轮）。向其余目标发 `AgentInput::CancelTask { task_id, stop_running, cutoff }`。
+  - conductor 处理 `CancelTask`：先 `mb.retract_task(task_id, cutoff)` **只撤回入队 `enqueued_at <= cutoff` 的本任务未消费信封**（含 steer，保留其他任务排队项与水位后新投的信封，有撤回才 `emit_mailbox_changed`）；仅当 `stop_running == true` 且该会话 `active_task()` 为 `(task_id, claimed_at)` 且 `claimed_at <= cutoff` 时才 `cancel_active(&sid, mailbox, false, false)` 停当前轮（不清 mailbox 其余项、不中止 `/btw` 旁问）。`stop_running == false` 时不停轮。
+  - **为什么带 `cutoff`**：Conductor 对 `input_bus` 每条输入独立 `tokio::spawn`，「先 `done` 撤旧信封/停轮，紧接重开 `open` 投复工信封」在接收有序但执行并发时，旧 `CancelTask` 可能晚于新信封入队甚至晚于新轮认领才跑。水位保证晚到的旧取消只影响它签发前已入队/已认领的工作，不撤复工信封、不停重开新轮（否则任务已 `open` 却无人执行）。`cutoff` 只存在于进程内 `AgentInput`，不进 wire。
 - **`set-owner` 与 `assign` 的通知**：`set-owner` 只给改派后的**新有效 owner** 发 `OwnerNotice::OwnerChanged`（不给旧 owner 单独发通知；若新有效 owner 等于执行方或等于 `caller.session` 则被自跳过）。`assign` 不发任何 `Steer`/`User` 投递，只写 `assign` 日志；若改绑时 `runtime.active_turns()` 显示其他会话仍有本任务在跑轮次，日志 `body` 追加说明哪些会话仍在跑、未取消（其未收口轮仍可交 `review`），CLI `assign` 输出也会附第二行说明。
 
 ## 6. 已知边界与明确不做
 
 - **协作护栏而非安全沙箱**：不传 `caller_session_id` 即视为人，本机任何进程都能以人身份调用；护栏防的是守规矩的模型与脚本误操作。
 - **内部 Steer 的通知副作用**：`notify_owner` 用 `origin: None` 的 `Steer`，在 owner 会话的 GUI/`/history` 里渲染为用户消息，且会触发针对用户输入的 DONE 表情、桌面「Task completed」通知、订阅方 finished 卡片等行为（若 owner 正在 `sleep` 也会被唤醒）。隔离方案（`InputOrigin::TaskNotice`）放在后续独立改动，本版未做。
-- **丢弃旧信封不做重排队**：`TurnStart::Closed` 只记 `warn!` 并丢弃输入，不自动把旧信封内容转存为新评论（跨轮账本留痕列后续项）；正常路径因先落 `open` 再投递不会走到这里。
+- **丢弃旧信封不做重排队**：`TurnStart::Closed` 只记 `warn!` 并丢弃输入，不自动把旧信封内容转存为新评论（跨轮账本留痕列后续项）；正常解封先落 `open` 再投递，主竞态已由 CAS 拦截，仅剩「旧轮在解封 commit 之后才重新发起交件」的极端交错窗口（见 §5 守卫说明）。
 - **mailbox 队头阻塞与 `sleep` 唤醒谓词**：`DuringTurn` steer 扫描遇异任务队头与 `sleep` 唤醒条件的对齐在后续改动处理。
 - **owner 通知不做空白重建**：owner/creator 会话全灭时只落 System 评论与 `warn`，需要人或 `set-owner` 指定新 owner。
 - 不做第三方 `task subscribe` 订阅表；不做 task 专属飞书卡片（owner 是渠道会话时由 owner 自己回复渠道）；不引入新的通知总线；不提供 `--as-human` 开关；不内置 `task wait`；不对「一轮跑完但未报状态」做猜测性黄标提醒（已移除 `no outcome` 标记）。

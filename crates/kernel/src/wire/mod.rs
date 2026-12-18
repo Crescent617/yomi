@@ -69,7 +69,8 @@ use serde::{Deserialize, Serialize};
 /// 响应 `Task` / `TaskSummary` / `TaskDetail` 里，旧客户端按单次响应严格反序列化
 /// 会失败；同时任务权限收紧为协作护栏（`done` 限 owner / creator / 人，`open` /
 /// `cancelled` / `assign` / `set-owner` 限任务相关方，失效 `caller_session_id`
-/// 不再按人处理而是报错，人可带原因重开 `done`），既有流程语义变化。按破坏性
+/// 不再按人处理而是报错，人可带原因重开 `done`；`author`/`by` 只接受 `human`/`agent`
+/// 且 `by = "agent"` 不带有效 `caller_session_id` 不再按执行方处理），既有流程语义变化。按破坏性
 /// 变更抬高协议版本与兼容下限，让新旧端在 Hello 处对齐。
 /// 同一版本另含 `TaskCreate.owner_session_id`、`TaskSetOwner` 及 `TaskDetail`
 /// 带默认值的增量字段（`owner_session_missing` / `resolved_owner_session_id` /
@@ -472,7 +473,7 @@ pub enum ReqMethod {
     TaskComment {
         id: i64,
         content: String,
-        /// `human`（默认）/ `agent`；传了有效 `caller_session_id` 时以会话解析为准。
+        /// `human`（默认）/ `agent`；传了有效 `caller_session_id` 时以会话解析为准。只接受 `human`/`agent`；`agent` 不带会话 id 时不按执行方识别。
         #[serde(default)]
         author: Option<String>,
         /// 调用方会话（CLI 透传 `$YOMI_SESSION_ID`）。
@@ -491,7 +492,7 @@ pub enum ReqMethod {
         on: Option<String>,
         #[serde(default)]
         reason: Option<String>,
-        /// `human`（默认）/ `agent`；传了有效 `caller_session_id` 时以会话解析为准。
+        /// `human`（默认）/ `agent`；传了有效 `caller_session_id` 时以会话解析为准。只接受 `human`/`agent`；`agent` 不带会话 id 时不按执行方识别。
         #[serde(default)]
         by: Option<String>,
         /// 调用方会话（CLI 透传 `$YOMI_SESSION_ID`）。
@@ -505,7 +506,7 @@ pub enum ReqMethod {
         title: Option<String>,
         #[serde(default)]
         body: Option<String>,
-        /// `human`（默认）/ `agent`；传了有效 `caller_session_id` 时以会话解析为准。
+        /// `human`（默认）/ `agent`；传了有效 `caller_session_id` 时以会话解析为准。只接受 `human`/`agent`；`agent` 不带会话 id 时不按执行方识别。
         #[serde(default)]
         by: Option<String>,
         /// 调用方会话（CLI 透传 `$YOMI_SESSION_ID`）。
@@ -521,7 +522,7 @@ pub enum ReqMethod {
         /// 按任务模板新建一个会话。
         #[serde(default)]
         new_session: Option<bool>,
-        /// `human`（默认）/ `agent`；传了有效 `caller_session_id` 时以会话解析为准。
+        /// `human`（默认）/ `agent`；传了有效 `caller_session_id` 时以会话解析为准。只接受 `human`/`agent`；`agent` 不带会话 id 时不按执行方识别。
         #[serde(default)]
         by: Option<String>,
         /// 调用方会话（CLI 透传 `$YOMI_SESSION_ID`）。
@@ -534,7 +535,7 @@ pub enum ReqMethod {
         id: i64,
         #[serde(default)]
         owner_session_id: Option<String>,
-        /// `human`（默认）/ `agent`；传了有效 `caller_session_id` 时以会话解析为准。
+        /// `human`（默认）/ `agent`；传了有效 `caller_session_id` 时以会话解析为准。只接受 `human`/`agent`；`agent` 不带会话 id 时不按执行方识别。
         #[serde(default)]
         by: Option<String>,
         /// 调用方会话（CLI 透传 `$YOMI_SESSION_ID`）。

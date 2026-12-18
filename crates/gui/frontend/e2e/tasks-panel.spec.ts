@@ -133,13 +133,21 @@ async function mountTasks(
             ? task.creator_session_id
             : null;
         const ownerOk = explicit !== null && sessionSet.has(explicit);
+        const fallbackOk =
+          creator !== null &&
+          creator !== task.session_id &&
+          sessionSet.has(creator);
         return {
           owner_session_missing: explicit !== null && !ownerOk,
           resolved_owner_session_id: ownerOk
             ? explicit
-            : creator !== null && sessionSet.has(creator)
-              ? creator
-              : null,
+            : explicit !== null
+              ? fallbackOk
+                ? creator
+                : null
+              : creator !== null && sessionSet.has(creator)
+                ? creator
+                : null,
         };
       };
       const summaries = rawTasks.map((task) => ({
@@ -157,9 +165,11 @@ async function mountTasks(
         __TAURI_EVENT_PLUGIN_INTERNALS__: unknown;
         __detailCalls?: number[];
         __taskWrites?: { cmd: string; args: Record<string, unknown> }[];
+        __invokeLog?: { cmd: string; args: string }[];
       };
       win.__detailCalls = [];
       win.__taskWrites = [];
+      win.__invokeLog = [];
       win.__TAURI_INTERNALS__ = {
         metadata: {
           currentWindow: { label: "main" },
@@ -181,6 +191,10 @@ async function mountTasks(
             start?: boolean;
           },
         ) => {
+          (win.__invokeLog as { cmd: string; args: string }[]).push({
+            cmd,
+            args: args ? JSON.stringify(args) : "",
+          });
           if (cmd.startsWith("plugin:event|")) return 1;
           if (cmd.startsWith("plugin:")) return null;
           if (cmd === "list_tasks") {
@@ -625,9 +639,112 @@ test("owner session missing warning shows when explicit owner is gone", async ({
   ).toBeVisible();
   await expect(drawer.getByText("(explicit)", { exact: true })).toHaveCount(0);
   await expect(drawer.getByTitle("Copy full owner session id")).toBeVisible();
+  const openBtn = drawer.getByRole("button", {
+    name: "Open owner session",
+  });
+  await expect(openBtn).toBeVisible();
+  await expect(openBtn).toBeEnabled();
+  await openBtn.click();
+  await expect
+    .poll(async () =>
+      page.evaluate(() =>
+        (
+          window as unknown as { __invokeLog: { args: string }[] }
+        ).__invokeLog.some((e) => e.args.includes("sess_creator")),
+      ),
+    )
+    .toBe(true);
+  const invokes = await page.evaluate(
+    () =>
+      (window as unknown as { __invokeLog: { args: string }[] }).__invokeLog,
+  );
+  expect(invokes.some((e) => e.args.includes("sess_deleted"))).toBe(false);
+});
+
+test("owner session missing without fallback disables open button and says not notified", async ({
+  page,
+}) => {
+  await mountTasks(page, {
+    sessions: ["sess_worker"],
+    tasks: [
+      rawTask(10, {
+        title: "owner 无回退",
+        session_id: "sess_worker",
+        creator_session_id: "sess_creator_gone",
+        owner_session_id: "sess_deleted",
+      }),
+    ],
+  });
+
+  await page.locator('[data-testid="task-card"]').first().click();
+  const drawer = page.locator('[aria-label="Task #10: owner 无回退"]');
+  await expect(drawer).toBeVisible();
+  await expect(
+    drawer.getByText(/owner session missing — not notified/),
+  ).toBeVisible();
   await expect(
     drawer.getByRole("button", { name: "Open owner session" }),
-  ).toBeVisible();
+  ).toBeDisabled();
+});
+
+test("cancel modal pre-fills drawer draft and sends note on confirm", async ({
+  page,
+}) => {
+  await mountTasks(page, {
+    tasks: [rawTask(1, { title: "准备取消", status: "open" })],
+  });
+
+  await page.locator('[data-testid="task-card"]').first().click();
+  const drawer = page.locator('[aria-label="Task #1: 准备取消"]');
+  await expect(drawer).toBeVisible();
+
+  const replyBox = drawer.locator("textarea");
+  await replyBox.fill("方向变了不做");
+  await drawer.getByRole("button", { name: "Cancel", exact: true }).click();
+
+  const noteBox = page.getByLabel("Status note");
+  await expect(noteBox).toBeVisible();
+  await expect(noteBox).toHaveValue("方向变了不做");
+  await page.getByRole("button", { name: "Cancel task", exact: true }).click();
+
+  await expect
+    .poll(async () =>
+      (await readWrites(page))
+        .filter((w) => w.cmd === "set_task_status")
+        .map((w) => w.args),
+    )
+    .toMatchObject([{ id: 1, status: "cancelled", note: "方向变了不做" }]);
+  await expect(replyBox).toHaveValue("");
+});
+
+test("blocked Reopen rejects over-limit draft without dropping it", async ({
+  page,
+}) => {
+  await mountTasks(page, {
+    tasks: [
+      rawTask(1, {
+        title: "超限草稿重开",
+        status: "blocked",
+        blocked_on: "human",
+        blocked_reason: "等人拍板",
+      }),
+    ],
+  });
+
+  await page.locator('[data-testid="task-card"]').first().click();
+  const drawer = page.locator('[aria-label="Task #1: 超限草稿重开"]');
+  await expect(drawer).toBeVisible();
+
+  const longText = "x".repeat(2001);
+  const replyBox = drawer.locator("textarea");
+  await replyBox.fill(longText);
+  await drawer.getByRole("button", { name: "Reopen", exact: true }).click();
+
+  await expect(drawer.getByText(/2001\/2000/)).toBeVisible();
+  await expect(replyBox).toHaveValue(longText);
+  const writes = await readWrites(page);
+  expect(writes.filter((w) => w.cmd === "set_task_status")).toHaveLength(0);
+  expect(writes.filter((w) => w.cmd === "comment_task")).toHaveLength(0);
 });
 
 test("done modal pre-fills drawer draft and clears it on confirm", async ({
