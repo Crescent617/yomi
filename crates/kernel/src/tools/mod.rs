@@ -320,7 +320,11 @@ impl ToolRegistry {
         // Register Glob tool
         self.register(GlobTool::new());
 
-        self.register(GrepTool::new());
+        let snap = config.shared.snapshot();
+        self.register(GrepTool::with_limits(
+            snap.agent.grep_max_files,
+            snap.agent.grep_max_bytes,
+        ));
 
         // Register WebSearch tool
         #[cfg(feature = "websearch")]

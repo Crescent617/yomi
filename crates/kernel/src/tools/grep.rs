@@ -12,17 +12,38 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 pub const GREP_TOOL_NAME: &str = "grep";
+pub const DEFAULT_GREP_MAX_FILES: usize = 50_000;
+pub const DEFAULT_GREP_MAX_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_HEAD_LIMIT: usize = 250;
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 const TRUNCATED_MSG: &str =
     "\n\n(Results are truncated. Consider using a more specific pattern or increase limit.)";
 
-#[derive(Default)]
-pub struct GrepTool;
+pub struct GrepTool {
+    max_files: usize,
+    max_bytes: u64,
+}
+
+impl Default for GrepTool {
+    fn default() -> Self {
+        Self {
+            max_files: DEFAULT_GREP_MAX_FILES,
+            max_bytes: DEFAULT_GREP_MAX_BYTES,
+        }
+    }
+}
 
 impl GrepTool {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Configure candidate file count / total byte limits (0 disables that limit).
+    pub const fn with_limits(max_files: usize, max_bytes: u64) -> Self {
+        Self {
+            max_files,
+            max_bytes,
+        }
     }
 }
 
@@ -309,6 +330,8 @@ impl Tool for GrepTool {
         let pattern = pattern.to_string();
         let file_type = file_type.map(str::to_string);
         let deadline = std::time::Instant::now() + SEARCH_TIMEOUT;
+        let max_files = self.max_files;
+        let max_bytes = self.max_bytes;
 
         // 引擎是同步库：整体放进阻塞线程池，内部按截止时刻与取消令牌退出。
         let cancel = ctx.cancel_token.clone();
@@ -324,6 +347,8 @@ impl Tool for GrepTool {
                     context_after: ctx_after,
                     glob_patterns: &glob_patterns,
                     file_type: file_type.as_deref(),
+                    max_files,
+                    max_bytes,
                     deadline: Some(deadline),
                     cancel,
                 };
@@ -334,7 +359,7 @@ impl Tool for GrepTool {
         };
 
         let limit = limit.unwrap_or(DEFAULT_HEAD_LIMIT);
-        let response = match report.outcome {
+        let mut response = match report.outcome {
             SearchOutcome::Files(files) => {
                 self.format_files_output(files, limit, offset, &ctx.working_dir)
                     .await
@@ -347,6 +372,17 @@ impl Tool for GrepTool {
                 response
             }
         };
+        if report.limit_reached {
+            if !response.is_empty() {
+                response.push_str("\n\n");
+            }
+            response.push_str(
+                "Note: search stopped early after exceeding the configured scope limit \
+                 (grep_max_files / grep_max_bytes); the results above are partial and the \
+                 remaining files were NOT searched. Narrow \"path\" or add \"glob\" / \"type\" \
+                 filters to search a smaller scope for complete results.",
+            );
+        }
 
         let stderr = report.file_errors.join("\n");
         Ok(ToolOutput::text_with_summary(response, &stderr))

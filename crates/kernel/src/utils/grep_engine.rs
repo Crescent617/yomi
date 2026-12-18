@@ -48,6 +48,10 @@ pub struct SearchParams<'a> {
     pub deadline: Option<Instant>,
     /// 取消令牌（命中返回 [`SearchError::Cancelled`]）。
     pub cancel: Option<tokio_util::sync::CancellationToken>,
+    /// 候选文件数上限（0 = 不限；超限中止遍历并保留已搜结果）。
+    pub max_files: usize,
+    /// 候选文件累计字节上限（0 = 不限）；显式单文件 root 不受这两个上限约束。
+    pub max_bytes: u64,
 }
 
 /// 输出模式（与工具 `output_mode` 参数对应）。
@@ -66,6 +70,8 @@ pub enum SearchMode {
 pub struct SearchReport {
     pub outcome: SearchOutcome,
     pub file_errors: Vec<String>,
+    /// 因命中候选范围上限提前停止遍历（outcome 里只是部分结果）。
+    pub limit_reached: bool,
 }
 
 /// 三种模式的产出。
@@ -151,6 +157,9 @@ pub fn search(
     let mut counts = Vec::new();
     let mut content = GrepResult::default();
     let mut file_errors = Vec::new();
+    let mut scanned_files = 0usize;
+    let mut scanned_bytes = 0u64;
+    let mut limit_reached = false;
 
     for entry in build_walker(root, params)? {
         if cancelled() || deadline_passed() {
@@ -165,6 +174,22 @@ pub fn search(
         };
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
+        }
+        if !explicit_file && (params.max_files > 0 || params.max_bytes > 0) {
+            scanned_files += 1;
+            let files_exceeded = params.max_files > 0 && scanned_files > params.max_files;
+            let bytes_exceeded = params.max_bytes > 0
+                && match entry.metadata() {
+                    Ok(md) => {
+                        scanned_bytes = scanned_bytes.saturating_add(md.len());
+                        scanned_bytes > params.max_bytes
+                    }
+                    Err(_) => false,
+                };
+            if files_exceeded || bytes_exceeded {
+                limit_reached = true;
+                break;
+            }
         }
         let path = entry.path();
         match mode {
@@ -242,7 +267,7 @@ pub fn search(
     if cancelled() {
         return Err(SearchError::Cancelled);
     }
-    if hit_deadline.get() || deadline_passed() {
+    if !limit_reached && (hit_deadline.get() || deadline_passed()) {
         return Err(SearchError::Timeout(timeout_dur.unwrap_or(Duration::ZERO)));
     }
 
@@ -254,6 +279,7 @@ pub fn search(
     Ok(SearchReport {
         outcome,
         file_errors,
+        limit_reached,
     })
 }
 

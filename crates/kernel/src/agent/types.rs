@@ -39,6 +39,10 @@ pub struct AgentConfig {
     pub compactor: Compactor,
     /// Maximum tool output length in bytes (default `16_000`)
     pub max_tool_output_length: usize,
+    /// `grep` 目录搜索最多读取的候选文件数（默认 50,000，0 = 不限；超限返回已搜部分并提示未搜完）
+    pub grep_max_files: usize,
+    /// `grep` 目录搜索最多读取的候选文件总字节数（默认 512 MiB；0 = 不限；显式单文件不受限）
+    pub grep_max_bytes: u64,
     /// Enable the cron tool for agents. Plumbed from `[features] cron_tool`
     /// in `build_agent_config`; not settable via the `[agent]` section.
     #[serde(skip)]
@@ -240,6 +244,8 @@ impl Default for AgentConfig {
             tool_blocklist: Vec::new(),
             compactor: Compactor::default(),
             max_tool_output_length: crate::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+            grep_max_files: crate::tools::grep::DEFAULT_GREP_MAX_FILES,
+            grep_max_bytes: crate::tools::grep::DEFAULT_GREP_MAX_BYTES,
             enable_cron_tool: false,
             enable_todo_tool: false,
             enable_attachments: true,
