@@ -19,7 +19,6 @@ pub mod reminder;
 pub mod shell;
 pub mod sleep;
 pub mod subagent;
-pub mod todo;
 #[cfg(feature = "websearch")]
 pub mod websearch;
 pub mod write;
@@ -41,7 +40,8 @@ pub use reminder::{ReminderTool, REMINDER_TOOL_NAME};
 pub use shell::{ShellTool, ShellToolCtx, SHELL_TOOL_NAME};
 pub use sleep::{SleepTool, SLEEP_TOOL_NAME};
 pub use subagent::{SubagentTool, SUBAGENT_TOOL_NAME};
-pub use todo::{TodoTool, TODO_TOOL_NAME};
+/// 历史 todo 工具名（供 TUI 识别旧消息）。
+pub const TODO_TOOL_NAME: &str = "todo";
 #[cfg(feature = "websearch")]
 pub use websearch::WebSearchTool;
 pub use write::{WriteTool, WRITE_TOOL_NAME};
@@ -79,7 +79,7 @@ pub struct ToolExecCtx<'a> {
     pub cancel_token: Option<tokio_util::sync::CancellationToken>,
     /// Working directory for file-based operations
     pub working_dir: std::path::PathBuf,
-    /// Session ID for session-scoped operations (e.g., todo storage)
+    /// Session ID for session-scoped operations
     pub session_id: String,
     /// Pre-generated `MessageId` for the tool result message, allowing progress
     /// events and the final result to share a consistent identifier.
@@ -296,11 +296,6 @@ impl ToolRegistry {
 }
 
 impl ToolRegistry {
-    /// Register todo tool for task tracking
-    pub fn register_todo_tool(&mut self, storage: std::sync::Arc<dyn crate::storage::TodoStore>) {
-        self.register(TodoTool::new(storage));
-    }
-
     /// Register standard tools with the given configuration.
     #[must_use]
     pub fn with_standard_tools(mut self, config: &ToolRegistryConfig<'_>) -> Self {
@@ -350,13 +345,6 @@ impl ToolRegistry {
                 Arc::clone(input_bus),
                 config.shared.session_store.clone(),
             ));
-        }
-
-        // Register todo tool if enabled
-        if config.flags.todo {
-            if let Some(todo_storage) = config.shared.todo_storage.clone() {
-                self.register_todo_tool(todo_storage);
-            }
         }
 
         // Register Reminder tool if enabled (main agent only)
@@ -433,7 +421,6 @@ pub fn passes_blocklist(name: &str, blocklist: &[String]) -> bool {
 
 /// Feature flags for tool registration.
 #[derive(Debug, Default, Clone, Copy)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct ToolFlags {
     /// Enable subagent tool for spawning child agents.
     pub subagent: bool,
@@ -441,8 +428,6 @@ pub struct ToolFlags {
     pub reminder: bool,
     /// Enable cron tool for managing scheduled jobs.
     pub cron: bool,
-    /// Enable todo tool for agent task tracking.
-    pub todo: bool,
 }
 
 impl ToolFlags {
@@ -452,7 +437,6 @@ impl ToolFlags {
             subagent: enable_subagent,
             reminder: false,
             cron: false,
-            todo: false,
         }
     }
 
@@ -460,13 +444,6 @@ impl ToolFlags {
     #[must_use]
     pub const fn with_cron(mut self, enabled: bool) -> Self {
         self.cron = enabled;
-        self
-    }
-
-    /// Set the todo tool flag.
-    #[must_use]
-    pub const fn with_todo(mut self, enabled: bool) -> Self {
-        self.todo = enabled;
         self
     }
 }

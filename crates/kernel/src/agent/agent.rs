@@ -3,7 +3,6 @@ mod tool_exec;
 use super::message_buffer::MessageBuffer;
 use super::{
     AgentError, AgentExecutionContext, AgentShared, AgentSpawnArgs, AgentState, CancelToken,
-    InterceptCtx,
 };
 use crate::comms::{EventSink, Mailbox};
 use crate::compactor::CompactionError;
@@ -1146,22 +1145,15 @@ impl Agent {
         }
     }
 
-    /// Inject a user message (with interceptors) and transition to Streaming.
+    /// Inject a user message and transition to Streaming.
     /// Also creates a checkpoint for rewind support.
     async fn inject_user_message(
         &mut self,
-        mut content: Vec<ContentBlock>,
+        content: Vec<ContentBlock>,
         is_steer: bool,
     ) -> Result<(), AgentError> {
         // No cancel reset here: a cancellation that landed after the Idle
         // check must abort the upcoming stream, not be swallowed.
-        if let Some(ref interceptor) = self.shared.message_interceptor {
-            let ctx = InterceptCtx {
-                session_id: &self.session_id,
-                history: self.message_buffer.messages(),
-            };
-            interceptor.intercept(&mut content, &ctx).await;
-        }
         let mut msg = Message::with_blocks(Role::User, content);
         if is_steer {
             let mut metadata = std::collections::HashMap::from([(

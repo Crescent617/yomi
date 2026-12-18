@@ -47,10 +47,6 @@ pub struct AgentConfig {
     /// in `build_agent_config`; not settable via the `[agent]` section.
     #[serde(skip)]
     pub enable_cron_tool: bool,
-    /// Enable the todo tool for agents. Plumbed from `[features] todo_tool`
-    /// in `build_agent_config`; not settable via the `[agent]` section.
-    #[serde(skip)]
-    pub enable_todo_tool: bool,
     /// Teach agents the attachments syntax. Plumbed from `[features]
     /// attachments` in `build_agent_config` (default: on); not settable via
     /// the `[agent]` section.
@@ -247,7 +243,6 @@ impl Default for AgentConfig {
             grep_max_files: crate::tools::grep::DEFAULT_GREP_MAX_FILES,
             grep_max_bytes: crate::tools::grep::DEFAULT_GREP_MAX_BYTES,
             enable_cron_tool: false,
-            enable_todo_tool: false,
             enable_attachments: true,
         }
     }
@@ -417,8 +412,6 @@ pub struct AgentShared {
     pub checkpoint_store: Option<Arc<dyn crate::checkpoint::CheckpointStore>>,
     /// Data directory for file backup storage
     pub data_dir: std::path::PathBuf,
-    /// Optional user message interceptor for injecting reminders/context
-    pub message_interceptor: Option<Arc<dyn super::UserMsgInterceptor>>,
     /// Channel manager for external platform integrations (Telegram, Feishu, etc.)
     pub channel_hub: Option<Arc<crate::channels::hub::ChannelHub>>,
     /// Global event bus for all agents and sessions
@@ -513,7 +506,6 @@ impl AgentShared {
             skill_loader: crate::skill::SkillLoader::new(),
             checkpoint_store,
             data_dir,
-            message_interceptor: None,
             channel_hub: None,
             event_bus: None,
             background_tasks: Arc::new(BgTaskTracker::default()),
@@ -553,16 +545,6 @@ impl AgentShared {
             background_tasks: Arc::clone(&self.background_tasks),
             ..self.clone()
         }
-    }
-
-    /// Set the user message interceptor
-    #[must_use]
-    pub fn with_message_interceptor(
-        mut self,
-        interceptor: Arc<dyn super::UserMsgInterceptor>,
-    ) -> Self {
-        self.message_interceptor = Some(interceptor);
-        self
     }
 
     /// Set the cron store and the shared scheduler slot.

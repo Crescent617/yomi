@@ -49,7 +49,7 @@ use crate::tools::executor::{
 };
 use crate::tools::{
     Tool, ToolExecCtx, CRON_TOOL_NAME, EDIT_TOOL_NAME, GLOB_TOOL_NAME, GREP_TOOL_NAME,
-    READ_TOOL_NAME, REMINDER_TOOL_NAME, TODO_TOOL_NAME, WRITE_TOOL_NAME,
+    READ_TOOL_NAME, REMINDER_TOOL_NAME, WRITE_TOOL_NAME,
 };
 use crate::types::{Message, MessageId, Role, ToolCall};
 use futures::FutureExt;
@@ -76,7 +76,6 @@ const INLINE_TOOL_NAMES: &[&str] = &[
     WRITE_TOOL_NAME,
     GREP_TOOL_NAME,
     GLOB_TOOL_NAME,
-    TODO_TOOL_NAME,
     REMINDER_TOOL_NAME,
 ];
 

@@ -1030,7 +1030,7 @@ async fn cancel_during_inline_phase_persists_placeholders() {
     }
 }
 
-/// 本地文件/状态工具与 cron CRUD 内联；shell、子代理、网络与扩展工具
+/// 本地文件/reminder 工具与 cron CRUD 内联；shell、子代理、网络与扩展工具
 /// 进池。cron trigger 在进程内跑 job（shell job 最长 300s），未知/缺失
 /// action 默认进池。
 #[test]
@@ -1040,7 +1040,7 @@ fn inline_classification_splits_local_from_pooled() {
         name: name.to_string(),
         arguments: args,
     };
-    for name in ["read", "edit", "write", "grep", "glob", "todo", "reminder"] {
+    for name in ["read", "edit", "write", "grep", "glob", "reminder"] {
         assert!(
             super::runs_inline(&call(name, json!({}))),
             "{name} is inline"

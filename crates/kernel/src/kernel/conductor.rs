@@ -993,8 +993,7 @@ impl Conductor {
         // conductor, not the agent: sub-agent sessions must not spawn
         // further sub-agents, nor manage cron jobs.
         let tool_flags = crate::tools::ToolFlags::new(cfg.agent.enable_subagent && !is_sub_agent)
-            .with_cron(cfg.agent.enable_cron_tool && !is_sub_agent)
-            .with_todo(cfg.agent.enable_todo_tool);
+            .with_cron(cfg.agent.enable_cron_tool && !is_sub_agent);
 
         // tools/ 目录外挂（现场扫描快照）：代理工具的收口与内建一致
         // （blocklist 与撞名让位在 `ToolRegistry::assemble` 收口）。
