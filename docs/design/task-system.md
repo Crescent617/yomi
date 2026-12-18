@@ -140,9 +140,10 @@ creator 和人，人始终可用 GUI/终端结案。
 **先建卡、后绑会话**：`create` 不给 `--assignee` 时 `tasks.session_id` 是空的，
 首次投递时按模板新建，或由谁认领就 `assign`（在会话里跑
 `yomi task assign <编号> --session`，不带值绑的是自己那个会话）。`assign` 改绑后
-会撤回原执行会话未消费的旧任务排队信封，并把任务信封 `Steer` 投给目标会话、正常起任务轮
-（记 `turn_started`、`turns` 与面板「在跑」）；只有操作者把任务指派给自己当前会话时不重复
-投递——此时它正在跑的那轮仍是发起 `assign` 的普通对话轮，后续评论/重开会再走任务信封。
+尽力撤回原执行会话未消费的旧任务排队信封；任务为 `open` 且目标不是操作者当前会话时，把任务信封
+`Steer` 投给目标会话、正常起任务轮（记 `turn_started`、`turns` 与面板「在跑」）。指派给自己当前
+会话不重复投递（当前普通对话轮继续干，后续评论/重开再走任务信封）；`review`/`blocked` 改绑不投递，
+解封时投递。投递失败不回滚绑定，重跑同值 `assign` 不补投，需靠评论触发 `open` 任务投递。
 `set-owner` 只改 owner（并知会新 owner），不碰执行绑定，也不向执行方投递。
 
 ## 执行身份
@@ -215,8 +216,9 @@ owner / creator / 人 / 系统」），再附最近一条非空状态说明（`l
 trigger）、上一轮轮次结局（`last_turn_end`）以及按 `resolve_notify_target` 真实结果生成
 的 `review`/`blocked`/`comment` 通知效果说明。普通执行方（`session_can_done` 为假）的信封
 不出现 `yomi task status done` 完整命令串，防模型照抄。CLI `list` 输出五列
-`ID / STATUS / AGE / TITLE / LAST`，`last` 与排序都取最近一条非轮次日志（全是轮次日志
-时回退最新日志，无日志回退 `updated_at`），纯轮次开关账不把卡片顶到最前。
+`ID / STATUS / AGE / TITLE / LAST`，`last` 与排序都取最近一条非轮次、非 system 评论
+日志（没有则 `last` 为 `None`，展示层回退正文与 `updated_at`，排序键回退 `updated_at`），
+纯轮次开关账不把卡片顶到最前。
 
 账本故意不进系统提示：它要说的事全部随 `[task #N]` 信封逐轮到达，而系统提示
 讲的是「agent 怎么工作」这类长期不变的东西。一条规则只写一处，政策变了不会

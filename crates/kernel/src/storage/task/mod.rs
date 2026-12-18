@@ -353,8 +353,8 @@ impl Task {
     }
 }
 
-/// 列表页需要的一件事的「最近动静」：最近一条非轮次日志（全是轮次日志时回退
-/// 最新日志）+ 最近一轮的账本记录。
+/// 存储层给出的一件事的「最近动静」：最近一条非轮次日志（全是轮次日志时回退
+/// 最新日志，服务层列表展示会滤掉该轮次回退项）+ 最近一轮的账本记录。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct TaskActivity {

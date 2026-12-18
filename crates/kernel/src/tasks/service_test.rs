@@ -2876,3 +2876,157 @@ async fn skipped_pause_notes_stay_in_timeline_without_cas_or_window_side_effects
         .collect();
     assert_eq!(notes.len(), 2, "两批跳过各留一条时间线说明: {notes:?}");
 }
+#[tokio::test]
+async fn list_pure_turn_task_has_no_turn_log_preview_and_keeps_updated_at() {
+    let h = Harness::new().await;
+    let task = h.new_task("纯轮次任务").await;
+    let session = crate::types::SessionId::from("sess_pure_turn");
+    let seq = h.start_turn(&task.id, &session).await;
+    h.end_turn(&task.id, &session, seq, "completed").await;
+
+    let all = h.service.list(&TaskFilter::default()).await.unwrap();
+    let row = all.iter().find(|r| r.task.id == task.id).unwrap();
+    assert!(
+        row.last.is_none(),
+        "纯轮次任务 last 应为 None，由展示层回退正文与 updated_at"
+    );
+    assert_eq!(row.last_turn, Some(LogKind::TurnEnded));
+    assert_eq!(
+        row.task.updated_at, task.updated_at,
+        "轮次开关日志不改任务 updated_at"
+    );
+
+    h.service.comment(&task.id, "补充说明").await.unwrap();
+    let all = h.service.list(&TaskFilter::default()).await.unwrap();
+    let row = all.iter().find(|r| r.task.id == task.id).unwrap();
+    assert_eq!(
+        row.last.as_ref().map(|l| l.body.as_str()),
+        Some("补充说明"),
+        "有非轮次日志后恢复显示该日志"
+    );
+}
+
+#[tokio::test]
+async fn assign_on_review_defers_delivery_until_reopen() {
+    let mut h = Harness::new().await;
+    let creator = h.seed_session().await;
+    let old_session = h.seed_session().await;
+    let new_session = h.seed_session().await;
+    let task = h
+        .service
+        .create(NewTask {
+            title: "评审期改派".into(),
+            session_id: Some(old_session.clone()),
+            caller: Caller::from_session(Some(creator.clone())),
+            start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(!h.drain_inputs().await.is_empty());
+
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Review {
+                note: Some("先交一版".into()),
+            },
+            Caller::from_session(Some(old_session.clone())),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !h.drain_inputs().await.is_empty(),
+        "交 review 给 owner 发通知"
+    );
+
+    let moved = h
+        .service
+        .assign(
+            &task.id,
+            AssignTarget::Session(new_session.clone()),
+            Caller::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved.status, TaskStatus::Review);
+    assert_eq!(moved.session_id, Some(new_session.clone()));
+    let inputs = h.drain_inputs().await;
+    assert!(
+        inputs.iter().all(|(sid, _)| sid == &old_session),
+        "review 改绑只向旧会话发撤队列撤回，不向新会话投会被门禁丢弃的信封"
+    );
+    assert!(
+        !h.log(&task.id)
+            .await
+            .iter()
+            .any(|e| e.body.contains("已跳过开轮")),
+        "不应产生已跳过开轮系统说明"
+    );
+
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Open {
+                note: Some("按新会话继续改".into()),
+            },
+            Caller::default(),
+        )
+        .await
+        .unwrap();
+    let after_reopen = h.drain_inputs().await;
+    assert!(
+        after_reopen.iter().any(|(sid, _)| sid == &new_session),
+        "解封后应向新绑定的执行会话投递信封"
+    );
+}
+
+#[tokio::test]
+async fn assign_delivery_failure_saves_binding_and_same_value_retry_is_noop() {
+    let h = Harness::new().await;
+    let old_session = h.seed_session().await;
+    let new_session = h.seed_session().await;
+    let task = h
+        .service
+        .create(NewTask {
+            title: "投递失败半态".into(),
+            session_id: Some(old_session.clone()),
+            start: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    h.input_bus.shutdown();
+    let err = h
+        .service
+        .assign(
+            &task.id,
+            AssignTarget::Session(new_session.clone()),
+            Caller::default(),
+        )
+        .await
+        .expect_err("总线关停时 assign 投递报错");
+    let msg = err.to_string();
+    assert!(msg.contains("reassigned to"), "报错说明绑定已改: {msg}");
+    assert!(
+        msg.contains("repeating the same assign will not redeliver"),
+        "报错带恢复指引: {msg}"
+    );
+    assert_eq!(
+        h.service.show(&task.id).await.unwrap().task.session_id,
+        Some(new_session.clone()),
+        "投递失败不回滚绑定"
+    );
+
+    let retry = h
+        .service
+        .assign(
+            &task.id,
+            AssignTarget::Session(new_session.clone()),
+            Caller::default(),
+        )
+        .await
+        .expect("同值重跑命中幂等早退，不再触碰已关停总线");
+    assert_eq!(retry.session_id, Some(new_session));
+}

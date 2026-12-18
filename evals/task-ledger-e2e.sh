@@ -202,7 +202,7 @@ if [ -n "$T6" ]; then
   wait_for "6 assign 后新会话开任务轮并跑完" 120 "[ \"\$(turns_of $T6)\" = 1 ] && log_has $T6 'turn ended (completed)'"
   # 同值重复 assign：幂等返回，不写第二条改绑日志、不再起新一轮。
   OUT6B=$("$YOMI" task assign "$T6" --session "$SID6")
-  [[ $OUT6B == *"already bound to this session"* ]] && ok "6 同值 assign 输出说明未重复投递" || bad "6 同值 assign 输出（$OUT6B）"
+  [[ $OUT6B == *"already bound to the target session"* ]] && ok "6 同值 assign 输出说明未重复投递" || bad "6 同值 assign 输出（$OUT6B）"
   sleep 4
   [ "$(turns_of "$T6")" = 1 ] && [ "$(log_of "$T6" | grep -c 'assigned')" = 1 ] \
     && ok "6 同值重复 assign 幂等（不重复起轮/写日志）" || bad "6 同值 assign 不幂等（turns=$(turns_of "$T6")）"
@@ -438,9 +438,9 @@ else
 fi
 [ -n "$T16" ] && [ "$(owner_of "$T16")" = "$S3" ] && ok "16 show 的 owner 是显式 owner S3" || bad "16 show owner"
 if [ -n "$S3" ]; then
-  wait_for "16 create 显式 --owner 即给 S3 发接手通知" 90 "session_has '$S3' '你已被设为 owner'"
+  wait_for "16 create 显式 --owner 即给 S3 发接手通知" 90 "session_has '$S3' '你已被设为 owner' && session_has '$S3' 'E2E-16 指定owner'"
   # S3 收到通知后会自己起模型轮（甚至可能自行 done），这里只断言「通知到 S3 且没到 S1」。
-  wait_for "16 交件进 review 且通知送达显式 owner S3" 180 "[ \"\$(status_of $T16)\" = review ] && session_has $S3 'OWNER_ROUTE_16_TOKEN'"
+  wait_for "16 交件进 review 且通知送达显式 owner S3" 180 "log_has $T16 'status → review' && session_has '$S3' 'OWNER_ROUTE_16_TOKEN'"
   sleep 3
   session_has "$S1" "OWNER_ROUTE_16_TOKEN" && bad "16 creator S1 不应收到日常 review 通知" || ok "16 creator S1 未收到日常 review 通知"
   env -u YOMI_SESSION_ID "$YOMI" task status done "$T16" --note "E2E 人收尾" >/dev/null 2>&1 || true

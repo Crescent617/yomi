@@ -386,7 +386,7 @@ pub trait KernelApi: Send + Sync {
         edit: crate::tasks::TaskEdit,
         caller: crate::tasks::Caller,
     ) -> Result<crate::storage::Task>;
-    /// 改绑会话（不投递）。
+    /// 改绑会话并撤回旧会话未消费排队信封；`open` 且非自指派时投递新会话，`review`/`blocked` 留待解封投递。
     async fn task_assign(
         &self,
         id: &crate::types::TaskId,
