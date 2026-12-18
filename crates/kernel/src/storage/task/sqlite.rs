@@ -128,6 +128,7 @@ struct TaskRow {
     depth: i64,
     session_id: Option<String>,
     creator_session_id: Option<String>,
+    owner_session_id: Option<String>,
     template: Option<String>,
     project_id: Option<String>,
     working_dir: Option<String>,
@@ -148,8 +149,11 @@ fn to_sql_limit(limit: usize) -> i64 {
 
 // 这些 SELECT 的列清单是编译期常量（`TASK_COLS` / `LOG_COLS` 的同一份），
 // sqlx 0.9 要求 SQL 为 `&'static str`，故逐条写成字面量而不是 `format!`。
-const SQL_GET_TASK: &str = "SELECT id, title, body, status, blocked_on, blocked_reason, blocked_at, parent_id, depth, session_id, creator_session_id, template, project_id, working_dir, source, created_at, updated_at, closed_at FROM tasks WHERE id = ?";
+const SQL_GET_TASK: &str = "SELECT id, title, body, status, blocked_on, blocked_reason, blocked_at, parent_id, depth, session_id, creator_session_id, owner_session_id, template, project_id, working_dir, source, created_at, updated_at, closed_at FROM tasks WHERE id = ?";
 const SQL_LIST_LOG: &str = "SELECT task_id, seq, kind, author, body, session_id, reason, ref_seq, created_at FROM task_log WHERE task_id = ? ORDER BY seq DESC LIMIT ?";
+const SQL_LIST_COMMENTS: &str = "SELECT task_id, seq, kind, author, body, session_id, reason, ref_seq, created_at FROM task_log WHERE task_id = ? AND kind = 'comment' AND author != 'system' AND TRIM(body) != '' ORDER BY seq DESC LIMIT ?";
+const SQL_LAST_STATUS_NOTE: &str = "SELECT task_id, seq, kind, author, body, session_id, reason, ref_seq, created_at FROM task_log WHERE task_id = ?1 AND kind = 'status' AND TRIM(body) != '' AND (?2 IS NULL OR seq != ?2) ORDER BY seq DESC LIMIT 1";
+const SQL_MAX_ACTIVITY_SEQ: &str = "SELECT COALESCE(MAX(seq), 0) FROM task_log WHERE task_id = ? AND kind NOT IN ('turn_started', 'turn_ended') AND NOT (kind = 'comment' AND author = 'system')";
 const SQL_LAST_TURN_END: &str = "SELECT reason FROM task_log WHERE task_id = ? AND kind = 'turn_ended' ORDER BY seq DESC LIMIT 1";
 const SQL_TURN_COUNT: &str =
     "SELECT COUNT(*) FROM task_log WHERE task_id = ? AND kind = 'turn_started'";
@@ -172,11 +176,19 @@ const SQL_APPEND_LOG: &str = "INSERT INTO task_log (task_id, seq, kind, author, 
 const SQL_SAVE_DOC: &str = "UPDATE tasks SET title = ?, body = ?, updated_at = ? WHERE id = ?";
 
 /// 只写状态那几列。终态不可改写：晚到的写入碰到已结案的任务就当没发生，
-/// 而不是把 `done` 覆盖成 `blocked`。
-const SQL_SAVE_STATUS: &str = "UPDATE tasks SET status = ?, blocked_on = ?, blocked_reason = ?, blocked_at = ?, closed_at = ?, updated_at = ? WHERE id = ? AND status NOT IN ('done', 'cancelled')";
+/// 而不是把 `done` 覆盖成 `blocked`；非轮次日志 `MAX(seq)` 做乐观并发守卫（CAS），
+/// 读快照之后落地的评论/状态/改绑同样挡住晚到的状态覆盖（子查询在 `UPDATE`
+/// 拿到写锁后求值，与并发写事务串行）。轮次开关账不算冲突。
+const SQL_SAVE_STATUS: &str = "UPDATE tasks SET status = ?, blocked_on = ?, blocked_reason = ?, blocked_at = ?, closed_at = ?, updated_at = ? WHERE id = ? AND status NOT IN ('done', 'cancelled') AND (SELECT COALESCE(MAX(seq), 0) FROM task_log WHERE task_id = tasks.id AND kind NOT IN ('turn_started', 'turn_ended') AND NOT (kind = 'comment' AND author = 'system')) = ?";
+
+/// 人重开已 `done` 任务的专用窄写：只允许 `done` → `open`，不碰 `cancelled`。
+const SQL_REOPEN_DONE: &str = "UPDATE tasks SET status = 'open', blocked_on = ?, blocked_reason = ?, blocked_at = ?, closed_at = ?, updated_at = ? WHERE id = ? AND status = 'done'";
 
 /// 只写绑定那一列：换会话不该把状态或文档顺手带走。
 const SQL_SAVE_SESSION: &str = "UPDATE tasks SET session_id = ?, updated_at = ? WHERE id = ? AND status NOT IN ('done', 'cancelled')";
+
+/// 只写 owner 那一列：转让跟进方不该把执行绑定或文档顺手带走。
+const SQL_SAVE_OWNER: &str = "UPDATE tasks SET owner_session_id = ?, updated_at = ? WHERE id = ? AND status NOT IN ('done', 'cancelled')";
 
 impl TryFrom<TaskRow> for Task {
     type Error = crate::types::KernelError;
@@ -210,6 +222,7 @@ impl TryFrom<TaskRow> for Task {
                 .map_err(|_| storage_err(format!("bad task depth: {}", r.depth)))?,
             session_id: r.session_id.map(|s| SessionId::from(s.as_str())),
             creator_session_id: r.creator_session_id.map(|s| SessionId::from(s.as_str())),
+            owner_session_id: r.owner_session_id.map(|s| SessionId::from(s.as_str())),
             template,
             project_id: r.project_id.map(|s| ProjectId::from(s.as_str())),
             working_dir: r.working_dir,
@@ -256,7 +269,7 @@ impl TryFrom<LogRow> for TaskLog {
     }
 }
 
-/// 列表用的行：最后一条日志 + 未收口轮次与最近一次收尾的时间（推导 `last_turn`）。
+/// 列表用的行：最近一条非轮次日志 + 未收口轮次与最近一次收尾的时间（推导 `last_turn`）。
 #[derive(sqlx::FromRow)]
 struct ActivityRow {
     #[sqlx(flatten)]
@@ -274,9 +287,9 @@ impl TaskStore for SqliteTaskStore {
         // 编号由库分配（自增主键），`RETURNING id` 带回。
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO tasks (title, body, status, blocked_on, blocked_reason, blocked_at, \
-             parent_id, depth, session_id, creator_session_id, template, project_id, working_dir, source, \
+             parent_id, depth, session_id, creator_session_id, owner_session_id, template, project_id, working_dir, source, \
              created_at, updated_at, closed_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              RETURNING id",
         )
         .bind(&task.title)
@@ -289,6 +302,7 @@ impl TaskStore for SqliteTaskStore {
         .bind(task.depth as i64)
         .bind(task.session_id.as_ref().map(|id| id.as_str()))
         .bind(task.creator_session_id.as_ref().map(|id| id.as_str()))
+        .bind(task.owner_session_id.as_ref().map(|id| id.as_str()))
         .bind(template)
         .bind(task.project_id.as_ref().map(|id| id.as_str()))
         .bind(&task.working_dir)
@@ -314,7 +328,7 @@ impl TaskStore for SqliteTaskStore {
     async fn list_tasks(&self, filter: &TaskFilter) -> Result<Vec<Task>> {
         let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             "SELECT id, title, body, status, blocked_on, blocked_reason, blocked_at, parent_id, \
-             depth, session_id, creator_session_id, template, project_id, working_dir, source, created_at, \
+             depth, session_id, creator_session_id, owner_session_id, template, project_id, working_dir, source, created_at, \
              updated_at, closed_at FROM tasks WHERE 1 = 1",
         );
         if let Some(status) = filter.status {
@@ -329,10 +343,13 @@ impl TaskStore for SqliteTaskStore {
         if filter.active_only {
             qb.push(" AND status NOT IN ('done', 'cancelled')");
         }
-        // 按「最近动静」新→旧：写评论不更新 updated_at，只按 updated_at 排会让
-        // 刚说过话的任务沉到底下；时刻相同的按编号倒序，顺序稳定。
+        // 按「最近动静」新→旧：看最近一条非轮次日志（纯 `turn_started`/`turn_ended`
+        // 开关账不该把卡片预览刷成 `turn ended · completed`，也不该靠轮次收尾顶榜）；
+        // 时刻相同的按编号倒序，顺序稳定。
         qb.push(
-            " ORDER BY COALESCE((SELECT MAX(created_at) FROM task_log WHERE task_id = tasks.id), \
+            " ORDER BY COALESCE((SELECT created_at FROM task_log WHERE task_id = tasks.id \
+             AND kind NOT IN ('turn_started', 'turn_ended') \
+             AND NOT (kind = 'comment' AND author = 'system') ORDER BY seq DESC LIMIT 1), \
              updated_at) DESC, id DESC",
         );
         // 调用方传 0 或天文数字时给一个能编进 SQL 的值：`LIMIT -1` 在
@@ -368,6 +385,7 @@ impl TaskStore for SqliteTaskStore {
             match status.as_str() {
                 "open" => counts.open = n,
                 "blocked" => counts.blocked = n,
+                "review" => counts.review = n,
                 "done" => counts.done = n,
                 "cancelled" => counts.cancelled = n,
                 other => tracing::warn!(status = other, "unknown task status in the ledger"),
@@ -391,9 +409,27 @@ impl TaskStore for SqliteTaskStore {
         Ok(seqs)
     }
 
-    async fn save_status(&self, task: &Task, logs: &[TaskLog]) -> Result<Option<Vec<i64>>> {
+    async fn save_status(
+        &self,
+        task: &Task,
+        logs: &[TaskLog],
+        expected_seq: i64,
+    ) -> Result<Option<Vec<i64>>> {
         let query = sqlx::query(SQL_SAVE_STATUS)
             .bind(task.status.as_str())
+            .bind(task.blocked_on.map(BlockedOn::as_str))
+            .bind(&task.blocked_reason)
+            .bind(task.blocked_at.map(ts::fmt))
+            .bind(task.closed_at.map(ts::fmt))
+            .bind(ts::fmt(task.updated_at))
+            .bind(task.id.0)
+            .bind(expected_seq);
+        let (written, seqs) = self.write(query, task.id, logs).await?;
+        Ok(written.then_some(seqs))
+    }
+
+    async fn reopen_done(&self, task: &Task, logs: &[TaskLog]) -> Result<Option<Vec<i64>>> {
+        let query = sqlx::query(SQL_REOPEN_DONE)
             .bind(task.blocked_on.map(BlockedOn::as_str))
             .bind(&task.blocked_reason)
             .bind(task.blocked_at.map(ts::fmt))
@@ -407,6 +443,15 @@ impl TaskStore for SqliteTaskStore {
     async fn save_session(&self, task: &Task, logs: &[TaskLog]) -> Result<Option<Vec<i64>>> {
         let query = sqlx::query(SQL_SAVE_SESSION)
             .bind(task.session_id.as_ref().map(|id| id.as_str()))
+            .bind(ts::fmt(task.updated_at))
+            .bind(task.id.0);
+        let (written, seqs) = self.write(query, task.id, logs).await?;
+        Ok(written.then_some(seqs))
+    }
+
+    async fn save_owner(&self, task: &Task, logs: &[TaskLog]) -> Result<Option<Vec<i64>>> {
+        let query = sqlx::query(SQL_SAVE_OWNER)
+            .bind(task.owner_session_id.as_ref().map(|id| id.as_str()))
             .bind(ts::fmt(task.updated_at))
             .bind(task.id.0);
         let (written, seqs) = self.write(query, task.id, logs).await?;
@@ -429,6 +474,65 @@ impl TaskStore for SqliteTaskStore {
             .await
             .map_err(|e| storage_err(format!("failed to list task log: {e}")))?;
         rows.into_iter().map(TaskLog::try_from).collect()
+    }
+
+    async fn list_comments(&self, task_id: &TaskId, limit: usize) -> Result<Vec<TaskLog>> {
+        let limit = to_sql_limit(limit);
+        let rows = sqlx::query_as::<_, LogRow>(SQL_LIST_COMMENTS)
+            .bind(task_id.0)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| storage_err(format!("failed to list task comments: {e}")))?;
+        rows.into_iter().map(TaskLog::try_from).collect()
+    }
+
+    async fn last_status_note(
+        &self,
+        task_id: &TaskId,
+        exclude_seq: Option<i64>,
+    ) -> Result<Option<TaskLog>> {
+        let row = sqlx::query_as::<_, LogRow>(SQL_LAST_STATUS_NOTE)
+            .bind(task_id.0)
+            .bind(exclude_seq)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| storage_err(format!("failed to read last status note: {e}")))?;
+        row.map(TaskLog::try_from).transpose()
+    }
+
+    async fn max_activity_seq(&self, task_id: &TaskId) -> Result<i64> {
+        let seq: i64 = sqlx::query_scalar(SQL_MAX_ACTIVITY_SEQ)
+            .bind(task_id.0)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| storage_err(format!("failed to read max activity seq: {e}")))?;
+        Ok(seq)
+    }
+
+    async fn has_open_turn_for_session(
+        &self,
+        task_id: &TaskId,
+        session_ids: &[SessionId],
+    ) -> Result<bool> {
+        if session_ids.is_empty() {
+            return Ok(false);
+        }
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT EXISTS(SELECT 1 FROM task_open_turn WHERE task_id = ",
+        );
+        qb.push_bind(task_id.0).push(" AND session_id IN (");
+        let mut ids = qb.separated(", ");
+        for sid in session_ids {
+            ids.push_bind(sid.as_str());
+        }
+        qb.push("))");
+        let exists: i64 = qb
+            .build_query_scalar()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| storage_err(format!("failed to check open turn session: {e}")))?;
+        Ok(exists != 0)
     }
 
     async fn turn_count(&self, task_id: &TaskId) -> Result<usize> {
@@ -464,7 +568,11 @@ impl TaskStore for SqliteTaskStore {
              (SELECT e.created_at FROM task_log e WHERE e.task_id = l.task_id \
               AND e.kind = 'turn_ended' ORDER BY e.seq DESC LIMIT 1) AS last_end_at \
              FROM task_log l \
-             WHERE l.seq = (SELECT MAX(seq) FROM task_log t WHERE t.task_id = l.task_id) \
+             WHERE l.seq = COALESCE( \
+               (SELECT MAX(seq) FROM task_log t WHERE t.task_id = l.task_id \
+                AND t.kind NOT IN ('turn_started', 'turn_ended') \
+                AND NOT (t.kind = 'comment' AND t.author = 'system')), \
+               (SELECT MAX(seq) FROM task_log t2 WHERE t2.task_id = l.task_id)) \
                AND l.task_id IN (",
         );
         let mut ids = qb.separated(", ");

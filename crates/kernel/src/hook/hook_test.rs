@@ -799,10 +799,17 @@ async fn session_notify_cancels_in_flight_hook_and_skips_rest() {
         "cancel must kill hook"
     );
     assert!(!second_ran.exists(), "remaining hooks skipped after cancel");
-    // 会话锁已释放：后续同 session 通知点可立即获取并跑完。
+    // 会话锁已释放：先直接断言锁可立即获取（`run_session_notify` 返回时 `_chain` 已 drop）。
+    // 后续跑 `20-next` 的 timeout 预算还需覆盖 spawn/shell/touch，全量并发测试下 500ms 易抖动误报。
+    let chain_lock = session_chain_lock("sess_cancel");
+    drop(
+        chain_lock
+            .try_lock()
+            .expect("session lock released after cancel"),
+    );
     std::fs::remove_file(dir.join("10-slow")).unwrap();
     tokio::time::timeout(
-        Duration::from_millis(500),
+        Duration::from_secs(5),
         run_session_point(
             data.path(),
             POINT_POST_TOOL_USE,
@@ -812,7 +819,7 @@ async fn session_notify_cancels_in_flight_hook_and_skips_rest() {
         ),
     )
     .await
-    .expect("session lock released after cancel");
+    .expect("second hook should finish within 5s");
     assert!(second_ran.exists());
 }
 

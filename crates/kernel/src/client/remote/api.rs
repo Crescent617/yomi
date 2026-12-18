@@ -1033,6 +1033,7 @@ impl KernelApi for RemoteKernel {
             project_id: input.project_id.map(|id| id.0.to_string()),
             working_dir: input.working_dir,
             session_id: input.session_id.map(|id| id.0.to_string()),
+            owner_session_id: input.owner_session_id.map(|id| id.0.to_string()),
             caller_session_id: input.caller.session_id.map(|id| id.0.to_string()),
             source: input.source,
             start: Some(input.start),
@@ -1086,6 +1087,7 @@ impl KernelApi for RemoteKernel {
             crate::tasks::StatusChange::Done { note } => ("done", note, None, None),
             crate::tasks::StatusChange::Cancelled { note } => ("cancelled", note, None, None),
             crate::tasks::StatusChange::Open { note } => ("open", note, None, None),
+            crate::tasks::StatusChange::Review { note } => ("review", note, None, None),
             crate::tasks::StatusChange::Blocked { on, reason } => {
                 ("blocked", None, Some(on.as_str().to_string()), reason)
             }
@@ -1134,6 +1136,21 @@ impl KernelApi for RemoteKernel {
             id: id.0,
             session_id,
             new_session,
+            by: caller.fallback_author.map(|a| a.as_str().to_string()),
+            caller_session_id: caller.session_id.map(|id| id.0.to_string()),
+        })
+        .await
+    }
+
+    async fn task_set_owner(
+        &self,
+        id: &crate::types::TaskId,
+        owner_session_id: Option<crate::types::SessionId>,
+        caller: crate::tasks::Caller,
+    ) -> Result<crate::storage::Task> {
+        self.call_json(ReqMethod::TaskSetOwner {
+            id: id.0,
+            owner_session_id: owner_session_id.map(|id| id.0.to_string()),
             by: caller.fallback_author.map(|a| a.as_str().to_string()),
             caller_session_id: caller.session_id.map(|id| id.0.to_string()),
         })

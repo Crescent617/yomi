@@ -489,23 +489,31 @@ impl Conductor {
                 self.cancel_active(&sid, mailbox, matches!(input, AgentInput::Shutdown), true)
                     .await;
             }
-            AgentInput::CancelTask { task_id } => {
+            AgentInput::CancelTask {
+                task_id,
+                stop_running,
+                cutoff,
+            } => {
                 let mailbox = self.mailboxes.get(&sid).map(|mb| Arc::clone(&mb));
-                // 先撤掉该任务尚未消费的信封（在跑/排队都算），其他任务不动。
+                // 先撤掉签发水位前尚未消费的本任务信封，其他任务与水位后新投的信封不动。
                 if let Some(ref mb) = mailbox {
-                    if mb.retract_task(task_id).await > 0 {
+                    if mb.retract_task(task_id, cutoff).await > 0 {
                         self.emit_mailbox_changed(&sid, mb).await;
                     }
                 }
-                // 只有在跑轮次确属该任务时才停轮；在跑别的任务或普通对话时，
-                // 撤回排队信封即可，不打扰当前 run。
-                let running_this = self
-                    .active
-                    .get(&sid)
-                    .and_then(|a| a.active_task())
-                    .is_some_and(|(tid, _)| tid == task_id);
-                if running_this {
-                    self.cancel_active(&sid, mailbox, false, false).await;
+                // `stop_running` 为假（`review → done`）只撤排队信封，让正在写
+                // 收尾话的执行轮正常结束；为真且当前在跑轮次确属本任务、且认领早于
+                // 签发水位时才停轮（水位后重开新起的轮不被迟到的旧取消误停），
+                // 在跑别的任务或普通对话时不打扰当前 run。
+                if stop_running {
+                    let running_this = self
+                        .active
+                        .get(&sid)
+                        .and_then(|a| a.active_task())
+                        .is_some_and(|(tid, claimed_at)| tid == task_id && claimed_at <= cutoff);
+                    if running_this {
+                        self.cancel_active(&sid, mailbox, false, false).await;
+                    }
                 }
             }
             // PermissionResponse and AskUserResponse are consumed directly by
@@ -558,7 +566,8 @@ impl Conductor {
 
     /// 取消当前活跃 agent 并等其退出，随后按 mailbox 余量唤醒新 agent。
     /// `clear_all = true`（`/stop`、Shutdown）清空整个 mailbox；
-    /// `false`（`CancelTask`）保留其他任务的排队信封，仅由调用方预先撤回本任务项。
+    /// `false`（`CancelTask` 停轮分支）保留其他任务的排队信封，仅由调用方
+    /// 预先撤回本任务项。
     async fn cancel_active(
         &self,
         sid: &SessionId,

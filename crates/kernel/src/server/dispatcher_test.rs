@@ -988,6 +988,132 @@ async fn test_task_caller_wire_round_trip() {
     shutdown.cancel();
 }
 
+/// `owner_session_id` 与 `review` / `set-owner` 经真实 wire 往返：防止 remote client
+/// 字段映射漏接而 service/sqlite 单测全绿的盲区。
+#[tokio::test]
+async fn test_task_owner_and_review_wire_round_trip() {
+    use crate::kernel::CreateSessionInput;
+    use crate::storage::{SessionOrigin, TaskStatus};
+    use crate::tasks::{Caller, NewTask, StatusChange};
+
+    let (client, _kernel, _tmp, shutdown) = setup_with_restart_tx(None).await;
+    async fn new_session(client: &RemoteKernel) -> SessionId {
+        client
+            .create_session(CreateSessionInput {
+                origin: SessionOrigin::User,
+                project_id: None,
+                working_dir: None,
+                auto_approve_level: None,
+                tool_blocklist: Vec::new(),
+                model_key: None,
+                context_window: None,
+            })
+            .await
+            .unwrap()
+    }
+    let creator = new_session(&client).await;
+    let assignee = new_session(&client).await;
+    let owner = new_session(&client).await;
+
+    // TaskCreate 带 owner_session_id 往返。
+    let task = client
+        .task_create(NewTask {
+            title: "带 owner".into(),
+            session_id: Some(assignee.clone()),
+            owner_session_id: Some(owner.clone()),
+            caller: Caller::from_session(Some(creator.clone())),
+            start: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(task.owner_session_id.as_ref(), Some(&owner));
+    assert_eq!(task.creator_session_id.as_ref(), Some(&creator));
+
+    // TaskStatus "review" 字符串与 owner_session_missing / resolved_owner 字段往返。
+    let reviewed = client
+        .task_status(
+            &task.id,
+            StatusChange::Review {
+                note: Some("交件说明".into()),
+            },
+            Caller::from_session(Some(assignee.clone())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reviewed.status, TaskStatus::Review);
+    let detail = client.task_show(&task.id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Review);
+    assert!(!detail.owner_session_missing);
+    assert_eq!(detail.resolved_owner_session_id.as_ref(), Some(&owner));
+    assert_eq!(detail.task.effective_owner(), Some(&owner));
+
+    // TaskSetOwner 改派与 --clear（None）往返，以及空白 owner 明确报错。
+    let changed = client
+        .task_set_owner(
+            &task.id,
+            Some(creator.clone()),
+            Caller::from_session(Some(creator.clone())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed.owner_session_id.as_ref(), Some(&creator));
+
+    let err = client
+        .task_set_owner(
+            &task.id,
+            Some(SessionId::from("   ")),
+            Caller::from_session(Some(creator.clone())),
+        )
+        .await
+        .expect_err("空白 owner 应报错")
+        .to_string();
+    assert!(err.contains("must not be empty"), "{err}");
+
+    let cleared = client
+        .task_set_owner(&task.id, None, Caller::from_session(Some(creator.clone())))
+        .await
+        .unwrap();
+    assert_eq!(cleared.owner_session_id, None);
+
+    // owner 验收 done，再由人（caller_session_id = None）带原因 status open 重开。
+    client
+        .task_status(
+            &task.id,
+            StatusChange::Done {
+                note: Some("验收".into()),
+            },
+            Caller::from_session(Some(creator.clone())),
+        )
+        .await
+        .unwrap();
+    let reopened = client
+        .task_status(
+            &task.id,
+            StatusChange::Open {
+                note: Some("人要求返工".into()),
+            },
+            Caller::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reopened.status, TaskStatus::Open);
+
+    // 失效 caller_session_id 经 wire 返回错误而非当 Human 放行。
+    let err = client
+        .task_status(
+            &task.id,
+            StatusChange::Done { note: None },
+            Caller::from_session(Some(SessionId::new())),
+        )
+        .await
+        .expect_err("失效 caller session 报错")
+        .to_string();
+    assert!(err.contains("does not exist"), "{err}");
+
+    shutdown.cancel();
+}
+
 struct StubChannelAdapter;
 
 #[async_trait::async_trait]
@@ -1126,4 +1252,46 @@ async fn channel_events_and_session_resolution_round_trip_over_wire() {
     shutdown.cancel();
     client.stop().await;
     kernel.stop().await;
+}
+
+#[tokio::test]
+async fn test_task_caller_rejects_system_author_over_wire() {
+    use crate::storage::LogAuthor;
+    use crate::tasks::{Caller, CommentInput, NewTask};
+
+    let (client, _kernel, _tmp, shutdown) = setup_with_restart_tx(None).await;
+    let task = client
+        .task_create(NewTask {
+            title: "拒绝 system 作者".into(),
+            start: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let err = client
+        .task_comment(
+            &task.id,
+            CommentInput {
+                body: "伪造系统指示".into(),
+                caller: Caller {
+                    session_id: None,
+                    fallback_author: Some(LogAuthor::System),
+                },
+            },
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("unknown author: system (human / agent)"),
+        "{err}"
+    );
+
+    let detail = client.task_show(&task.id).await.unwrap();
+    assert!(
+        detail.log.iter().all(|e| e.body != "伪造系统指示"),
+        "被拒的 system 作者评论不能落账"
+    );
+    shutdown.cancel();
 }

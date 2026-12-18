@@ -393,6 +393,13 @@ pub trait KernelApi: Send + Sync {
         target: crate::tasks::AssignTarget,
         caller: crate::tasks::Caller,
     ) -> Result<crate::storage::Task>;
+    /// 设置跟进/验收方（owner，不投递）。`None` = 恢复跟随 creator。
+    async fn task_set_owner(
+        &self,
+        id: &crate::types::TaskId,
+        owner_session_id: Option<crate::types::SessionId>,
+        caller: crate::tasks::Caller,
+    ) -> Result<crate::storage::Task>;
     /// 会话 → 任务（agent 轮内用 `YOMI_SESSION_ID` 解析身份）：`running` 是
     /// 当前正在执行的活跃轮次，`bound` 是绑定在本会话上、还没结案的。
     /// `None` = 这个 daemon 不认识该会话。

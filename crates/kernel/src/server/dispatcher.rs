@@ -848,6 +848,7 @@ impl KernelServer {
                 project_id,
                 working_dir,
                 session_id,
+                owner_session_id,
                 caller_session_id,
                 source,
                 start,
@@ -860,6 +861,10 @@ impl KernelServer {
                     project_id: project_id.map(|id| crate::types::ProjectId::from(id.as_str())),
                     working_dir,
                     session_id: session_id.map(|id| crate::types::SessionId::from(id.as_str())),
+                    owner_session_id: owner_session_id
+                        .map(|id| id.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| crate::types::SessionId::from(s.as_str())),
                     caller: crate::tasks::Caller::from_session(
                         caller_session_id.map(|id| crate::types::SessionId::from(id.as_str())),
                     ),
@@ -1017,6 +1022,35 @@ impl KernelServer {
                 {
                     Ok(task) => ok_body(task),
                     Err(e) => rpc_error("task_assign_failed", e.to_string()),
+                }
+            }
+
+            ReqMethod::TaskSetOwner {
+                id,
+                owner_session_id,
+                by,
+                caller_session_id,
+            } => {
+                let caller = match parse_task_caller(
+                    caller_session_id,
+                    by,
+                    "task_set_owner_failed",
+                ) {
+                    Ok(caller) => caller,
+                    Err(resp) => return resp,
+                };
+                match self
+                    .kernel
+                    .task_set_owner(
+                        &crate::types::TaskId(id),
+                        owner_session_id
+                            .map(|id| crate::types::SessionId::from(id.as_str().trim())),
+                        caller,
+                    )
+                    .await
+                {
+                    Ok(task) => ok_body(task),
+                    Err(e) => rpc_error("task_set_owner_failed", e.to_string()),
                 }
             }
 
@@ -1450,8 +1484,9 @@ fn rpc_error(code: &str, message: impl Into<String>) -> RespBody {
     }
 }
 
-/// 任务写入口的调用方：会话 id 交服务层校验，旧客户端显式传的 `author`/`by`
-/// 作为未传会话时的回退身份。
+/// 任务写入口的调用方：会话 id 交服务层校验，显式传的 `author`/`by`
+/// 作为未传会话时的回退身份（只接受 `human` / `agent`，拒绝 `system`——
+/// `System` 是内核自己的账本作者，外部不能伪造）。
 fn parse_task_caller(
     caller_session_id: Option<String>,
     author: Option<String>,
@@ -1459,8 +1494,10 @@ fn parse_task_caller(
 ) -> std::result::Result<crate::tasks::Caller, RespBody> {
     let fallback_author = match author {
         Some(raw) => match crate::storage::LogAuthor::parse(&raw) {
-            Some(author) => Some(author),
-            None => {
+            Some(
+                author @ (crate::storage::LogAuthor::Human | crate::storage::LogAuthor::Agent),
+            ) => Some(author),
+            _ => {
                 return Err(rpc_error(
                     code,
                     format!("unknown author: {raw} (human / agent)"),
@@ -1470,7 +1507,10 @@ fn parse_task_caller(
         None => None,
     };
     Ok(crate::tasks::Caller {
-        session_id: caller_session_id.map(|id| crate::types::SessionId::from(id.as_str())),
+        session_id: caller_session_id.and_then(|id| {
+            let trimmed = id.trim();
+            (!trimmed.is_empty()).then(|| crate::types::SessionId::from(trimmed))
+        }),
         fallback_author,
     })
 }

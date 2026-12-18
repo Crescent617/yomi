@@ -482,8 +482,12 @@ async fn migration_31_adds_creator_session_id_preserving_existing_tasks() {
     let pool = create_test_pool().await;
     run_migrations(&pool).await.unwrap();
 
-    // 回到 v30：去掉 v31/v32 的列与迁移记录，插一条存量任务再升级。
+    // 回到 v30：去掉 v31/v32/v33 的列与迁移记录，插一条存量任务再升级。
     sqlx::query("ALTER TABLE tasks DROP COLUMN creator_session_id")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE tasks DROP COLUMN owner_session_id")
         .execute(&pool)
         .await
         .unwrap();
@@ -518,6 +522,82 @@ async fn migration_31_adds_creator_session_id_preserving_existing_tasks() {
 }
 
 #[tokio::test]
+async fn migration_33_adds_owner_session_id_preserving_existing_tasks() {
+    use crate::storage::{SqliteTaskStore, TaskStore};
+
+    let pool = create_test_pool().await;
+    run_migrations(&pool).await.unwrap();
+
+    // 回到 v32：去掉 v33 的列与迁移记录，插两条存量任务（有/无 creator）再升级。
+    sqlx::query("ALTER TABLE tasks DROP COLUMN owner_session_id")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM _schema_migrations WHERE version >= 33")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO tasks (title, body, status, creator_session_id, source, created_at, updated_at) \
+         VALUES ('旧任务-有发起方', '正文一', 'open', 'sess_old_creator', 'cli', '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tasks (title, body, status, creator_session_id, source, created_at, updated_at) \
+         VALUES ('旧任务-无发起方', '正文二', 'open', NULL, 'cli', '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    run_migrations(&pool).await.unwrap();
+
+    assert_eq!(
+        get_current_version(&pool).await.unwrap(),
+        CURRENT_SCHEMA_VERSION
+    );
+    let store = SqliteTaskStore::new(pool.clone());
+    let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+        "SELECT id, title, owner_session_id FROM tasks WHERE title LIKE '旧任务-%' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(rows.len(), 2);
+    for (id, title, owner_col) in &rows {
+        assert_eq!(
+            owner_col.as_deref(),
+            None,
+            "{title} 的显式 owner 列为 NULL 不回填"
+        );
+        let task = store
+            .get_task(&crate::types::TaskId(*id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.owner_session_id, None);
+        if title == "旧任务-有发起方" {
+            assert_eq!(
+                task.creator_session_id.as_ref().map(|s| s.as_str()),
+                Some("sess_old_creator")
+            );
+            assert_eq!(
+                task.effective_owner().map(|s| s.as_str()),
+                Some("sess_old_creator"),
+                "effective_owner 回退到 creator"
+            );
+            assert_eq!(task.body, "正文一");
+        } else {
+            assert_eq!(task.creator_session_id, None);
+            assert_eq!(task.effective_owner(), None);
+            assert_eq!(task.body, "正文二");
+        }
+    }
+}
+
+#[tokio::test]
 async fn migration_32_adds_project_instruction_preserving_existing_projects() {
     let pool = create_test_pool().await;
     run_migrations(&pool).await.unwrap();
@@ -526,7 +606,11 @@ async fn migration_32_adds_project_instruction_preserving_existing_projects() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM _schema_migrations WHERE version = 32")
+    sqlx::query("ALTER TABLE tasks DROP COLUMN owner_session_id")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM _schema_migrations WHERE version >= 32")
         .execute(&pool)
         .await
         .unwrap();

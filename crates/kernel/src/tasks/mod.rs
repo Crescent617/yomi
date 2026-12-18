@@ -2,7 +2,7 @@
 //!
 //! 分层：
 //! - [`TaskService`]：唯一写入口（建任务、评论、改状态、记账）；
-//! - `notify`：投递与通知路由（信封组装、creator 回报、按任务定向取消）；
+//! - `notify`：投递与通知路由（信封组装、owner 回报、按任务定向取消）；
 //! - `reaper`：订阅事件总线的 `Stopped`，按 `InputOrigin::Task` 记
 //!   `turn_ended`；启动时把 daemon 死前没结束的轮次补一条 `turn_ended`。
 //!
@@ -31,7 +31,7 @@ use crate::types::{SessionId, TaskId};
 pub enum TurnStart {
     /// 可以开轮：`Some(seq)` 为 `turn_started` 序号，存储故障降级为 `None`。
     Started(Option<i64>),
-    /// 任务已结案或不存在：丢弃该输入，不再执行。
+    /// 任务已结案、处于 `review` 待验收，或不存在：丢弃该输入，不再执行。
     Closed,
 }
 
