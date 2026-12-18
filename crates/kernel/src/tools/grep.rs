@@ -183,7 +183,7 @@ impl Tool for GrepTool {
     }
 
     fn desc(&self) -> &'static str {
-        "Search file contents using regex patterns. Supports various output modes, context lines, and file filtering. Respects .gitignore by default. Always searches hidden files."
+        "Search file contents using regex patterns. Supports various output modes, context lines, and file filtering. Respects .gitignore by default. Always searches hidden files. Use this tool for searching file contents; do not use grep in shell commands."
     }
 
     fn schema(&self) -> Value {

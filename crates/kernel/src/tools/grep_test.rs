@@ -2,6 +2,13 @@ use super::*;
 
 use tempfile::TempDir;
 
+#[test]
+fn test_grep_desc_directs_model_away_from_shell_grep() {
+    assert!(GrepTool::new()
+        .desc()
+        .contains("do not use grep in shell commands"));
+}
+
 #[tokio::test]
 async fn test_grep_tool_filename() {
     let temp_dir = TempDir::new().unwrap();
