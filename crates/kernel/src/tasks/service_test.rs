@@ -184,6 +184,17 @@ impl Harness {
         .flatten()
     }
 
+    /// 排空当前已投递的全部输入，返回 `(收件会话, 输入)` 列表。
+    pub(super) async fn drain_inputs(
+        &mut self,
+    ) -> Vec<(crate::types::SessionId, crate::agent::AgentInput)> {
+        let mut out = Vec::new();
+        while let Some(item) = self.next_input().await {
+            out.push(item);
+        }
+        out
+    }
+
     pub(super) async fn log(&self, id: &crate::types::TaskId) -> Vec<crate::storage::TaskLog> {
         self.service.show(id).await.unwrap().log
     }
@@ -374,6 +385,28 @@ async fn closing_stops_the_turn_in_the_session_it_runs_in() {
         )
         .await
         .unwrap();
+
+    // assign 自身先撤回旧会话未消费排队信封（不停旧轮），再向新会话投递信封。
+    let (retract_sid, retract_input) = h.next_input().await.expect("assign 撤回旧会话排队信封");
+    assert_eq!(retract_sid, old_session);
+    assert!(matches!(
+        retract_input,
+        AgentInput::CancelTask {
+            task_id,
+            stop_running: false,
+            ..
+        } if task_id == task.id
+    ));
+    let (deliver_sid, deliver_input) = h.next_input().await.expect("assign 投递新会话");
+    assert_eq!(deliver_sid, new_session);
+    assert!(matches!(
+        deliver_input,
+        AgentInput::Steer {
+            origin: Some(InputOrigin::Task { task_id, .. }),
+            ..
+        } if task_id == task.id
+    ));
+    assert!(h.next_input().await.is_none());
 
     h.service
         .status(
@@ -880,26 +913,133 @@ async fn update_works_on_a_closed_task() {
 }
 
 #[tokio::test]
-async fn assign_moves_the_task_without_delivering() {
+async fn assign_delivers_to_new_session_and_retracts_previous_queue() {
     let mut h = Harness::new().await;
-    let task = h.new_task("巡检").await;
-    let session = h.seed_session().await;
+    let creator = h.seed_session().await;
+    let old_session = h.seed_session().await;
+    let new_session = h.seed_session().await;
+    let owner = h.seed_session().await;
+    let task = h
+        .service
+        .create(NewTask {
+            title: "巡检".into(),
+            body: "正文".into(),
+            session_id: Some(old_session.clone()),
+            owner_session_id: Some(owner.clone()),
+            caller: Caller::from_session(Some(creator.clone())),
+            start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // 清掉 create 的首投信封与发给 owner 的接手通知。
+    assert_eq!(h.drain_inputs().await.len(), 2);
+
+    // 一条执行方普通评论（只记账，作为最近评论进入后续改派信封）。
+    h.service
+        .comment(
+            &task.id,
+            CommentInput::new(
+                "已完成第一步排查",
+                Caller::from_session(Some(old_session.clone())),
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(h.next_input().await.is_none());
 
     let moved = h
         .service
         .assign(
             &task.id,
-            AssignTarget::Session(session.clone()),
+            AssignTarget::Session(new_session.clone()),
             Caller::default(),
         )
         .await
         .unwrap();
-    assert_eq!(moved.session_id, Some(session.clone()));
-    assert!(h.next_input().await.is_none(), "改绑不该顺手派活");
+    assert_eq!(moved.session_id, Some(new_session.clone()));
+    assert_eq!(
+        moved.owner_session_id,
+        Some(owner.clone()),
+        "assign 不动 owner"
+    );
+
+    // 先给旧会话发 stop_running=false 的 CancelTask 撤排队信封，再给新会话发 Steer 信封。
+    let (retract_sid, retract_input) = h.next_input().await.expect("撤回旧会话排队信封");
+    assert_eq!(retract_sid, old_session);
+    assert!(matches!(
+        retract_input,
+        AgentInput::CancelTask {
+            task_id,
+            stop_running: false,
+            ..
+        } if task_id == task.id
+    ));
+    let (deliver_sid, deliver_input) = h.next_input().await.expect("投递新会话信封");
+    assert_eq!(deliver_sid, new_session);
+    let AgentInput::Steer { content, origin } = deliver_input else {
+        panic!("expected Steer envelope");
+    };
+    assert!(matches!(origin, Some(InputOrigin::Task { task_id, .. }) if task_id == task.id));
+    let env = text_of(&content);
+    assert!(
+        env.contains("巡检") && env.contains("已完成第一步排查"),
+        "{env}"
+    );
+    assert!(
+        h.next_input().await.is_none(),
+        "assign 不额外给 owner 发接手通知"
+    );
 
     let detail = h.service.show(&task.id).await.unwrap();
     assert_eq!(detail.log[0].kind, LogKind::Assign);
-    assert_eq!(detail.log[0].session_id.as_ref(), Some(&session));
+    assert_eq!(detail.log[0].session_id.as_ref(), Some(&new_session));
+
+    // 同值重复 assign 幂等：不写重复日志、不重复投递。
+    h.service
+        .assign(
+            &task.id,
+            AssignTarget::Session(new_session.clone()),
+            Caller::default(),
+        )
+        .await
+        .unwrap();
+    assert!(h.next_input().await.is_none(), "同值 assign 不重复投递");
+    let detail = h.service.show(&task.id).await.unwrap();
+    assert_eq!(
+        detail
+            .log
+            .iter()
+            .filter(|e| e.kind == LogKind::Assign)
+            .count(),
+        1,
+        "同值 assign 不追加日志"
+    );
+
+    // 相关方（creator）把任务改派到自己当前会话：撤回原执行会话排队信封，但不往自己轮里塞重复信封。
+    let self_claimer = creator.clone();
+    h.service
+        .assign(
+            &task.id,
+            AssignTarget::Session(self_claimer.clone()),
+            Caller::from_session(Some(self_claimer.clone())),
+        )
+        .await
+        .unwrap();
+    let (sid, input) = h.next_input().await.expect("撤回上一执行会话信封");
+    assert_eq!(sid, new_session);
+    assert!(matches!(
+        input,
+        AgentInput::CancelTask {
+            stop_running: false,
+            ..
+        }
+    ));
+    assert!(h.next_input().await.is_none(), "指派给自己不重复投递");
+    assert_eq!(
+        h.service.show(&task.id).await.unwrap().task.session_id,
+        Some(self_claimer.clone())
+    );
 
     // 换绑到不存在的会话要报错，且不改动。
     let err = h
@@ -914,7 +1054,7 @@ async fn assign_moves_the_task_without_delivering() {
     assert!(err.to_string().contains("does not exist"), "got: {err}");
     assert_eq!(
         h.service.show(&task.id).await.unwrap().task.session_id,
-        Some(session),
+        Some(self_claimer),
         "失败的改绑不该动绑定"
     );
 }
@@ -969,6 +1109,8 @@ async fn assign_and_set_owner_change_only_their_own_session_field() {
         })
         .await
         .unwrap();
+    // 清掉 create 发给显式 owner 的接手通知（assign 前队列干净）。
+    assert_eq!(h.drain_inputs().await.len(), 1);
 
     let moved = h
         .service
@@ -985,6 +1127,10 @@ async fn assign_and_set_owner_change_only_their_own_session_field() {
         Some(owner.clone()),
         "assign 不动 owner"
     );
+    // assign 的投递只涉及新旧执行会话，不给 owner 发 TaskNotice。
+    let assign_inputs = h.drain_inputs().await;
+    assert_eq!(assign_inputs.len(), 2, "旧会话撤信封 + 新会话信封");
+    assert!(assign_inputs.iter().all(|(sid, _)| sid != &owner));
 
     let changed = h
         .service
@@ -1821,7 +1967,8 @@ async fn reassigned_old_open_turn_can_review_but_not_done_or_reopen() {
         )
         .await
         .unwrap();
-    assert!(h.next_input().await.is_none(), "assign 不投递");
+    // assign 撤回旧会话排队信封（旧会话在跑的轮不停），并把信封投给新执行会话。
+    assert_eq!(h.drain_inputs().await.len(), 2, "撤旧 + 投新各一条");
 
     // 日志注明旧会话仍有在跑轮次，detail.running_sessions 如实反映。
     let detail = h.service.show(&task.id).await.unwrap();
@@ -1842,7 +1989,7 @@ async fn reassigned_old_open_turn_can_review_but_not_done_or_reopen() {
     let text = assert_steer_to(h.next_input().await, &creator);
     assert!(text.contains("旧会话完成交件"), "{text}");
 
-    // 但没有 done 权，也没有 status open 解封权（只有交 review 与评论回报的临时资格）。
+    // 但没有 done 权，也没有 status open 解封权（只有交 review/blocked 的临时资格）。
     assert!(h
         .service
         .status(
@@ -1862,7 +2009,7 @@ async fn reassigned_old_open_turn_can_review_but_not_done_or_reopen() {
         .await
         .is_err());
 
-    // 旧执行会话评论同样回报 owner（不进第三方只记账黑洞）。
+    // 旧执行会话普通评论只记账：落时间线并记 session_id，不改状态、不唤醒 owner。
     h.service
         .comment(
             &task.id,
@@ -1870,13 +2017,18 @@ async fn reassigned_old_open_turn_can_review_but_not_done_or_reopen() {
         )
         .await
         .unwrap();
-    let text = assert_steer_to(h.next_input().await, &creator);
-    assert!(text.contains("补充旧轮说明"), "{text}");
+    assert!(h.next_input().await.is_none(), "旧会话普通评论不唤醒 owner");
+    let detail = h.service.show(&task.id).await.unwrap();
     assert_eq!(
-        h.service.show(&task.id).await.unwrap().task.status,
+        detail.task.status,
         TaskStatus::Review,
         "旧会话评论不自动解封"
     );
+    assert!(detail.log.iter().any(|e| {
+        e.kind == LogKind::Comment
+            && e.body == "补充旧轮说明"
+            && e.session_id.as_ref() == Some(&old_exec)
+    }));
 
     // 旧轮收口后临时交件资格消失。
     h.end_turn(&task.id, &old_exec, turn_seq, "completed").await;
@@ -2159,7 +2311,10 @@ async fn envelope_includes_status_note_and_describes_real_notify_effects() {
     h.service
         .comment(
             &self_owner_task.id,
-            CommentInput::new("补充一条修改意见", Caller::from_session(Some(creator))),
+            CommentInput::new(
+                "补充一条修改意见",
+                Caller::from_session(Some(creator.clone())),
+            ),
         )
         .await
         .unwrap();
@@ -2181,6 +2336,37 @@ async fn envelope_includes_status_note_and_describes_real_notify_effects() {
         "{found}"
     );
     assert!(found.contains(&format!("yomi task show {}", self_owner_task.id)));
+
+    // 4) 有正常 owner 时，信封也明确写评论只记账不推送，不再写「通知 owner」。
+    let owned = h
+        .service
+        .create(NewTask {
+            title: "有 owner".into(),
+            session_id: Some(assignee.clone()),
+            owner_session_id: Some(creator),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.service.comment(&owned.id, "人触发投递").await.unwrap();
+    let envs = h.drain_inputs().await;
+    let env = envs
+        .iter()
+        .find_map(|(sid, input)| {
+            if sid != &assignee {
+                return None;
+            }
+            match input {
+                AgentInput::Steer { content, .. } => Some(text_of(content)),
+                _ => None,
+            }
+        })
+        .expect("给执行方的信封");
+    assert!(env.contains("（只记账、不推送 owner"), "{env}");
+    assert!(
+        !env.contains("（通知 owner）"),
+        "评论不再声称通知 owner: {env}"
+    );
 }
 
 #[tokio::test]

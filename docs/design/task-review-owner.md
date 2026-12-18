@@ -5,6 +5,14 @@
 > 现行行为以 `task-system.md`、`task-communication.md` 和 `crates/cli/docs/tasks.md`
 > （`yomi doc tasks`）为准；本文保留设计推理与实施核对清单，§1 的「当前」指实施前状态。
 
+> **第三轮修订（2026-12-18，设计复盘后最小收口，未发版仍搭 wire 36）**：
+> 本节覆盖下文及第二轮修订块中与之冲突的条目（尤其是下文 `OwnerNotice::Comment`、`assign` 不投递/不改语义、§696「不改 `assign` 语义」与「执行方评论回报 owner」相关表述）：
+>
+> 1. **执行方普通评论不再唤醒 owner**：删除 `OwnerNotice::Comment`。执行方与 `is_open_turn` 旧会话的非解封评论只记 `comment` 日志 + `notify_changed`（面板刷新），不投递、不发 `Steer` 给 owner，省掉「无需回复确认」的知会拉起整轮 owner 模型的成本与上下文污染。owner 被 `Review`/`Blocked` 唤醒后按通知先 `task show`，或经发给执行方的信封最近评论看到；信封 `comment_effect` 固定写「只记账、不推送 owner」。需要 owner 立即处理时执行方应报 `review`/`blocked`（信封文案同步改为如此引导）。
+> 2. **`assign` 改绑即投递并撤回旧会话排队信封**：不再「只改绑定不投递」。同值 `assign`（目标==当前 `session_id`）在写日志前幂等返回；改绑落库后先向原执行会话发 `AgentInput::CancelTask { stop_running: false, cutoff }`（只撤未消费旧排队信封，不停旧会话在跑轮、不唤醒旧会话模型），再向新执行会话 `deliver(steer=true)` 投标准任务信封（含最近评论与状态说明；失败返回已改绑但投递失败的错误）。`caller.session == 新会话`（指派给自己当前会话）时跳过新会话投递，CLI 提示直接开工交 `review`。`assign` 仍不改 owner、不给 owner 发 `TaskNotice`；旧会话未收口轮仍可交 `review`/`blocked`。
+> 3. **`create` 显式 `--owner` 发接手通知**：建卡指定了显式 `owner_session_id` 时（区别于跟随 creator），落库后给 owner 发 `OwnerNotice::OwnerChanged`（`--start` 时先 `deliver` 给执行方成功再发；自跳过 owner==执行方或 owner==`caller.session`）。`OwnerChanged` 默认状态文案同步改为「`review`/`blocked`/结案会通知，普通评论用 `task show` 看」。
+> 4. **人重开 `done` 顺序对齐**：与 `status open` 一致改为先 `deliver` 重开信封成功、再发 owner `Status` 知会（投递失败不发知会）。
+
 > **第二轮修订（2026-12-18，四路复审后落地，同 PR #20）**：初版实施后按评审结论做了权限、身份、并发与文案收口。
 > 本节是现行行为的权威补充，**覆盖下文与之冲突的初版设计条目**；下文保留初版推理与核对清单供溯源（其中 `transfer` 一律已改名为 `set-owner`，不设 alias）。
 >

@@ -517,7 +517,7 @@ pub enum ReqMethod {
         #[serde(default)]
         caller_session_id: Option<String>,
     },
-    /// 改绑会话。`session_id` 与 `new_session` 二选一。Result: `Task`。
+    /// 改绑会话并投递任务信封给新执行会话（撤回旧会话未消费排队信封；同值幂等、指派给自己当前会话不重复投递）。`session_id` 与 `new_session` 二选一。Result: `Task`。
     TaskAssign {
         id: i64,
         /// 换到这个已有会话。

@@ -1725,10 +1725,11 @@ async fn cancel_task_preserves_other_queued_tasks_and_running_turn() {
     kernel.stop().await;
 }
 
-/// 任务在 S1 排队未开轮时被 `assign` 换绑到 S2：非执行方结案仍要清掉
-/// S1 mailbox 里残留的信封，且不影响 S1 正在跑的其他任务。
+/// 任务在 S1 排队未开轮时被 `assign` 换绑到 S2：`assign` 立即撤回 S1 mailbox
+/// 里残留的旧信封（不停 S1 正在跑的其他任务轮）并把任务交给 S2 起轮；随后结案
+/// 停掉的是 S2 上的在跑轮，S1 的其他任务仍不受影响。
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cancel_reassigned_task_retracts_queued_envelope_in_old_session() {
+async fn assign_hands_off_queued_envelope_and_close_stops_new_session_turn() {
     use crate::provider::ModelConfig;
     use crate::tasks::{AssignTarget, NewTask, StatusChange};
 
@@ -1823,7 +1824,31 @@ async fn cancel_reassigned_task_retracts_queued_envelope_in_old_session() {
         )
         .await
         .unwrap();
-    assert!(mb1.has_task(moved.id).await, "换绑不投递，旧会话信封仍在");
+    // assign 即撤回 S1 里 moved 的未消费排队信封，并让 S2 认领开跑 moved。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while mb1.has_task(moved.id).await {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "assign 后旧会话排队信封应立即撤回"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        kernel.tasks().show(&busy.id).await.unwrap().running,
+        "S1 其他任务轮不被停"
+    );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let detail = kernel.tasks().show(&moved.id).await.unwrap();
+        if detail.running && detail.running_sessions.contains(&s2) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "moved 未在 S2 上起轮: {detail:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
 
     kernel
         .task_status(
@@ -1834,15 +1859,26 @@ async fn cancel_reassigned_task_retracts_queued_envelope_in_old_session() {
         .await
         .unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while mb1.has_task(moved.id).await {
+    loop {
+        let detail = kernel.tasks().show(&moved.id).await.unwrap();
+        let ended_cancelled = detail.log.iter().any(|e| {
+            e.kind == crate::storage::LogKind::TurnEnded && e.reason.as_deref() == Some("cancelled")
+        });
+        if !detail.running && ended_cancelled {
+            assert_eq!(detail.task.session_id.as_ref(), Some(&s2));
+            assert_eq!(detail.turns, 1, "moved 只在 S2 跑了一轮");
+            break;
+        }
         assert!(
             std::time::Instant::now() < deadline,
-            "old session queued envelope not retracted"
+            "结案后 S2 上的 moved 轮未收口"
         );
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    assert!(kernel.tasks().show(&busy.id).await.unwrap().running);
-    assert_eq!(kernel.tasks().show(&moved.id).await.unwrap().turns, 0);
+    assert!(
+        kernel.tasks().show(&busy.id).await.unwrap().running,
+        "S1 其他任务仍正常在跑"
+    );
 
     kernel.stop().await;
 }

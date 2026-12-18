@@ -111,12 +111,12 @@ creator 或人手里，普通执行方直接 `done` 被拒并提示走 `review`�
 | 动作 | 谁做 | 结果 |
 |---|---|---|
 | 写评论（`open`/`blocked`/`review`） | 人，或自己不是执行方的 owner / creator（`to_assignee`） | 记 `comment` + `Steer` 执行方（同任务运行中纠偏当前轮；异任务运行中或空闲时独立起轮，唤醒 `sleep`）；`blocked`/`review` 同事务先回 `open`（多记一条 `status(open)` 日志）再投递，跨角色解封另发 `OwnerNotice::Reopen` 知会有效 owner |
-| 写评论 | 执行方或持本任务未收口轮的旧会话 | 记 `comment` + 通知有效 owner（`OwnerNotice::Comment`，无任务 origin 的 `Steer`），不改状态 |
-| 写评论 | 第三方 agent，或 `is_assignee` 的执行方本人（自派/自任 owner 时） | 只记日志，不投递、不解封、不通知 owner |
+| 写评论 | 执行方或持本任务未收口轮的旧会话 | 只记 `comment`（`session_id` 记操作会话），不投递、不改状态、不唤醒 owner（owner 被后续 `review`/`blocked` 等通知唤醒后经 `task show` 或信封最近评论看到） |
+| 写评论 | 第三方 agent（含无会话匿名 `author=agent`） | 只记日志，不投递、不解封、不通知 owner |
 | 写评论 | 终态任务（任何人） | 只记日志，不投递、不改状态、不唤醒 |
 | `status open`（`blocked`/`review` → `open`） | 相关方（执行方/owner/creator/人） | `save_status`（带 CAS）落 `open` + `Steer` 复工信封（无 note 带回上次阻塞原因；调用会话正在跑本任务轮时不重复投递）；非 owner 本人解封另发 `Reopen` 知会 |
-| `status open`（`done` → `open`） | 仅人且 `--note` 非空 | `reopen_done` 窄写落 `open` + `Steer` 带原因信封给执行方 + `OwnerNotice::Status` 知会有效 owner |
-| `assign` | 相关方，或未绑执行会话的卡上任何 agent 自认领 | 只改 `session_id` 与 `assign` 日志（有别的会话在跑本任务轮时在日志注明未取消），不改状态、不投递、不发 `Steer` |
+| `status open`（`done` → `open`） | 仅人且 `--note` 非空 | `reopen_done` 窄写落 `open` → `deliver` 投 `Steer` 带原因信封给执行方 → 成功后发 `OwnerNotice::Status` 知会有效 owner（投递失败不发） |
+| `assign` | 相关方，或未绑执行会话的卡上任何 agent 自认领 | 改 `session_id` 与 `assign` 日志（有别的会话在跑本任务轮时在日志注明未取消），不改状态；撤回原执行会话未消费排队信封（`CancelTask(stop_running=false)`），并向新执行会话投 `Steer` 任务信封（同值幂等不重复写日志/投递；指派给操作者自己当前会话时不重复投递） |
 | `set-owner` | 有效 owner / creator / 人（非终态，目标须为存在的顶层会话） | 只改 `owner_session_id`（`None` 恢复跟随 creator）与 `edit` 日志（`reason` 为 `owner → …`），给新有效 owner 发 `OwnerChanged` 接手通知（自跳过时不发）；不向执行方投递 |
 
 新派任务（`create --start`）走普通队列（`AgentInput::User` + `Task` origin）：
@@ -132,18 +132,18 @@ origin、不串轮次账，且能唤醒 `sleep` 中的执行方；发给 owner �
 `creator_session_id` 只记最初谁发起（人经 GUI / 无会话终端创建为空），创建后
 不变；`owner_session_id` 是当前跟进/验收方，为空时跟随 creator，可用
 `yomi task set-owner` 改派或 `--clear` 清空。owner 目标必须是存在的顶层会话
-（不能是子代理会话）。执行方回报只发给有效 owner 一个会话（经 `resolve_notify_target`
+（不能是子代理会话）。执行方普通评论只记账不唤醒 owner；状态回报（`review`/`blocked`/终态）只发给有效 owner 一个会话（经 `resolve_notify_target`
 解析：显式 owner 已删时回退仍存活的 creator 并在通知开头注明，都不存活时 `review`/
 `blocked` 在账本写一条 System 说明而不乱建会话）；但 `done` 的权限同时属于有效 owner、
 creator 和人，人始终可用 GUI/终端结案。
 
 **先建卡、后绑会话**：`create` 不给 `--assignee` 时 `tasks.session_id` 是空的，
 首次投递时按模板新建，或由谁认领就 `assign`（在会话里跑
-`yomi task assign <编号> --session`，不带值绑的是自己那个会话）。`assign` 只改
-执行绑定、不投递：绑完之后那个会话里的普通对话轮不是任务轮——不记
-`turn_started`、`turns` 不涨、面板上也不会显示「在跑」。要正规的任务轮，让
-非执行方的 owner/creator 或人写一条评论（会 `Steer` 投递）。`set-owner` 只改
-owner（并知会新 owner），不碰执行绑定，也不向执行方投递。
+`yomi task assign <编号> --session`，不带值绑的是自己那个会话）。`assign` 改绑后
+会撤回原执行会话未消费的旧任务排队信封，并把任务信封 `Steer` 投给目标会话、正常起任务轮
+（记 `turn_started`、`turns` 与面板「在跑」）；只有操作者把任务指派给自己当前会话时不重复
+投递——此时它正在跑的那轮仍是发起 `assign` 的普通对话轮，后续评论/重开会再走任务信封。
+`set-owner` 只改 owner（并知会新 owner），不碰执行绑定，也不向执行方投递。
 
 ## 执行身份
 
@@ -197,7 +197,7 @@ mailbox 被清（`/stop`、撤条目）不需要额外记账：输入还没被�
 
 每个子命令只干一件事。命令面（参数、默认值、示例）只有一份，随二进制走：
 `yomi doc tasks`（源文件 `crates/cli/docs/tasks.md`）；这里只记会影响设计的黑
-线：`assign` 只改执行绑定、不投递、不停旧轮，`set-owner` 只改验收 owner（知会新
+线：`assign` 改执行绑定、投新会话信封并撤回旧会话排队信封、不停旧会话在跑轮（同值幂等、指派给自己当前会话不重复投递），`set-owner` 只改验收 owner（知会新
 owner，不向执行方投递），`status open` 把 `blocked` / `review` 拉回 `open`（相关方），
 只有人能带 `--note` 原因重开 `done`，`cancelled` 永不重开。没有 `task transfer`
 命令（未发布前已由 `set-owner` 取代）。

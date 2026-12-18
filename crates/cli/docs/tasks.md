@@ -38,8 +38,9 @@
   `done` 验收权、评论解封权和改派权。
 - **assignee（执行方）**：任务绑定的执行会话（字段 `session_id`），谁干活。可用
   `assign` 改绑。执行方本人（以及改绑后仍持有本任务未收口轮次的旧执行会话）
-  可以交 `review`、报 `blocked`、写进展评论回报 owner，但普通执行方不能直接标 `done`。
-- **owner（跟进/验收方）**：当前接收执行方评论、`review`、`blocked` 等回报的会话。
+  可以交 `review`、报 `blocked`、写进展评论留档，但普通执行方不能直接标 `done`。
+- **owner（跟进/验收方）**：当前接收执行方 `review`、`blocked`、结案与解封知会等通知的会话
+  （执行方普通评论不推送唤醒它，只留在任务里供查看）。
   建任务时不指定（或 `--owner` 留空）就跟随 creator；用 `yomi task set-owner` 改派
   或 `--clear` 恢复跟随 creator。有效 owner = 显式 `owner_session_id`（非空时），
   否则 `creator_session_id`。**owner 必须是顶层会话**（不能是 `sub_…` 子代理会话）。
@@ -95,14 +96,20 @@ yomi task comment <编号> "一句话"               # 轮内可省编号；长�
 yomi task update <编号> [--title "…"] [--body "…"]      # 改标题/正文，不动状态
 yomi task status review|done|blocked|cancelled <编号> [--note / --on / --reason]
 yomi task status open <编号> [--note "复工或重开原因"]
-yomi task assign <编号> (--session [sess_…] | --new)    # 换执行会话（不投递、不停旧轮）
+yomi task assign <编号> (--session [sess_…] | --new)    # 换执行会话（投新会话、撤旧会话排队信封，不停旧轮）
 yomi task set-owner <编号> (--session [sess_…] | --clear) # 换 owner（不向执行方投递）
 ```
 
 `-d/--dir` 决定任务会话在哪个目录跑（与 `yomi run` 同一个含义）；不给就用
 agent 的默认工作目录。`--start` 表示建完立刻交给 agent（走普通队列），不等评论。
 `--assignee`（别名 `--session`）直接指定执行会话；不给就是先建一张没绑会话的
-卡。`--owner` 指定顶层会话作跟进/验收方；不给或留空则跟随 creator。
+卡。`--owner` 指定顶层会话作跟进/验收方；不给或留空则跟随 creator。显式指定 `--owner`
+时，若该 owner 不是执行方、也不是建卡操作者自己的会话，建卡后会给 owner 发一条
+「你已被设为 owner」接手通知（`--start` 时先投执行方成功再发）。
+
+**没有有效 owner 会话的卡**（人建卡且未指定 `--owner`）：执行方交 `review` 或报
+`blocked` 不会推送给任何会话，只在任务时间线写一条「未推送给任何会话」的系统说明，
+需要人在面板查看处理（GUI 详情页 `owner` 显示 `human / panel`，悬停有说明）。
 
 **不传 `--start` 的 `create` 不会投递**：输出里会写明 `not delivered`。它等的是
 人或「非执行方本人的 owner / creator」写评论（评论会投递并起轮）；它不会靠
@@ -114,7 +121,8 @@ agent 的默认工作目录。`--start` 表示建完立刻交给 agent（走普�
 它的会话（子代理则其父会话）记为 creator。
 
 `show` 的 `owner` 行总是打印：显式 owner 存活时就是它的会话 id；未指定显式
-owner 时打印 `{creator} (follows creator)` 或 `(none — panel review only)`；显式
+owner 时打印 `{creator} (follows creator)` 或
+`(none — panel review only; review/blocked are not pushed to any session)`；显式
 owner 会话已不存在时附 `(missing — falling back to creator …)`（回退要求 creator
 存活、非该 owner 且不是任务执行方自身）或 `(missing — not notified)`。脚本取显式
 owner 会话 id 用 `awk -F': *' '$1=="owner"{print $2}' | awk '{print $1}'`。
@@ -174,7 +182,7 @@ yomi task status cancelled 7 --note "方向变了"
 
 投递与回报只走会话 mailbox，不另建队列。渠道分三种（都不抄送多人）：
 
-- **`Steer` + `InputOrigin::Task`**（评论、`status open` 重开）：同任务正在跑时下一步模型调用前
+- **`Steer` + `InputOrigin::Task`**（人/非执行方 owner/creator 评论、`assign` 改派投递、`status open` 重开）：同任务正在跑时下一步模型调用前
   注入当前轮纠偏（不覆盖当前轮 origin、不打断在飞工具）；正在跑别的任务或空闲时，
   留在 steer 队列等空闲为该任务独立起轮并记轮次。运行中消费 steer 采用**跳过不匹配项
   继续向后扫**：即使队头排着别的任务的评论，也不会堵住当前任务的纠偏或排在后面的人类
@@ -202,8 +210,10 @@ yomi task status cancelled 7 --note "方向变了"
   `review`，先在事务里把状态退回 `open` 再投递；此时若操作者不是有效 owner 本人，
   还给有效 owner 发一条简短知会（满足下面的自跳过条件时不发）。**owner/creator
   本人就是执行方时**，他的评论只记账，不投递、不解封。
-- **执行方写评论**（含改绑后仍持有本任务未收口轮次的旧执行会话）：记 `comment` 并
-  把内容通知给有效 owner（`执行方评论` 通知）；不改状态、不解封。
+- **执行方写评论**（含改绑后仍持有本任务未收口轮次的旧执行会话）：记 `comment`
+  （`session_id` 记实际操作会话），**只进账本与时间线、不唤醒 owner 模型、不改状态不解封**。
+  owner 后续被 `review`/`blocked`/解封等通知唤醒时，`yomi task show` 与发给执行方的信封里
+  都会带上最近评论。需要 owner 立即处理时不要靠普通评论，报 `review` 或 `blocked`。
 - **第三方 agent 写评论**：只记 `comment` 到账本，不投递、不解封、不通知 owner。
   点对点沟通请直接用 `post_message`。
 - **`create --start`**：投 `User` + `Task` 信封给执行方（未绑会话时新建会话并回写绑定）。
@@ -223,8 +233,8 @@ yomi task status cancelled 7 --note "方向变了"
 - **报 `done` / `cancelled`**：记 `status` + `closed_at`，给有效 owner 发终态状态通知
   （不带回复引导）。非执行方报终态时的轮次处理见下节。
 - **人带原因重开 `done`（`status open <id> --note "原因"`）**：走专用窄写从 `done` 回
-  `open`（历史日志保留 `done` 记录），给执行方投带该原因的 `Steer` 复工信封，并给有效
-  owner 发一条状态通知（满足自跳过条件时不发）。
+  `open`（历史日志保留 `done` 记录），先给执行方投带该原因的 `Steer` 复工信封，投递成功
+  后再给有效 owner 发一条状态通知（满足自跳过条件时不发；投递失败不发知会）。
 
 通知发给谁（有效 owner 解析与自跳过）：
 
@@ -240,11 +250,17 @@ yomi task status cancelled 7 --note "方向变了"
 即 owner 就是执行方），或等于本次实际操作会话（`caller.session`，子代理不折算父
 会话——直绑在子代理会话上的任务由子代理操作时，父会话 owner 仍会收到通知）时不发。
 
-`assign` 与 `set-owner` 都不向执行方投递、不改状态：
+`assign` 与 `set-owner` 都不改任务状态，也不互相改对方的绑定列：
 
-- `assign` 只改执行绑定，日志记 `assigned → …`（若原会话仍有本任务在跑轮次，日志与
-  CLI 输出会注明该会话未取消、其未收口轮仍可交 `review`）。`assign` 后的普通对话轮
-  不是任务轮，要正式开任务轮需要评论或显式重开。
+- `assign`（换执行会话）：改绑并记 `assigned → …` 日志后，**向新执行会话投递任务信封**
+  （`Steer` + `Task`，含正文、最近评论与上次阻塞说明，会正常记任务轮次）；同时向原执行会话发
+  `CancelTask`（只撤排队、不停在跑轮）**撤回其未消费的旧任务排队信封**，避免新旧执行方重复开工。
+  例外：
+  - 目标会话与当前绑定相同时幂等返回（不写重复日志、不重复投递）；
+  - 操作者把任务指派给自己的当前会话（相关方在会话里 `assign --session` 给自己）时，不往自己
+    正在跑的轮里塞重复信封（撤回旧会话排队信封仍执行），CLI 提示直接开始干活并交 `review`。
+  旧会话已经在跑的轮次不会被取消（日志与 CLI 输出会注明哪些会话仍在跑），其未收口轮仍可交
+  `review` 或报 `blocked`，其普通评论只记账不解封。`assign` 不改 owner，不给 owner 发接手通知。
 - `set-owner` 改派成功后给**新的有效 owner** 发一条接手通知（写明当前状态；若当前是
   `review`/`blocked` 附对应处理命令），除非新 owner 就是操作者本人或执行方会话。
 
@@ -264,10 +280,11 @@ yomi task status cancelled 7 --note "方向变了"
   `dependency`（等另一件事先完成）、`environment`（等机器/凭证/外部服务），缺省
   `human`。`blocked` 不收 `--note`，解释写进 `--reason`。报完结束本轮，别 sleep
   或轮询——解封评论或 `status open` 会以 `Steer` 送来，能把你叫醒。
-- 只是中途知会进展、**不需要等回复**且本轮继续干：
-  `yomi task comment <编号> "进展摘要"`（实际通知效果以信封说明为准），发完接着干、
-  别结束本轮。不要用 `comment` 提问然后停手等回答（对方回评论会再 steer 你；
-  真正需要停下来等答案用 `blocked`）。
+- 只是中途留档进展、**不需要 owner 立即处理**且本轮继续干：
+  `yomi task comment <编号> "进展摘要"`（只记进任务账本与时间线，不推送唤醒 owner；owner 后续
+  被 `review`/`blocked` 唤醒时会看到），发完接着干、别结束本轮。不要用 `comment` 提问然后
+  停手等回答（普通评论叫不醒 owner，owner 也不会自动回评论 steer 你；真正需要停下来等答案用
+  `blocked`，交成果等验收用 `review`）。
 - 没有 `failed` 状态：做不了就按上面选 `blocked`（需要外部条件/答案）或 `review`
   （把已有成果交上去说明情况），不要猜 `status failed`（CLI 会直接报错并给出这两条命令）。
 

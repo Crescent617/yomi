@@ -369,7 +369,7 @@ enum TaskCommands {
         #[arg(long, alias = "session")]
         assignee: Option<String>,
         /// Follow-up/review owner session, top-level session only (default: follows the
-        /// creator session). Receives assignee comments and review/blocked/done/cancelled notices
+        /// creator session). Receives review/blocked/done/cancelled notices, plus an owner-handoff notice on create
         #[arg(long)]
         owner: Option<String>,
         /// Source tag (default: cli)
@@ -405,7 +405,7 @@ enum TaskCommands {
     },
     /// Write a comment (a human comment, or an owner/creator comment when not the
     /// assignee, steers the assignee and reopens a blocked or review task back to
-    /// open; an assignee comment reports to the owner; third-party comments only log)
+    /// open; assignee and third-party comments only log (owner is not woken; it reads them via `task show`))
     ///
     /// Omitting the id uses this shell's $YOMI_SESSION_ID to find the running task turn
     /// (falling back to its single bound open/blocked/review task). Only omit inside an
@@ -420,8 +420,9 @@ enum TaskCommands {
         #[arg(long)]
         file: Option<String>,
     },
-    /// Move a task's assignee session (or a fresh one); keeps owner, does not deliver
-    /// or notify the new session
+    /// Move a task's assignee session (or a fresh one); keeps owner, delivers the task envelope
+    /// to the new session (skipped when claiming into your own current session) and retracts
+    /// queued envelopes on the previous session without stopping its running turns
     Assign {
         /// Task id
         id: String,

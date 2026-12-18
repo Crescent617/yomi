@@ -415,7 +415,9 @@ fn print_detail(detail: &TaskDetail) {
     } else if let Some(creator) = &task.creator_session_id {
         println!("owner    : {creator} (follows creator)");
     } else {
-        println!("owner    : (none — panel review only)");
+        println!(
+            "owner    : (none — panel review only; review/blocked are not pushed to any session)"
+        );
     }
     if let Some(parent) = task.parent_id {
         println!("parent   : #{parent}");
@@ -568,7 +570,7 @@ pub async fn update(
     Ok(())
 }
 
-/// 改绑会话：只改绑定，不投递（要跑起来就写评论）。
+/// 改绑会话：改绑定并给新会话投递信封、撤回旧会话排队信封（指派给自己当前会话时不重复投递）。
 pub async fn assign(
     _global: &GlobalArgs,
     id: String,
@@ -590,6 +592,12 @@ pub async fn assign(
         }
         _ => anyhow::bail!("pass exactly one of --session [<sess_…>] / --new"),
     };
+    let own_session = caller_session_id();
+    let before_session = kernel
+        .task_show(&task_id)
+        .await
+        .ok()
+        .and_then(|d| d.task.session_id);
     let task = kernel
         .task_assign(&task_id, target, caller())
         .await
@@ -602,10 +610,21 @@ pub async fn assign(
             .as_ref()
             .map_or("-".to_string(), ToString::to_string)
     );
-    println!(
-        "(binding updated only: no delivery to the agent. If you claimed this task yourself, start working now and submit with `yomi task status review {} --note \"交付内容与验证结果\"`; otherwise it starts on a comment from a human or non-assignee owner/creator)",
-        task.id
-    );
+    if before_session.is_some() && before_session == task.session_id {
+        println!(
+            "(already bound to this session — no change and no duplicate envelope sent. If you are the assignee, submit with `yomi task status review {} --note \"交付内容与验证结果\"`)",
+            task.id
+        );
+    } else if own_session.is_some() && own_session == task.session_id {
+        println!(
+            "(bound to your current session — no duplicate envelope sent; start working now and submit with `yomi task status review {} --note \"交付内容与验证结果\"`)",
+            task.id
+        );
+    } else {
+        println!(
+            "(task envelope delivered to the new session via Steer; queued envelopes on a previous session are retracted, its running turns are not stopped. Owner is not sent a separate assign notice)"
+        );
+    }
     if let Ok(detail) = kernel.task_show(&task_id).await {
         let others: Vec<String> = detail
             .running_sessions
