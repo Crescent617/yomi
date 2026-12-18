@@ -422,6 +422,37 @@ async fn update_card_patches_message_content() {
 }
 
 #[tokio::test]
+async fn update_card_times_out_when_patch_never_responds() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (method, _path, _) = read_request(&mut sock).await;
+                if method == "PATCH" {
+                    // Hold the response open; only the client timeout ends it.
+                    std::future::pending::<()>().await;
+                }
+                let body = br#"{"code":0,"msg":"ok","tenant_access_token":"tok-1","expire":7200}"#;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len(),
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(body).await;
+            });
+        }
+    });
+    let adapter = stub_adapter(&format!("http://{addr}"));
+
+    let err = adapter
+        .update_card_with_timeout("om_1", "{}", std::time::Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("card update timed out"), "{err}");
+}
+
+#[tokio::test]
 async fn send_reaction_posts_emoji_and_returns_reaction_id() {
     let stub = StubFeishu::start().await;
     let adapter = stub_adapter(&stub.base_url);
