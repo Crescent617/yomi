@@ -434,6 +434,8 @@ function handleAgentEvent(session: SessionState, event: AgentEvent): boolean {
       }
       refreshCheckpoints(session.id);
       const stopReason = state.stopped.reason;
+      const isTaskNotice =
+        state.stopped.origin != null && "task_notice" in state.stopped.origin;
       if ("cancelled" in stopReason) {
         const op = stopReason.cancelled.operation;
         const msg = op ? `Cancelled: ${op}` : "Cancelled";
@@ -446,7 +448,9 @@ function handleAgentEvent(session: SessionState, event: AgentEvent): boolean {
           },
         ]);
         showNotification(msg, "warning");
-        sendDesktopNotification("Yomi", msg, session.id);
+        if (!isTaskNotice) {
+          sendDesktopNotification("Yomi", msg, session.id);
+        }
         return true;
       } else if ("failed" in stopReason) {
         const errorMsg =
@@ -460,7 +464,9 @@ function handleAgentEvent(session: SessionState, event: AgentEvent): boolean {
           },
         ]);
         showNotification(errorMsg, "warning");
-        sendDesktopNotification("Yomi", errorMsg, session.id);
+        if (!isTaskNotice) {
+          sendDesktopNotification("Yomi", errorMsg, session.id);
+        }
         return true;
       } else if ("max_iterations" in stopReason) {
         const msg = `Max iterations reached (${stopReason.max_iterations.reached})`;
@@ -473,7 +479,9 @@ function handleAgentEvent(session: SessionState, event: AgentEvent): boolean {
           },
         ]);
         showNotification(msg, "warning");
-        sendDesktopNotification("Yomi", msg, session.id);
+        if (!isTaskNotice) {
+          sendDesktopNotification("Yomi", msg, session.id);
+        }
         return true;
       } else if ("tool_loop" in stopReason) {
         const msg = `Tool loop: \`${stopReason.tool_loop.tool}\` repeated with identical results (×${stopReason.tool_loop.count})`;
@@ -486,10 +494,14 @@ function handleAgentEvent(session: SessionState, event: AgentEvent): boolean {
           },
         ]);
         showNotification(msg, "warning");
-        sendDesktopNotification("Yomi", msg, session.id);
+        if (!isTaskNotice) {
+          sendDesktopNotification("Yomi", msg, session.id);
+        }
         return true;
       }
-      sendDesktopNotification("Yomi", "Task completed", session.id);
+      if (!isTaskNotice) {
+        sendDesktopNotification("Yomi", "Task completed", session.id);
+      }
       return true;
     }
   } else if (event.error) {

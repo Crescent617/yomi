@@ -40,6 +40,17 @@ enum SteerMode<'a> {
     DuringTurn(Option<&'a InputOrigin>),
 }
 
+/// 轮次进行中（含 `sleep` 工具订阅唤醒判定）当前轮能否消费这条 steer：
+/// 无来源 steer（人类插话、后台 shell 结果等）总是可消费；带 `origin` 的 steer
+/// 只在 `same_source` 匹配当前轮来源时可消费。异任务 `Task` 与 `TaskNotice`
+/// 不可消费——既不注入当前轮，也不应提前唤醒 `sleep`。
+pub fn steer_accepted_during_turn(
+    entry_origin: Option<&InputOrigin>,
+    current: Option<&InputOrigin>,
+) -> bool {
+    entry_origin.is_none_or(|o| current.is_some_and(|c| c.same_source(o)))
+}
+
 fn is_task_input(input: &AgentInput, task_id: TaskId) -> bool {
     let origin = match input {
         AgentInput::User { origin, .. } | AgentInput::Steer { origin, .. } => origin,
@@ -206,8 +217,8 @@ impl Mailbox {
         self.pull_steer(count, SteerMode::StartTurn).await
     }
 
-    /// 轮次进行中：只消费无来源的 steer，以及与当前轮同任务的 steer；
-    /// 其他任务的 steer 留在队列里，等空闲时独立起轮。
+    /// 轮次进行中：只消费无来源的 steer，以及与当前轮同来源（同任务或同任务
+    /// 通知）的 steer；其他来源的 steer 跳过、留在队列里等空闲独立起轮（不堵队头）。
     pub async fn try_pull_turn_steer(
         &self,
         count: usize,
@@ -225,10 +236,10 @@ impl Mailbox {
         let mut batch_origin: Option<Option<InputOrigin>> = None;
         let mut merged = Vec::new();
         let mut origin = None;
-        let mut taken = 0;
+        let mut picked: Vec<usize> = Vec::new();
 
-        for entry in q.iter() {
-            if taken >= count {
+        for (idx, entry) in q.iter().enumerate() {
+            if picked.len() >= count {
                 break;
             }
             let AgentInput::Steer {
@@ -246,26 +257,35 @@ impl Mailbox {
                     (Some(a), Some(b)) => a.same_source(b),
                     _ => false,
                 },
-                (SteerMode::DuringTurn(current), _) => entry_origin
-                    .as_ref()
-                    .is_none_or(|o| current.is_some_and(|c| c.same_source(o))),
+                // DuringTurn 跳过不匹配项继续向后扫：异任务评论排在队头也不堵
+                // 后面的同任务纠偏或人类插话。
+                (SteerMode::DuringTurn(current), _) => {
+                    steer_accepted_during_turn(entry_origin.as_ref(), current)
+                }
             };
             if !accepted {
-                break;
+                if matches!(mode, SteerMode::StartTurn) {
+                    // 空闲起轮保留前缀合并：跨任务 FIFO，交错批次留给后续轮。
+                    break;
+                }
+                continue;
             }
             if batch_origin.is_none() {
                 batch_origin = Some(entry_origin.clone());
                 origin.clone_from(entry_origin);
             }
-            if taken > 0 {
+            if !picked.is_empty() {
                 merged.push(ContentBlock::Text {
                     text: "\n\n".to_string(),
                 });
             }
             merged.extend(message.iter().cloned());
-            taken += 1;
+            picked.push(idx);
         }
-        q.drain(..taken);
+        // 倒序按索引移除已取项：未取项保持原有相对顺序。
+        for idx in picked.into_iter().rev() {
+            q.remove(idx);
+        }
         (merged, origin)
     }
 

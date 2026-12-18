@@ -283,6 +283,7 @@ async fn test_websearch_tool_live() {
         session_id: "test_session".to_string(),
         message_id: MessageId::new(),
         turn: None,
+        turn_origin: None,
         max_tool_output_length: 40_000,
     };
 

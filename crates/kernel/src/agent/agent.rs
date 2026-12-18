@@ -1040,8 +1040,8 @@ impl Agent {
     /// 开轮时登记任务轮次（`User` 与带任务来源的空闲 `Steer` 共用）：
     /// 先同步 `turn_origin`（输入已离开 mailbox，`CancelTask` 据此认领在跑
     /// 轮次），再记 `turn_started` 并把序号写回 origin。
-    /// 返回 `false` 表示任务已结案或正处于 `review` 待验收，调用方丢弃该输入、
-    /// 不再执行。
+    /// 返回 `false` 表示任务已结案或正处于 `review`/`blocked` 暂停态，调用方丢弃
+    /// 该输入、不再执行。
     async fn track_turn_start(&mut self, mut origin: Option<crate::types::InputOrigin>) -> bool {
         self.auto_continue_used = false;
         let task_id = match &origin {
@@ -1057,7 +1057,7 @@ impl Agent {
             .await;
             let seq = match started {
                 Ok(crate::tasks::TurnStart::Closed) => {
-                    // 结案/进 review 与入队并发时信箱可能没撤到：不执行已暂停或结案任务的旧信封。
+                    // 结案/进 review/blocked 与入队并发时信箱可能没撤到：不执行已暂停或结案任务的旧信封。
                     self.set_turn_origin(None);
                     return false;
                 }

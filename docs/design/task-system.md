@@ -95,10 +95,11 @@ creator 不能重开 `done`）。`blocked` 和 `review` 的非终态重开走 `s
 creator 或人手里，普通执行方直接 `done` 被拒并提示走 `review`（自派或自任有效 owner
 的执行方除外）；`review`/`blocked` 限执行方（含改绑后仍持有 `task_open_turn` 未收口
 轮的旧执行会话）或人；`cancelled` 与 `blocked`/`review` 的 `status open` 限相关方
-（执行方/有效 owner/creator/人），纯第三方 agent 不能越权取消或解封。`review` 状态
-未解封前，mailbox 里旧的排队任务信封在 `turn_started` 返回 `TurnStart::Closed`（打
-`warn!`）并被 agent 丢弃，不起新轮、不记新 `turn_started`；正常解封先落库 `open` 再
-投递，不会被误拦。
+（执行方/有效 owner/creator/人），纯第三方 agent 不能越权取消或解封。`review` 与
+`blocked` 暂停状态未解封前，mailbox 里旧的排队任务信封在 `turn_started` 返回
+`TurnStart::Closed`（打 `warn!`）并被 agent 丢弃，不起新轮、不记新 `turn_started`，
+并在账本写一条系统说明评论留痕（终态丢弃只 `warn` 不写评论）；正常解封先落库
+`open` 再投递，不会被误拦。
 
 ## 投递
 
@@ -122,9 +123,10 @@ creator 或人手里，普通执行方直接 `done` 被拒并提示走 `review`�
 会话空闲就起一轮，正在跑就排在下一轮开始前，逐件独立开轮，不提前唤醒 `sleep`。
 评论与 `status open` 重开（含人重开 `done`）走带 `Task` origin 的 `Steer`：mailbox
 运行中只把同任务评论并入当前轮，异任务评论与同来源批次留待空闲各自独立起轮，不丢
-origin、不串轮次账，且能唤醒 `sleep` 中的执行方；发给 owner 的回报走无 origin 的
-`Steer`，不污染 owner 的轮次账（但在 GUI 里仍显示为用户消息，见
-`task-communication.md` §6 的已知边界）。完整的角色、路由表与多任务隔离规则见
+origin、不串轮次账，且能唤醒 `sleep` 中的执行方；发给 owner 的回报走带 `InputOrigin::TaskNotice`
+的 `Steer`：不污染 owner 的任务轮次账、不被任务 `CancelTask`/终态门禁误伤，
+并由 `Stopped.origin` 驱动渠道新消息投递（不贴 DONE 表情）与订阅卡/桌面完成
+通知过滤（详见 `task-communication.md` §4）。完整的角色、路由表与多任务隔离规则见
 `task-communication.md`。
 
 `creator_session_id` 只记最初谁发起（人经 GUI / 无会话终端创建为空），创建后

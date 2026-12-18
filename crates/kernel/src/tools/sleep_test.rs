@@ -187,22 +187,72 @@ async fn test_cancel_token_still_wakes() {
 
 #[test]
 fn test_should_wake_filter() {
-    assert!(should_wake(&AgentInput::steer(vec![])));
-    assert!(!should_wake(&user_input()));
-    assert!(!should_wake(&AgentInput::Continue));
-    assert!(!should_wake(&AgentInput::Shutdown));
-    assert!(!should_wake(&AgentInput::Compact));
-    assert!(!should_wake(&AgentInput::Clear));
-    assert!(!should_wake(&AgentInput::Cancel));
-    assert!(!should_wake(&AgentInput::PermissionResponse {
-        req_id: "r".to_string(),
-        approved: true,
-        remember: false,
-    }));
-    assert!(!should_wake(&AgentInput::AskUserResponse {
-        req_id: "r".to_string(),
-        response: crate::tools::AskUserResponse {
-            answers: Default::default(),
+    assert!(should_wake(&AgentInput::steer(vec![]), None));
+    assert!(!should_wake(&user_input(), None));
+    assert!(!should_wake(&AgentInput::Continue, None));
+    assert!(!should_wake(&AgentInput::Shutdown, None));
+    assert!(!should_wake(&AgentInput::Compact, None));
+    assert!(!should_wake(&AgentInput::Clear, None));
+    assert!(!should_wake(&AgentInput::Cancel, None));
+    assert!(!should_wake(
+        &AgentInput::PermissionResponse {
+            req_id: "r".to_string(),
+            approved: true,
+            remember: false,
         },
-    }));
+        None
+    ));
+    assert!(!should_wake(
+        &AgentInput::AskUserResponse {
+            req_id: "r".to_string(),
+            response: crate::tools::AskUserResponse {
+                answers: Default::default(),
+            },
+        },
+        None
+    ));
+}
+
+fn task_steer(task_id: i64) -> AgentInput {
+    AgentInput::Steer {
+        content: vec![ContentBlock::Text {
+            text: "task steer".into(),
+        }],
+        origin: Some(crate::types::InputOrigin::Task {
+            task_id: crate::types::TaskId(task_id),
+            turn_seq: None,
+        }),
+    }
+}
+
+#[test]
+fn test_should_wake_matches_only_consumable_task_steers() {
+    let t1 = crate::types::InputOrigin::Task {
+        task_id: crate::types::TaskId(1),
+        turn_seq: Some(9),
+    };
+    // 同任务 steer 唤醒（same_source 忽略 turn_seq）；异任务不唤醒；TaskNotice 不并入任务轮。
+    assert!(should_wake(&task_steer(1), Some(&t1)));
+    assert!(!should_wake(&task_steer(2), Some(&t1)));
+    assert!(should_wake(&AgentInput::steer(vec![]), Some(&t1)));
+
+    let notice = crate::types::InputOrigin::TaskNotice {
+        task_id: crate::types::TaskId(1),
+    };
+    let notice_steer = AgentInput::Steer {
+        content: vec![],
+        origin: Some(notice.clone()),
+    };
+    assert!(
+        !should_wake(&notice_steer, Some(&t1)),
+        "TaskNotice 不应唤醒 Task 任务轮 sleep"
+    );
+    assert!(
+        !should_wake(&notice_steer, None),
+        "TaskNotice 不应唤醒普通轮 sleep"
+    );
+    assert!(
+        should_wake(&notice_steer, Some(&notice)),
+        "同 task_id 通知轮可消费同来源通知"
+    );
 }

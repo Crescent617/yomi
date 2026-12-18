@@ -105,7 +105,8 @@ impl ActiveAgent {
         let turn = turn.as_ref()?;
         match turn.origin {
             crate::types::InputOrigin::Task { task_id, .. } => Some((task_id, turn.claimed_at)),
-            crate::types::InputOrigin::Cron { .. } => None,
+            crate::types::InputOrigin::Cron { .. }
+            | crate::types::InputOrigin::TaskNotice { .. } => None,
         }
     }
 }
