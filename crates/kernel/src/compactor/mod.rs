@@ -223,33 +223,74 @@ fn clear_stale_token_usage(messages: &mut [Arc<Message>]) {
     }
 }
 
-fn trim_oldest_context_rounds(messages: &[Arc<Message>]) -> Option<Vec<Arc<Message>>> {
+fn trim_context_for_budget(
+    messages: &[Arc<Message>],
+    target_tokens: u32,
+) -> Option<Vec<Arc<Message>>> {
     let mut system = Vec::new();
-    let mut rounds: Vec<Vec<Arc<Message>>> = Vec::new();
+    let mut rest = Vec::new();
     for message in messages {
         if message.role == Role::System {
             system.push(Arc::clone(message));
-        } else if message.role == Role::User || rounds.is_empty() {
-            rounds.push(vec![Arc::clone(message)]);
         } else {
-            rounds
-                .last_mut()
-                .expect("round exists")
-                .push(Arc::clone(message));
+            rest.push(Arc::clone(message));
+        }
+    }
+    clear_stale_token_usage(&mut rest);
+
+    let user_cuts: Vec<usize> = rest
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == Role::User)
+        .map(|(i, _)| i)
+        .collect();
+    if user_cuts.is_empty() {
+        return None;
+    }
+
+    // Same estimator as resolve_request_config (rest usage cleared so no stale
+    // total_tokens baseline; overflow retries send attempt_tools = &[]). Since
+    // estimate_request_input_tokens sums non-negative per-message estimates, fits
+    // is monotonic across ascending cut positions (each candidate keeps fewer
+    // messages), so partition_point finds the largest fitting suffix in O(log n)
+    // estimates instead of re-estimating every candidate in O(n^2).
+    let assemble = |extra: &[Arc<Message>], tail: &[Arc<Message>]| {
+        let mut out = system.clone();
+        out.extend_from_slice(extra);
+        out.extend_from_slice(tail);
+        out
+    };
+    let fits = |extra: &[Arc<Message>], tail: &[Arc<Message>]| {
+        crate::utils::tokens::estimate_request_input_tokens(&assemble(extra, tail), &[])
+            <= target_tokens
+    };
+
+    // Step 1: keep the largest suffix of whole user-led rounds (>= 1 round) that fits,
+    // dropping at least CONTEXT_OVERFLOW_TRIM_PERCENT of rounds first.
+    if user_cuts.len() > 1 {
+        let start = (user_cuts.len() * CONTEXT_OVERFLOW_TRIM_PERCENT / 100)
+            .max(1)
+            .min(user_cuts.len() - 1);
+        let cuts = &user_cuts[start..];
+        let pos = cuts.partition_point(|&i| !fits(&[], &rest[i..]));
+        if let Some(&i) = cuts.get(pos) {
+            return Some(assemble(&[], &rest[i..]));
         }
     }
 
-    if rounds.len() <= 1 {
-        return None;
-    }
-    let drop_count = (rounds.len() * CONTEXT_OVERFLOW_TRIM_PERCENT / 100).max(1);
-    let keep_from = drop_count.min(rounds.len() - 1);
-    let mut trimmed = system;
-    // Every retained round starts with `Role::User` (only `rounds[0]` could
-    // start otherwise, and `keep_from >= 1` always skips it).
-    trimmed.extend(rounds.into_iter().skip(keep_from).flatten());
-    clear_stale_token_usage(&mut trimmed);
-    Some(trimmed)
+    // Step 2: the last user round alone exceeds budget (or is the only round). Keep
+    // its User message as anchor and keep the largest suffix after it that fits.
+    // Cutting only at non-Tool positions (or the very end) never orphans tool results;
+    // starting at anchor_idx + 2 ensures each candidate drops at least one message
+    // after anchor (Step 1 already tried anchor plus all messages after it, which is
+    // also the minimal anchor-only candidate when nothing follows anchor).
+    let anchor_idx = *user_cuts.last().expect("user_cuts non-empty");
+    let anchor = [Arc::clone(&rest[anchor_idx])];
+    let tail_cuts: Vec<usize> = (anchor_idx + 2..=rest.len())
+        .filter(|&j| j == rest.len() || rest[j].role != Role::Tool)
+        .collect();
+    let pos = tail_cuts.partition_point(|&j| !fits(&anchor, &rest[j..]));
+    tail_cuts.get(pos).map(|&j| assemble(&anchor, &rest[j..]))
 }
 
 /// Compactor for managing conversation context
@@ -460,6 +501,7 @@ impl Compactor {
         let recovery = RecoveryContext::extract(&summary_input);
 
         let mut overflow_retries = 0;
+        let mut trim_budget = self.threshold(model_config);
         let (summary_text, token_usage) = loop {
             // Overflow retries already broke the shared prompt-cache prefix, so
             // shed the tool definitions to leave more room for history.
@@ -480,10 +522,13 @@ impl Compactor {
                     if overflow_retries >= MAX_CONTEXT_OVERFLOW_RETRIES {
                         return Err(error);
                     }
-                    let Some(trimmed) = trim_oldest_context_rounds(&summary_input) else {
+                    let Some(trimmed) = trim_context_for_budget(&summary_input, trim_budget) else {
                         return Err(error);
                     };
                     overflow_retries += 1;
+                    // Shrink target budget per retry so provider-side overflows
+                    // (when local estimates already fit threshold) still cut deeply.
+                    trim_budget = trim_budget.saturating_mul(4) / 5;
                     tracing::warn!(
                         retry = overflow_retries,
                         previous_messages = summary_input.len(),
