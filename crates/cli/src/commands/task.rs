@@ -152,6 +152,7 @@ pub struct CreateArgs {
     pub parent: Option<String>,
     pub project: Option<String>,
     pub assignee: Option<String>,
+    pub owner: Option<String>,
     pub source: Option<String>,
     pub start: bool,
     pub json: bool,
@@ -182,6 +183,7 @@ pub async fn create(global: &GlobalArgs, args: CreateArgs) -> Result<()> {
             project_id: args.project.map(|id| ProjectId::from(id.as_str())),
             working_dir,
             session_id: args.assignee.map(|id| SessionId::from(id.trim())),
+            owner_session_id: args.owner.map(|id| SessionId::from(id.trim())),
             caller: caller(),
             template: None,
             start: args.start,
@@ -214,7 +216,7 @@ pub async fn list(
     let kernel = connect().await?;
     let status = match status {
         Some(raw) => Some(TaskStatus::parse(&raw).ok_or_else(|| {
-            anyhow::anyhow!("unknown status: {raw} (open/blocked/done/cancelled)")
+            anyhow::anyhow!("unknown status: {raw} (open/blocked/review/done/cancelled)")
         })?),
         None => None,
     };
@@ -336,6 +338,9 @@ fn print_detail(detail: &TaskDetail) {
     }
     if let Some(creator) = &task.creator_session_id {
         println!("creator  : {creator}");
+    }
+    if let Some(owner) = task.effective_owner() {
+        println!("owner    : {owner}");
     }
     if let Some(parent) = task.parent_id {
         println!("parent   : #{parent}");
@@ -522,7 +527,38 @@ pub async fn assign(
             .as_ref()
             .map_or("-".to_string(), ToString::to_string)
     );
-    println!("(moved — a comment from a human or the creator hands it to the agent)");
+    println!("(moved — a comment from a human, owner or creator hands it to the agent)");
+    Ok(())
+}
+
+pub async fn transfer(
+    global: &GlobalArgs,
+    id: String,
+    session: Option<String>,
+    clear: bool,
+) -> Result<()> {
+    let kernel = connect().await?;
+    let task_id = parse_id(&id)?;
+    let owner = match (session, clear) {
+        (None, true) => None,
+        (Some(raw), false) => {
+            let raw = raw.trim().to_string();
+            Some(if raw.is_empty() {
+                current_session(global).await?
+            } else {
+                SessionId::from(raw.as_str())
+            })
+        }
+        _ => anyhow::bail!("pass exactly one of --session [<sess_…>] / --clear"),
+    };
+    let task = kernel
+        .task_set_owner(&task_id, owner, caller())
+        .await
+        .context("Failed to transfer the task")?;
+    let owner = task
+        .effective_owner()
+        .map_or("none".to_string(), ToString::to_string);
+    println!("#{}  {}  (owner: {owner})", task.id, task.title);
     Ok(())
 }
 

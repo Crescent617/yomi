@@ -15,6 +15,7 @@ export function entryDot(kind: LogKind, reason: string | null): string {
   if (kind === "turn_started") return "bg-info";
   if (kind !== "status") return "bg-border";
   if (reason === "done") return "bg-success";
+  if (reason === "review") return "bg-info";
   if (reason?.startsWith("blocked")) return "bg-warning";
   if (reason === "cancelled") return "bg-border";
   return "bg-primary";
@@ -28,6 +29,8 @@ export function statusPill(task: Task): string {
       : "bg-info/10 text-info";
   }
   switch (task.status) {
+    case "review":
+      return "bg-info/10 text-info";
     case "done":
       return "bg-success/10 text-success";
     case "cancelled":
@@ -43,6 +46,8 @@ export function accent(task: Task): string {
     return task.blocked_on === "human" ? "bg-warning" : "bg-info";
   }
   switch (task.status) {
+    case "review":
+      return "bg-info";
     case "done":
       return "bg-success";
     case "cancelled":

@@ -287,6 +287,7 @@ pub fn run() {
             commands::task::update_task,
             commands::task::comment_task,
             commands::task::set_task_status,
+            commands::task::set_task_owner,
             commands::extension::list_extensions,
             commands::extension::install_extension,
             commands::extension::remove_extension,

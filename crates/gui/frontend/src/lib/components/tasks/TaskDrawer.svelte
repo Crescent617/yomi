@@ -47,6 +47,8 @@
     onblock: () => void;
     /** 改标题 / 正文（弹窗由面板管）。 */
     onedit: (task: Task) => void;
+    /** 改 owner 会话；失败时 reject（抽屉在控件旁显示原因）。 */
+    onowner: (task: Task, ownerSessionId: string | null) => Promise<void>;
   }
 
   let {
@@ -62,10 +64,15 @@
     onstatus,
     onblock,
     onedit,
+    onowner,
   }: Props = $props();
 
   let reply = $state("");
   let sending = $state(false);
+  let ownerEditing = $state(false);
+  let ownerValue = $state("");
+  let ownerSaving = $state(false);
+  let ownerError = $state<string | null>(null);
   /** 已经为哪个任务滚到过底部：切任务时滚，后来的新日志不打断阅读。 */
   let scrolledFor = $state<number | null>(null);
   let logEl = $state<HTMLElement | null>(null);
@@ -75,6 +82,9 @@
   /** 日志按时间正序（后端给的是新 → 旧）。 */
   const timeline = $derived([...(detail?.log ?? [])].reverse());
   const task = $derived(detail?.task ?? null);
+  const effectiveOwner = $derived(
+    task?.owner_session_id ?? task?.creator_session_id ?? null,
+  );
   const closed = $derived(
     task?.status === "done" || task?.status === "cancelled",
   );
@@ -113,6 +123,27 @@
       // 失败提示由调用方给，草稿留着让人重发。
     } finally {
       sending = false;
+    }
+  }
+
+  function startOwnerEdit() {
+    ownerValue = task?.owner_session_id ?? "";
+    ownerError = null;
+    ownerEditing = true;
+  }
+
+  async function saveOwner() {
+    if (!task || ownerSaving) return;
+    ownerSaving = true;
+    ownerError = null;
+    try {
+      const raw = ownerValue.trim();
+      await onowner(task, raw || null);
+      ownerEditing = false;
+    } catch (e) {
+      ownerError = e instanceof Error ? e.message : String(e);
+    } finally {
+      ownerSaving = false;
     }
   }
 </script>
@@ -182,6 +213,54 @@
             </button>
           {/if}
         </div>
+        <div class="mt-1.5 flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span class="micro-label">Owner</span>
+          {#if ownerEditing}
+            <input
+              bind:value={ownerValue}
+              placeholder="sess_… (blank = creator)"
+              class="h-7 w-56 rounded border border-border bg-background px-1.5 font-mono text-[11px] outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            />
+            <button
+              type="button"
+              disabled={ownerSaving}
+              onclick={() => void saveOwner()}
+              class="h-7 rounded border border-primary/30 bg-primary/10 px-2 text-[11px] font-medium text-primary disabled:opacity-50"
+            >
+              Save
+            </button>
+            <button
+              type="button"
+              disabled={ownerSaving}
+              onclick={() => (ownerEditing = false)}
+              class="h-7 rounded px-1.5 text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-50"
+            >
+              Cancel
+            </button>
+          {:else}
+            <span class="font-mono text-muted-foreground">
+              {effectiveOwner ? shortId(effectiveOwner) : "human / panel"}
+            </span>
+            {#if effectiveOwner}
+              <span class="text-muted-foreground/70">
+                ({task.owner_session_id ? "explicit" : "follows creator"})
+              </span>
+            {/if}
+            <button
+              type="button"
+              disabled={closed}
+              onclick={startOwnerEdit}
+              class="text-muted-foreground transition-colors hover:text-foreground disabled:opacity-40"
+              title="Edit owner session"
+              aria-label="Edit owner session"
+            >
+              <Pencil class="size-3"></Pencil>
+            </button>
+          {/if}
+        </div>
+        {#if ownerError}
+          <p class="mt-1 text-[11px] text-error">{ownerError}</p>
+        {/if}
         <div class="mt-1.5 flex items-start gap-1.5">
           <h2 class="text-sm font-semibold leading-snug">{task.title}</h2>
           <button
@@ -351,7 +430,7 @@
               {countChars(reply)}/{COMMENT_MAX} — put long material in a file
             {:else if detail.running}
               steers the running turn, or starts a new one if busy
-            {:else if task.status === "blocked"}
+            {:else if task.status === "blocked" || task.status === "review"}
               answering also reopens the task
             {:else}
               {isMac ? "⌘" : "Ctrl"}↵ to send
@@ -372,7 +451,7 @@
       </div>
 
       <div class="mt-2 flex flex-wrap items-center gap-1.5">
-        {#if task.status === "blocked"}
+        {#if task.status === "blocked" || task.status === "review"}
           <button
             type="button"
             disabled={busy}

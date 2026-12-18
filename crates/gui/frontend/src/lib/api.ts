@@ -1575,7 +1575,7 @@ export async function removeExtension(name: string): Promise<RemoveReport> {
 
 // ── Tasks（任务账本；与 `yomi task` 同一份数据）──────────────────────────
 
-export type TaskStatus = "open" | "blocked" | "done" | "cancelled";
+export type TaskStatus = "open" | "blocked" | "review" | "done" | "cancelled";
 export type BlockedOn = "human" | "dependency" | "environment";
 export type LogKind =
   | "comment"
@@ -1607,6 +1607,7 @@ export interface Task {
   depth: number;
   session_id: string | null;
   creator_session_id: string | null;
+  owner_session_id: string | null;
   template: TaskTemplate | null;
   project_id: string | null;
   working_dir: string | null;
@@ -1654,6 +1655,7 @@ export interface TaskDetail {
 export interface TaskCounts {
   open: number;
   blocked: number;
+  review: number;
   done: number;
   cancelled: number;
 }
@@ -1663,7 +1665,7 @@ export async function listTasks(params: {
   status?: TaskStatus;
   /** 只看绑定在这个会话上的任务（会话里的任务气泡用它）。 */
   session_id?: string;
-  /** 只看没结案的（open / blocked）。 */
+  /** 只看没结案的（open / blocked / review）。 */
   active_only?: boolean;
   limit: number;
 }): Promise<TaskSummary[]> {
@@ -1688,6 +1690,7 @@ export async function createTask(input: {
   body?: string;
   working_dir?: string;
   session_id?: string;
+  owner_session_id?: string;
   start?: boolean;
 }): Promise<Task> {
   return invokeCmd("create_task", input);
@@ -1717,5 +1720,15 @@ export async function setTaskStatus(
     note: extra.note,
     on: extra.on,
     reason: extra.reason,
+  });
+}
+
+export async function setTaskOwner(
+  id: number,
+  ownerSessionId: string | null,
+): Promise<Task> {
+  return invokeCmd("set_task_owner", {
+    id,
+    owner_session_id: ownerSessionId,
   });
 }

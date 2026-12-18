@@ -21,6 +21,7 @@ function rawTask(id: number, over: Record<string, unknown> = {}) {
     depth: 0,
     session_id: null,
     creator_session_id: null,
+    owner_session_id: null,
     template: null,
     project_id: null,
     working_dir: "/tmp",
@@ -65,6 +66,7 @@ async function mountTasks(
         depth: 0,
         session_id: null,
         creator_session_id: null,
+        owner_session_id: null,
         template: null,
         project_id: null,
         working_dir: "/tmp",
@@ -88,8 +90,10 @@ async function mountTasks(
         __TAURI_INTERNALS__: unknown;
         __TAURI_EVENT_PLUGIN_INTERNALS__: unknown;
         __detailCalls?: number[];
+        __taskWrites?: { cmd: string; args: Record<string, unknown> }[];
       };
       win.__detailCalls = [];
+      win.__taskWrites = [];
       win.__TAURI_INTERNALS__ = {
         metadata: {
           currentWindow: { label: "main" },
@@ -98,7 +102,12 @@ async function mountTasks(
         transformCallback: () => nextId++,
         invoke: async (
           cmd: string,
-          args?: { active_only?: boolean; status?: string; id?: number },
+          args?: {
+            active_only?: boolean;
+            status?: string;
+            id?: number;
+            owner_session_id?: string | null;
+          },
         ) => {
           if (cmd.startsWith("plugin:event|")) return 1;
           if (cmd.startsWith("plugin:")) return null;
@@ -106,7 +115,8 @@ async function mountTasks(
             let list = summaries;
             if (args?.active_only) {
               list = list.filter(
-                (s) => s.task.status === "open" || s.task.status === "blocked",
+                (s) =>
+                  s.task.status !== "done" && s.task.status !== "cancelled",
               );
             }
             if (args?.status) {
@@ -120,6 +130,7 @@ async function mountTasks(
             return {
               open: by("open"),
               blocked: by("blocked"),
+              review: by("review"),
               done: by("done"),
               cancelled: by("cancelled"),
             };
@@ -136,6 +147,32 @@ async function mountTasks(
               turns: 0,
               log_truncated: false,
             };
+          }
+          if (cmd === "set_task_status") {
+            const hit = summaries.find((s) => s.task.id === args?.id);
+            if (!hit) return null;
+            const task = hit.task as Record<string, unknown>;
+            win.__taskWrites!.push({
+              cmd,
+              args: JSON.parse(JSON.stringify(args ?? {})),
+            });
+            task.status = args?.status ?? task.status;
+            task.closed_at =
+              task.status === "done" || task.status === "cancelled"
+                ? now
+                : null;
+            return task;
+          }
+          if (cmd === "set_task_owner") {
+            const hit = summaries.find((s) => s.task.id === args?.id);
+            if (!hit) return null;
+            const task = hit.task as Record<string, unknown>;
+            win.__taskWrites!.push({
+              cmd,
+              args: JSON.parse(JSON.stringify(args ?? {})),
+            });
+            task.owner_session_id = args?.owner_session_id ?? null;
+            return task;
           }
           return null;
         },
@@ -246,4 +283,82 @@ test("task numbers show in rows and cards and #id search can open a closed task"
   const cardIds = cards.locator('[data-testid="task-id"]');
   await expect(cards).toHaveCount(1);
   expect(await cardIds.allTextContents()).toEqual(["#77"]);
+});
+
+/**
+ * review 态与 owner（验收流程）：
+ * - Review 格独立列出待验收任务，卡片不挂 no outcome；
+ * - 抽屉对 review 提供 Reopen / Done，Done 走确认弹窗后调 set_task_status(done)；
+ * - owner 行显示跟随来源，内联保存调 set_task_owner（清空传 null 恢复跟随 creator），
+ *   保存后刷新详情。
+ */
+test("review tab, done confirmation and inline owner editing", async ({
+  page,
+}) => {
+  await mountTasks(page, {
+    tasks: [
+      rawTask(1, {
+        title: "待验收任务",
+        status: "review",
+        session_id: "sess_worker",
+        creator_session_id: "sess_creator",
+      }),
+      rawTask(2, { title: "在跑任务", status: "open" }),
+    ],
+  });
+
+  const probe = page.locator("#tasks-probe");
+  const writes = () =>
+    page.evaluate(
+      () =>
+        (
+          window as unknown as {
+            __taskWrites?: { cmd: string; args: Record<string, unknown> }[];
+          }
+        ).__taskWrites ?? [],
+    );
+
+  // Active 包含 review，review 卡片不挂 no outcome。
+  const cards = probe.locator('[data-testid="task-card"]');
+  await expect(cards).toHaveCount(2);
+  await expect(probe.getByText("no outcome")).toHaveCount(0);
+
+  await probe.getByRole("button", { name: /^Review\b/ }).click();
+  await expect(cards).toHaveCount(1);
+  await expect(cards.first()).toContainText("待验收任务");
+
+  await cards.first().click();
+  const drawer = page.locator('[aria-label="Task #1: 待验收任务"]');
+  await expect(drawer).toBeVisible();
+  await expect(
+    drawer.getByRole("button", { name: "Reopen", exact: true }),
+  ).toBeVisible();
+  await expect(drawer.getByText("(follows creator)")).toBeVisible();
+
+  await drawer.getByRole("button", { name: "Edit owner session" }).click();
+  await drawer
+    .getByPlaceholder("sess_… (blank = creator)")
+    .fill("  sess_owner  ");
+  await drawer.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(drawer.getByText("(explicit)")).toBeVisible();
+
+  await drawer.getByRole("button", { name: "Edit owner session" }).click();
+  await drawer.getByPlaceholder("sess_… (blank = creator)").fill("");
+  await drawer.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(drawer.getByText("(follows creator)")).toBeVisible();
+
+  const ownerValues = (await writes())
+    .filter((w) => w.cmd === "set_task_owner")
+    .map((w) => w.args.owner_session_id);
+  expect(ownerValues).toEqual(["sess_owner", null]);
+
+  await drawer.getByRole("button", { name: "Done", exact: true }).click();
+  await page.getByRole("button", { name: "Mark done", exact: true }).click();
+  await expect
+    .poll(async () =>
+      (await writes())
+        .filter((w) => w.cmd === "set_task_status")
+        .map((w) => `${w.args.id}:${w.args.status}`),
+    )
+    .toEqual(["1:done"]);
 });

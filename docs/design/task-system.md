@@ -17,11 +17,12 @@
 ## 数据
 
 两张表进 `yomi.db`（`storage/task/`，迁移 v30 `task_ledger` 建表，v31
-`task_creator_session` 增加发起方列）：
+`task_creator_session` 增加发起方列，v33 `task_owner_session` 增加 owner 列）：
 
 - `tasks`：`id`（自增主键，给人看也用它）/ `title` / `body` / `status` / `blocked_on` /
   `blocked_reason` / `blocked_at` / `parent_id` / `depth` / `session_id`（执行方
   assignee）/ `creator_session_id`（发起方，可空，创建后不变）/
+  `owner_session_id`（跟进/验收方，可空；为空表示跟随 creator）/
   `template`（JSON）/ `project_id` / `working_dir` / `source` / 时间列
 - `task_log`：`task_id` / `seq`（任务内自增，主键的一部分）/ `kind` /
   `author` / `body` / `session_id` / `reason` / `ref_seq`（收尾指回它关的那
@@ -32,10 +33,11 @@
 轮次历史账：幂等收口与启动对账。它不参与「在不在跑」的判定。
 
 改任务行与写日志是**一个事务**，而且每个写入只动自己那几列（`save_doc` /
-`save_status` / `save_session`，各自收下这次要写的日志）：进程在中间死不会留下
-「状态改了、日志没写」的半截账；并发下也不会拿旧快照把别人的列盖回去（`update`
-曾能把 `done` 翻开）。结案类写入带条件——`status NOT IN ('done','cancelled')`
-才生效，并发下晚到的那次（人结案、agent 同时报 blocked）不会把 `done` 翻回去。
+`save_status` / `save_session` / `save_owner`，各自收下这次要写的日志）：进程
+在中间死不会留下「状态改了、日志没写」的半截账；并发下也不会拿旧快照把别人的
+列盖回去（`update` 曾能把 `done` 翻开）。结案类写入带条件——
+`status NOT IN ('done','cancelled')` 才生效，并发下晚到的那次（人结案、agent
+同时报 blocked）不会把 `done` 翻回去。
 
 `kind` 六种，`author` 三种：
 
@@ -46,7 +48,7 @@
 | `turn_ended` | 内核 | 这一轮结束了，`reason` 是结局 |
 | `status` | 人 / agent / 内核 | 状态变化，`reason` 是新状态（`blocked:human` 这样） |
 | `assign` | 人 / agent / 内核 | 改绑会话，`session_id` 是新绑的那个（绑定的会话被回收后由内核重建时也记这条） |
-| `edit` | 人 / agent | 改了标题或正文，`reason` 是被改的字段 |
+| `edit` | 人 / agent | 改了标题、正文或 owner，`reason` 是被改的字段或 `owner → …` |
 
 任务编号是 `tasks.id` 的自增主键，不是 ULID：它要给人看、给人敲（`yomi task
 show 12`、界面上 `#12`），31 个字符的 `task_01M9…` 在列表里挤掉标题、在聊天
@@ -55,9 +57,10 @@ show 12`、界面上 `#12`），31 个字符的 `task_01M9…` 在列表里挤�
 
 ## 状态机
 
-task 四态：`open` / `blocked` / `done` / `cancelled`。`done` / `cancelled`
-是终态，不给 reopen（要重做就新建一条）。「Reopen」只出现在 `blocked` 上：
-它是「这个问题解决了，回到 open 继续」，不是把结案翻回去。
+task 五态：`open` / `blocked` / `review` / `done` / `cancelled`。`done` /
+`cancelled` 是终态，不给 reopen（要重做就新建一条）。「Reopen」出现在
+`blocked` 和 `review` 上：前者是「问题解决了，回到 open 继续」，后者是
+「验收方要求修改/继续推进」；都不是把结案翻回去。
 
 **没有 doing。** 「正在做」（列表与详情上的 `running` / `running_since`）
 是纯内存状态：由 `Conductor` 实现 `TaskRuntime`，看活跃 agent 当前持有的
@@ -66,8 +69,15 @@ task 四态：`open` / `blocked` / `done` / `cancelled`。`done` / `cancelled`
 只作轮次历史账：`last_turn` 给「跑过但没结案」用（最近一轮未收口 =
 `turn_started`，已收口 = `turn_ended`），轮次数 = `turn_started` 的条数。
 
-`blocked` 是唯一带附加字段的状态：`blocked_on` 说卡在谁身上
+`blocked` 是唯一带阻塞信息的状态：`blocked_on` 说卡在谁身上
 （`human` / `dependency` / `environment`），`blocked_reason` 说卡在什么上。
+
+`review` 是执行方交了阶段成果或成品、等 owner/creator 验收的非终态：它不写
+`closed_at`，进入时清掉 `blocked_*`；验收方评论会把它拉回 `open` 并投给执行方，
+验收通过才标 `done`。`done` 的操作权在 owner、creator 或人（GUI/终端）手里，
+普通执行方直接报 `done` 会被拒绝并提示走 `review`；执行会话本身也是 creator
+或有效 owner 时（自派/显式 owner）可以直接 `done`。`review` 状态未解封前，
+即使 mailbox 里还有旧的排队任务信封，`turn_started` 也会丢弃它，不起新轮。
 
 ## 投递
 
@@ -78,26 +88,32 @@ task 四态：`open` / `blocked` / `done` / `cancelled`。`done` / `cancelled`
 
 | 动作 | 谁做 | 结果 |
 |---|---|---|
-| 写评论 | 人 / 发起方 | 记日志 + 直接 `Steer` 执行方（同任务运行中纠偏当前轮；异任务运行中或空闲时独立起轮） |
-| 写评论 | 执行方 | 记日志 + 通知发起方会话（无任务 origin 的 `Steer`） |
+| 写评论 | 人 / owner / creator | 记日志 + 直接 `Steer` 执行方（同任务运行中纠偏当前轮；异任务运行中或空闲时独立起轮） |
+| 写评论 | 执行方 | 记日志 + 通知有效 owner 会话（无任务 origin 的 `Steer`） |
 | 写评论 | 第三方 agent | 只记日志，不投递、不解封 |
 | 写评论 | 终态任务 | 只记日志，不唤醒 |
-| 写评论 | blocked 任务 | 人 / 发起方评论时记日志 + 自动回到 `open`（记一条 `status` 日志）+ 投递 |
+| 写评论 | blocked / review 任务 | 人 / owner / creator 评论时记日志 + 自动回到 `open`（记一条 `status` 日志）+ 投递 |
 
-新派任务（`create --start`）与直接重开（仅限 `blocked` 任务 `status open`）
-走普通队列（`AgentInput::User` + `Task` origin）：会话空闲就起一轮，正在跑
-就排在下一轮开始前，逐件独立开轮。评论走带 `Task` origin 的 `Steer`：
-mailbox 运行中只把同任务评论并入当前轮，异任务评论与同来源批次留待空闲
-各自独立起轮，不丢 origin、不串轮次账；发给发起方的回报走无 origin 的
-`Steer`，不污染发起方的轮次账。完整的角色、路由表与多任务隔离规则见
+新派任务（`create --start`）与直接重开（仅限 `blocked` / `review` 任务
+`status open`）走普通队列（`AgentInput::User` + `Task` origin）：会话空闲就起
+一轮，正在跑就排在下一轮开始前，逐件独立开轮。评论走带 `Task` origin 的
+`Steer`：mailbox 运行中只把同任务评论并入当前轮，异任务评论与同来源批次留待
+空闲各自独立起轮，不丢 origin、不串轮次账；发给 owner 的回报走无 origin 的
+`Steer`，不污染 owner 的轮次账。完整的角色、路由表与多任务隔离规则见
 `task-communication.md`。
+
+`creator_session_id` 只记最初谁发起（人经 GUI / 无会话终端创建为空），创建后
+不变；`owner_session_id` 是当前跟进/验收方，为空时跟随 creator，可用
+`yomi task transfer` 改派或清空。执行方回报只发给有效 owner 一个会话；但
+`done` 的权限同时属于 owner 和 creator，人始终可用 GUI/终端结案。
 
 **先建卡、后绑会话**：`create` 不给 `--assignee` 时 `tasks.session_id` 是空的，
 首次投递时按模板新建，或由谁认领就 `assign`（在会话里跑
 `yomi task assign <编号> --session`，不带值绑的是自己那个会话）。`assign` 只改
-绑定、不投递：绑完之后那个会话里的普通对话轮不是任务轮——不记 `turn_started`、
-`turns` 不涨、面板上也不会显示「在跑」。要正规的任务轮，让人或发起方写一条
-评论（会投递，带 `origin`）。
+执行绑定、不投递：绑完之后那个会话里的普通对话轮不是任务轮——不记
+`turn_started`、`turns` 不涨、面板上也不会显示「在跑」。要正规的任务轮，让
+人或 owner/creator 写一条评论（会投递，带 `origin`）。`transfer` 只改 owner，
+不碰执行绑定，也不投递。
 
 ## 执行身份
 
@@ -142,7 +158,8 @@ mailbox 被清（`/stop`、撤条目）不需要额外记账：输入还没被�
 
 每个子命令只干一件事。命令面（参数、默认值、示例）只有一份，随二进制走：
 `yomi doc tasks`（源文件 `crates/cli/docs/tasks.md`）；这里只记会影响设计的黑
-线：`assign` 只改绑定、不投递，`status open` 只用于把 `blocked` 拉回来。
+线：`assign` 只改执行绑定、不投递，`transfer` 只改 owner、不投递，
+`status open` 只用于把 `blocked` / `review` 拉回来。
 
 **轮内不需要 id。** 内核给 shell 注入 `YOMI_SESSION_ID`（已有），
 `comment` / `status` 缺 task id 时用 `TaskCurrent` 回查「这个会话在说哪件
@@ -172,7 +189,8 @@ mailbox 被清（`/stop`、撤条目）不需要额外记账：输入还没被�
 - 一次取 200 条；到顶时列表末尾给「Load more」，把上限加一页重取——顺序在后端
   且稳定，重取等价于翻页，所以没做游标。抽屉展开时这一行不折行：格子横向滚动。
 - 面板里的状态按钮与 CLI 的 `status` 同一条路径（写日志、非执行方结案定向停该任务轮次、
-  评论能重开）；建任务时 `source` 记 `gui`。
+  评论能重开）；建任务时 `source` 记 `gui`。`review` 卡在 Active 和 Review 两格
+  都能看到，按钮是 Reopen / Done / Cancel；抽屉头部显示并允许修改 owner。
 - 账本变更由中央通知监听器计数（`taskRevision`），面板与会话气泡都看这个计数
   重拉，不在各自组件里重复 `listen` 同一个事件。
 
@@ -193,4 +211,5 @@ mailbox 被清（`/stop`、撤条目）不需要额外记账：输入还没被�
 - 改文档只记「改了哪几项」，不留旧值：日志是事件流，不是版本库。
 - 字数在写入口卡死（标题 60 / 正文 800 / 评论 2000），信封不再二次截断：账本
   存指针，材料放任务工作目录里的文件。
-- GUI 没有改绑入口：`assign` 只在 CLI，面板里的会话按钮只负责跳到对话。
+- GUI 没有改执行绑定的入口：`assign` 只在 CLI，面板里的会话按钮只负责跳到对话；
+  owner 可在面板查看/修改，`transfer` 的 CLI 入口与之等价。

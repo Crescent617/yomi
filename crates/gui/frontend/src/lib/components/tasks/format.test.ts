@@ -25,6 +25,7 @@ function task(overrides: Partial<Task> = {}): Task {
     depth: 0,
     session_id: null,
     creator_session_id: null,
+    owner_session_id: null,
     template: null,
     project_id: null,
     working_dir: null,

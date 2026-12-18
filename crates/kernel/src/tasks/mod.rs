@@ -2,7 +2,7 @@
 //!
 //! 分层：
 //! - [`TaskService`]：唯一写入口（建任务、评论、改状态、记账）；
-//! - `notify`：投递与通知路由（信封组装、creator 回报、按任务定向取消）；
+//! - `notify`：投递与通知路由（信封组装、owner 回报、按任务定向取消）；
 //! - `reaper`：订阅事件总线的 `Stopped`，按 `InputOrigin::Task` 记
 //!   `turn_ended`；启动时把 daemon 死前没结束的轮次补一条 `turn_ended`。
 //!
