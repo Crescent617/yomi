@@ -2620,7 +2620,7 @@ async fn task_notice_turn_skips_task_ledger_and_ignores_cancel_task() {
     use crate::event::{AgentEvent, Event, StopReason};
     use crate::provider::ModelConfig;
     use crate::tasks::NewTask;
-    use crate::types::{InputOrigin, TaskId};
+    use crate::types::InputOrigin;
 
     let gate = std::sync::Arc::new(FirstRequestGate::default());
     let addr = scripted_llm_server_gated(|_, _| Some(SSE_OK), Some(std::sync::Arc::clone(&gate)))
@@ -2699,6 +2699,37 @@ async fn task_notice_turn_skips_task_ledger_and_ignores_cancel_task() {
         .all(|l| l.kind != crate::storage::LogKind::TurnStarted));
 
     // 即使直接往该会话发 stop_running=true 的 CancelTask，也不停通知轮。
+    // 先放一个异来源 Task 占位 steer 进 steer 队列（DuringTurn 不会并入 TaskNotice 轮），
+    // 等它出现在快照后再发 CancelTask；占位 steer 被 retract_task 撤掉即证明 CancelTask
+    // 处理已走过撤回阶段（随后 running_this 对 TaskNotice 恒为 false），无需靠 sleep 猜时序。
+    kernel
+        .input_bus
+        .publish(
+            sid.clone(),
+            AgentInput::Steer {
+                content: vec![ContentBlock::Text {
+                    text: "取消水位占位信封MARK".into(),
+                }],
+                origin: Some(InputOrigin::Task {
+                    task_id: task.id,
+                    turn_seq: None,
+                }),
+            },
+        )
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !kernel.mailbox_snapshot(&sid).await.steer.iter().any(|i| {
+            i.text
+                .as_deref()
+                .unwrap_or("")
+                .contains("取消水位占位信封MARK")
+        }) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("marker steer enqueued before CancelTask");
+
     kernel
         .input_bus
         .publish(
@@ -2710,7 +2741,19 @@ async fn task_notice_turn_skips_task_ledger_and_ignores_cancel_task() {
             },
         )
         .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while kernel.mailbox_snapshot(&sid).await.steer.iter().any(|i| {
+            i.text
+                .as_deref()
+                .unwrap_or("")
+                .contains("取消水位占位信封MARK")
+        }) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("CancelTask retracted marker steer");
+    tokio::task::yield_now().await;
     gate.release.notify_one();
 
     let mut saw_stopped = false;
@@ -2744,6 +2787,5 @@ async fn task_notice_turn_skips_task_ledger_and_ignores_cancel_task() {
         .iter()
         .all(|l| l.kind != crate::storage::LogKind::TurnEnded));
     assert!(!after.running);
-    let _ = TaskId(0);
     kernel.stop().await;
 }

@@ -315,44 +315,24 @@ async fn stopped_with_task_notice_origin_does_not_close_task_turn() {
     let shutdown = CancellationToken::new();
     spawn_turn_reaper(Arc::clone(&service), &event_bus, shutdown.clone());
 
-    // 先发一条带 TaskNotice origin 的 Stopped（owner 会话的通知轮收尾），
-    // 再发一条正常 Task origin 的 Stopped 作 FIFO 水位线：订阅通道有序，
-    // 等第二条结算落库即可确定第一条已被 reaper 处理且跳过。
+    // 依次发 TaskNotice、None、正常 Task 共三条 Stopped，第三条作 FIFO 水位线：
+    // 订阅通道有序，等第三条（对照任务）结算落库即可确定前两条已被 reaper 处理且跳过。
+    let other_turn_seq = service
+        .show(&other.id)
+        .await
+        .unwrap()
+        .log
+        .iter()
+        .find(|l| l.kind == LogKind::TurnStarted)
+        .map(|l| l.seq);
     for origin in [
         Some(InputOrigin::TaskNotice { task_id: task.id }),
         None,
         Some(InputOrigin::Task {
             task_id: other.id,
-            turn_seq: None,
+            turn_seq: other_turn_seq,
         }),
     ] {
-        let target_seq = match &origin {
-            Some(InputOrigin::Task { task_id, .. }) => service
-                .show(task_id)
-                .await
-                .unwrap()
-                .log
-                .iter()
-                .find(|l| l.kind == LogKind::TurnStarted)
-                .map(|l| l.seq)
-                .unwrap(),
-            _ => 0,
-        };
-        let _ = target_seq;
-        let origin = match origin {
-            Some(InputOrigin::Task { task_id, .. }) => Some(InputOrigin::Task {
-                task_id,
-                turn_seq: service
-                    .show(&other.id)
-                    .await
-                    .unwrap()
-                    .log
-                    .iter()
-                    .find(|l| l.kind == LogKind::TurnStarted)
-                    .map(|l| l.seq),
-            }),
-            other => other,
-        };
         event_bus
             .publish(
                 session.clone(),

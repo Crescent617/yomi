@@ -2578,3 +2578,115 @@ async fn blocked_and_review_pause_queue_gate_and_log_skipped_input_note() {
     );
     assert!(sys_notes.iter().any(|b| b.contains("review（待验收）")));
 }
+
+#[tokio::test]
+async fn skipped_pause_notes_stay_in_timeline_without_cas_or_window_side_effects() {
+    let captured: Arc<Mutex<Option<Arc<SqliteTaskStore>>>> = Arc::new(Mutex::new(None));
+    let slot = Arc::clone(&captured);
+    let mut h = Harness::with_custom_store(move |inner| {
+        *slot.lock().unwrap() = Some(inner.clone());
+        inner
+    })
+    .await;
+    let inner = captured.lock().unwrap().clone().unwrap();
+
+    let owner = h.seed_session().await;
+    let assignee = h.seed_session().await;
+    let third = h.seed_session().await;
+    let task = h
+        .service
+        .create(NewTask {
+            title: "暂停丢弃留痕边界".into(),
+            session_id: Some(assignee.clone()),
+            owner_session_id: Some(owner.clone()),
+            caller: Caller::from_session(Some(owner.clone())),
+            start: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Review {
+                note: Some("交件".into()),
+            },
+            Caller::from_session(Some(assignee.clone())),
+        )
+        .await
+        .unwrap();
+    while h.next_input().await.is_some() {}
+
+    // 写 7 条第三方评论（只记账不改 review 状态），超过信封 6 条评论窗口。
+    for i in 0..7 {
+        h.service
+            .comment(
+                &task.id,
+                CommentInput::new(
+                    format!("真实评论{i}"),
+                    Caller::from_session(Some(third.clone())),
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        h.service.show(&task.id).await.unwrap().task.status,
+        TaskStatus::Review
+    );
+    while h.next_input().await.is_some() {}
+
+    let seq_before = inner.max_activity_seq(&task.id).await.unwrap();
+    // 连续两批被拒开轮（模拟交错队列拆批），各写一条 System 说明。
+    assert!(matches!(
+        h.service.turn_started(&task.id, &assignee).await,
+        crate::tasks::TurnStart::Closed
+    ));
+    assert!(matches!(
+        h.service.turn_started(&task.id, &assignee).await,
+        crate::tasks::TurnStart::Closed
+    ));
+
+    assert_eq!(
+        inner.max_activity_seq(&task.id).await.unwrap(),
+        seq_before,
+        "System 跳过说明不推进 max_activity_seq 水位"
+    );
+
+    // 用跳过说明之前的 expected_seq 直接做 SQL CAS：不应误报并发冲突。
+    let mut reopened = h.service.show(&task.id).await.unwrap().task;
+    reopened.set_status(TaskStatus::Open);
+    assert!(inner
+        .save_status(
+            &reopened,
+            &[crate::storage::TaskLog::status(
+                task.id,
+                LogAuthor::Human,
+                "open",
+                "",
+            )],
+            seq_before,
+        )
+        .await
+        .unwrap()
+        .is_some());
+
+    // 信封评论窗口（limit = 6）与人/agent 评论查询均不含 System 跳过说明，真实评论不被挤掉。
+    let window = inner.list_comments(&task.id, 6).await.unwrap();
+    assert_eq!(window.len(), 6);
+    assert!(window.iter().all(|e| e.author != LogAuthor::System));
+    for i in 1..=6 {
+        assert!(
+            window.iter().any(|e| e.body == format!("真实评论{i}")),
+            "缺真实评论 {i}"
+        );
+    }
+
+    // 完整时间线仍保留两条 System 跳过说明。
+    let timeline = h.log(&task.id).await;
+    let notes: Vec<_> = timeline
+        .iter()
+        .filter(|e| e.kind == LogKind::Comment && e.body.contains("已跳过开轮"))
+        .collect();
+    assert_eq!(notes.len(), 2, "两批跳过各留一条时间线说明: {notes:?}");
+}
