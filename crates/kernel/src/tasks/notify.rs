@@ -21,11 +21,11 @@ pub(super) struct Trigger<'a> {
     pub body: &'a str,
 }
 
-/// 发给 owner 的进展/验收通知。
+/// 发给 owner 的验收/阻塞/状态/接手通知。
+///
+/// 执行方的普通进展评论不在此列（只记任务账本，不唤醒 owner 模型；owner 被
+/// `review`/`blocked` 唤醒时按通知指引 `task show` 或看信封里的最近评论即可看到）。
 pub(super) enum OwnerNotice<'a> {
-    Comment {
-        body: &'a str,
-    },
     Review {
         note: &'a str,
         actor: &'static str,
@@ -46,13 +46,13 @@ pub(super) enum OwnerNotice<'a> {
         body: &'a str,
         actor: &'static str,
     },
-    /// `set-owner` 改派/恢复后给新有效 owner 的通知（让其知道接手与当前状态）。
+    /// `set-owner` 改派/恢复或 `create` 显式 `--owner` 后给新有效 owner 的通知（让其知道接手与当前状态）。
     OwnerChanged,
 }
 
 impl OwnerNotice<'_> {
     /// 状态类断链（交件/阻塞没人收）需要在账本留一条系统说明，避免任务无声卡在
-    /// `review`/`blocked`；日常评论与终态知会只 `warn`，不刷账本。
+    /// `review`/`blocked`；终态与解封/接手知会只 `warn`，不刷账本。
     fn is_actionable_status(&self) -> bool {
         matches!(self, Self::Review { .. } | Self::Blocked { .. })
     }
@@ -381,7 +381,7 @@ impl TaskService {
         Ok(None)
     }
 
-    /// 向有效 owner 回报执行方的评论或状态变化（带 `InputOrigin::TaskNotice`
+    /// 向有效 owner 回报执行方的状态变化与接手/解封知会（带 `InputOrigin::TaskNotice`
     /// 的 `Steer`：不在 owner 会话记任务轮次，但把通知来源带进 `Stopped` 供渠道/
     /// 桌面端过滤 DONE 表情与「Task completed」误导信号）。`caller_session` 传实际操作会话（`caller.session`，
     /// 不折算父会话——直绑子代理的任务操作者是子代理，owner 是它的父会话时仍应送达）。
@@ -415,12 +415,6 @@ impl TaskService {
             return;
         }
         let body = match &notice {
-            OwnerNotice::Comment { body } => {
-                format!(
-                    "[task #{}] {} — 执行方评论：\n{body}\n\n（补充指示或要求修改用 `yomi task comment {} \"修改意见\"` 投给执行方；任务处于 blocked 或 review 时会先退回 open。只是进展知会时无需回复确认。）",
-                    task.id, task.title, task.id
-                )
-            }
             OwnerNotice::Review { note, actor } => {
                 let mut text = format!(
                     "[task #{}] {} — {actor}提交待验收（状态 → review）",
@@ -502,7 +496,7 @@ impl TaskService {
                     _ => {
                         let _ = write!(
                             text,
-                            "执行方的评论与状态变化会回报给你；详情见 `yomi task show {id}`。",
+                            "执行方提交待验收（review）、报阻塞（blocked）或结案时会通知你；执行方的普通评论只记在任务里，可用 `yomi task show {id}` 查看。",
                             id = task.id
                         );
                     }
@@ -739,10 +733,8 @@ impl TaskService {
             }
             None => "不通知任何会话，留在 review 等人查看，提交后结束本轮".to_string(),
         };
-        let comment_effect = match notify_label {
-            Some(who) => format!("通知 {who}"),
-            None => "只记账、不推送".to_string(),
-        };
+        // 执行方普通评论一律只记账不推送（不唤醒 owner 模型），信封如实说明。
+        let comment_effect = "只记账、不推送 owner（owner 被 review/blocked 唤醒后可见）";
 
         // 执行会话自己兼为 creator 或有效 owner（含子代理代表父会话）时，它才有资格
         // 直接 done；普通派单只给 review / blocked / comment 三个出口，且不出现
@@ -771,7 +763,7 @@ impl TaskService {
             "  yomi task status blocked {id} --on human --reason \"卡在什么上\"   （需要对方回答、拍板或外部恢复才能继续才用；--on 取 human / dependency / environment；报完结束本轮、别 sleep 或轮询）\n"
         ));
         text.push_str(&format!(
-            "\n不需要等回复且本轮继续干时用 `yomi task comment {id} \"进展摘要\"`（{comment_effect}），发完接着干、别结束本轮。交付与验证结论写进 note（最终回复不进通知/账本），长材料写文件留路径。完整历史见 `yomi task show {id}`；同会话任务见 `yomi task list --session --active`。\n"
+            "\n不需要 owner 立即处理且本轮继续干时用 `yomi task comment {id} \"进展摘要\"`（{comment_effect}），发完接着干、别结束本轮。需要 owner 验收或回答就报 review / blocked。交付与验证结论写进 note（最终回复不进通知/账本），长材料写文件留路径。完整历史见 `yomi task show {id}`；同会话任务见 `yomi task list --session --active`。\n"
         ));
         Ok(text)
     }
