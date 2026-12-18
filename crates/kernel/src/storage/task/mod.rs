@@ -4,12 +4,14 @@
 //! 轮次、耗时、结局都从日志里数得出来，不需要第二个状态机。
 //!
 //! 设计要点（`docs/design/task-system.md`）：
-//! - task 状态只有 `open` / `blocked` / `done` / `cancelled`；「正在做」
+//! - task 状态有 `open` / `blocked` / `review` / `done` / `cancelled`；「正在做」
 //!   （`running`）是纯内存状态，由 `Conductor` 按活跃 agent 的当前轮次给出，
 //!   落库的 `turn_started → turn_ended` 只作轮次历史账（轮次按 `ref_seq`
 //!   配对，不靠「最后一条日志」猜：轮内还有评论与状态日志）。
 //! - 状态只由人和 agent 显式改；日志只追加，永不改写。
-//! - `blocked` 是唯一带附加信息的状态：`blocked_on` 说卡在谁身上。
+//! - `blocked` 是唯一带阻塞信息的状态：`blocked_on` 说卡在谁身上。
+//! - `review` 是执行方提交交付、等待验收的非终态；`owner_session_id` 是当前
+//!   跟进与验收的会话，为空时跟随 `creator_session_id`。
 
 use crate::types::{ProjectId, Result, SessionId, TaskId};
 use async_trait::async_trait;
@@ -25,6 +27,8 @@ pub const MAX_SUBTASK_DEPTH: usize = 2;
 pub enum TaskStatus {
     Open,
     Blocked,
+    /// 执行方提交交付、等待 owner / creator / 人验收；非终态。
+    Review,
     Done,
     Cancelled,
 }
@@ -34,6 +38,7 @@ impl TaskStatus {
         match self {
             Self::Open => "open",
             Self::Blocked => "blocked",
+            Self::Review => "review",
             Self::Done => "done",
             Self::Cancelled => "cancelled",
         }
@@ -43,6 +48,7 @@ impl TaskStatus {
         match s {
             "open" => Some(Self::Open),
             "blocked" => Some(Self::Blocked),
+            "review" => Some(Self::Review),
             "done" => Some(Self::Done),
             "cancelled" => Some(Self::Cancelled),
             _ => None,
@@ -114,7 +120,7 @@ impl LogAuthor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogKind {
-    /// 人或有 agent 写的一句话。
+    /// 人、agent 或系统写的一句话。
     Comment,
     /// 内核记的：这一轮开始了（`session_id` 是它跑在哪个会话）。
     TurnStarted,
@@ -124,7 +130,7 @@ pub enum LogKind {
     Status,
     /// 任务改绑会话：`session_id` 是新绑的那个，`body` 说明是新建还是换过来的。
     Assign,
-    /// 改了标题或正文：`reason` 说明改了哪几项（`title` / `body`）。
+    /// 改了标题、正文或 owner：`reason` 说明改了哪几项（`title` / `body` / `owner → …`）。
     Edit,
 }
 
@@ -163,7 +169,8 @@ pub struct TaskLog {
     pub author: LogAuthor,
     #[serde(default)]
     pub body: String,
-    /// `turn_started` 用的会话。
+    /// `turn_started` 的运行会话、`assign` 的新绑定会话，或 `comment` /
+    /// `status` 的操作归属会话（子代理记父会话）。
     #[serde(default)]
     pub session_id: Option<SessionId>,
     /// `turn_ended` 的结局（`done` / `cancelled` / `failed` / `max_iterations` …）
@@ -226,7 +233,7 @@ impl TaskLog {
         entry
     }
 
-    /// 改了标题或正文：`what` 说明改了哪几项（`title` / `body`）。
+    /// 改了标题、正文或 owner：`what` 说明改了哪几项。
     pub fn edit(task_id: TaskId, author: LogAuthor, what: impl Into<String>) -> Self {
         let mut entry = Self::new(task_id, LogKind::Edit, author, "");
         entry.reason = Some(what.into());
@@ -268,13 +275,16 @@ pub struct Task {
     #[serde(default)]
     pub parent_id: Option<TaskId>,
     pub depth: usize,
-    /// 这件事跑在哪个会话（assignee）。首条消息投递时创建，之后一直用它。
+    /// 这件事跑在哪个会话（assignee）。可空，首次投递按模板创建，之后可由 `assign` 改绑。
     #[serde(default)]
     pub session_id: Option<SessionId>,
     /// 发起方会话（creator）：agent 创建时记录，人经 GUI/终端创建为 `None`。
-    /// 创建后不变；assignee 评论与结案时向它回报（不等于自身时）。
+    /// 创建后不变；作为默认 owner 回退，并参与 `done` / 评论解封的权限判定。
     #[serde(default)]
     pub creator_session_id: Option<SessionId>,
+    /// 当前跟进与验收的 owner 会话；`None` 表示跟随 `creator_session_id`。
+    #[serde(default)]
+    pub owner_session_id: Option<SessionId>,
     /// 需要新会话时的配置（会话还没建之前有效）。
     #[serde(default)]
     pub template: Option<TaskTemplate>,
@@ -305,6 +315,7 @@ impl Task {
             depth: 0,
             session_id: None,
             creator_session_id: None,
+            owner_session_id: None,
             template: None,
             project_id: None,
             working_dir: None,
@@ -333,9 +344,17 @@ impl Task {
     pub fn is_terminal(&self) -> bool {
         self.status.is_terminal()
     }
+
+    /// 当前接收执行方回报的会话：显式 owner 优先，为空时跟随 creator。
+    pub fn effective_owner(&self) -> Option<&SessionId> {
+        self.owner_session_id
+            .as_ref()
+            .or(self.creator_session_id.as_ref())
+    }
 }
 
-/// 列表页需要的一件事的「最近动静」：最后一条日志 + 最近一轮的账本记录。
+/// 列表页需要的一件事的「最近动静」：最近一条非轮次日志（全是轮次日志时回退
+/// 最新日志）+ 最近一轮的账本记录。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct TaskActivity {
@@ -353,6 +372,8 @@ pub struct TaskActivity {
 pub struct TaskCounts {
     pub open: usize,
     pub blocked: usize,
+    #[serde(default)]
+    pub review: usize,
     pub done: usize,
     pub cancelled: usize,
 }
@@ -364,7 +385,7 @@ pub struct TaskFilter {
     pub parent_id: Option<TaskId>,
     /// 只看绑定在这个会话上的任务。未结案与否另由 `active_only` 决定。
     pub bound_to: Option<SessionId>,
-    /// 只看没结案的（`open` / `blocked`）。
+    /// 只看没结案的（`open` / `blocked` / `review`）。
     pub active_only: bool,
     pub limit: usize,
 }
@@ -380,7 +401,7 @@ pub trait TaskStore: Send + Sync {
     /// 各状态的条数（面板的 tab 计数）。
     async fn counts(&self) -> Result<TaskCounts>;
 
-    // 下面三个写入各管自己那几列：整行写会把并发时的旧快照盖回去（改标题
+    // 下面几个窄写入各管自己那几列：整行写会把并发时的旧快照盖回去（改标题
     // 顺手把 `status`/`blocked_on` 还原成读到的样子）。`logs` 在同一事务里
     // 追加，行与日志同生共死。
 
@@ -388,18 +409,51 @@ pub trait TaskStore: Send + Sync {
     /// 行不存在时报错，不静默成功。
     async fn save_doc(&self, task: &Task, logs: &[TaskLog]) -> Result<Vec<i64>>;
 
-    /// 只写状态：`status` / 阻塞信息 / `closed_at` / `updated_at`。返回
-    /// `None` 表示它已经结案，什么都没写（终态不可改写，并发下的晚到写入
-    /// 不会把结案翻回去）。
-    async fn save_status(&self, task: &Task, logs: &[TaskLog]) -> Result<Option<Vec<i64>>>;
+    /// 只写状态：`status` / 阻塞信息 / `closed_at` / `updated_at`。
+    /// `expected_seq` 是读取快照前看到的最大非轮次日志 `seq`（`max_activity_seq`）：
+    /// 事务内要求它没变才落笔，防止读快照后别人写的评论/解封被晚到的状态覆盖。
+    /// 返回 `None` 表示什么都没写（任务已结案、并发冲突或行不存在）。
+    async fn save_status(
+        &self,
+        task: &Task,
+        logs: &[TaskLog],
+        expected_seq: i64,
+    ) -> Result<Option<Vec<i64>>>;
+
+    /// 人重开已 `done` 任务的专用窄写（不动通用 `save_status` 的终态守卫）：
+    /// 只在当前仍为 `done` 时写回 `open`，`cancelled` 永远不能走这条。
+    async fn reopen_done(&self, task: &Task, logs: &[TaskLog]) -> Result<Option<Vec<i64>>>;
 
     /// 只写绑定会话：`session_id` / `updated_at`。已结案时不写，返回 `None`。
     async fn save_session(&self, task: &Task, logs: &[TaskLog]) -> Result<Option<Vec<i64>>>;
+
+    /// 只写跟进/验收方：`owner_session_id` / `updated_at`。已结案时不写，返回 `None`。
+    async fn save_owner(&self, task: &Task, logs: &[TaskLog]) -> Result<Option<Vec<i64>>>;
 
     /// 只追加一条日志，返回分配到的 `seq`。
     async fn append_log(&self, entry: &TaskLog) -> Result<i64>;
     /// 一个任务的日志，新 → 旧。`limit` 为 0 时取 100 条。
     async fn list_log(&self, task_id: &TaskId, limit: usize) -> Result<Vec<TaskLog>>;
+    /// 最近的人/agent 评论（`author` 非 `system`；不含内核系统说明、轮次与状态日志），
+    /// 新 → 旧，不受窗口里其它日志挤占。内核 System 说明仍在 `list_log` 时间线可见。
+    async fn list_comments(&self, task_id: &TaskId, limit: usize) -> Result<Vec<TaskLog>>;
+    /// 最近一条带说明的状态日志（`body` 非空），新 → 旧取一条；`exclude_seq`
+    /// 用于排除本次触发日志本身，避免信封重复打印同一句话。
+    async fn last_status_note(
+        &self,
+        task_id: &TaskId,
+        exclude_seq: Option<i64>,
+    ) -> Result<Option<TaskLog>>;
+    /// 最大外部动静日志 `seq`（人/agent 的 `comment`、`status`、`assign`、`edit`），没有则 0。
+    /// 轮次开始/结束与 `author = system` 的系统说明评论都是内核记账/留痕，不推进该水位，
+    /// 不让并发的 `status` / 解封 `comment` 更新误报 CAS 冲突。
+    async fn max_activity_seq(&self, task_id: &TaskId) -> Result<i64>;
+    /// 给定会话里是否有这个任务尚未收口的轮次（改绑后旧执行会话仍有交件资格）。
+    async fn has_open_turn_for_session(
+        &self,
+        task_id: &TaskId,
+        session_ids: &[SessionId],
+    ) -> Result<bool>;
     /// 跑过多少轮（`turn_started` 的条数），不受 `list_log` 条数上限影响。
     async fn turn_count(&self, task_id: &TaskId) -> Result<usize>;
     /// 最近一次收口的轮次结局（`turn_ended.reason`）：信封用它说「上一轮怎么

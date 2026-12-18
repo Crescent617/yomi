@@ -1575,7 +1575,7 @@ export async function removeExtension(name: string): Promise<RemoveReport> {
 
 // ── Tasks（任务账本；与 `yomi task` 同一份数据）──────────────────────────
 
-export type TaskStatus = "open" | "blocked" | "done" | "cancelled";
+export type TaskStatus = "open" | "blocked" | "review" | "done" | "cancelled";
 export type BlockedOn = "human" | "dependency" | "environment";
 export type LogKind =
   | "comment"
@@ -1607,6 +1607,7 @@ export interface Task {
   depth: number;
   session_id: string | null;
   creator_session_id: string | null;
+  owner_session_id: string | null;
   template: TaskTemplate | null;
   project_id: string | null;
   working_dir: string | null;
@@ -1630,9 +1631,9 @@ export interface TaskLog {
 
 export interface TaskSummary {
   task: Task;
-  /** 最后一条日志（任何种类）。 */
+  /** 最近一条非轮次日志，全是轮次日志时回退最新日志。 */
   last: TaskLog | null;
-  /** 最近一条**轮次**事件：判断「跑过但没结案」要它，不能用 `last`。 */
+  /** 最近一条轮次开关日志类型；兼容保留字段，前端不据此判断任务状态。 */
   last_turn: LogKind | null;
   running: boolean;
   /** 这一轮的开始时间；running 为真时才有。 */
@@ -1648,12 +1649,16 @@ export interface TaskDetail {
   turns: number;
   /** 日志还有更早的没带回来（后端窗口之外的）。 */
   log_truncated: boolean;
+  owner_session_missing?: boolean;
+  resolved_owner_session_id?: string | null;
+  running_sessions?: string[];
 }
 
 /** 各状态的条数：面板的 tab 计数与标题用。 */
 export interface TaskCounts {
   open: number;
   blocked: number;
+  review: number;
   done: number;
   cancelled: number;
 }
@@ -1663,7 +1668,7 @@ export async function listTasks(params: {
   status?: TaskStatus;
   /** 只看绑定在这个会话上的任务（会话里的任务气泡用它）。 */
   session_id?: string;
-  /** 只看没结案的（open / blocked）。 */
+  /** 只看没结案的（open / blocked / review）。 */
   active_only?: boolean;
   limit: number;
 }): Promise<TaskSummary[]> {
@@ -1688,6 +1693,7 @@ export async function createTask(input: {
   body?: string;
   working_dir?: string;
   session_id?: string;
+  owner_session_id?: string;
   start?: boolean;
 }): Promise<Task> {
   return invokeCmd("create_task", input);
@@ -1717,5 +1723,15 @@ export async function setTaskStatus(
     note: extra.note,
     on: extra.on,
     reason: extra.reason,
+  });
+}
+
+export async function setTaskOwner(
+  id: number,
+  ownerSessionId: string | null,
+): Promise<Task> {
+  return invokeCmd("set_task_owner", {
+    id,
+    owner_session_id: ownerSessionId,
   });
 }

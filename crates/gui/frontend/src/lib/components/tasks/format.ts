@@ -10,11 +10,12 @@ export function bubbleTone(author: TaskLog["author"]): string {
     : "bg-secondary/60 text-foreground/90";
 }
 
-/** 时间线上那颗小点：轮次开始是信息色，结案成功色，阻塞警告色。 */
+/** 时间线上那颗小点：轮次开始是信息色，结案成功色，待验收与阻塞警告色。 */
 export function entryDot(kind: LogKind, reason: string | null): string {
   if (kind === "turn_started") return "bg-info";
   if (kind !== "status") return "bg-border";
   if (reason === "done") return "bg-success";
+  if (reason === "review") return "bg-warning";
   if (reason?.startsWith("blocked")) return "bg-warning";
   if (reason === "cancelled") return "bg-border";
   return "bg-primary";
@@ -28,6 +29,8 @@ export function statusPill(task: Task): string {
       : "bg-info/10 text-info";
   }
   switch (task.status) {
+    case "review":
+      return "bg-warning/10 text-warning";
     case "done":
       return "bg-success/10 text-success";
     case "cancelled":
@@ -43,6 +46,8 @@ export function accent(task: Task): string {
     return task.blocked_on === "human" ? "bg-warning" : "bg-info";
   }
   switch (task.status) {
+    case "review":
+      return "bg-warning";
     case "done":
       return "bg-success";
     case "cancelled":
@@ -124,16 +129,6 @@ export function lastLine(summary: TaskSummary): string | null {
     case "edit":
       return last.reason ? `edited ${last.reason}` : "edited";
   }
-}
-
-/**
- * 跑过但没结案：这一轮结束了、任务还开着、现在没人跑——agent 忘了声明结局，
- * 或者声明前就断了。看的是最近一条**轮次**事件（`last_turn`），不是最后一条
- * 日志：轮内 agent 还会写评论。
- */
-export function outcomeMissing(summary: TaskSummary): boolean {
-  if (summary.running) return false;
-  return summary.task.status === "open" && summary.last_turn === "turn_ended";
 }
 
 /** 详情里第 `index` 条日志属于第几轮（按正序时间线数 `turn_started`）。 */

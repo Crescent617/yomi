@@ -1994,6 +1994,16 @@ impl Kernel {
         self.tasks.assign(id, target, caller).await
     }
 
+    /// 设置跟进/验收方（owner）：只改 `owner_session_id`，不投递。
+    pub async fn task_set_owner(
+        &self,
+        id: &crate::types::TaskId,
+        owner_session_id: Option<crate::types::SessionId>,
+        caller: crate::tasks::Caller,
+    ) -> Result<crate::storage::Task> {
+        self.tasks.set_owner(id, owner_session_id, caller).await
+    }
+
     /// Feed the session-title path with a user message's own text.
     /// Channel triggers merge context blocks (history, quoted message)
     /// ahead of the user's text before handing content to the agent,

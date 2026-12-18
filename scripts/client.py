@@ -22,10 +22,10 @@ import struct
 import sys
 
 MAX_FRAME_SIZE = 8 * 1024 * 1024
-WIRE_PROTOCOL_VERSION = 35
+WIRE_PROTOCOL_VERSION = 36
 # Oldest daemon wire protocol this client interoperates with; kept in
 # sync with WIRE_MIN_COMPATIBLE_VERSION in crates/kernel/src/wire/mod.rs.
-WIRE_MIN_COMPATIBLE_VERSION = 35
+WIRE_MIN_COMPATIBLE_VERSION = 36
 
 
 def socket_path() -> str:

@@ -370,14 +370,19 @@ impl Mailbox {
         false
     }
 
-    /// 按任务撤回未消费的信封（`CancelTask`）：只动来源为 `task_id` 的
-    /// `User` / `Steer` 条目，同会话其他任务与普通消息原样保留。
-    pub async fn retract_task(&self, task_id: TaskId) -> usize {
+    /// 按任务撤回未消费的信封（`CancelTask`）：只动来源为 `task_id` 且入队时间不晚于
+    /// `cutoff` 的 `User` / `Steer` 条目，同会话其他任务、普通消息与水位之后新投的
+    /// 信封（如结案后重开）原样保留。
+    pub async fn retract_task(
+        &self,
+        task_id: TaskId,
+        cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> usize {
         let mut removed = 0;
         for q in [&self.steer, &self.normal] {
             let mut q = q.lock().await;
             let before = q.len();
-            q.retain(|e| !is_task_input(&e.input, task_id));
+            q.retain(|e| !(is_task_input(&e.input, task_id) && e.enqueued_at <= cutoff));
             removed += before - q.len();
         }
         removed

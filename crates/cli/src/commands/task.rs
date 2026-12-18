@@ -1,8 +1,9 @@
 //! `yomi task` — 任务账本的 CLI 面。
 //!
 //! 所有操作经 `KernelApi`（daemon 的 RPC），不直接碰库：任务的唯一写入口
-//! 在 daemon 里的 `TaskService`。五个子命令对应五个动作：建、看列表、
-//! 看详情、说一句、改状态。
+//! 在 daemon 里的 `TaskService`。子命令覆盖建卡（`create`）、查询（`list` /
+//! `show`）、评论（`comment`）、改文档（`update`）、状态（`status`）与改派
+//! （`assign` 改执行方、`set-owner` 改验收/跟进 owner）。
 //!
 //! 轮内身份：agent 在任务轮次里跑命令时，`YOMI_SESSION_ID` 已经由内核
 //! 注入；`comment` / `status` 缺 task id 时就靠它回查「这个会话在跑哪件
@@ -70,9 +71,9 @@ fn parse_id(raw: &str) -> Result<TaskId> {
     })
 }
 
-/// `--session` 不给值时认定的「当前会话」：agent 的 shell 带着内核注入的
-/// `YOMI_SESSION_ID`；人直接在终端敲命令时没有这个变量，退到这个目录最后用过
-/// 的会话（与 `sessions cat` 等命令同一套认定）。
+/// 只读命令（`list --session`）里裸 `--session` 认定的「当前会话」：agent 的 shell
+/// 带着内核注入的 `YOMI_SESSION_ID`；人直接在终端敲命令时没有这个变量，退到这个
+/// 目录最后用过的会话。写操作一律走 `own_session_for_write`，不做目录回退。
 async fn current_session(global: &GlobalArgs) -> Result<SessionId> {
     if let Ok(raw) = std::env::var(kernel::utils::env::YOMI_SESSION_ID) {
         let raw = raw.trim();
@@ -89,6 +90,16 @@ async fn current_session(global: &GlobalArgs) -> Result<SessionId> {
             )
         })?;
     Ok(SessionId::from(id.as_str()))
+}
+
+/// 写操作（`assign` / `set-owner`）裸 `--session` 只认 `$YOMI_SESSION_ID`：
+/// 人在终端漏写会话 id 时不能把执行方或 owner 静默改到目录最近用过的无关会话上。
+fn own_session_for_write() -> Result<SessionId> {
+    caller_session_id().ok_or_else(|| {
+        anyhow::anyhow!(
+            "no $YOMI_SESSION_ID for bare --session; pass --session <sess_…> explicitly"
+        )
+    })
 }
 
 /// 内核给 agent 的 shell 注入的 `$YOMI_SESSION_ID`（原样透传给 daemon 校验）。
@@ -118,7 +129,9 @@ async fn resolve_task_id(kernel: &RemoteKernel, given: Option<&str>) -> Result<T
         .await
         .context("Failed to resolve the current task from $YOMI_SESSION_ID")?;
     pick_task(tasks.as_ref().ok_or_else(|| {
-        anyhow::anyhow!("session {session} is not known to this daemon; pass a task id")
+        anyhow::anyhow!(
+            "session {session} is not known to this daemon; pass a task id explicitly (subagents: pass the parent session's task id)"
+        )
     })?)
 }
 
@@ -132,7 +145,7 @@ fn pick_task(tasks: &SessionTasks) -> Result<TaskId> {
     };
     match candidates.as_slice() {
         [] => anyhow::bail!(
-            "no task id given and no task is bound to this session; pass one (see `yomi task list`)"
+            "no task id given and no task is bound to this session; pass a task id explicitly (subagents: pass the parent session's task id; see `yomi task list`)"
         ),
         [only] => Ok(*only),
         many => anyhow::bail!(
@@ -152,6 +165,7 @@ pub struct CreateArgs {
     pub parent: Option<String>,
     pub project: Option<String>,
     pub assignee: Option<String>,
+    pub owner: Option<String>,
     pub source: Option<String>,
     pub start: bool,
     pub json: bool,
@@ -181,7 +195,15 @@ pub async fn create(global: &GlobalArgs, args: CreateArgs) -> Result<()> {
             },
             project_id: args.project.map(|id| ProjectId::from(id.as_str())),
             working_dir,
-            session_id: args.assignee.map(|id| SessionId::from(id.trim())),
+            session_id: args
+                .assignee
+                .map(|id| SessionId::from(id.trim()))
+                .filter(|id| !id.as_str().is_empty()),
+            owner_session_id: args
+                .owner
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .map(SessionId::from),
             caller: caller(),
             template: None,
             start: args.start,
@@ -193,9 +215,19 @@ pub async fn create(global: &GlobalArgs, args: CreateArgs) -> Result<()> {
         return Ok(());
     }
     // 一行说完：脚本与 agent 常拿第一列当编号，assignee 放末尾。
-    let note = match &task.session_id {
-        Some(session) => format!("  (assignee: {session})"),
-        None => "  (open — no assignee yet)".to_string(),
+    // `--start` 保持原格式（脚本按子串匹配）；未 `--start` 明说尚未投递，避免以为已在跑。
+    let note = if args.start {
+        match &task.session_id {
+            Some(session) => format!("  (assignee: {session})"),
+            None => "  (open — no assignee yet)".to_string(),
+        }
+    } else {
+        match &task.session_id {
+            Some(session) => format!(
+                "  (assignee: {session}; not delivered — starts on a comment from a human or non-assignee owner/creator)"
+            ),
+            None => "  (open — no assignee yet; not delivered — a comment starts delivery and creates a session)".to_string(),
+        }
     };
     println!("#{}  {}{note}", task.id, task.title);
     Ok(())
@@ -214,7 +246,7 @@ pub async fn list(
     let kernel = connect().await?;
     let status = match status {
         Some(raw) => Some(TaskStatus::parse(&raw).ok_or_else(|| {
-            anyhow::anyhow!("unknown status: {raw} (open/blocked/done/cancelled)")
+            anyhow::anyhow!("unknown status: {raw} (open/blocked/review/done/cancelled)")
         })?),
         None => None,
     };
@@ -251,12 +283,13 @@ pub async fn list(
     Ok(())
 }
 
-/// 一行一件的四个格子：两种排版共用这一份取数，只在「怎么摆」上分叉。
+/// 一行一件的格子：两种排版共用这一份取数。
 struct ListRow {
     id: String,
     status: String,
-    when: String,
+    age: String,
     title: String,
+    last: String,
 }
 
 impl ListRow {
@@ -268,18 +301,43 @@ impl ListRow {
                 (TaskStatus::Blocked, Some(on)) => format!("blocked:{}", on.as_str()),
                 (status, _) => status.as_str().to_string(),
             },
-            when: when_cell(summary),
+            age: when_cell(summary),
             title: task.title.clone(),
+            last: last_cell(summary),
         }
+    }
+}
+
+/// 最近一条非轮次日志的短摘要（多候选消歧时不用只看标题猜）。
+pub(super) fn last_cell(summary: &TaskSummary) -> String {
+    let Some(entry) = &summary.last else {
+        return String::new();
+    };
+    let raw = match entry.kind {
+        LogKind::Status if entry.body.trim().is_empty() => {
+            entry.reason.as_deref().unwrap_or("status")
+        }
+        LogKind::Comment | LogKind::Status | LogKind::Assign => entry.body.trim(),
+        LogKind::Edit => entry.reason.as_deref().unwrap_or("edited"),
+        LogKind::TurnEnded => entry.reason.as_deref().unwrap_or("turn ended"),
+        LogKind::TurnStarted => "turn started",
+    };
+    let one_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = one_line.chars();
+    let head: String = chars.by_ref().take(40).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }
 
 fn print_rows(rows: &[TaskSummary]) {
     let mut table = Table::new();
-    table.set_header(["ID", "STATUS", "LAST ACTIVITY", "TITLE"]);
+    table.set_header(["ID", "STATUS", "AGE", "TITLE", "LAST"]);
     for summary in rows {
         let row = ListRow::of(summary);
-        table.add_row([row.id, row.status, row.when, row.title]);
+        table.add_row([row.id, row.status, row.age, row.title, row.last]);
     }
     crate::output::print_table(&mut table);
 }
@@ -336,6 +394,28 @@ fn print_detail(detail: &TaskDetail) {
     }
     if let Some(creator) = &task.creator_session_id {
         println!("creator  : {creator}");
+    }
+    // owner 行格式 `owner    : <id> (...)`：冒号后首 token 恒为显式 owner 会话 id
+    //（脚本取 id：`awk -F': *' '$1=="owner"{print $2}' | awk '{print $1}'`），
+    // 失效回退与「跟随 creator」说明放括号后缀里。
+    if let Some(explicit) = &task.owner_session_id {
+        if detail.owner_session_missing {
+            match &detail.resolved_owner_session_id {
+                Some(resolved) if Some(resolved) == task.creator_session_id.as_ref() => {
+                    println!("owner    : {explicit} (missing — falling back to creator {resolved})")
+                }
+                Some(resolved) => {
+                    println!("owner    : {explicit} (missing — falls back to {resolved})")
+                }
+                None => println!("owner    : {explicit} (missing — not notified)"),
+            }
+        } else {
+            println!("owner    : {explicit}");
+        }
+    } else if let Some(creator) = &task.creator_session_id {
+        println!("owner    : {creator} (follows creator)");
+    } else {
+        println!("owner    : (none — panel review only)");
     }
     if let Some(parent) = task.parent_id {
         println!("parent   : #{parent}");
@@ -490,7 +570,7 @@ pub async fn update(
 
 /// 改绑会话：只改绑定，不投递（要跑起来就写评论）。
 pub async fn assign(
-    global: &GlobalArgs,
+    _global: &GlobalArgs,
     id: String,
     session: Option<String>,
     new: bool,
@@ -502,7 +582,7 @@ pub async fn assign(
         (Some(raw), false) => {
             let raw = raw.trim().to_string();
             let session = if raw.is_empty() {
-                current_session(global).await?
+                own_session_for_write()?
             } else {
                 SessionId::from(raw.as_str())
             };
@@ -522,7 +602,58 @@ pub async fn assign(
             .as_ref()
             .map_or("-".to_string(), ToString::to_string)
     );
-    println!("(moved — a comment from a human or the creator hands it to the agent)");
+    println!(
+        "(binding updated only: no delivery to the agent. If you claimed this task yourself, start working now and submit with `yomi task status review {} --note \"交付内容与验证结果\"`; otherwise it starts on a comment from a human or non-assignee owner/creator)",
+        task.id
+    );
+    if let Ok(detail) = kernel.task_show(&task_id).await {
+        let others: Vec<String> = detail
+            .running_sessions
+            .iter()
+            .filter(|sid| Some(*sid) != task.session_id.as_ref())
+            .map(ToString::to_string)
+            .collect();
+        if !others.is_empty() {
+            println!(
+                "(note: {} still running this task — not cancelled; their open turns can still submit review)",
+                others.join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
+pub async fn set_owner(
+    _global: &GlobalArgs,
+    id: String,
+    session: Option<String>,
+    clear: bool,
+) -> Result<()> {
+    let kernel = connect().await?;
+    let task_id = parse_id(&id)?;
+    let owner = match (session, clear) {
+        (None, true) => None,
+        (Some(raw), false) => {
+            let raw = raw.trim().to_string();
+            Some(if raw.is_empty() {
+                own_session_for_write()?
+            } else {
+                SessionId::from(raw.as_str())
+            })
+        }
+        _ => anyhow::bail!("pass exactly one of --session [<sess_…>] / --clear"),
+    };
+    let task = kernel
+        .task_set_owner(&task_id, owner, caller())
+        .await
+        .context("Failed to set the task owner")?;
+    let owner = task
+        .effective_owner()
+        .map_or("none".to_string(), ToString::to_string);
+    println!("#{}  {}  (owner: {owner})", task.id, task.title);
+    if task.effective_owner().is_none() {
+        println!("(no owner or creator session: updates are not pushed to any session; review on the Tasks panel)");
+    }
     Ok(())
 }
 
@@ -538,12 +669,15 @@ pub async fn status(
     // 两条只有 CLI 才说得出的提示；其余校验与 RPC、GUI 共用 `StatusChange::parse`。
     if status == "failed" {
         anyhow::bail!(
-            "a task has no 'failed' status — the turn's outcome is already in the log; \
-             use `done`, `blocked`, or leave it open"
+            "a task has no 'failed' status — use `yomi task status blocked <id> --on human --reason \"what blocks you\"` \
+             when you cannot continue (or need an answer), or `yomi task status review <id> --note \"deliverables so far\"` \
+             to submit results for review (omit <id> only inside an assignee's own task turn)"
         );
     }
     if TaskId::parse(&status).is_some() {
-        anyhow::bail!("the status comes first: `yomi task status done {status}`");
+        anyhow::bail!(
+            "the status comes first: `yomi task status <status> {status}` (status: open / blocked / review / done / cancelled)"
+        );
     }
     let change =
         StatusChange::parse(&status, note, on, reason).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -553,5 +687,24 @@ pub async fn status(
         .await
         .context("Failed to change the task status")?;
     println!("#{}  {}", task.id, task.status.as_str());
+    // agent shell 里贴近决策点提醒停轮（首行 `#id  status` 保持不变，不破坏脚本解析）。
+    if caller_session_id().is_some() {
+        match task.status {
+            TaskStatus::Review => println!(
+                "(submitted for review — end this turn now and wait for feedback; do not keep working on this task)"
+            ),
+            TaskStatus::Blocked => println!(
+                "(blocked — end this turn now; do not sleep or poll for unblock. New instructions arrive as new input)"
+            ),
+            TaskStatus::Done | TaskStatus::Cancelled => println!(
+                "(task closed — end this turn now; further comments are only logged and notify no one)"
+            ),
+            TaskStatus::Open => {}
+        }
+    }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "task_test.rs"]
+mod tests;
