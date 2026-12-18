@@ -65,11 +65,15 @@ use serde::{Deserialize, Serialize};
 /// 35: `ReqMethod` 的 `ChannelBind*` 变体改名为 `ChannelConnect*`（连接通道
 /// 的命名统一到 connect）——变体改名属破坏性，老端在 Hello 处快速失败，
 /// 而不是在扫码流程中间收到未知方法。同一版本里还含下面这些纯增量。
-/// 36: `TaskStatus` 新增 `review` 变体——它嵌在响应 `Task` / `TaskSummary` /
-/// `TaskDetail` 里，旧客户端按单次响应严格反序列化会失败；同时 `task status
-/// done` 收紧为 owner / creator / 人可标（执行方直接 `done` 改为报错），既有
-/// 流程语义变化。按破坏性变更抬高协议版本与兼容下限，让新旧端在 Hello 处对齐。
-/// 同一版本另含 `TaskCreate.owner_session_id`、`TaskSetOwner` 等增量。
+/// 36: `Task.status` 的类型 `storage::TaskStatus` 新增 `review` 取值——`Task` 嵌在
+/// 响应 `Task` / `TaskSummary` / `TaskDetail` 里，旧客户端按单次响应严格反序列化
+/// 会失败；同时任务权限收紧为协作护栏（`done` 限 owner / creator / 人，`open` /
+/// `cancelled` / `assign` / `set-owner` 限任务相关方，失效 `caller_session_id`
+/// 不再按人处理而是报错，人可带原因重开 `done`），既有流程语义变化。按破坏性
+/// 变更抬高协议版本与兼容下限，让新旧端在 Hello 处对齐。
+/// 同一版本另含 `TaskCreate.owner_session_id`、`TaskSetOwner` 及 `TaskDetail`
+/// 带默认值的增量字段（`owner_session_missing` / `resolved_owner_session_id` /
+/// `running_sessions`）。
 /// 另：`fs_*` 系列（远程文件系统能力）、`AgentStatus::Stopped.origin` 与
 /// `ReqMethod::channel_connect_*` 都是纯增量，不单独占版本号——新纪律即
 /// 「增量不升版，靠 Hello 窗口内的逐帧容错」。同纪律适用于：

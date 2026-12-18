@@ -221,7 +221,8 @@ async fn bound_tasks_follow_the_session_column() {
     let closed = insert(&store, closed_task).await;
     let mut done = closed.clone();
     done.set_status(TaskStatus::Done);
-    store.save_status(&done, &[]).await.unwrap();
+    let seq = store.max_activity_seq(&done.id).await.unwrap();
+    store.save_status(&done, &[], seq).await.unwrap();
 
     let listed = store.tasks_bound_to_session(&session).await.unwrap();
     assert_eq!(listed, vec![bound.id], "只看 tasks.session_id，不看轮次");
@@ -236,10 +237,12 @@ async fn save_status_leaves_closed_tasks_alone() {
 
     let mut done = item.clone();
     done.set_status(TaskStatus::Done);
+    let expected = store.max_activity_seq(&item.id).await.unwrap();
     let seqs = store
         .save_status(
             &done,
             &[TaskLog::status(item.id, LogAuthor::Human, "done", "")],
+            expected,
         )
         .await
         .unwrap();
@@ -249,6 +252,7 @@ async fn save_status_leaves_closed_tasks_alone() {
     let mut late = done.clone();
     late.set_status(TaskStatus::Blocked);
     late.blocked_on = Some(BlockedOn::Human);
+    let expected = store.max_activity_seq(&item.id).await.unwrap();
     let seqs = store
         .save_status(
             &late,
@@ -258,6 +262,7 @@ async fn save_status_leaves_closed_tasks_alone() {
                 "blocked:human",
                 "晚了",
             )],
+            expected,
         )
         .await
         .unwrap();
@@ -276,8 +281,12 @@ async fn save_status_writes_the_row_and_the_logs_in_one_transaction() {
     changed.set_status(TaskStatus::Done);
 
     let entry = TaskLog::status(item.id, LogAuthor::Human, "done", "改完了");
-    let seqs = store.save_status(&changed, &[entry]).await.unwrap();
-    let seqs = seqs.expect("未结案时正常写入");
+    let expected = store.max_activity_seq(&item.id).await.unwrap();
+    let seqs = store
+        .save_status(&changed, &[entry], expected)
+        .await
+        .unwrap()
+        .expect("未结案时正常写入");
     assert_eq!(seqs, vec![1]);
 
     let loaded = store.get_task(&item.id).await.unwrap().expect("task");
@@ -307,7 +316,8 @@ async fn saving_the_doc_does_not_clobber_a_concurrent_status_change() {
     blocked.set_status(TaskStatus::Blocked);
     blocked.blocked_on = Some(BlockedOn::Human);
     blocked.blocked_reason = Some("等我定".to_string());
-    store.save_status(&blocked, &[]).await.unwrap();
+    let seq = store.max_activity_seq(&blocked.id).await.unwrap();
+    store.save_status(&blocked, &[], seq).await.unwrap();
 
     // 拿着旧快照改标题：只该动标题那几列。
     let mut edited = stale;
@@ -335,7 +345,7 @@ async fn a_log_for_another_task_aborts_the_whole_write() {
     changed.set_status(TaskStatus::Done);
 
     let stray = TaskLog::comment(other.id, LogAuthor::Human, "串了");
-    assert!(store.save_status(&changed, &[stray]).await.is_err());
+    assert!(store.save_status(&changed, &[stray], 0).await.is_err());
 
     let loaded = store.get_task(&item.id).await.unwrap().expect("task");
     assert_eq!(loaded.status, TaskStatus::Open, "整次写入都回滚");
@@ -446,7 +456,8 @@ async fn bound_filter_lists_the_open_tasks_of_one_session() {
     // 结案那步单独走：`save_session` 只写绑定，`save_status` 才写状态。
     let mut closed = done.clone();
     closed.set_status(TaskStatus::Done);
-    store.save_status(&closed, &[]).await.unwrap();
+    let seq = store.max_activity_seq(&closed.id).await.unwrap();
+    store.save_status(&closed, &[], seq).await.unwrap();
 
     let listed = store
         .list_tasks(&TaskFilter {
@@ -555,8 +566,273 @@ async fn save_owner_writes_only_the_owner_column_and_respects_terminal() {
 
     let mut closed = loaded.clone();
     closed.set_status(TaskStatus::Done);
-    store.save_status(&closed, &[]).await.unwrap();
+    let seq = store.max_activity_seq(&closed.id).await.unwrap();
+    store.save_status(&closed, &[], seq).await.unwrap();
     closed.owner_session_id = None;
     let saved = store.save_owner(&closed, &[]).await.unwrap();
     assert!(saved.is_none(), "终态任务不再允许改 owner");
+}
+
+#[tokio::test]
+async fn save_status_cas_ignores_turn_logs_but_blocks_concurrent_activity() {
+    let store = store().await;
+    let item = insert(&store, task("CAS")).await;
+    let s = session();
+
+    let expected = store.max_activity_seq(&item.id).await.unwrap();
+    assert_eq!(expected, 0);
+    // 纯轮次开关账不改变非轮次水位：不应误伤并发的状态写入。
+    let turn_seq = store
+        .append_log(&TaskLog::turn_started(item.id, s.clone()))
+        .await
+        .unwrap();
+    store
+        .close_turn(&item.id, turn_seq, "completed")
+        .await
+        .unwrap();
+    assert_eq!(store.max_activity_seq(&item.id).await.unwrap(), 0);
+
+    // 读快照之后别人写了一条评论：晚到的状态写入必须整批回滚。
+    store
+        .append_log(&TaskLog::comment(item.id, LogAuthor::Human, "先别交"))
+        .await
+        .unwrap();
+    let mut review = item.clone();
+    review.set_status(TaskStatus::Review);
+    let written = store
+        .save_status(
+            &review,
+            &[TaskLog::status(
+                item.id,
+                LogAuthor::Agent,
+                "review",
+                "旧快照交件",
+            )],
+            expected,
+        )
+        .await
+        .unwrap();
+    assert!(written.is_none(), "并发评论之后迟到的 review 不该覆盖");
+
+    let loaded = store.get_task(&item.id).await.unwrap().unwrap();
+    assert_eq!(loaded.status, TaskStatus::Open);
+    let log = store.list_log(&item.id, 20).await.unwrap();
+    assert_eq!(log.len(), 3, "被拒的写入连日志也不追加");
+}
+
+#[tokio::test]
+async fn reopen_done_reopens_only_done_never_cancelled() {
+    let store = store().await;
+    let item = insert(&store, task("做完了")).await;
+    let mut done = item.clone();
+    done.set_status(TaskStatus::Done);
+    store
+        .save_status(
+            &done,
+            &[TaskLog::status(item.id, LogAuthor::Human, "done", "先关")],
+            0,
+        )
+        .await
+        .unwrap();
+
+    // 通用 save_status 仍然不许把 done 翻回 open。
+    let mut generic = done.clone();
+    generic.set_status(TaskStatus::Open);
+    assert!(store.save_status(&generic, &[], 1).await.unwrap().is_none());
+
+    let mut reopened = done.clone();
+    reopened.set_status(TaskStatus::Open);
+    let saved = store
+        .reopen_done(
+            &reopened,
+            &[TaskLog::status(
+                item.id,
+                LogAuthor::Human,
+                "open",
+                "还差边界测试",
+            )],
+        )
+        .await
+        .unwrap();
+    assert!(saved.is_some());
+    let loaded = store.get_task(&item.id).await.unwrap().unwrap();
+    assert_eq!(loaded.status, TaskStatus::Open);
+    assert!(loaded.closed_at.is_none());
+    // 历史里 done 记录仍在（只追加，不改写）。
+    let reasons: Vec<_> = store
+        .list_log(&item.id, 10)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == LogKind::Status)
+        .filter_map(|e| e.reason)
+        .collect();
+    assert_eq!(reasons, vec!["open", "done"]);
+
+    let other = insert(&store, task("已取消")).await;
+    let mut cancelled = other.clone();
+    cancelled.set_status(TaskStatus::Cancelled);
+    store.save_status(&cancelled, &[], 0).await.unwrap();
+    assert!(store
+        .reopen_done(&reopened_with(other.id), &[])
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store.get_task(&other.id).await.unwrap().unwrap().status,
+        TaskStatus::Cancelled
+    );
+}
+
+fn reopened_with(id: TaskId) -> Task {
+    let mut t = Task::new("x", "");
+    t.id = id;
+    t.set_status(TaskStatus::Open);
+    t
+}
+
+#[tokio::test]
+async fn envelope_queries_pick_comments_and_status_notes_beyond_turn_logs() {
+    let store = store().await;
+    let item = insert(&store, task("上下文")).await;
+    let s = session();
+
+    store
+        .append_log(&TaskLog::comment(item.id, LogAuthor::Human, "第一条评论"))
+        .await
+        .unwrap();
+    let st = store
+        .append_log(&TaskLog::status(
+            item.id,
+            LogAuthor::Agent,
+            "blocked:human",
+            "卡在凭证",
+        ))
+        .await
+        .unwrap();
+    store
+        .append_log(&TaskLog::status(item.id, LogAuthor::System, "open", ""))
+        .await
+        .unwrap();
+    // 60 条轮次与空 note 日志，足以把混合窗口（50 条）里的评论与状态说明挤光。
+    for _ in 0..60 {
+        store
+            .append_log(&TaskLog::turn_started(item.id, s.clone()))
+            .await
+            .unwrap();
+    }
+
+    let comments = store.list_comments(&item.id, 6).await.unwrap();
+    assert_eq!(comments.len(), 1);
+    assert_eq!(comments[0].body, "第一条评论");
+
+    let note = store
+        .last_status_note(&item.id, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(note.seq, st);
+    assert_eq!(note.body, "卡在凭证");
+    assert!(
+        store
+            .last_status_note(&item.id, Some(st))
+            .await
+            .unwrap()
+            .is_none(),
+        "排除触发 seq 后没有更早的非空状态说明"
+    );
+}
+
+#[tokio::test]
+async fn activity_and_order_prefer_non_turn_logs() {
+    let store = store().await;
+    let now = Utc::now();
+    let mut a0 = task("先交付后关轮");
+    a0.updated_at = now - chrono::Duration::minutes(30);
+    let a = insert(&store, a0).await;
+    let mut b0 = task("只有轮次的新卡");
+    b0.updated_at = now - chrono::Duration::minutes(10);
+    let b = insert(&store, b0).await;
+
+    let mut st = TaskLog::status(a.id, LogAuthor::Agent, "review", "交付说明 v1");
+    st.created_at = now - chrono::Duration::minutes(5);
+    store.append_log(&st).await.unwrap();
+    let mut ts = TaskLog::turn_started(a.id, session());
+    ts.created_at = now - chrono::Duration::minutes(2);
+    let ts_seq = store.append_log(&ts).await.unwrap();
+
+    let map = store.activity(&[a.id, b.id]).await.unwrap();
+    let a_act = &map[&a.id];
+    assert_eq!(
+        a_act.last.kind,
+        LogKind::Status,
+        "预览不被 turn_started 盖掉"
+    );
+    assert_eq!(a_act.last.body, "交付说明 v1");
+    assert_eq!(
+        a_act.last_turn,
+        Some(LogKind::TurnStarted),
+        "last_turn 仍反映轮次状态"
+    );
+
+    // 补上 turn_ended（更晚），预览仍保持交付说明，排序也不被收尾时间顶动。
+    store.close_turn(&a.id, ts_seq, "completed").await.unwrap();
+    let map = store.activity(&[a.id, b.id]).await.unwrap();
+    assert_eq!(map[&a.id].last.body, "交付说明 v1");
+    assert_eq!(map[&a.id].last_turn, Some(LogKind::TurnEnded));
+
+    // b 在 now-10 分钟建（updated_at），a 的非轮次动静在 now-5 分钟：
+    // 即使 a 的轮次日志更新，a 仍应排在 b 前面；只有轮次日志的任务回退到 updated_at。
+    let listed = store
+        .list_tasks(&TaskFilter {
+            limit: 10,
+            ..TaskFilter::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        listed.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![a.id, b.id]
+    );
+}
+
+#[tokio::test]
+async fn open_turn_session_survives_reassign_until_turn_closes() {
+    let store = store().await;
+    let old_s = session();
+    let new_s = session();
+    let mut item = task("改绑");
+    item.session_id = Some(old_s.clone());
+    let item = insert(&store, item).await;
+
+    let turn_seq = store
+        .append_log(&TaskLog::turn_started(item.id, old_s.clone()))
+        .await
+        .unwrap();
+
+    let mut moved = item.clone();
+    moved.session_id = Some(new_s.clone());
+    store.save_session(&moved, &[]).await.unwrap();
+
+    assert!(store
+        .has_open_turn_for_session(&item.id, &[old_s.clone()])
+        .await
+        .unwrap());
+    assert!(!store
+        .has_open_turn_for_session(&item.id, &[new_s])
+        .await
+        .unwrap());
+    assert!(!store
+        .has_open_turn_for_session(&item.id, &[])
+        .await
+        .unwrap());
+
+    store
+        .close_turn(&item.id, turn_seq, "completed")
+        .await
+        .unwrap();
+    assert!(!store
+        .has_open_turn_for_session(&item.id, &[old_s])
+        .await
+        .unwrap());
 }

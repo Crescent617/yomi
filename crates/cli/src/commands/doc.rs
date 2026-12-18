@@ -50,7 +50,7 @@ const TOPICS: &[Topic] = &[
     Topic {
         name: "tasks",
         aliases: &["task"],
-        summary: "任务账本：命令、日志与轮次、状态机、GUI",
+        summary: "任务账本与验收：create/comment/status(review/done/blocked)、owner 与 creator 分工、投递与轮次、GUI",
         content: include_str!("../../docs/tasks.md"),
     },
     Topic {

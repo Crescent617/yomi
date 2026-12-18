@@ -6,8 +6,8 @@
 use super::service::{Caller, TaskService};
 use crate::agent::AgentInput;
 use crate::permission::Level;
-use crate::storage::task::{LogAuthor, LogKind, Task, TaskLog, TaskTemplate};
-use crate::storage::NewSession;
+use crate::storage::task::{LogAuthor, Task, TaskLog, TaskStatus, TaskTemplate};
+use crate::storage::{NewSession, SessionOrigin};
 use crate::types::{ContentBlock, InputOrigin, KernelError, Result, SessionId};
 use chrono::Utc;
 use std::fmt::Write as _;
@@ -21,7 +21,7 @@ pub(super) struct Trigger<'a> {
     pub body: &'a str,
 }
 
-/// 发给 owner 的进展通知。
+/// 发给 owner 的进展/验收通知。
 pub(super) enum OwnerNotice<'a> {
     Comment {
         body: &'a str,
@@ -30,11 +30,41 @@ pub(super) enum OwnerNotice<'a> {
         note: &'a str,
         actor: &'static str,
     },
+    Blocked {
+        label: &'a str,
+        reason: &'a str,
+        actor: &'static str,
+    },
+    /// 终态（`done` / `cancelled`）状态回报：不带回复引导。
     Status {
         label: &'a str,
         note: &'a str,
         actor: &'static str,
     },
+    /// 非 owner 本人把 `review`/`blocked` 退回 `open` 时给有效 owner 的知会。
+    Reopen {
+        body: &'a str,
+        actor: &'static str,
+    },
+    /// `set-owner` 改派/恢复后给新有效 owner 的通知（让其知道接手与当前状态）。
+    OwnerChanged,
+}
+
+impl OwnerNotice<'_> {
+    /// 状态类断链（交件/阻塞没人收）需要在账本留一条系统说明，避免任务无声卡在
+    /// `review`/`blocked`；日常评论与终态知会只 `warn`，不刷账本。
+    fn is_actionable_status(&self) -> bool {
+        matches!(self, Self::Review { .. } | Self::Blocked { .. })
+    }
+}
+
+/// 通知路由解析出的目标会话。
+pub(super) struct NotifyTarget {
+    pub session_id: SessionId,
+    /// 是否来自显式 `owner_session_id`（而非跟随 creator 或回退 creator）。
+    pub is_explicit_owner: bool,
+    /// 显式 owner 会话已不存在、回退到 creator 时记录原 owner id。
+    pub fell_back_from: Option<SessionId>,
 }
 
 /// 历史评论在信封里占一行：多行文本会把列表的破折号打断。
@@ -43,7 +73,7 @@ fn one_line(text: &str) -> String {
 }
 
 /// 校验后的调用方：`session` 是调用会话本身，`actor` 是任务归属会话
-/// （子代理归到父会话；普通会话两者相同；旧客户端无会话时均为 `None`）。
+/// （子代理归到父会话；普通会话两者相同；无会话调用方为 `None`）。
 pub(super) struct ResolvedCaller {
     pub author: LogAuthor,
     pub session: Option<SessionId>,
@@ -56,46 +86,68 @@ pub(super) fn matches_session(target: Option<&SessionId>, caller: &ResolvedCalle
     target.is_some() && (target == caller.actor.as_ref() || target == caller.session.as_ref())
 }
 
+/// 一次操作对某任务的各方角色（全部走同一套归属口径，权限与信封文案共用）。
+pub(super) struct TaskRoles {
+    pub is_human: bool,
+    pub is_assignee: bool,
+    /// 当前绑定执行方之外的会话仍持有本任务未收口轮次（`assign` 改绑后的旧轮）。
+    pub is_open_turn: bool,
+    pub is_creator: bool,
+    pub is_owner: bool,
+}
+
+impl TaskRoles {
+    pub fn can_done(&self) -> bool {
+        self.is_human || self.is_creator || self.is_owner
+    }
+
+    /// 任务相关方（含执行方本人；纯路人第三方 agent 为 false）。
+    pub fn is_participant(&self) -> bool {
+        self.can_done() || self.is_assignee
+    }
+}
+
 impl TaskService {
-    /// 解析调用方身份：`session_id` 属于本 daemon 即为 agent；失效会话按人
-    /// 处理；未传会话时沿用旧客户端显式给的 `fallback_author`（缺省人）。
+    /// 解析调用方身份：传了 `session_id` 就必须属于本 daemon，否则报错拒绝
+    /// （fail-closed：失效的 `$YOMI_SESSION_ID` 不能升级成人权限）；未传会话时
+    /// 沿用旧客户端显式给的 `fallback_author`（缺省人）。
     /// 子代理代表父会话行事（子代理不能再派生子代理，至多一层）：归属、
-    /// 回报与取消都记到父会话；若任务直接绑在子代理会话上，`is_assignee`
-    /// 仍认它本人，避免自取消。
+    /// 回报与取消都记到父会话（`actor`）；`is_assignee` 另认 `session` 本人，
+    /// 使任务直绑子代理会话时子代理本人也是执行方。
     pub(super) async fn resolve_caller(&self, caller: Caller) -> Result<ResolvedCaller> {
-        let Some(sid) = caller.session_id else {
+        let raw_sid = caller
+            .session_id
+            .as_ref()
+            .map(|s| s.as_str().trim())
+            .filter(|s| !s.is_empty());
+        let Some(raw_sid) = raw_sid else {
             return Ok(ResolvedCaller {
                 author: caller.fallback_author.unwrap_or(LogAuthor::Human),
                 session: None,
                 actor: None,
             });
         };
-        Ok(match self.sessions.get(&sid).await? {
-            Some(info) => {
-                let actor = match (info.origin, info.parent_id) {
-                    (crate::storage::SessionOrigin::Subagent, Some(parent)) => parent,
-                    _ => sid.clone(),
-                };
-                ResolvedCaller {
-                    author: LogAuthor::Agent,
-                    session: Some(sid),
-                    actor: Some(actor),
-                }
-            }
-            None => ResolvedCaller {
-                author: LogAuthor::Human,
-                session: None,
-                actor: None,
-            },
+        let sid = SessionId::from(raw_sid);
+        let info = self.sessions.get(&sid).await?.ok_or_else(|| {
+            KernelError::Task(format!(
+                "caller session {sid} does not exist; pass a valid session id, or omit it if you are a human"
+            ))
+        })?;
+        let actor = match (info.origin, info.parent_id) {
+            (SessionOrigin::Subagent, Some(parent)) => parent,
+            _ => sid.clone(),
+        };
+        Ok(ResolvedCaller {
+            author: LogAuthor::Agent,
+            session: Some(sid),
+            actor: Some(actor),
         })
     }
 
-    /// 评论或状态操作是否来自执行方本人（含代表父会话行事的子代理，以及
-    /// 直接绑定的子代理会话）。旧客户端只传 `author=agent` 而没有会话 id 时
-    /// 按执行方处理：这种调用几乎都来自任务轮内的 shell，若按第三方处理会
-    /// 按执行方处理：这种调用几乎都来自任务轮内的 shell，评论仍能发到 owner；
-    /// 代价是它不能自行 `done`，只能交 `review`。旧端 owner 评论会少一次
-    /// 直接纠偏，走普通评论路径。
+    /// 评论或状态操作是否来自当前绑定的执行方（含代表父会话行事的子代理，以及
+    /// 直接绑定的子代理会话本身）。旧客户端只传 `author=agent` 而无会话 id 时按
+    /// 执行方处理（这种调用几乎都来自任务轮内 shell；它没有 `done` 权，只能交
+    /// `review` 或写评论回报 owner）。
     pub(super) fn is_assignee(task: &Task, caller: &ResolvedCaller) -> bool {
         if caller.author != LogAuthor::Agent {
             return false;
@@ -105,6 +157,50 @@ impl TaskService {
         };
         let bound = task.session_id.as_ref();
         bound == Some(raw) || bound == caller.actor.as_ref()
+    }
+
+    /// 汇总调用方在本任务上的全部角色（需要时查一次未收口轮次表）。
+    pub(super) async fn roles(&self, task: &Task, caller: &ResolvedCaller) -> Result<TaskRoles> {
+        let is_assignee = Self::is_assignee(task, caller);
+        let is_open_turn = if is_assignee {
+            false
+        } else {
+            let mut candidates: Vec<SessionId> = Vec::new();
+            for sid in [&caller.session, &caller.actor].into_iter().flatten() {
+                if !candidates.contains(sid) {
+                    candidates.push(sid.clone());
+                }
+            }
+            self.store
+                .has_open_turn_for_session(&task.id, &candidates)
+                .await?
+        };
+        Ok(TaskRoles {
+            is_human: caller.author == LogAuthor::Human,
+            is_assignee,
+            is_open_turn,
+            is_creator: matches_session(task.creator_session_id.as_ref(), caller),
+            is_owner: matches_session(task.effective_owner(), caller),
+        })
+    }
+
+    /// 校验 owner 目标会话：必须存在且是顶层会话（子代理会话不能做 owner：
+    /// 它的文本回复会孤儿转给父会话，而权限主体又对不上，三方错位）。
+    pub(super) async fn validate_owner_session(&self, owner: &SessionId) -> Result<()> {
+        if owner.is_subagent() {
+            return Err(KernelError::Task(format!(
+                "owner must be a top-level session, not a subagent session ({owner}); pass its parent session instead"
+            )));
+        }
+        match self.sessions.get(owner).await? {
+            Some(info) if info.origin == SessionOrigin::Subagent => {
+                Err(KernelError::Task(format!(
+                    "owner must be a top-level session, not a subagent session ({owner}); pass its parent session instead"
+                )))
+            }
+            Some(_) => Ok(()),
+            None => Err(KernelError::Task(format!("session {owner} does not exist"))),
+        }
     }
 
     /// 状态操作者在回报里的称呼。
@@ -121,16 +217,17 @@ impl TaskService {
             LogAuthor::Human => "人",
             LogAuthor::Agent if is_owner => "owner",
             LogAuthor::Agent if is_creator => "creator",
-            LogAuthor::Agent => "第三方 agent",
+            LogAuthor::Agent => "agent",
             LogAuthor::System => "系统",
         }
     }
 
     /// 把任务投给它的 assignee。会话不存在就按模板建一个。返回重读过的任务
     /// （首投会把新会话 id 写回去）。
-    /// `steer = true`（人/owner/creator 评论）：同任务运行中纠偏当前轮，异任务或
-    /// 空闲起新轮并记轮次；`false`（`create --start` / 直接 `status open`）：
-    /// 排入普通队列，逐件独立开轮。调用方须先在账本提交后 `notify_changed`。
+    /// `steer = true`（人/owner/creator 评论、`status open` 重开）：同任务运行中
+    /// 纠偏当前轮，异任务或空闲起新轮并记轮次，且能唤醒 `sleep`；
+    /// `false`（`create --start`）：排入普通队列逐件独立开轮，不提前唤醒 `sleep`。
+    /// 调用方须先在账本提交后 `notify_changed`。
     pub(super) async fn deliver(
         &self,
         task: &Task,
@@ -242,32 +339,74 @@ impl TaskService {
         Ok(id)
     }
 
+    /// 解析通知投递目标：显式 owner 存活用它；显式 owner 已不存在而 creator
+    /// 存活则回退给 creator（仍只发一个会话）；显式 owner 为空则用存活的 creator。
+    /// 都不存活返回 `None`（owner 不做空白重建：重建出的会话没有原渠道绑定与上下文）。
+    pub(super) async fn resolve_notify_target(&self, task: &Task) -> Result<Option<NotifyTarget>> {
+        if let Some(owner) = &task.owner_session_id {
+            if self.sessions.get(owner).await?.is_some() {
+                return Ok(Some(NotifyTarget {
+                    session_id: owner.clone(),
+                    is_explicit_owner: true,
+                    fell_back_from: None,
+                }));
+            }
+            tracing::warn!(task = %task.id, owner = %owner, "explicit owner session no longer exists");
+            if let Some(creator) = &task.creator_session_id {
+                if creator != owner && self.sessions.get(creator).await?.is_some() {
+                    tracing::warn!(task = %task.id, creator = %creator, "falling back task notifications to creator");
+                    return Ok(Some(NotifyTarget {
+                        session_id: creator.clone(),
+                        is_explicit_owner: false,
+                        fell_back_from: Some(owner.clone()),
+                    }));
+                }
+            }
+            return Ok(None);
+        }
+        if let Some(creator) = &task.creator_session_id {
+            if self.sessions.get(creator).await?.is_some() {
+                return Ok(Some(NotifyTarget {
+                    session_id: creator.clone(),
+                    is_explicit_owner: false,
+                    fell_back_from: None,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     /// 向有效 owner 回报执行方的评论或状态变化（无任务 origin 的 `Steer`，
-    /// 不污染 owner 的轮次账）。通知失败只记 `warn`，不影响已落库的账本。
+    /// 不污染 owner 的轮次账）。`caller_session` 传实际操作会话（`caller.session`，
+    /// 不折算父会话——直绑子代理的任务操作者是子代理，owner 是它的父会话时仍应送达）。
+    /// 通知失败或目标不可达只记 `warn`（状态类断链另在账本留一条系统说明），
+    /// 不影响已落库的账本。
     pub(super) async fn notify_owner(
         &self,
         task: &Task,
-        actor_session: Option<&SessionId>,
+        caller_session: Option<&SessionId>,
         notice: OwnerNotice<'_>,
     ) {
-        let Some(owner) = task.effective_owner() else {
-            return;
-        };
-        if Some(owner) == task.session_id.as_ref() || Some(owner) == actor_session {
-            return;
-        }
-        match self.sessions.get(owner).await {
-            Ok(Some(_)) => {}
-            Ok(None) => return,
+        let target = match self.resolve_notify_target(task).await {
+            Ok(t) => t,
             Err(e) => {
                 tracing::warn!(task = %task.id, "cannot check owner session: {e}");
-                return;
+                None
             }
+        };
+        let Some(target) = target else {
+            self.note_unreachable_owner(task, &notice).await;
+            return;
+        };
+        if Some(&target.session_id) == task.session_id.as_ref()
+            || Some(&target.session_id) == caller_session
+        {
+            return;
         }
-        let text = match notice {
+        let body = match &notice {
             OwnerNotice::Comment { body } => {
                 format!(
-                    "[task #{}] {} — 执行方评论：\n{body}\n\n（补充指示或要求修改用 `yomi task comment {} \"...\"`，会直接投给执行方。）",
+                    "[task #{}] {} — 执行方评论：\n{body}\n\n（补充指示或要求修改用 `yomi task comment {} \"修改意见\"` 投给执行方；任务处于 blocked 或 review 时会先退回 open。只是进展知会时无需回复确认。）",
                     task.id, task.title, task.id
                 )
             }
@@ -281,8 +420,31 @@ impl TaskService {
                 }
                 let _ = write!(
                     text,
-                    "\n\n当前为 review（非终态）。对照任务正文的完成标准验收：确认完成用 `yomi task status done {} --note \"...\"`；需要修改或继续推进用 `yomi task comment {} \"...\"`（会自动回到 open 并投给执行方）。若完成标准不明确，先确认再决定是否结案。",
-                    task.id, task.id
+                    "\n\n当前为 review（非终态，本条为任务系统通知）。先运行 `yomi task show {id}` 核对正文完成标准与最近日志再验收：\n\
+                     通过结案：`yomi task status done {id} --note \"验收结论\"`\n\
+                     退回修改：`yomi task comment {id} \"修改要求\"`（你的评论会退回 open 并投给执行方）\n\
+                     完成标准不清楚时先别标 done：缺交付细节就 comment 让执行方补充（会退回 open）；属于人要拍板的验收标准，不要直接用 comment 问执行方——在最终回复里写明待确认问题（若本会话绑定了聊天渠道会发到该聊天），或请 creator 会话转达（`post_message`，agent_id 填 creator 会话 id）。无人在线确认前保持 review。\n\
+                     （本条为 Steer 通知，不记任务轮次；请在当前轮内处理或转交。）",
+                    id = task.id
+                );
+                text
+            }
+            OwnerNotice::Blocked {
+                label,
+                reason,
+                actor,
+            } => {
+                let mut text = format!(
+                    "[task #{}] {} — {actor}报阻塞（状态 → {label}）",
+                    task.id, task.title
+                );
+                if !reason.is_empty() {
+                    let _ = write!(text, "：\n{reason}");
+                }
+                let _ = write!(
+                    text,
+                    "\n\n若你能回答或协调解锁，用 `yomi task comment {} \"回答/指示\"`（会把任务退回 open 并投给执行方，直接在当前聊天里回复不会送达执行方）。若只是知会或需要别人处理，忽略本条、不必回复确认。",
+                    task.id
                 );
                 text
             }
@@ -296,21 +458,92 @@ impl TaskService {
                 }
                 text
             }
+            OwnerNotice::Reopen { body, actor } => {
+                format!(
+                    "[task #{}] {} — {actor}退回继续处理（状态 → open）：\n{body}\n\n（任务已重新投给执行方；详情见 `yomi task show {id}`。本条仅为知会，不用回复。）",
+                    task.id,
+                    task.title,
+                    id = task.id
+                )
+            }
+            OwnerNotice::OwnerChanged => {
+                let mut text = format!(
+                    "[task #{}] {} — 你已被设为 owner（跟进/验收方，当前状态：{}）。",
+                    task.id,
+                    task.title,
+                    task.status.as_str()
+                );
+                match task.status {
+                    TaskStatus::Review => {
+                        let _ = write!(
+                            text,
+                            "任务正在待验收：先运行 `yomi task show {id}` 核对正文完成标准与日志；通过用 `yomi task status done {id} --note \"验收结论\"`，退回修改用 `yomi task comment {id} \"修改要求\"`（你的评论会退回 open 并投给执行方）。",
+                            id = task.id
+                        );
+                    }
+                    TaskStatus::Blocked => {
+                        let _ = write!(
+                            text,
+                            "任务当前阻塞中：用 `yomi task show {id}` 看阻塞原因，能回答或协调解锁就用 `yomi task comment {id} \"回答/指示\"`（会退回 open 并投给执行方）。",
+                            id = task.id
+                        );
+                    }
+                    _ => {
+                        let _ = write!(
+                            text,
+                            "执行方的评论与状态变化会回报给你；详情见 `yomi task show {id}`。",
+                            id = task.id
+                        );
+                    }
+                }
+                text
+            }
+        };
+        let text = match &target.fell_back_from {
+            Some(prev) => format!(
+                "（显式 owner 会话 {prev} 已不存在，本条暂发 creator；可用 `yomi task set-owner {id} --session <新会话>` 改派 owner）\n\n{body}",
+                id = task.id
+            ),
+            None => body,
         };
         if let Err(e) = self.input_bus.publish(
-            owner.clone(),
+            target.session_id.clone(),
             AgentInput::steer(vec![ContentBlock::Text { text }]),
         ) {
-            tracing::warn!(task = %task.id, owner = %owner, "failed to notify owner: {e}");
+            tracing::warn!(task = %task.id, owner = %target.session_id, "failed to notify owner: {e}");
         }
     }
 
-    /// 非执行方把任务改为终态时，定向停掉这条任务。
+    /// owner 不可达时在账本留一条系统说明（只针对交件/阻塞这类等人处理的断链），
+    /// 打开面板或 `task show` 能直接看到为什么没人收到通知。
+    async fn note_unreachable_owner(&self, task: &Task, notice: &OwnerNotice<'_>) {
+        if !notice.is_actionable_status() {
+            return;
+        }
+        tracing::warn!(task = %task.id, "owner unreachable: status notification not delivered to any session");
+        let entry = TaskLog::comment(
+            task.id,
+            LogAuthor::System,
+            format!(
+                "本次状态回报未推送给任何会话（没有存活的 owner/creator 会话）；请在面板处理，或用 `yomi task set-owner {} --session <会话>` 指定有效 owner。",
+                task.id
+            ),
+        );
+        if let Err(e) = self.store.append_log(&entry).await {
+            tracing::warn!(task = %task.id, "failed to log unreachable owner note: {e}");
+        } else {
+            self.notify_changed(task.id);
+        }
+    }
+
+    /// 定向处理任务关联的轮次与排队信封：撤回未消费信封，并按 `stop_running`
+    /// 决定是否停当前在跑轮次。
     ///
     /// 目标取内存中「正在跑该任务的会话」与「还留着该任务未消费信封的
-    /// 会话」，再加上当前绑定会话（兜底）。`CancelTask` 只撤回本任务的
-    /// 排队信封，且仅在在跑轮次属于本任务时才停轮，不误伤同会话其他任务。
-    pub(super) async fn cancel_task_turn(&self, task: &Task) {
+    /// 会话」，再加上当前绑定会话（兜底）。只动本任务，不误伤同会话其他任务。
+    /// `stop_running = false` 用于 `review → done`（执行方交件后仍在写收尾话，
+    /// 让它正常说完；`turn_ended` 仍按原轮 `completed` 收口）。
+    pub(super) async fn cancel_task_turn(&self, task: &Task, stop_running: bool) {
         let mut targets: Vec<SessionId> = match self.runtime() {
             Some(runtime) => runtime.cancel_targets(&task.id).await,
             None => Vec::new(),
@@ -325,7 +558,10 @@ impl TaskService {
                 .input_bus
                 .publish(
                     session_id.clone(),
-                    AgentInput::CancelTask { task_id: task.id },
+                    AgentInput::CancelTask {
+                        task_id: task.id,
+                        stop_running,
+                    },
                 )
                 .is_err()
             {
@@ -334,9 +570,33 @@ impl TaskService {
         }
     }
 
-    /// 任务信封：正文 + 本轮触发输入 + 最近评论 + 带编号的收尾命令。
+    /// 执行会话自己是否有 `done` 资格（与 `status done` 的 `can_done` 完全同口径：
+    /// 子代理经 `actor` 匹配父会话 creator / 有效 owner）。
+    async fn session_can_done(&self, task: &Task, sid: &SessionId) -> Result<bool> {
+        let actor = match self.sessions.get(sid).await? {
+            Some(info) => match (info.origin, info.parent_id) {
+                (SessionOrigin::Subagent, Some(parent)) => parent,
+                _ => sid.clone(),
+            },
+            None => sid.clone(),
+        };
+        let caller = ResolvedCaller {
+            author: LogAuthor::Agent,
+            session: Some(sid.clone()),
+            actor: Some(actor),
+        };
+        Ok(matches_session(task.creator_session_id.as_ref(), &caller)
+            || matches_session(task.effective_owner(), &caller))
+    }
+
+    /// 任务信封：正文 + 本轮触发输入 + 最近评论 + 最近一条状态说明 + 上一轮结局
+    /// + 与实际通知效果一致的收尾命令。
     async fn envelope(&self, task: &Task, trigger: Option<&Trigger<'_>>) -> Result<String> {
-        let log = self.store.list_log(&task.id, 50).await?;
+        // 评论与状态说明各走专用查询：纯轮次/状态日志再多也不会把评论挤光。
+        let comments = self
+            .store
+            .list_comments(&task.id, ENVELOPE_COMMENTS + 1)
+            .await?;
         let turns = self.store.turn_count(&task.id).await?;
         let mut text = format!("[task #{}] {}\n", task.id, task.title);
         let body = task.body.trim();
@@ -351,9 +611,8 @@ impl TaskService {
 
         // trigger 已经在上面单独列了，按 seq 从历史里排掉——不能假设它是
         // 「最新一条评论」：投递之前 agent 可能又写了一条。
-        let history: Vec<&TaskLog> = log
+        let history: Vec<&TaskLog> = comments
             .iter()
-            .filter(|entry| entry.kind == LogKind::Comment && !entry.body.trim().is_empty())
             .filter(|entry| trigger.is_none_or(|trigger| entry.seq != trigger.seq))
             .take(ENVELOPE_COMMENTS)
             .collect();
@@ -362,8 +621,24 @@ impl TaskService {
             for entry in history.iter().rev() {
                 let who = match entry.author {
                     LogAuthor::Human => "人",
-                    LogAuthor::Agent => "agent",
                     LogAuthor::System => "系统",
+                    LogAuthor::Agent => {
+                        if entry.session_id.is_some()
+                            && entry.session_id.as_ref() == task.session_id.as_ref()
+                        {
+                            "你（执行方）"
+                        } else if entry.session_id.is_some()
+                            && entry.session_id.as_ref() == task.effective_owner()
+                        {
+                            "owner"
+                        } else if entry.session_id.is_some()
+                            && entry.session_id.as_ref() == task.creator_session_id.as_ref()
+                        {
+                            "creator"
+                        } else {
+                            "agent"
+                        }
+                    }
                 };
                 let _ = writeln!(
                     text,
@@ -372,6 +647,22 @@ impl TaskService {
                     one_line(entry.body.trim())
                 );
             }
+        }
+        // 交付说明 / 阻塞原因 / 重开说明都写在 status 日志 body 里（不在评论表）：
+        // 换会话、会话被删重建或压缩后，上轮交付与阻塞上下文靠这段兜底找回。
+        // 排除本轮 trigger 对应的 seq，避免同一句 note 打印两遍。
+        if let Some(st) = self
+            .store
+            .last_status_note(&task.id, trigger.map(|t| t.seq))
+            .await?
+        {
+            let _ = write!(
+                text,
+                "\n最近一条状态说明（status → {}，{}）：\n{}\n",
+                st.reason.as_deref().unwrap_or(""),
+                st.created_at.format("%m-%d %H:%M"),
+                st.body.trim()
+            );
         }
         // 单独查最近一次收口：日志窗口有限，一轮里写了五十条评论时
         // 在窗口里找会指到更早那一轮，agent 就照着错的结局说话。
@@ -383,37 +674,61 @@ impl TaskService {
             );
         }
         let id = task.id;
-        let contact = if task
-            .owner_session_id
-            .as_ref()
-            .is_some_and(|o| Some(o) != task.session_id.as_ref())
-        {
-            "联系 owner"
-        } else if task
-            .creator_session_id
-            .as_ref()
-            .is_some_and(|c| Some(c) != task.session_id.as_ref())
-        {
-            "联系发起方"
-        } else {
-            "记在账本，由人在面板查看"
+        // 通知效果按真实路由算（含显式 owner 缺失回退 creator、owner==执行方自跳过），
+        // 不说「联系发起方」却谁都不发的误导话。
+        let notify_label: Option<&'static str> = match self.resolve_notify_target(task).await? {
+            Some(t) if Some(&t.session_id) != task.session_id.as_ref() => {
+                Some(if t.is_explicit_owner {
+                    "owner"
+                } else {
+                    "creator（发起方）"
+                })
+            }
+            _ => None,
         };
-        // 执行会话自己兼为 creator 或有效 owner 时（自派，或把 owner 设成执行方），
-        // 它才有资格直接 done；普通派单只给 review / blocked / comment 三个出口。
-        let assignee_can_done = task.session_id.as_ref().is_some_and(|sid| {
-            Some(sid) == task.creator_session_id.as_ref() || task.effective_owner() == Some(sid)
-        });
-        if assignee_can_done {
-            let _ = write!(
-                text,
-                "\n此前已跑 {turns} 轮。一轮结束不等于任务完成；整体目标和正文的完成标准都已满足才报 done，只做了一部分用 review 或 comment：\n  yomi task status done {id} --note \"对照完成标准的结果与验证\"\n  yomi task status review {id} --note \"阶段性交付内容与下一步\"   （交中间成果、想让人或 owner 先看时）\n  yomi task status blocked {id} --on human --reason \"卡在什么上\"   （--on 取 human / dependency / environment）\n\n只是中途知会进展时，用 `yomi task comment {id} \"...\"` {contact}，发完在当前轮继续干。长材料写进文件并给路径；同会话多件任务见 `yomi task list --session --active`。\n"
-            );
+        let review_effect = match notify_label {
+            Some(who) => format!("通知 {who}，提交后结束本轮等反馈"),
+            None if task.owner_session_id.is_some()
+                && task.owner_session_id.as_ref() == task.session_id.as_ref() =>
+            {
+                "owner 是你自己（不另发通知），提交后结束本轮".to_string()
+            }
+            None => "不通知任何会话，留在 review 等人查看，提交后结束本轮".to_string(),
+        };
+        let comment_effect = match notify_label {
+            Some(who) => format!("通知 {who}"),
+            None => "只记账、不推送".to_string(),
+        };
+
+        // 执行会话自己兼为 creator 或有效 owner（含子代理代表父会话）时，它才有资格
+        // 直接 done；普通派单只给 review / blocked / comment 三个出口，且不出现
+        // `yomi task status done` 完整命令串（防模型照抄）。
+        let assignee_can_done = match task.session_id.as_ref() {
+            Some(sid) => self.session_can_done(task, sid).await?,
+            None => false,
+        };
+        let headline = if assignee_can_done {
+            "整体目标和完成标准都满足才报 done：".to_string()
         } else {
-            let _ = write!(
-                text,
-                "\n此前已跑 {turns} 轮。一轮结束不等于任务完成。交阶段成果或整体验收用下面的 review 命令，提交后结束本轮、等待验收（done 由 owner 或 creator 设置，不能由你直接标 done）：\n  yomi task status review {id} --note \"交付内容与验证结果\"\n  yomi task status blocked {id} --on human --reason \"卡在什么上\"   （--on 取 human / dependency / environment，仅在确实无法继续时用）\n\n只是中途汇报进展、不需要等回复时，用 `yomi task comment {id} \"...\"` {contact}，发完在当前轮继续干，不要因汇报结束本轮。note 和评论里写摘要与路径，长材料写进文件；同会话多件任务见 `yomi task list --session --active`。\n"
-            );
+            "done 由 owner、creator 或人标，你不能直接标 done：".to_string()
+        };
+        text.push_str(&format!(
+            "\n此前已跑 {turns} 轮。一轮结束不等于任务完成；{headline}\n"
+        ));
+        if assignee_can_done {
+            text.push_str(&format!(
+                "  yomi task status done {id} --note \"对照完成标准的结果与验证\"   （整体目标与完成标准都满足时结案）\n"
+            ));
         }
+        text.push_str(&format!(
+            "  yomi task status review {id} --note \"交付内容与验证结果\"   （交成果/阶段成果等验收；{review_effect}）\n"
+        ));
+        text.push_str(&format!(
+            "  yomi task status blocked {id} --on human --reason \"卡在什么上\"   （需要对方回答、拍板或外部恢复才能继续才用；--on 取 human / dependency / environment；报完结束本轮、别 sleep 或轮询）\n"
+        ));
+        text.push_str(&format!(
+            "\n不需要等回复且本轮继续干时用 `yomi task comment {id} \"进展摘要\"`（{comment_effect}），发完接着干、别结束本轮。交付与验证结论写进 note（最终回复不进通知/账本），长材料写文件留路径。完整历史见 `yomi task show {id}`；同会话任务见 `yomi task list --session --active`。\n"
+        ));
         Ok(text)
     }
 }

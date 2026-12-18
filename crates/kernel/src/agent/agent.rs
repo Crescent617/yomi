@@ -52,9 +52,13 @@ pub enum AgentInput {
         content: Vec<ContentBlock>,
         origin: Option<crate::types::InputOrigin>,
     },
-    /// 按任务定向取消：只撤回该任务的排队/待注入信封；仅当在跑轮次属于该
-    /// 任务时停轮，保留同会话其他排队输入（区别于会话级 `Cancel`）。
-    CancelTask { task_id: crate::types::TaskId },
+    /// 按任务定向取消：撤回该任务的排队/待注入信封；`stop_running` 为真且当前
+    /// 在跑轮次属于该任务时才停轮，保留同会话其他排队输入（区别于会话级 `Cancel`）。
+    /// `review → done` 传 `false`：执行方交件后的收尾话让它正常说完，只撤未跑信封。
+    CancelTask {
+        task_id: crate::types::TaskId,
+        stop_running: bool,
+    },
     /// Ephemeral side question payload (bus-side only): the conductor
     /// answers it directly off a read-only snapshot of public sources
     /// (see `kernel::btw`); the agent never sees this variant.
@@ -1033,7 +1037,8 @@ impl Agent {
     /// 开轮时登记任务轮次（`User` 与带任务来源的空闲 `Steer` 共用）：
     /// 先同步 `turn_origin`（输入已离开 mailbox，`CancelTask` 据此认领在跑
     /// 轮次），再记 `turn_started` 并把序号写回 origin。
-    /// 返回 `false` 表示任务已结案，调用方应丢弃该输入、不再执行。
+    /// 返回 `false` 表示任务已结案或正处于 `review` 待验收，调用方丢弃该输入、
+    /// 不再执行。
     async fn track_turn_start(&mut self, mut origin: Option<crate::types::InputOrigin>) -> bool {
         self.auto_continue_used = false;
         let task_id = match &origin {
@@ -1049,7 +1054,7 @@ impl Agent {
             .await;
             let seq = match started {
                 Ok(crate::tasks::TurnStart::Closed) => {
-                    // 结案与入队并发时信箱可能没撤到：已结案任务不执行。
+                    // 结案/进 review 与入队并发时信箱可能没撤到：不执行已暂停或结案任务的旧信封。
                     self.set_turn_origin(None);
                     return false;
                 }

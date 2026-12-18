@@ -1631,9 +1631,9 @@ export interface TaskLog {
 
 export interface TaskSummary {
   task: Task;
-  /** 最后一条日志（任何种类）。 */
+  /** 最近一条非轮次日志，全是轮次日志时回退最新日志。 */
   last: TaskLog | null;
-  /** 最近一条**轮次**事件：判断「跑过但没结案」要它，不能用 `last`。 */
+  /** 最近一条**轮次**事件（`turn_started` / `turn_ended`）。 */
   last_turn: LogKind | null;
   running: boolean;
   /** 这一轮的开始时间；running 为真时才有。 */
@@ -1649,6 +1649,9 @@ export interface TaskDetail {
   turns: number;
   /** 日志还有更早的没带回来（后端窗口之外的）。 */
   log_truncated: boolean;
+  owner_session_missing?: boolean;
+  resolved_owner_session_id?: string | null;
+  running_sessions?: string[];
 }
 
 /** 各状态的条数：面板的 tab 计数与标题用。 */

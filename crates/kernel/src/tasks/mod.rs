@@ -31,7 +31,7 @@ use crate::types::{SessionId, TaskId};
 pub enum TurnStart {
     /// 可以开轮：`Some(seq)` 为 `turn_started` 序号，存储故障降级为 `None`。
     Started(Option<i64>),
-    /// 任务已结案或不存在：丢弃该输入，不再执行。
+    /// 任务已结案、处于 `review` 待验收，或不存在：丢弃该输入，不再执行。
     Closed,
 }
 
