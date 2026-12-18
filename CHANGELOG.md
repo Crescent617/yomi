@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.20] - 2026-12-18
+
+### Removed
+
+- 移除 `todo` 待办工具（模型不再创建和更新会话待办清单），并移除 `[features]` 的 `todo_tool` 开关与自动待办提醒注入。
+- 新会话的界面待办列表保持为空，历史会话已有的待办数据仍可正常读取和清理。
+- 旧配置中的 `todo_tool` 项会被自动忽略，不会导致配置加载失败。
+
 ## [0.13.19] - 2026-12-18
 
 ### Added
