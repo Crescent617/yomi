@@ -4,12 +4,14 @@
 //! 轮次、耗时、结局都从日志里数得出来，不需要第二个状态机。
 //!
 //! 设计要点（`docs/design/task-system.md`）：
-//! - task 状态只有 `open` / `blocked` / `done` / `cancelled`；「正在做」
+//! - task 状态有 `open` / `blocked` / `review` / `done` / `cancelled`；「正在做」
 //!   （`running`）是纯内存状态，由 `Conductor` 按活跃 agent 的当前轮次给出，
 //!   落库的 `turn_started → turn_ended` 只作轮次历史账（轮次按 `ref_seq`
 //!   配对，不靠「最后一条日志」猜：轮内还有评论与状态日志）。
 //! - 状态只由人和 agent 显式改；日志只追加，永不改写。
-//! - `blocked` 是唯一带附加信息的状态：`blocked_on` 说卡在谁身上。
+//! - `blocked` 是唯一带阻塞信息的状态：`blocked_on` 说卡在谁身上。
+//! - `review` 是执行方提交交付、等待验收的非终态；`owner_session_id` 是当前
+//!   跟进与验收的会话，为空时跟随 `creator_session_id`。
 
 use crate::types::{ProjectId, Result, SessionId, TaskId};
 use async_trait::async_trait;
@@ -25,6 +27,8 @@ pub const MAX_SUBTASK_DEPTH: usize = 2;
 pub enum TaskStatus {
     Open,
     Blocked,
+    /// 执行方提交交付、等待 owner / creator / 人验收；非终态。
+    Review,
     Done,
     Cancelled,
 }
@@ -34,6 +38,7 @@ impl TaskStatus {
         match self {
             Self::Open => "open",
             Self::Blocked => "blocked",
+            Self::Review => "review",
             Self::Done => "done",
             Self::Cancelled => "cancelled",
         }
@@ -43,6 +48,7 @@ impl TaskStatus {
         match s {
             "open" => Some(Self::Open),
             "blocked" => Some(Self::Blocked),
+            "review" => Some(Self::Review),
             "done" => Some(Self::Done),
             "cancelled" => Some(Self::Cancelled),
             _ => None,
@@ -272,9 +278,12 @@ pub struct Task {
     #[serde(default)]
     pub session_id: Option<SessionId>,
     /// 发起方会话（creator）：agent 创建时记录，人经 GUI/终端创建为 `None`。
-    /// 创建后不变；assignee 评论与结案时向它回报（不等于自身时）。
+    /// 创建后不变；只作为历史记录。
     #[serde(default)]
     pub creator_session_id: Option<SessionId>,
+    /// 当前跟进与验收的 owner 会话；`None` 表示跟随 `creator_session_id`。
+    #[serde(default)]
+    pub owner_session_id: Option<SessionId>,
     /// 需要新会话时的配置（会话还没建之前有效）。
     #[serde(default)]
     pub template: Option<TaskTemplate>,
@@ -305,6 +314,7 @@ impl Task {
             depth: 0,
             session_id: None,
             creator_session_id: None,
+            owner_session_id: None,
             template: None,
             project_id: None,
             working_dir: None,
@@ -333,6 +343,13 @@ impl Task {
     pub fn is_terminal(&self) -> bool {
         self.status.is_terminal()
     }
+
+    /// 当前接收执行方回报的会话：显式 owner 优先，为空时跟随 creator。
+    pub fn effective_owner(&self) -> Option<&SessionId> {
+        self.owner_session_id
+            .as_ref()
+            .or(self.creator_session_id.as_ref())
+    }
 }
 
 /// 列表页需要的一件事的「最近动静」：最后一条日志 + 最近一轮的账本记录。
@@ -353,6 +370,8 @@ pub struct TaskActivity {
 pub struct TaskCounts {
     pub open: usize,
     pub blocked: usize,
+    #[serde(default)]
+    pub review: usize,
     pub done: usize,
     pub cancelled: usize,
 }
@@ -364,7 +383,7 @@ pub struct TaskFilter {
     pub parent_id: Option<TaskId>,
     /// 只看绑定在这个会话上的任务。未结案与否另由 `active_only` 决定。
     pub bound_to: Option<SessionId>,
-    /// 只看没结案的（`open` / `blocked`）。
+    /// 只看没结案的（`open` / `blocked` / `review`）。
     pub active_only: bool,
     pub limit: usize,
 }
@@ -395,6 +414,9 @@ pub trait TaskStore: Send + Sync {
 
     /// 只写绑定会话：`session_id` / `updated_at`。已结案时不写，返回 `None`。
     async fn save_session(&self, task: &Task, logs: &[TaskLog]) -> Result<Option<Vec<i64>>>;
+
+    /// 只写跟进/验收方：`owner_session_id` / `updated_at`。已结案时不写，返回 `None`。
+    async fn save_owner(&self, task: &Task, logs: &[TaskLog]) -> Result<Option<Vec<i64>>>;
 
     /// 只追加一条日志，返回分配到的 `seq`。
     async fn append_log(&self, entry: &TaskLog) -> Result<i64>;

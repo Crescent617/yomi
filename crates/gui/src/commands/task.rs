@@ -87,6 +87,7 @@ pub async fn create_task(
     body: Option<String>,
     working_dir: Option<String>,
     session_id: Option<String>,
+    owner_session_id: Option<String>,
     start: Option<bool>,
 ) -> Result<Task, GuiError> {
     state
@@ -97,6 +98,10 @@ pub async fn create_task(
             source: Some("gui".to_string()),
             working_dir,
             session_id: session_id.map(|id| SessionId::from(id.as_str())),
+            owner_session_id: owner_session_id
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .map(|id| SessionId::from(id.as_str())),
             start: start.unwrap_or(false),
             ..Default::default()
         })
@@ -132,4 +137,21 @@ pub async fn set_task_status(
         .task_status(&TaskId(id), change, Caller::default())
         .await
         .map_err(|e| GuiError::kernel(format!("set task status failed: {e}")))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub async fn set_task_owner(
+    state: State<'_, AppState>,
+    id: i64,
+    owner_session_id: Option<String>,
+) -> Result<Task, GuiError> {
+    let owner = owner_session_id
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty())
+        .map(|id| SessionId::from(id.as_str()));
+    state
+        .kernel_snapshot()
+        .task_set_owner(&TaskId(id), owner, Caller::default())
+        .await
+        .map_err(|e| GuiError::kernel(format!("set task owner failed: {e}")))
 }

@@ -37,6 +37,7 @@ async fn task_roundtrip_keeps_blocked_fields() {
     item.blocked_reason = Some("等确认".into());
     item.session_id = Some(session());
     item.creator_session_id = Some(session());
+    item.owner_session_id = Some(session());
     let item = insert(&store, item).await;
 
     let loaded = store.get_task(&item.id).await.unwrap().expect("task");
@@ -46,9 +47,11 @@ async fn task_roundtrip_keeps_blocked_fields() {
     assert_eq!(loaded.title, "巡检");
     assert_eq!(loaded.session_id, item.session_id);
     assert_eq!(loaded.creator_session_id, item.creator_session_id);
+    assert_eq!(loaded.owner_session_id, item.owner_session_id);
 
     let listed = store.list_tasks(&TaskFilter::default()).await.unwrap();
     assert_eq!(listed[0].creator_session_id, item.creator_session_id);
+    assert_eq!(listed[0].owner_session_id, item.owner_session_id);
 }
 
 #[tokio::test]
@@ -486,7 +489,9 @@ async fn counts_group_tasks_by_status() {
     dependency.blocked_on = Some(BlockedOn::Dependency);
     let mut done = task("做完了");
     done.status = TaskStatus::Done;
-    for item in [task("待办"), waiting, dependency, done] {
+    let mut review = task("待验收");
+    review.status = TaskStatus::Review;
+    for item in [task("待办"), waiting, dependency, done, review] {
         insert(&store, item).await;
     }
 
@@ -495,8 +500,63 @@ async fn counts_group_tasks_by_status() {
         TaskCounts {
             open: 1,
             blocked: 2,
+            review: 1,
             done: 1,
             cancelled: 0,
         }
     );
+}
+
+#[tokio::test]
+async fn active_filter_includes_review_tasks() {
+    let store = store().await;
+    let mut reviewing = task("待验收");
+    reviewing.status = TaskStatus::Review;
+    let reviewing = insert(&store, reviewing).await;
+
+    let listed = store
+        .list_tasks(&TaskFilter {
+            active_only: true,
+            limit: 10,
+            ..TaskFilter::default()
+        })
+        .await
+        .unwrap();
+    assert!(listed.iter().any(|item| item.id == reviewing.id));
+}
+
+#[tokio::test]
+async fn save_owner_writes_only_the_owner_column_and_respects_terminal() {
+    let store = store().await;
+    let mut item = task("巡检");
+    item.session_id = Some(session());
+    item.creator_session_id = Some(session());
+    let item = insert(&store, item).await;
+    let old_owner = item.owner_session_id.clone();
+
+    let mut changed = item.clone();
+    let new_owner = session();
+    changed.owner_session_id = Some(new_owner.clone());
+    changed.updated_at = Utc::now();
+    let entry = TaskLog::edit(changed.id, LogAuthor::Human, "owner → sess_test");
+    let seqs = store.save_owner(&changed, &[entry]).await.unwrap();
+    assert_eq!(seqs.expect("owner update should land").len(), 1);
+    assert!(old_owner.is_none());
+
+    let loaded = store.get_task(&item.id).await.unwrap().expect("task");
+    assert_eq!(loaded.owner_session_id, Some(new_owner));
+    assert_eq!(loaded.session_id, item.session_id);
+    assert_eq!(loaded.creator_session_id, item.creator_session_id);
+    assert_eq!(loaded.title, item.title);
+    assert_eq!(loaded.body, item.body);
+    assert_eq!(loaded.status, TaskStatus::Open);
+    let log = store.list_log(&item.id, 10).await.unwrap();
+    assert_eq!(log[0].kind, LogKind::Edit);
+
+    let mut closed = loaded.clone();
+    closed.set_status(TaskStatus::Done);
+    store.save_status(&closed, &[]).await.unwrap();
+    closed.owner_session_id = None;
+    let saved = store.save_owner(&closed, &[]).await.unwrap();
+    assert!(saved.is_none(), "终态任务不再允许改 owner");
 }

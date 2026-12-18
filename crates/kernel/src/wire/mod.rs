@@ -65,18 +65,23 @@ use serde::{Deserialize, Serialize};
 /// 35: `ReqMethod` 的 `ChannelBind*` 变体改名为 `ChannelConnect*`（连接通道
 /// 的命名统一到 connect）——变体改名属破坏性，老端在 Hello 处快速失败，
 /// 而不是在扫码流程中间收到未知方法。同一版本里还含下面这些纯增量。
+/// 36: `TaskStatus` 新增 `review` 变体——它嵌在响应 `Task` / `TaskSummary` /
+/// `TaskDetail` 里，旧客户端按单次响应严格反序列化会失败；同时 `task status
+/// done` 收紧为 owner / creator / 人可标（执行方直接 `done` 改为报错），既有
+/// 流程语义变化。按破坏性变更抬高协议版本与兼容下限，让新旧端在 Hello 处对齐。
+/// 同一版本另含 `TaskCreate.owner_session_id`、`TaskSetOwner` 等增量。
 /// 另：`fs_*` 系列（远程文件系统能力）、`AgentStatus::Stopped.origin` 与
 /// `ReqMethod::channel_connect_*` 都是纯增量，不单独占版本号——新纪律即
 /// 「增量不升版，靠 Hello 窗口内的逐帧容错」。同纪律适用于：
 /// `CreateProject.instruction` / `Project.instruction`（serde default）与
 /// `ReqMethod::UpdateProject`（新变体，保留 `RenameProject` 兼容旧端）。
-pub const WIRE_PROTOCOL_VERSION: u32 = 35;
+pub const WIRE_PROTOCOL_VERSION: u32 = 36;
 
 /// Oldest peer wire protocol this build still interoperates with.
 /// Raised only together with a breaking [`WIRE_PROTOCOL_VERSION`] bump;
 /// while changes stay additive, client and daemon releases may drift
 /// apart by any number of versions and keep working.
-pub const WIRE_MIN_COMPATIBLE_VERSION: u32 = 35;
+pub const WIRE_MIN_COMPATIBLE_VERSION: u32 = 36;
 
 /// One party's wire compatibility window: the version it speaks and the
 /// oldest peer version it still interoperates with.
@@ -425,6 +430,9 @@ pub enum ReqMethod {
         working_dir: Option<String>,
         #[serde(default)]
         session_id: Option<String>,
+        /// 跟进/验收方会话；省略/空表示跟随 creator。
+        #[serde(default)]
+        owner_session_id: Option<String>,
         /// 发起方会话（CLI 透传 `$YOMI_SESSION_ID`）。
         #[serde(default)]
         caller_session_id: Option<String>,
@@ -444,7 +452,7 @@ pub enum ReqMethod {
         /// 只看绑定在这个会话上的任务（会话里的任务气泡用它）。
         #[serde(default)]
         session_id: Option<String>,
-        /// 只看没结案的（`open` / `blocked`）。
+        /// 只看没结案的（`open` / `blocked` / `review`）。
         #[serde(default)]
         active_only: Option<bool>,
         #[serde(default)]
@@ -470,7 +478,7 @@ pub enum ReqMethod {
     /// 改状态。Result: `Task`。
     TaskStatus {
         id: i64,
-        /// `open` / `blocked` / `done` / `cancelled`
+        /// `open` / `blocked` / `review` / `done` / `cancelled`
         status: String,
         #[serde(default)]
         note: Option<String>,
@@ -509,6 +517,19 @@ pub enum ReqMethod {
         /// 按任务模板新建一个会话。
         #[serde(default)]
         new_session: Option<bool>,
+        /// `human`（默认）/ `agent`；传了有效 `caller_session_id` 时以会话解析为准。
+        #[serde(default)]
+        by: Option<String>,
+        /// 调用方会话（CLI 透传 `$YOMI_SESSION_ID`）。
+        #[serde(default)]
+        caller_session_id: Option<String>,
+    },
+    /// 设置跟进/验收方（owner）。`owner_session_id` 为 null 表示清空显式 owner、
+    /// 恢复跟随 creator（本方法只改 owner，不存在「null 表示不改」）。Result: `Task`。
+    TaskSetOwner {
+        id: i64,
+        #[serde(default)]
+        owner_session_id: Option<String>,
         /// `human`（默认）/ `agent`；传了有效 `caller_session_id` 时以会话解析为准。
         #[serde(default)]
         by: Option<String>,

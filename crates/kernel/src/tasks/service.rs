@@ -1,9 +1,9 @@
 //! 账本的服务层：建任务、评论、改状态，全部经 [`TaskStore`] 落库。
 //!
-//! 投递与通知路由在 [`super::notify`]：人/creator 的评论与重开投给 assignee，
-//! assignee 的评论与状态变化回报 creator，非执行方结案定向取消该任务。
+//! 投递与通知路由在 [`super::notify`]：人/owner/creator 的评论与重开投给
+//! assignee，assignee 的评论与状态变化回报有效 owner，非执行方结案定向取消该任务。
 
-use super::notify::{CreatorNotice, Trigger};
+use super::notify::{matches_session, OwnerNotice, Trigger};
 use super::TurnTracker;
 use crate::comms::input_bus::InputBus;
 use crate::notification::{Notification, NotificationBus};
@@ -68,6 +68,8 @@ pub struct NewTask {
     pub working_dir: Option<String>,
     /// 直接挂到已有会话（不建新会话）。
     pub session_id: Option<SessionId>,
+    /// 跟进/验收方会话；`None` 表示跟随 creator。
+    pub owner_session_id: Option<SessionId>,
     /// 发起方（CLI 透传 `$YOMI_SESSION_ID`；daemon 校验存在才落库）。
     pub caller: Caller,
     pub template: Option<TaskTemplate>,
@@ -123,6 +125,10 @@ pub enum StatusChange {
         on: BlockedOn,
         reason: Option<String>,
     },
+    /// 执行方提交交付、等待验收；非终态。
+    Review {
+        note: Option<String>,
+    },
     Open {
         note: Option<String>,
     },
@@ -160,8 +166,14 @@ impl StatusChange {
                     _ => Self::Open { note },
                 })
             }
+            "review" => {
+                if on.is_some() || reason.is_some() {
+                    return Err("`review` takes no on/reason".into());
+                }
+                Ok(Self::Review { note })
+            }
             other => Err(format!(
-                "unknown status: {other} (open / blocked / done / cancelled)"
+                "unknown status: {other} (open / blocked / review / done / cancelled)"
             )),
         }
     }
@@ -171,15 +183,17 @@ impl StatusChange {
             Self::Done { .. } => "done".to_string(),
             Self::Cancelled { .. } => "cancelled".to_string(),
             Self::Blocked { on, .. } => format!("blocked:{}", on.as_str()),
+            Self::Review { .. } => "review".to_string(),
             Self::Open { .. } => "open".to_string(),
         }
     }
 
     fn note(&self) -> Option<&str> {
         match self {
-            Self::Done { note } | Self::Cancelled { note } | Self::Open { note } => {
-                note.as_deref().filter(|n| !n.trim().is_empty())
-            }
+            Self::Done { note }
+            | Self::Cancelled { note }
+            | Self::Open { note }
+            | Self::Review { note } => note.as_deref().filter(|n| !n.trim().is_empty()),
             Self::Blocked { reason, .. } => reason.as_deref().filter(|n| !n.trim().is_empty()),
         }
     }
@@ -405,6 +419,14 @@ impl TaskService {
         task.working_dir = input.working_dir;
         task.template = input.template;
         task.creator_session_id = caller.actor;
+        if let Some(owner_session_id) = input.owner_session_id {
+            if self.sessions.get(&owner_session_id).await?.is_none() {
+                return Err(KernelError::Task(format!(
+                    "session {owner_session_id} does not exist"
+                )));
+            }
+            task.owner_session_id = Some(owner_session_id);
+        }
         if let Some(session_id) = input.session_id {
             // 挂到已有会话要和 `assign` 一个口径：建的时候就查，别等到第一次
             // 投递才报「会话不存在」。
@@ -441,9 +463,9 @@ impl TaskService {
         Ok(task)
     }
 
-    /// 写一句评论：人/creator 写的直接 `Steer` 给 assignee（同任务运行中
-    /// 纠偏当前轮，异任务或空闲起新轮；`blocked` 顺带解封），assignee 写的
-    /// 回报 creator，第三方 agent 写的只记账（终态只留字）。
+    /// 写一句评论：人/owner/creator 写的直接 `Steer` 给 assignee（同任务运行中
+    /// 纠偏当前轮，异任务或空闲起新轮；`blocked` / `review` 顺带解封回 `open`），
+    /// assignee 写的回报有效 owner，第三方 agent 写的只记账（终态只留字）。
     ///
     /// 投递失败时评论已经在账上——错误信息会说明这一点，免得调用方以为
     /// 整句丢了。
@@ -465,14 +487,14 @@ impl TaskService {
         }
 
         let is_assignee = Self::is_assignee(&task, &caller);
-        let is_creator = caller.actor.is_some()
-            && (caller.actor == task.creator_session_id
-                || caller.session == task.creator_session_id);
-        let to_assignee = caller.author == LogAuthor::Human || (is_creator && !is_assignee);
+        let is_creator = matches_session(task.creator_session_id.as_ref(), &caller);
+        let is_owner = matches_session(task.effective_owner(), &caller);
+        let to_assignee =
+            caller.author == LogAuthor::Human || ((is_creator || is_owner) && !is_assignee);
 
-        // 人/creator 回答了一个阻塞中的任务：问题被答了，状态回到 open。
+        // 人/owner/creator 回答了一个阻塞中或待验收的任务：问题被答了，状态回到 open。
         // 评论与状态变化是一次写入；恰在这一瞬被结案时退回「只记评论、不唤醒」。
-        let reopen = to_assignee && task.status == TaskStatus::Blocked;
+        let reopen = to_assignee && matches!(task.status, TaskStatus::Blocked | TaskStatus::Review);
         let seq = if reopen {
             task.set_status(TaskStatus::Open);
             let logs = [
@@ -501,20 +523,16 @@ impl TaskService {
             return self.deliver(&task, Some(Trigger { seq, body }), true).await;
         }
         if is_assignee {
-            self.notify_creator(
-                &task,
-                caller.actor.as_ref(),
-                CreatorNotice::Comment { body },
-            )
-            .await;
+            self.notify_owner(&task, caller.actor.as_ref(), OwnerNotice::Comment { body })
+                .await;
         }
         Ok(task)
     }
 
     /// 改状态。`done` / `cancelled` 是不可逆的终态。
     ///
-    /// assignee 报 `done` / `blocked` 时回报 creator；非执行方报终态时定向
-    /// 取消该任务（不误伤同会话其他任务）；人/creator 直接 `open` 重开时
+    /// assignee 报 `review` / `blocked` 时回报有效 owner；非执行方报终态时定向
+    /// 取消该任务（不误伤同会话其他任务）；人/owner/creator 直接 `open` 重开时
     /// 向 assignee 投复工信封（未写 note 时带回上次阻塞原因）。
     pub async fn status(&self, id: &TaskId, change: StatusChange, caller: Caller) -> Result<Task> {
         let caller = self.resolve_caller(caller).await?;
@@ -525,10 +543,27 @@ impl TaskService {
                 task.status.as_str()
             )));
         }
+        let is_assignee = Self::is_assignee(&task, &caller);
+        let is_creator = matches_session(task.creator_session_id.as_ref(), &caller);
+        let is_owner = matches_session(task.effective_owner(), &caller);
+        let can_done = caller.author == LogAuthor::Human || is_creator || is_owner;
         match &change {
-            StatusChange::Open { .. } if task.status != TaskStatus::Blocked => {
+            StatusChange::Review { .. } if !is_assignee && caller.author != LogAuthor::Human => {
                 return Err(KernelError::Task(format!(
-                    "task is {}; only blocked tasks can be reopened",
+                    "only the assignee (or a human) can submit task {id} for review"
+                )));
+            }
+            StatusChange::Done { .. } if !can_done => {
+                return Err(KernelError::Task(format!(
+                    "only the task's owner or creator (or a human) can mark task {id} done; \
+                     submit deliverables for review with `yomi task status review {id} --note \"...\"`"
+                )));
+            }
+            StatusChange::Open { .. }
+                if !matches!(task.status, TaskStatus::Blocked | TaskStatus::Review) =>
+            {
+                return Err(KernelError::Task(format!(
+                    "task is {}; only blocked or review tasks can be reopened",
                     task.status.as_str()
                 )));
             }
@@ -557,10 +592,10 @@ impl TaskService {
             StatusChange::Done { .. } => TaskStatus::Done,
             StatusChange::Cancelled { .. } => TaskStatus::Cancelled,
             StatusChange::Blocked { .. } => TaskStatus::Blocked,
+            StatusChange::Review { .. } => TaskStatus::Review,
             StatusChange::Open { .. } => TaskStatus::Open,
         });
-        let is_assignee = Self::is_assignee(&task, &caller);
-        let actor = Self::actor_label(caller.author, is_assignee);
+        let actor = Self::actor_label(caller.author, is_assignee, is_owner, is_creator);
         let entry = TaskLog::status(task.id, caller.author, label.clone(), note.clone());
         // 「还没结案」是写入条件而不是先读后写的判断：并发下晚到的那次
         // （人结案、agent 同时报 blocked）不会把 `done` 翻回去。
@@ -583,10 +618,10 @@ impl TaskService {
             if !is_assignee {
                 self.cancel_task_turn(&task).await;
             }
-            self.notify_creator(
+            self.notify_owner(
                 &task,
                 caller.actor.as_ref(),
-                CreatorNotice::Status {
+                OwnerNotice::Status {
                     label: &label,
                     note: &note,
                     actor,
@@ -596,14 +631,22 @@ impl TaskService {
         } else {
             match &change {
                 StatusChange::Blocked { .. } => {
-                    self.notify_creator(
+                    self.notify_owner(
                         &task,
                         caller.actor.as_ref(),
-                        CreatorNotice::Status {
+                        OwnerNotice::Status {
                             label: &label,
                             note: &note,
                             actor,
                         },
+                    )
+                    .await;
+                }
+                StatusChange::Review { .. } => {
+                    self.notify_owner(
+                        &task,
+                        caller.actor.as_ref(),
+                        OwnerNotice::Review { note: &note, actor },
                     )
                     .await;
                 }
@@ -718,6 +761,52 @@ impl TaskService {
         self.require_task(id).await
     }
 
+    /// 转让跟进/验收方：只改 `owner_session_id`，不改执行绑定、不改状态、不投递。
+    ///
+    /// `Some(session)` 指定 owner；`None` 清空显式 owner，恢复跟随 creator。
+    /// 只发 GUI 刷新通知；下一轮回报自然发给新的有效 owner。
+    pub async fn set_owner(
+        &self,
+        id: &TaskId,
+        owner_session_id: Option<SessionId>,
+        caller: Caller,
+    ) -> Result<Task> {
+        let caller = self.resolve_caller(caller).await?;
+        let mut task = self.require_task(id).await?;
+        if task.is_terminal() {
+            return Err(KernelError::Task(format!(
+                "task is already {}",
+                task.status.as_str()
+            )));
+        }
+        if let Some(owner) = &owner_session_id {
+            if self.sessions.get(owner).await?.is_none() {
+                return Err(KernelError::Task(format!("session {owner} does not exist")));
+            }
+        }
+        if task.owner_session_id == owner_session_id {
+            return Ok(task);
+        }
+        task.owner_session_id = owner_session_id;
+        task.updated_at = Utc::now();
+        let reason = match &task.owner_session_id {
+            Some(owner) => format!("owner → {owner}"),
+            None => "owner → creator (default)".to_string(),
+        };
+        let entry = TaskLog::edit(task.id, caller.author, reason);
+        let saved = self.store.save_owner(&task, &[entry]).await;
+        if saved?.is_none() {
+            return match self.store.get_task(id).await? {
+                Some(_) => Err(KernelError::Task(format!(
+                    "task {id} was closed meanwhile; reload it and decide again"
+                ))),
+                None => Err(KernelError::Task(format!("task {id} does not exist"))),
+            };
+        }
+        self.notify_changed(task.id);
+        self.require_task(id).await
+    }
+
     // ── 轮次记账（内核钩子）─────────────────────────────────────────────
 
     /// 记「这一轮开始了」，返回这条日志的 `seq`——收尾时凭它认领轮次。
@@ -733,6 +822,11 @@ impl TaskService {
             return Err(KernelError::Task(format!(
                 "task {task_id} is already {}",
                 task.status.as_str()
+            )));
+        }
+        if task.status == TaskStatus::Review {
+            return Err(KernelError::Task(format!(
+                "task {task_id} is in review; reopen it before starting a turn"
             )));
         }
         self.append_turn_started(task_id, session_id).await
@@ -815,6 +909,10 @@ impl TurnTracker for TaskService {
         match self.require_task(task_id).await {
             Ok(task) if task.is_terminal() => {
                 tracing::debug!("drop input for closed {task_id}");
+                super::TurnStart::Closed
+            }
+            Ok(task) if task.status == TaskStatus::Review => {
+                tracing::debug!("drop input for {task_id} in review");
                 super::TurnStart::Closed
             }
             Ok(_) => match self.append_turn_started(task_id, session_id).await {

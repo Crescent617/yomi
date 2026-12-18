@@ -731,6 +731,15 @@ impl KernelApi for Kernel {
         Kernel::task_assign(self, id, target, caller).await
     }
 
+    async fn task_set_owner(
+        &self,
+        id: &crate::types::TaskId,
+        owner_session_id: Option<crate::types::SessionId>,
+        caller: crate::tasks::Caller,
+    ) -> Result<crate::storage::Task> {
+        Kernel::task_set_owner(self, id, owner_session_id, caller).await
+    }
+
     async fn tasks_of_session(
         &self,
         session_id: &crate::types::SessionId,

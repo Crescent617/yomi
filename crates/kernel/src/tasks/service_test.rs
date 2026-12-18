@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::AgentInput;
 use crate::comms::input_bus::InputBus;
 use crate::notification::NotificationBus;
 use crate::storage::migrations::run_migrations;
@@ -225,8 +226,8 @@ async fn human_comment_logs_and_delivers_with_task_origin() {
     assert!(text.contains("[task"), "信封带任务身份: {text}");
     assert!(text.contains("先看这个"), "信封带最近评论: {text}");
     assert!(
-        text.contains("yomi task status done"),
-        "信封带收尾命令: {text}"
+        text.contains("yomi task status review"),
+        "信封带验收命令: {text}"
     );
 
     let detail = h.service.show(&task.id).await.unwrap();
@@ -412,6 +413,90 @@ async fn a_closed_task_does_not_start_a_new_turn() {
 }
 
 #[tokio::test]
+async fn review_is_non_terminal_and_human_comment_reopens_it() {
+    let mut h = Harness::new().await;
+    let task = h.new_task("巡检").await;
+    h.service.comment(&task.id, "开工").await.unwrap();
+    let (session, _) = h.next_input().await.unwrap();
+    h.start_turn(&task.id, &session).await;
+
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Review {
+                note: Some("第一阶段完成".into()),
+            },
+            Caller::from_session(Some(session.clone())),
+        )
+        .await
+        .unwrap();
+    let reviewing = h.service.show(&task.id).await.unwrap().task;
+    assert_eq!(reviewing.status, TaskStatus::Review);
+    assert!(reviewing.closed_at.is_none());
+    assert!(
+        h.next_input().await.is_none(),
+        "没有 owner 会话时 review 不发 Steer"
+    );
+
+    h.service.comment(&task.id, "继续改按钮").await.unwrap();
+    let reopened = h.service.show(&task.id).await.unwrap().task;
+    assert_eq!(reopened.status, TaskStatus::Open);
+    let (sid, input) = h.next_input().await.expect("review 评论应投给执行方");
+    assert_eq!(sid, session);
+    let AgentInput::Steer { content, origin } = input else {
+        panic!("expected Steer input");
+    };
+    assert!(matches!(
+        origin,
+        Some(InputOrigin::Task { task_id, .. }) if task_id == task.id
+    ));
+    assert!(text_of(&content).contains("继续改按钮"));
+    let log = h.service.show(&task.id).await.unwrap().log;
+    assert!(
+        log.iter()
+            .any(|entry| entry.kind == LogKind::Status && entry.reason.as_deref() == Some("open")),
+        "review 评论解封要留一条 status open 日志"
+    );
+}
+
+#[tokio::test]
+async fn review_blocks_a_stale_turn_until_reopened() {
+    let mut h = Harness::new().await;
+    let task = h.new_task("巡检").await;
+    h.service.comment(&task.id, "开工").await.unwrap();
+    let (session, _) = h.next_input().await.unwrap();
+    h.start_turn(&task.id, &session).await;
+
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Review { note: None },
+            Caller::from_session(Some(session.clone())),
+        )
+        .await
+        .unwrap();
+
+    let err = h
+        .service
+        .record_turn_started(&task.id, &session)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("in review"), "{err}");
+    let tracker = h.service.tracker();
+    assert_eq!(
+        tracker.turn_started(&task.id, &session).await,
+        crate::tasks::TurnStart::Closed
+    );
+
+    h.service.comment(&task.id, "继续").await.unwrap();
+    assert!(matches!(
+        tracker.turn_started(&task.id, &session).await,
+        crate::tasks::TurnStart::Started(_)
+    ));
+}
+
+#[tokio::test]
 async fn open_only_applies_to_blocked_tasks() {
     let h = Harness::new().await;
     let task = h.new_task("巡检").await;
@@ -430,9 +515,20 @@ async fn open_only_applies_to_blocked_tasks() {
 #[tokio::test]
 async fn agent_declaring_done_does_not_cancel_its_own_turn() {
     let mut h = Harness::new().await;
-    let task = h.new_task("巡检").await;
+    let session_id = h.seed_session().await;
+    let task = h
+        .service
+        .create(NewTask {
+            title: "巡检".into(),
+            body: "正文".into(),
+            session_id: Some(session_id.clone()),
+            caller: Caller::from_session(Some(session_id.clone())),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     h.service.comment(&task.id, "开工").await.unwrap();
-    let (session_id, _) = h.next_input().await.unwrap();
+    h.next_input().await.unwrap();
     h.start_turn(&task.id, &session_id).await;
 
     h.service
@@ -842,6 +938,97 @@ async fn assign_rejects_terminal_tasks() {
 }
 
 #[tokio::test]
+async fn assign_and_set_owner_change_only_their_own_session_field() {
+    let mut h = Harness::new().await;
+    let owner = h.seed_session().await;
+    let first = h.seed_session().await;
+    let second = h.seed_session().await;
+    let task = h
+        .service
+        .create(NewTask {
+            title: "跨会话跟进".into(),
+            session_id: Some(first.clone()),
+            owner_session_id: Some(owner.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let moved = h
+        .service
+        .assign(
+            &task.id,
+            AssignTarget::Session(second.clone()),
+            Caller::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved.session_id, Some(second.clone()));
+    assert_eq!(
+        moved.owner_session_id,
+        Some(owner.clone()),
+        "assign 不动 owner"
+    );
+
+    let transferred = h
+        .service
+        .set_owner(&task.id, Some(first.clone()), Caller::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        transferred.session_id,
+        Some(second.clone()),
+        "转让不动执行会话"
+    );
+    assert_eq!(transferred.status, TaskStatus::Open);
+    assert!(h.next_input().await.is_none(), "assign / transfer 都不投递");
+
+    // 待验收（review）是非终态：可以转让 owner，且转让不改状态。
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Review { note: None },
+            Caller::default(),
+        )
+        .await
+        .unwrap();
+    let in_review = h
+        .service
+        .set_owner(&task.id, None, Caller::default())
+        .await
+        .unwrap();
+    assert_eq!(in_review.status, TaskStatus::Review);
+    assert_eq!(in_review.owner_session_id, None, "--clear 恢复跟随 creator");
+
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Done { note: None },
+            Caller::default(),
+        )
+        .await
+        .unwrap();
+    let err = h
+        .service
+        .set_owner(&task.id, None, Caller::default())
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("already done"), "got: {err}");
+
+    // create --owner 指向不存在的会话时直接报错。
+    let bad = h
+        .service
+        .create(NewTask {
+            title: "坏 owner".into(),
+            owner_session_id: Some(crate::types::SessionId::new()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert!(bad.to_string().contains("does not exist"), "got: {bad}");
+}
+
+#[tokio::test]
 async fn a_deleted_session_is_replaced_on_the_next_delivery() {
     let mut h = Harness::new().await;
     let task = h.new_task("巡检").await;
@@ -975,12 +1162,16 @@ async fn envelope_carries_explicit_task_id_commands() {
     let text = text_of(&content);
 
     assert!(
-        text.contains(&format!("yomi task status done {} --note", task.id)),
-        "收尾命令带任务编号，同会话多任务不歧义: {text}"
+        text.contains(&format!("yomi task status review {} --note", task.id)),
+        "验收命令带任务编号，同会话多任务不歧义: {text}"
     );
     assert!(
         text.contains(&format!("yomi task status blocked {}", task.id)),
         "阻塞命令同样带编号: {text}"
+    );
+    assert!(
+        !text.contains(&format!("yomi task status done {}", task.id)),
+        "普通执行方的信封不提供 done 命令: {text}"
     );
     assert!(
         text.contains(&format!("yomi task comment {}", task.id)),
@@ -990,7 +1181,7 @@ async fn envelope_carries_explicit_task_id_commands() {
         text.contains("yomi task list --session --active"),
         "信封附同会话待办查询: {text}"
     );
-    assert!(text.contains("note 是人要读的结论"), "{text}");
+    assert!(text.contains("交付内容与验证结果"), "{text}");
 }
 
 #[tokio::test]

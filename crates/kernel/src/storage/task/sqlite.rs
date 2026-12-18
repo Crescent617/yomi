@@ -128,6 +128,7 @@ struct TaskRow {
     depth: i64,
     session_id: Option<String>,
     creator_session_id: Option<String>,
+    owner_session_id: Option<String>,
     template: Option<String>,
     project_id: Option<String>,
     working_dir: Option<String>,
@@ -148,7 +149,7 @@ fn to_sql_limit(limit: usize) -> i64 {
 
 // 这些 SELECT 的列清单是编译期常量（`TASK_COLS` / `LOG_COLS` 的同一份），
 // sqlx 0.9 要求 SQL 为 `&'static str`，故逐条写成字面量而不是 `format!`。
-const SQL_GET_TASK: &str = "SELECT id, title, body, status, blocked_on, blocked_reason, blocked_at, parent_id, depth, session_id, creator_session_id, template, project_id, working_dir, source, created_at, updated_at, closed_at FROM tasks WHERE id = ?";
+const SQL_GET_TASK: &str = "SELECT id, title, body, status, blocked_on, blocked_reason, blocked_at, parent_id, depth, session_id, creator_session_id, owner_session_id, template, project_id, working_dir, source, created_at, updated_at, closed_at FROM tasks WHERE id = ?";
 const SQL_LIST_LOG: &str = "SELECT task_id, seq, kind, author, body, session_id, reason, ref_seq, created_at FROM task_log WHERE task_id = ? ORDER BY seq DESC LIMIT ?";
 const SQL_LAST_TURN_END: &str = "SELECT reason FROM task_log WHERE task_id = ? AND kind = 'turn_ended' ORDER BY seq DESC LIMIT 1";
 const SQL_TURN_COUNT: &str =
@@ -177,6 +178,9 @@ const SQL_SAVE_STATUS: &str = "UPDATE tasks SET status = ?, blocked_on = ?, bloc
 
 /// 只写绑定那一列：换会话不该把状态或文档顺手带走。
 const SQL_SAVE_SESSION: &str = "UPDATE tasks SET session_id = ?, updated_at = ? WHERE id = ? AND status NOT IN ('done', 'cancelled')";
+
+/// 只写 owner 那一列：转让跟进方不该把执行绑定或文档顺手带走。
+const SQL_SAVE_OWNER: &str = "UPDATE tasks SET owner_session_id = ?, updated_at = ? WHERE id = ? AND status NOT IN ('done', 'cancelled')";
 
 impl TryFrom<TaskRow> for Task {
     type Error = crate::types::KernelError;
@@ -210,6 +214,7 @@ impl TryFrom<TaskRow> for Task {
                 .map_err(|_| storage_err(format!("bad task depth: {}", r.depth)))?,
             session_id: r.session_id.map(|s| SessionId::from(s.as_str())),
             creator_session_id: r.creator_session_id.map(|s| SessionId::from(s.as_str())),
+            owner_session_id: r.owner_session_id.map(|s| SessionId::from(s.as_str())),
             template,
             project_id: r.project_id.map(|s| ProjectId::from(s.as_str())),
             working_dir: r.working_dir,
@@ -274,9 +279,9 @@ impl TaskStore for SqliteTaskStore {
         // 编号由库分配（自增主键），`RETURNING id` 带回。
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO tasks (title, body, status, blocked_on, blocked_reason, blocked_at, \
-             parent_id, depth, session_id, creator_session_id, template, project_id, working_dir, source, \
+             parent_id, depth, session_id, creator_session_id, owner_session_id, template, project_id, working_dir, source, \
              created_at, updated_at, closed_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              RETURNING id",
         )
         .bind(&task.title)
@@ -289,6 +294,7 @@ impl TaskStore for SqliteTaskStore {
         .bind(task.depth as i64)
         .bind(task.session_id.as_ref().map(|id| id.as_str()))
         .bind(task.creator_session_id.as_ref().map(|id| id.as_str()))
+        .bind(task.owner_session_id.as_ref().map(|id| id.as_str()))
         .bind(template)
         .bind(task.project_id.as_ref().map(|id| id.as_str()))
         .bind(&task.working_dir)
@@ -314,7 +320,7 @@ impl TaskStore for SqliteTaskStore {
     async fn list_tasks(&self, filter: &TaskFilter) -> Result<Vec<Task>> {
         let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             "SELECT id, title, body, status, blocked_on, blocked_reason, blocked_at, parent_id, \
-             depth, session_id, creator_session_id, template, project_id, working_dir, source, created_at, \
+             depth, session_id, creator_session_id, owner_session_id, template, project_id, working_dir, source, created_at, \
              updated_at, closed_at FROM tasks WHERE 1 = 1",
         );
         if let Some(status) = filter.status {
@@ -368,6 +374,7 @@ impl TaskStore for SqliteTaskStore {
             match status.as_str() {
                 "open" => counts.open = n,
                 "blocked" => counts.blocked = n,
+                "review" => counts.review = n,
                 "done" => counts.done = n,
                 "cancelled" => counts.cancelled = n,
                 other => tracing::warn!(status = other, "unknown task status in the ledger"),
@@ -407,6 +414,15 @@ impl TaskStore for SqliteTaskStore {
     async fn save_session(&self, task: &Task, logs: &[TaskLog]) -> Result<Option<Vec<i64>>> {
         let query = sqlx::query(SQL_SAVE_SESSION)
             .bind(task.session_id.as_ref().map(|id| id.as_str()))
+            .bind(ts::fmt(task.updated_at))
+            .bind(task.id.0);
+        let (written, seqs) = self.write(query, task.id, logs).await?;
+        Ok(written.then_some(seqs))
+    }
+
+    async fn save_owner(&self, task: &Task, logs: &[TaskLog]) -> Result<Option<Vec<i64>>> {
+        let query = sqlx::query(SQL_SAVE_OWNER)
+            .bind(task.owner_session_id.as_ref().map(|id| id.as_str()))
             .bind(ts::fmt(task.updated_at))
             .bind(task.id.0);
         let (written, seqs) = self.write(query, task.id, logs).await?;

@@ -12,6 +12,7 @@
   import {
     commentTask,
     createTask,
+    setTaskOwner,
     errorMessage,
     listTasks,
     setTaskStatus,
@@ -68,6 +69,7 @@
     { id: "active", label: "Active" },
     { id: "open", label: "Open" },
     { id: "blocked", label: "Blocked" },
+    { id: "review", label: "Review" },
     { id: "done", label: "Done" },
     { id: "cancelled", label: "Cancelled" },
   ];
@@ -100,6 +102,7 @@
   let newTitle = $state("");
   let newBody = $state("");
   let newDir = $state("");
+  let newOwner = $state("");
   let newStart = $state(false);
   let createError = $state<string | null>(null);
 
@@ -116,14 +119,21 @@
   // ── derived ──────────────────────────────────────────────────────────
 
   const total = $derived(
-    counts ? counts.open + counts.blocked + counts.done + counts.cancelled : 0,
+    counts
+      ? counts.open +
+          counts.blocked +
+          counts.review +
+          counts.done +
+          counts.cancelled
+      : 0,
   );
 
-  /** 每个 tab 的条数；`active` 是 open + blocked，不是独立状态。 */
+  /** 每个 tab 的条数；`active` 是 open + blocked + review，不是独立状态。 */
   const tabCounts = $derived<Record<Filter, number>>({
-    active: counts ? counts.open + counts.blocked : 0,
+    active: counts ? counts.open + counts.blocked + counts.review : 0,
     open: counts?.open ?? 0,
     blocked: counts?.blocked ?? 0,
+    review: counts?.review ?? 0,
     done: counts?.done ?? 0,
     cancelled: counts?.cancelled ?? 0,
   });
@@ -321,6 +331,12 @@
     pending = { kind: status, task };
   }
 
+  /** 抽屉里改 owner：失败时抛回抽屉，让它在控件旁显示原因。 */
+  async function saveOwner(task: Task, ownerSessionId: string | null) {
+    await setTaskOwner(task.id, ownerSessionId);
+    await refreshNow();
+  }
+
   async function openChat(sessionId: string) {
     if (!requestActivePanel("chat")) return;
     try {
@@ -395,12 +411,14 @@
         title: newTitle.trim(),
         body: newBody,
         working_dir: newDir.trim() || undefined,
+        owner_session_id: newOwner.trim() || undefined,
         start: newStart,
       });
       createOpen = false;
       newTitle = "";
       newBody = "";
       newDir = "";
+      newOwner = "";
       newStart = false;
       await refreshNow();
       select(task.id);
@@ -711,6 +729,7 @@
           onstatus={changeStatus}
           onblock={() => (blockOpen = true)}
           onedit={openEdit}
+          onowner={saveOwner}
         />
       {/key}
     {/if}
@@ -771,6 +790,14 @@
       <input
         bind:value={newDir}
         placeholder="/path/to/repo"
+        class="h-9 rounded-md border border-border bg-background px-2 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      />
+    </label>
+    <label class="flex flex-col gap-1">
+      <span class="micro-label">Owner session (optional)</span>
+      <input
+        bind:value={newOwner}
+        placeholder="sess_… — blank follows the creator"
         class="h-9 rounded-md border border-border bg-background px-2 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
       />
     </label>

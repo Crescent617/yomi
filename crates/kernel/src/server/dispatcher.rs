@@ -848,6 +848,7 @@ impl KernelServer {
                 project_id,
                 working_dir,
                 session_id,
+                owner_session_id,
                 caller_session_id,
                 source,
                 start,
@@ -860,6 +861,8 @@ impl KernelServer {
                     project_id: project_id.map(|id| crate::types::ProjectId::from(id.as_str())),
                     working_dir,
                     session_id: session_id.map(|id| crate::types::SessionId::from(id.as_str())),
+                    owner_session_id: owner_session_id
+                        .map(|id| crate::types::SessionId::from(id.as_str())),
                     caller: crate::tasks::Caller::from_session(
                         caller_session_id.map(|id| crate::types::SessionId::from(id.as_str())),
                     ),
@@ -1017,6 +1020,35 @@ impl KernelServer {
                 {
                     Ok(task) => ok_body(task),
                     Err(e) => rpc_error("task_assign_failed", e.to_string()),
+                }
+            }
+
+            ReqMethod::TaskSetOwner {
+                id,
+                owner_session_id,
+                by,
+                caller_session_id,
+            } => {
+                let caller = match parse_task_caller(
+                    caller_session_id,
+                    by,
+                    "task_set_owner_failed",
+                ) {
+                    Ok(caller) => caller,
+                    Err(resp) => return resp,
+                };
+                match self
+                    .kernel
+                    .task_set_owner(
+                        &crate::types::TaskId(id),
+                        owner_session_id
+                            .map(|id| crate::types::SessionId::from(id.as_str())),
+                        caller,
+                    )
+                    .await
+                {
+                    Ok(task) => ok_body(task),
+                    Err(e) => rpc_error("task_set_owner_failed", e.to_string()),
                 }
             }
 

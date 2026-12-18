@@ -18,6 +18,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Tasks 面板的行视图与卡片视图显示任务编号（`#12`）；搜索框输入 `#12` 可直接定位并打开对应任务（即使它在其他状态分类或未加载的列表中），裸数字仍按关键词匹配。
+- 任务新增非终态「待验收」状态：执行方用 `yomi task status review` 交付后进入待验收，等验收或退回修改，不会直接关单；对应任务计入 Tasks 面板的 Active 格与新设的 Review 格。
+- `yomi task create` 新增 `--owner <会话>`，可指定跟进与验收的会话（默认跟随发起方）。
+- 新增 `yomi task transfer <编号> (--session [会话] | --clear)` 改派或清空任务负责人（`--clear` 恢复跟随发起方）；只改账本、不投递。
+- Tasks 面板详情页可查看并内联修改负责人，新建任务弹窗可填写负责人。
+
+### Changed
+
+- `yomi task status done` 收紧为负责人、发起方或人才能标记；普通执行方直接报 `done` 会被拒绝并提示改用 `yomi task status review`（任务由执行方自己发起或自己负责时仍可直接 `done`）。
+- 执行方的评论与状态变化回报改为发给负责人（未指定负责人时跟随发起方），不再固定发给发起方。
+- 负责人、发起方或人在待验收任务下评论会自动把任务退回打开状态并投给执行方；`yomi task status open` 现在用于把阻塞中或待验收的任务拉回打开状态。
+- 本次通信协议不兼容旧版（协议版本 35 → 36），升级后旧版 CLI / GUI 连不上新版 daemon，请把 GUI、CLI 与 daemon 一起升级。
 
 ## [0.13.20] - 2026-12-18
 

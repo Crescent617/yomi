@@ -482,8 +482,12 @@ async fn migration_31_adds_creator_session_id_preserving_existing_tasks() {
     let pool = create_test_pool().await;
     run_migrations(&pool).await.unwrap();
 
-    // 回到 v30：去掉 v31/v32 的列与迁移记录，插一条存量任务再升级。
+    // 回到 v30：去掉 v31/v32/v33 的列与迁移记录，插一条存量任务再升级。
     sqlx::query("ALTER TABLE tasks DROP COLUMN creator_session_id")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE tasks DROP COLUMN owner_session_id")
         .execute(&pool)
         .await
         .unwrap();
@@ -518,6 +522,42 @@ async fn migration_31_adds_creator_session_id_preserving_existing_tasks() {
 }
 
 #[tokio::test]
+async fn migration_33_adds_owner_session_id_preserving_existing_tasks() {
+    let pool = create_test_pool().await;
+    run_migrations(&pool).await.unwrap();
+
+    // 回到 v32：去掉 v33 的列与迁移记录，插一条存量任务再升级。
+    sqlx::query("ALTER TABLE tasks DROP COLUMN owner_session_id")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM _schema_migrations WHERE version >= 33")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO tasks (title, status, creator_session_id, source, created_at, updated_at) \
+         VALUES ('旧任务', 'open', 'sess_old_creator', 'cli', '2026-12-18T00:00:00Z', '2026-12-18T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    run_migrations(&pool).await.unwrap();
+
+    assert_eq!(
+        get_current_version(&pool).await.unwrap(),
+        CURRENT_SCHEMA_VERSION
+    );
+    let owner: Option<String> =
+        sqlx::query_scalar("SELECT owner_session_id FROM tasks WHERE title = '旧任务'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(owner, None, "存量任务的显式 owner 为空，自动跟随 creator");
+}
+
+#[tokio::test]
 async fn migration_32_adds_project_instruction_preserving_existing_projects() {
     let pool = create_test_pool().await;
     run_migrations(&pool).await.unwrap();
@@ -526,7 +566,11 @@ async fn migration_32_adds_project_instruction_preserving_existing_projects() {
         .execute(&pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM _schema_migrations WHERE version = 32")
+    sqlx::query("ALTER TABLE tasks DROP COLUMN owner_session_id")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM _schema_migrations WHERE version >= 32")
         .execute(&pool)
         .await
         .unwrap();
