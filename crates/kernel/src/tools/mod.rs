@@ -87,6 +87,9 @@ pub struct ToolExecCtx<'a> {
     /// Current turn for file tracking and checkpointing.
     /// Tools call `ctx.track_edit()` before modifying a file.
     pub turn: Option<std::sync::Arc<crate::agent::Turn>>,
+    /// 当前轮次的输入来源（`sleep` 据此判断哪些 steer 会被当前轮消费而唤醒；
+    /// 非任务轮或无上下文调用为 `None`）。
+    pub turn_origin: Option<crate::types::InputOrigin>,
     /// Maximum tool output length in bytes
     pub max_tool_output_length: usize,
 }
@@ -105,6 +108,7 @@ impl<'a> ToolExecCtx<'a> {
             session_id: session_id.into(),
             message_id: crate::types::MessageId::default(),
             turn: None,
+            turn_origin: None,
             max_tool_output_length: crate::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
         }
     }

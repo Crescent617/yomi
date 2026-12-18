@@ -4647,6 +4647,7 @@ async fn deliver_reply_doc_comment_goes_to_comment_thread() {
         true,
         &sid,
         SettleKind::Stopped(&completed()),
+        None,
         &std::sync::Weak::new(),
     )
     .await;
@@ -4691,6 +4692,7 @@ async fn deliver_reply_doc_comment_chunks_long_text() {
         true,
         &sid,
         SettleKind::Stopped(&completed()),
+        None,
         &std::sync::Weak::new(),
     )
     .await;
@@ -5131,6 +5133,7 @@ async fn deliver_reply_morphs_status_card_when_no_mid_run_posts() {
         SettleKind::Stopped(&completed()),
         // Attachment delivery is out of scope for these tests; a dangling
         // Weak keeps the workspace lookup inert.
+        None,
         &std::sync::Weak::new(),
     )
     .await;
@@ -5170,6 +5173,7 @@ async fn deliver_reply_freezes_card_and_flushes_new_message_on_mid_run_posts() {
         SettleKind::Stopped(&completed()),
         // Attachment delivery is out of scope for these tests; a dangling
         // Weak keeps the workspace lookup inert.
+        None,
         &std::sync::Weak::new(),
     )
     .await;
@@ -5225,6 +5229,7 @@ async fn deliver_reply_mid_run_without_text_keeps_trace_on_frozen_card() {
         true,
         &sid,
         SettleKind::Stopped(&completed()),
+        None,
         &std::sync::Weak::new(),
     )
     .await;
@@ -5265,6 +5270,7 @@ async fn deliver_reply_mid_run_split_disabled_morphs_card() {
         false,
         &sid,
         SettleKind::Stopped(&completed()),
+        None,
         &std::sync::Weak::new(),
     )
     .await;
@@ -5305,6 +5311,7 @@ async fn deliver_reply_mid_run_split_disabled_reacts_on_morph() {
         false,
         &sid,
         SettleKind::Stopped(&completed()),
+        None,
         &std::sync::Weak::new(),
     )
     .await;
@@ -5341,6 +5348,7 @@ async fn deliver_reply_mid_run_trace_disabled_keeps_panel_on_card() {
         true,
         &sid,
         SettleKind::Stopped(&completed()),
+        None,
         &std::sync::Weak::new(),
     )
     .await;
@@ -5384,6 +5392,7 @@ async fn deliver_reply_mid_run_without_reply_keeps_trace_on_card() {
         true,
         &sid,
         SettleKind::Stopped(&completed()),
+        None,
         &std::sync::Weak::new(),
     )
     .await;
@@ -5424,6 +5433,7 @@ async fn deliver_reply_mid_run_flush_failure_keeps_trace_on_card() {
         true,
         &sid,
         SettleKind::Stopped(&completed()),
+        None,
         &std::sync::Weak::new(),
     )
     .await;
@@ -5459,6 +5469,7 @@ async fn deliver_reply_plain_platform_flushes_without_morph() {
         SettleKind::Stopped(&completed()),
         // Attachment delivery is out of scope for these tests; a dangling
         // Weak keeps the workspace lookup inert.
+        None,
         &std::sync::Weak::new(),
     )
     .await;
@@ -5493,6 +5504,7 @@ async fn deliver_reply_falls_back_to_flush_when_obs_state_missing() {
         SettleKind::Stopped(&completed()),
         // Attachment delivery is out of scope for these tests; a dangling
         // Weak keeps the workspace lookup inert.
+        None,
         &std::sync::Weak::new(),
     )
     .await;
@@ -11296,6 +11308,7 @@ async fn deliver_reply_with_mention_flushes_new_message_without_mid_run_posts() 
         true,
         &sid,
         SettleKind::Stopped(&completed()),
+        None,
         &std::sync::Weak::new(),
     )
     .await;
@@ -11342,6 +11355,7 @@ async fn deliver_reply_with_mention_in_older_body_text_flushes_new_message() {
         true,
         &sid,
         SettleKind::Stopped(&completed()),
+        None,
         &std::sync::Weak::new(),
     )
     .await;
@@ -11391,6 +11405,7 @@ async fn deliver_reply_with_mention_in_unpromoted_trace_text_flushes_new_message
         true,
         &sid,
         SettleKind::Stopped(&completed()),
+        None,
         &std::sync::Weak::new(),
     )
     .await;
@@ -13105,4 +13120,55 @@ async fn reload_config_errors_and_keeps_channels_when_config_file_deleted() {
     assert_eq!(kernel.config_store().get().file.channels.len(), 1);
 
     kernel.stop().await;
+}
+
+#[tokio::test]
+async fn deliver_reply_task_notice_flushes_new_message_freezes_card_without_done_reaction() {
+    let mock = Arc::new(CardMockAdapter::new());
+    let adapter: Arc<dyn PlatformAdapter> = mock.clone();
+    let obs = Arc::new(crate::channels::obs::ObsTracker::new());
+    let sid = SessionId::new();
+
+    obs.record_user_msg(&sid, "user-msg-1".to_string());
+    obs.handle_event(&adapter, &sid, "chat-1", None, &running_event())
+        .await;
+    obs.handle_event(&adapter, &sid, "chat-1", None, &tool_start_event())
+        .await;
+    // 无 mid-run posts、mid_run_split=false：普通轮这里会原地改卡并贴 DONE 表情
+    // （对照见 deliver_reply_mid_run_split_disabled_reacts_on_morph）。
+    let origin = crate::types::InputOrigin::TaskNotice {
+        task_id: crate::types::TaskId(7),
+    };
+    deliver_reply(
+        &obs,
+        &adapter,
+        &test_routing(),
+        Some(run_buffer().into_reply()),
+        true,
+        true,
+        false,
+        &sid,
+        SettleKind::Stopped(&completed()),
+        Some(&origin),
+        &std::sync::Weak::new(),
+    )
+    .await;
+
+    assert!(
+        mock.reactions.lock().await.is_empty(),
+        "TaskNotice 轮不得在上一条真人用户消息上贴 DONE 表情"
+    );
+    let patches = mock.patches.lock().await;
+    assert_eq!(
+        patches.len(),
+        1,
+        "原状态卡被冻结为终态收据而非原地改写成回复"
+    );
+    assert!(patches[0].1.contains("✅ **Done**"));
+    assert!(!patches[0].1.contains("collapsible_panel"));
+    drop(patches);
+
+    let cards = mock.cards.lock().await;
+    assert_eq!(cards.len(), 2, "原状态卡物化 + 新消息回复卡");
+    assert!(cards[1].1.contains("final answer"), "回复以新消息发出");
 }

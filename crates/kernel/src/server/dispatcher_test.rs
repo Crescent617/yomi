@@ -949,7 +949,13 @@ async fn test_task_caller_wire_round_trip() {
         .unwrap();
     let (sid, input) = recv_input(&mut rx).await;
     assert_eq!(sid, creator);
-    assert!(matches!(input, AgentInput::Steer { origin: None, .. }));
+    assert!(matches!(
+        input,
+        AgentInput::Steer {
+            origin: Some(crate::types::InputOrigin::TaskNotice { task_id }),
+            ..
+        } if task_id == task.id
+    ));
 
     client
         .task_comment(

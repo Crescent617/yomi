@@ -11,7 +11,10 @@ pub mod input_bus;
 pub use input_bus::{InputBus, InputBusSubscriber};
 
 pub mod mailbox;
-pub use mailbox::{Mailbox, MailboxItem, MailboxItemKind, MailboxScope, MailboxSnapshot};
+pub use mailbox::{
+    steer_accepted_during_turn, Mailbox, MailboxItem, MailboxItemKind, MailboxScope,
+    MailboxSnapshot,
+};
 
 #[cfg(test)]
 mod mailbox_test;

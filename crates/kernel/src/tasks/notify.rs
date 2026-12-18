@@ -381,8 +381,9 @@ impl TaskService {
         Ok(None)
     }
 
-    /// 向有效 owner 回报执行方的评论或状态变化（无任务 origin 的 `Steer`，
-    /// 不污染 owner 的轮次账）。`caller_session` 传实际操作会话（`caller.session`，
+    /// 向有效 owner 回报执行方的评论或状态变化（带 `InputOrigin::TaskNotice`
+    /// 的 `Steer`：不在 owner 会话记任务轮次，但把通知来源带进 `Stopped` 供渠道/
+    /// 桌面端过滤 DONE 表情与「Task completed」误导信号）。`caller_session` 传实际操作会话（`caller.session`，
     /// 不折算父会话——直绑子代理的任务操作者是子代理，owner 是它的父会话时仍应送达）。
     /// 通知目标不可达或投递通道失败只记 `warn`（`review`/`blocked` 状态类断链另在账本留
     /// 一条系统说明），不影响已落库的账本。
@@ -434,7 +435,7 @@ impl TaskService {
                      通过结案：`yomi task status done {id} --note \"验收结论\"`\n\
                      退回修改：`yomi task comment {id} \"修改要求\"`（你的评论会退回 open 并投给执行方）\n\
                      完成标准不清楚时先别标 done：缺交付细节就 comment 让执行方补充（会退回 open）；属于人要拍板的验收标准，不要直接用 comment 问执行方——在最终回复里写明待确认问题（若本会话绑定了聊天渠道会发到该聊天），或请 creator 会话转达（`post_message`，agent_id 填 creator 会话 id）。无人在线确认前保持 review。\n\
-                     （本条为 Steer 通知，不记任务轮次；请在当前轮内处理或转交。）",
+                     （你是本任务的 owner/验收接收方：本条为任务通知，不记任务轮次；你的纯文本回复只会发到本会话绑定的聊天（如有，由渠道以新消息送达）并留在会话记录，不会写进任务账本——结论与待确认问题请在回复里写清楚。）",
                     id = task.id
                 );
                 text
@@ -518,7 +519,10 @@ impl TaskService {
         };
         if let Err(e) = self.input_bus.publish(
             target.session_id.clone(),
-            AgentInput::steer(vec![ContentBlock::Text { text }]),
+            AgentInput::Steer {
+                content: vec![ContentBlock::Text { text }],
+                origin: Some(InputOrigin::TaskNotice { task_id: task.id }),
+            },
         ) {
             tracing::warn!(task = %task.id, owner = %target.session_id, "failed to notify owner: {e}");
             let reason = format!("投递通道不可用：{e}");

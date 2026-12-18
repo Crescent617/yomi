@@ -469,3 +469,125 @@ async fn retract_task_only_removes_entries_at_or_before_cutoff() {
         matches!(&queued[1], AgentInput::User { content, .. } if text_of_user(content) == "b-normal")
     );
 }
+
+#[tokio::test]
+async fn during_turn_steer_skips_blocker_and_keeps_remaining_order() {
+    use crate::types::{InputOrigin, TaskId};
+
+    let mailbox = Mailbox::new();
+    let running = Some(InputOrigin::Task {
+        task_id: TaskId(7),
+        turn_seq: Some(3),
+    });
+    let task_steer = |id: i64, body: &str| AgentInput::Steer {
+        content: vec![text(body)],
+        origin: Some(InputOrigin::Task {
+            task_id: TaskId(id),
+            turn_seq: None,
+        }),
+    };
+
+    // 队头是异任务 Task 8：旧逻辑在第一个不匹配项 break，把后面的 Task{7}
+    // 纠偏和普通人类 steer 全堵在队列里（C2 队头阻塞回归）。
+    mailbox.push(task_steer(8, "t8-a")).await;
+    mailbox.push_steer(vec![text("plain-1")]).await;
+    mailbox.push(task_steer(7, "t7-a")).await;
+    mailbox.push(task_steer(8, "t8-b")).await;
+    mailbox.push(task_steer(7, "t7-b")).await;
+    mailbox.push_steer(vec![text("plain-2")]).await;
+
+    let (batch, _) = mailbox.try_pull_turn_steer(20, running.as_ref()).await;
+    assert_eq!(
+        batch,
+        vec![
+            text("plain-1"),
+            text("\n\n"),
+            text("t7-a"),
+            text("\n\n"),
+            text("t7-b"),
+            text("\n\n"),
+            text("plain-2"),
+        ],
+        "同任务纠偏与无来源插话跨过队头异任务 steer 被消费"
+    );
+
+    let snap = mailbox.snapshot().await;
+    let left: Vec<&str> = snap
+        .steer
+        .iter()
+        .filter_map(|i| i.text.as_deref())
+        .collect();
+    assert_eq!(left, vec!["t8-a", "t8-b"], "未消费项保持原相对顺序");
+
+    // count 上限同样按匹配项计，不消耗配额在不匹配项上。
+    let (capped, _) = mailbox.try_pull_turn_steer(1, running.as_ref()).await;
+    assert!(capped.is_empty(), "队列里只剩 Task 8 时不应取到任何条目");
+    assert_eq!(mailbox.lens().await.0, 2);
+}
+
+#[tokio::test]
+async fn task_notice_steer_isolated_during_turn_and_batched_by_source_when_idle() {
+    use crate::types::{InputOrigin, TaskId};
+
+    let notice = |id: i64, body: &str| AgentInput::Steer {
+        content: vec![text(body)],
+        origin: Some(InputOrigin::TaskNotice {
+            task_id: TaskId(id),
+        }),
+    };
+
+    // 普通轮（origin=None）运行中：TaskNotice 不并入，只取普通 steer。
+    let mb = Mailbox::new();
+    mb.push(notice(1, "notice-1")).await;
+    mb.push_steer(vec![text("human")]).await;
+    let (batch, _) = mb.try_pull_turn_steer(20, None).await;
+    assert_eq!(batch, vec![text("human")]);
+    assert_eq!(mb.lens().await.0, 1);
+
+    // 任务轮运行中：TaskNotice{1} 不并入 Task{1}（避免共享任务轮预算/污染当前轮）。
+    let task1 = Some(InputOrigin::Task {
+        task_id: TaskId(1),
+        turn_seq: Some(2),
+    });
+    let (batch, _) = mb.try_pull_turn_steer(20, task1.as_ref()).await;
+    assert!(batch.is_empty(), "Task 轮不消费 TaskNotice steer");
+    assert_eq!(mb.lens().await.0, 1);
+
+    // TaskNotice{1} 轮运行中：同 task_id 通知与普通 steer 可并入，异 task_id 通知留下。
+    mb.push(notice(1, "notice-1-more")).await;
+    mb.push(notice(2, "notice-2")).await;
+    let current_notice = Some(InputOrigin::TaskNotice { task_id: TaskId(1) });
+    let (batch, _) = mb.try_pull_turn_steer(20, current_notice.as_ref()).await;
+    assert_eq!(
+        batch,
+        vec![text("notice-1"), text("\n\n"), text("notice-1-more")]
+    );
+    assert_eq!(mb.lens().await.0, 1, "只剩 notice-2");
+
+    // 空闲 StartTurn：相同 task_id 的 TaskNotice 合并起一轮，不同 task_id 与普通 steer 各自后续起轮。
+    let mb2 = Mailbox::new();
+    mb2.push(notice(5, "n5-a")).await;
+    mb2.push(notice(5, "n5-b")).await;
+    mb2.push(notice(6, "n6")).await;
+    mb2.push_steer(vec![text("plain")]).await;
+
+    let (b1, o1) = mb2.try_pull_steer(20).await;
+    assert_eq!(b1, vec![text("n5-a"), text("\n\n"), text("n5-b")]);
+    assert_eq!(o1, Some(InputOrigin::TaskNotice { task_id: TaskId(5) }));
+
+    let (b2, o2) = mb2.try_pull_steer(20).await;
+    assert_eq!(b2, vec![text("n6")]);
+    assert_eq!(o2, Some(InputOrigin::TaskNotice { task_id: TaskId(6) }));
+
+    let (b3, o3) = mb2.try_pull_steer(20).await;
+    assert_eq!(b3, vec![text("plain")]);
+    assert_eq!(o3, None);
+    assert!(mb2.is_steer_empty());
+
+    // wire 外部标签名固定为 snake_case `task_notice`（前端 `origin` 按此键判断）。
+    let v = serde_json::to_value(&InputOrigin::TaskNotice {
+        task_id: TaskId(12),
+    })
+    .unwrap();
+    assert_eq!(v, serde_json::json!({"task_notice": {"task_id": 12}}));
+}

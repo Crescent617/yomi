@@ -1,6 +1,11 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { sessionState, streamingMessages } from "./state.svelte";
-import { createSessionState } from "./session";
+import { createSessionState, sendDesktopNotification } from "./session";
+
+vi.mock("./session", async (importOriginal) => {
+  const mod = await importOriginal<typeof import("./session")>();
+  return { ...mod, sendDesktopNotification: vi.fn() };
+});
 import { isActiveSessionPhase } from "./session-phase";
 import {
   buildDisplayItems,
@@ -412,5 +417,63 @@ describe("run output accumulation", () => {
     expect(session.out_stream?.pending).toBeUndefined();
     handleEvent(sessionId, "chunk-1-retry", textChunk("m1b", 40));
     expect(session.out_stream?.text).toBe(40);
+  });
+});
+
+describe("Stopped desktop notifications and origin", () => {
+  test("TaskNotice turns flush messages and reset phase without Task completed desktop toast", () => {
+    vi.mocked(sendDesktopNotification).mockClear();
+    const sessionId = "task-notice-stopped";
+    const session = createSessionState({ id: sessionId });
+    sessionState.sessions.push(session);
+    streamingMessages[sessionId] = [];
+    handleEvent(sessionId, "running", {
+      agent: { lifecycle: { state: "running" } },
+    });
+    handleEvent(sessionId, "chunk", {
+      model: {
+        chunk: { message_id: "m-notice", content: { text: "验收结论" } },
+      },
+    });
+
+    handleEvent(sessionId, "stopped", {
+      agent: {
+        lifecycle: {
+          state: {
+            stopped: {
+              reason: { completed: {} },
+              origin: { task_notice: { task_id: 12 } },
+            },
+          },
+        },
+      },
+    });
+
+    expect(sendDesktopNotification).not.toHaveBeenCalled();
+    expect(session.phase).toBe("idle");
+    expect(session.messages.some((m) => m.id === "m-notice")).toBe(true);
+  });
+
+  test("ordinary completed turn still sends Task completed desktop notification", () => {
+    vi.mocked(sendDesktopNotification).mockClear();
+    const sessionId = "ordinary-stopped";
+    const session = createSessionState({ id: sessionId });
+    sessionState.sessions.push(session);
+    streamingMessages[sessionId] = [];
+
+    handleEvent(sessionId, "stopped", {
+      agent: {
+        lifecycle: {
+          state: { stopped: { reason: { completed: {} }, origin: null } },
+        },
+      },
+    });
+
+    expect(sendDesktopNotification).toHaveBeenCalledTimes(1);
+    expect(sendDesktopNotification).toHaveBeenCalledWith(
+      "Yomi",
+      "Task completed",
+      sessionId,
+    );
   });
 });

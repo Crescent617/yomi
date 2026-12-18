@@ -503,6 +503,27 @@ for tid in "$T17C" $(echo "$OUT17B" | awk '{print $1}' | tr -d '#'); do
   [ -n "$tid" ] && env -u YOMI_SESSION_ID "$YOMI" task status cancelled "$tid" --note "清理" >/dev/null 2>&1 || true
 done
 
+echo "== 场景 18：C2 mailbox DuringTurn 队头阻塞修复（异任务 steer 排头不堵同任务纠偏）"
+"$YOMI" session wait --session "$S2" --timeout 60 --interval 2 >/dev/null 2>&1 || true
+T18B=$(YOMI_SESSION_ID="$S1" "$YOMI" task create "E2E-18b 队头异任务" --assignee "$S2" --body "收到本任务执行信封后，直接用一句话回复「乙已处理」并结束本轮，不要调用任何 yomi task 命令。" | awk '{print $1}' | tr -d '#')
+T18A=$(YOMI_SESSION_ID="$S1" "$YOMI" task create "E2E-18a 在跑被纠偏" --assignee "$S2" --body "用 shell 连续执行 15 次 sleep 3（每次一条独立命令，不要合并成一条），全部跑完才允许调用 yomi task status review。中途不要提前交 review。" --start | awk '{print $1}' | tr -d '#')
+wait_for "18a 开跑在跑" 90 "log_has $T18A 'turn started' && show_has $T18A '(running)'"
+# 先塞乙的 steer（成为队头），紧接着塞甲的同任务纠偏 steer（排第二）。
+YOMI_SESSION_ID="$S1" "$YOMI" task comment "$T18B" "乙的独立意见HEAD18" >/dev/null
+YOMI_SESSION_ID="$S1" "$YOMI" task comment "$T18A" "停止sleep循环，现在直接运行 yomi task status review --note \"跨头纠偏成功\"" >/dev/null
+wait_for "18a 当前轮跨过队头乙吃到纠偏并交 review" 120 "[ \"\$(status_of $T18A)\" = review ] && log_has $T18A '跨头纠偏成功'"
+log_has "$T18A" "status → review  跨头纠偏成功" && ok "18a 纠偏说明落账" || bad "18a 纠偏 note（$(log_of "$T18A")）"
+wait_for "18b 留队 steer 随后独立起轮跑完" 120 "[ \"\$(turns_of $T18B)\" = 1 ] && log_has $T18B 'turn ended (completed)'"
+S2_TXT=$("$YOMI" session cat --session "$S2" 2>/dev/null)
+L_A=$(printf '%s\n' "$S2_TXT" | grep -n "跨头纠偏成功" | head -1 | cut -d: -f1)
+L_B=$(printf '%s\n' "$S2_TXT" | grep -n "乙的独立意见HEAD18" | head -1 | cut -d: -f1)
+if [ -n "$L_A" ] && [ -n "$L_B" ] && [ "$L_A" -lt "$L_B" ]; then
+  ok "18 乙虽先入队（队头）却在甲纠偏之后才独立起轮，未串轮未丢件"
+else
+  bad "18 会话内输入顺序异常（L_A=$L_A L_B=$L_B）"
+fi
+[ "$(status_of "$T18B")" = open ] && ok "18b 乙的评论未被吞进甲轮触发额外状态变化" || bad "18b 状态异常（$(status_of "$T18B")）"
+
 echo
 echo "结果：PASS=${PASS} FAIL=${FAIL}"
 [ "${FAIL}" = 0 ]

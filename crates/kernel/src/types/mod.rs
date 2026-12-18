@@ -156,10 +156,11 @@ define_id!(BtwId => "btw_");
 
 // ─── Input origin ───────────────────────────────────────────────────────
 
-/// 一条用户输入的来源标记：随 `AgentInput::User` 穿过 bus/邮箱/turn，
+/// 一条用户输入的来源标记：随 `AgentInput::User`/`Steer` 穿过 bus/邮箱/turn，
 /// turn 的终态事件（`AgentStatus::Stopped`）原样带回——异步发起方按
 /// 身份对账（「这个 turn 结束 = 我那一单跑完了」），不靠「session +
-/// 时序」猜。目前的使用者：cron（每次触发对账）、task（日志里记轮次）。
+/// 时序」猜。目前的使用者：cron（每次触发对账）、task（日志里记轮次）、
+/// task notice（owner 验收/回报通知轮，隔离完成信号且不记任务轮次账）。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case", rename_all_fields = "snake_case")]
 pub enum InputOrigin {
@@ -175,6 +176,17 @@ pub enum InputOrigin {
         #[serde(default)]
         turn_seq: Option<i64>,
     },
+    /// 任务发给有效 owner 的通知轮（`notify_owner`）。带 `task_id` 只为隔离
+    /// 同任务/异任务通知的合并与 `Stopped` 对账：
+    /// - **不**走 `TurnTracker`，不写 `turn_started`/`turn_ended`、不占 `running`，
+    ///   不被 `review`/`done` 的 `TurnStart::Closed` 门禁丢弃，也不被 `CancelTask` 停轮；
+    /// - 空闲起轮时作为独立来源（不与普通 `(None, None)` steer 或异任务通知合并），
+    ///   运行中只并入无来源 steer 或同 `task_id` 的 `TaskNotice`；
+    /// - 渠道/TUI/GUI 按 `Stopped.origin` 识别它，跳过 DONE 结算表情、运行完成订阅卡与
+    ///   「Task completed」桌面通知，并强制以新消息（非原地改卡）投递 owner 的回复。
+    TaskNotice {
+        task_id: TaskId,
+    },
 }
 
 impl InputOrigin {
@@ -183,6 +195,7 @@ impl InputOrigin {
         match (self, other) {
             (Self::Cron { job_id: a }, Self::Cron { job_id: b }) => a == b,
             (Self::Task { task_id: a, .. }, Self::Task { task_id: b, .. }) => a == b,
+            (Self::TaskNotice { task_id: a }, Self::TaskNotice { task_id: b }) => a == b,
             _ => false,
         }
     }

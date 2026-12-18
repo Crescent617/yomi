@@ -1896,7 +1896,13 @@ impl Kernel {
         };
         // 任务信封不参与提升：提升会并入当前轮而非独立起轮，轮次账会对不上。
         // 按原位置退回，让调用方改写。
-        if matches!(origin, Some(crate::types::InputOrigin::Task { .. })) {
+        if matches!(
+            origin,
+            Some(
+                crate::types::InputOrigin::Task { .. }
+                    | crate::types::InputOrigin::TaskNotice { .. }
+            )
+        ) {
             mb.push_front(AgentInput::User { content, origin }).await;
             self.conductor.emit_mailbox_changed(session_id, &mb).await;
             return false;

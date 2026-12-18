@@ -297,7 +297,7 @@ fn build_tick_hook(ctx: &Arc<DeliveryCtx>) -> TickHook<SessionId, Option<RunRepl
                     guarded(
                         &sid,
                         "settle",
-                        settle_deliver(&sid, &mut buffer, SettleKind::Timeout, &ctx),
+                        settle_deliver(&sid, &mut buffer, SettleKind::Timeout, None, &ctx),
                     )
                     .await;
                 }
@@ -405,10 +405,17 @@ async fn handle_event(
     // ── run 结束：取走 buffer 投递（投递路径新鲜重读路由；易错前置
     // 未过时 buffer 原样保留，等巡检节拍重试）──
     if let Event::Agent(AgentEvent::Lifecycle {
-        state: AgentStatus::Stopped { reason, .. },
+        state: AgentStatus::Stopped { reason, origin },
     }) = &event
     {
-        settle_deliver(session_id, buffer, SettleKind::Stopped(reason), ctx).await;
+        settle_deliver(
+            session_id,
+            buffer,
+            SettleKind::Stopped(reason),
+            origin.as_ref(),
+            ctx,
+        )
+        .await;
         return;
     }
 
@@ -483,6 +490,7 @@ async fn settle_deliver(
     session_id: &SessionId,
     buffer: &mut Option<RunReplyBuffer>,
     settle_kind: SettleKind<'_>,
+    origin: Option<&crate::types::InputOrigin>,
     ctx: &DeliveryCtx,
 ) {
     // 并发 IO 闸在此单点获取（评审 S2）：本函数被 Stopped 路径
@@ -547,6 +555,7 @@ async fn settle_deliver(
         flags.mid_run_split,
         session_id,
         kind,
+        origin,
         &ctx.kernel,
     )
     .await;
@@ -556,17 +565,22 @@ async fn settle_deliver(
         "settle_deliver: deliver_reply returned"
     );
     // 回复已送达（或已尽力）——订阅者拿到带链接的完成通知。
-    notify_run_subscribers(
-        &ctx.store,
-        &flags.adapter,
-        &routing,
-        reply_msg_id.as_deref(),
-        status,
-        session_id,
-        &ctx.kernel,
-        &ctx.obs,
-    )
-    .await;
+    // TaskNotice（任务发给 owner 的通知轮）只是 owner 处理进展/验收的回合，
+    // 任务本身往往还在 review/blocked 未结案，不发「the run you subscribed
+    // to finished」完成卡误导订阅者。
+    if !matches!(origin, Some(crate::types::InputOrigin::TaskNotice { .. })) {
+        notify_run_subscribers(
+            &ctx.store,
+            &flags.adapter,
+            &routing,
+            reply_msg_id.as_deref(),
+            status,
+            session_id,
+            &ctx.kernel,
+            &ctx.obs,
+        )
+        .await;
+    }
 }
 
 /// 渠道实例的投递相关配置（命名字段——曾发生 (adapter, bool, bool, bool)

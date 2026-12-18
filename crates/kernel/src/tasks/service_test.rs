@@ -2472,3 +2472,109 @@ async fn subagent_cancelling_parent_bound_task_stops_parent_turn_not_subagent() 
     }
     assert_eq!(cancel_to_parent, 1, "父会话收到一次定向取消");
 }
+
+#[tokio::test]
+async fn blocked_and_review_pause_queue_gate_and_log_skipped_input_note() {
+    let mut h = Harness::new().await;
+    let task = h.new_task("暂停门禁").await;
+    let session = h.seed_session().await;
+    let tracker = h.service.tracker();
+
+    // blocked 与 review 一样视为暂停态：旧排队信封拒开轮。
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Blocked {
+                on: crate::storage::task::BlockedOn::Human,
+                reason: Some("等凭证".into()),
+            },
+            Caller::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tracker.turn_started(&task.id, &session).await,
+        crate::tasks::TurnStart::Closed
+    );
+    let err = h
+        .service
+        .record_turn_started(&task.id, &session)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is blocked"), "{err}");
+
+    let detail = h.service.show(&task.id).await.unwrap();
+    let notes: Vec<&str> = detail
+        .log
+        .iter()
+        .filter(|l| {
+            l.kind == crate::storage::LogKind::Comment
+                && l.author == crate::storage::LogAuthor::System
+                && l.body.contains("已跳过开轮")
+        })
+        .map(|l| l.body.as_str())
+        .collect();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("blocked（阻塞中）") && notes[0].contains("未执行"),
+        "{notes:?}"
+    );
+
+    // 正常解封先落 open 再投递：解封后的 turn_started 不被门禁误拦。
+    h.service.comment(&task.id, "凭证已给，继续").await.unwrap();
+    assert_eq!(
+        h.service.show(&task.id).await.unwrap().task.status,
+        TaskStatus::Open
+    );
+    assert!(matches!(
+        tracker.turn_started(&task.id, &session).await,
+        crate::tasks::TurnStart::Started(_)
+    ));
+
+    // review 暂停同样落系统说明日志；终态 Closed 丢弃只 warn 不刷账本评论。
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Review {
+                note: Some("交件".into()),
+            },
+            Caller::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tracker.turn_started(&task.id, &session).await,
+        crate::tasks::TurnStart::Closed
+    );
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Done { note: None },
+            Caller::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        tracker.turn_started(&task.id, &session).await,
+        crate::tasks::TurnStart::Closed
+    );
+
+    let detail = h.service.show(&task.id).await.unwrap();
+    let sys_notes: Vec<&str> = detail
+        .log
+        .iter()
+        .filter(|l| {
+            l.kind == crate::storage::LogKind::Comment
+                && l.author == crate::storage::LogAuthor::System
+                && l.body.contains("已跳过开轮")
+        })
+        .map(|l| l.body.as_str())
+        .collect();
+    assert_eq!(
+        sys_notes.len(),
+        2,
+        "blocked 与 review 各一条，终态不加：{sys_notes:?}"
+    );
+    assert!(sys_notes.iter().any(|b| b.contains("review（待验收）")));
+}
