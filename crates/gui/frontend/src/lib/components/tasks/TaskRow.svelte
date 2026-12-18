@@ -4,7 +4,6 @@
   import {
     lastLine,
     lastTouched,
-    outcomeMissing,
     preview,
     relative,
     runningFor,
@@ -76,12 +75,6 @@
       >
     {:else}
       <span>{relative(lastTouched(summary), now)}</span>
-    {/if}
-    {#if outcomeMissing(summary)}
-      <span
-        class="text-[10px] text-warning"
-        title="The turn ended without a closing status">no outcome</span
-      >
     {/if}
   </span>
 </button>

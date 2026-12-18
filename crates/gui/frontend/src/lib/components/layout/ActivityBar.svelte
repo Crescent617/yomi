@@ -13,7 +13,12 @@
     Bot,
     PanelLeftClose,
   } from "lucide-svelte";
-  import { appState, requestActivePanel } from "../../state.svelte";
+  import {
+    appState,
+    requestActivePanel,
+    taskRevision,
+  } from "../../state.svelte";
+  import { taskCounts } from "../../api";
   import {
     guiPreferences,
     scheduleGuiPreferencesSave,
@@ -41,7 +46,23 @@
     { id: "config", icon: Settings, label: "Config" },
   ] as const;
 
+  let reviewCount = $state(0);
+  let reviewRequest = 0;
+
+  $effect(() => {
+    void taskRevision.value;
+    const request = ++reviewRequest;
+    taskCounts()
+      .then((c) => {
+        if (request === reviewRequest) reviewCount = c.review;
+      })
+      .catch(() => {});
+  });
+
   function tabTitle(tab: (typeof tabs)[number]): string {
+    if (tab.id === "tasks" && reviewCount > 0) {
+      return `Tasks (${reviewCount} to review)`;
+    }
     return tab.label;
   }
 
@@ -77,13 +98,20 @@
       onclick={() => {
         if (requestActivePanel(tab.id)) onNavigate?.();
       }}
-      class="w-9 h-9 rounded-lg flex items-center justify-center transition-colors
+      class="relative w-9 h-9 rounded-lg flex items-center justify-center transition-colors
              {appState.activePanel === tab.id
         ? 'bg-primary/10 text-primary'
         : 'text-muted-foreground hover:text-foreground hover:bg-accent'}"
       title={tabTitle(tab)}
     >
       <tab.icon class="w-5 h-5" />
+      {#if tab.id === "tasks" && reviewCount > 0}
+        <span
+          class="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-warning px-1 text-[10px] font-semibold text-background"
+          data-testid="tasks-review-badge"
+          >{reviewCount > 99 ? "99+" : reviewCount}</span
+        >
+      {/if}
     </button>
   {/each}
 

@@ -39,11 +39,35 @@ function rawTask(id: number, over: Record<string, unknown> = {}) {
  */
 async function mountTasks(
   page: Page,
-  options: { view?: "cards" | "rows"; tasks?: Record<string, unknown>[] } = {},
+  options: {
+    view?: "cards" | "rows";
+    tasks?: Record<string, unknown>[];
+    sessions?: string[];
+    running?: boolean;
+    failStatusWith?: string;
+  } = {},
 ) {
-  const { view = "cards", tasks = null } = options;
+  const {
+    view = "cards",
+    tasks = null,
+    sessions = null,
+    running = false,
+    failStatusWith = null,
+  } = options;
   await page.addInitScript(
-    ({ view, tasks }: { view: string; tasks: unknown[] | null }) => {
+    ({
+      view,
+      tasks,
+      sessions,
+      running,
+      failStatusWith,
+    }: {
+      view: string;
+      tasks: Record<string, unknown>[] | null;
+      sessions: string[] | null;
+      running: boolean;
+      failStatusWith: string | null;
+    }) => {
       const now = new Date().toISOString();
       const defaults = [
         {
@@ -76,11 +100,53 @@ async function mountTasks(
         closed_at: null,
         ...t,
       }));
-      const summaries = (tasks ?? defaults).map((task) => ({
+      const rawTasks = (tasks ?? defaults).map(
+        (task) => ({ ...task }) as Record<string, unknown>,
+      );
+      const sessionSet = new Set<string>(
+        sessions ?? [
+          "sess_creator",
+          "sess_worker",
+          "sess_owner",
+          "sess_owner2",
+          "sess_other",
+        ],
+      );
+      if (!sessions) {
+        for (const task of rawTasks) {
+          for (const value of [
+            task.session_id,
+            task.creator_session_id,
+            task.owner_session_id,
+          ]) {
+            if (typeof value === "string" && value) sessionSet.add(value);
+          }
+        }
+      }
+      const ownerFields = (task: Record<string, unknown>) => {
+        const explicit =
+          typeof task.owner_session_id === "string"
+            ? task.owner_session_id
+            : null;
+        const creator =
+          typeof task.creator_session_id === "string"
+            ? task.creator_session_id
+            : null;
+        const ownerOk = explicit !== null && sessionSet.has(explicit);
+        return {
+          owner_session_missing: explicit !== null && !ownerOk,
+          resolved_owner_session_id: ownerOk
+            ? explicit
+            : creator !== null && sessionSet.has(creator)
+              ? creator
+              : null,
+        };
+      };
+      const summaries = rawTasks.map((task) => ({
         task,
         last: null,
         last_turn: null,
-        running: false,
+        running: typeof task.running === "boolean" ? task.running : running,
         running_since: null,
       }));
 
@@ -107,6 +173,12 @@ async function mountTasks(
             status?: string;
             id?: number;
             owner_session_id?: string | null;
+            note?: string;
+            content?: string;
+            title?: string;
+            body?: string;
+            working_dir?: string;
+            start?: boolean;
           },
         ) => {
           if (cmd.startsWith("plugin:event|")) return 1;
@@ -122,7 +194,7 @@ async function mountTasks(
             if (args?.status) {
               list = list.filter((s) => s.task.status === args.status);
             }
-            return list;
+            return list.map((s) => ({ ...s, task: { ...s.task } }));
           }
           if (cmd === "task_counts") {
             const by = (status: string) =>
@@ -138,20 +210,42 @@ async function mountTasks(
           if (cmd === "task_detail") {
             const hit = summaries.find((s) => s.task.id === args?.id);
             if (!hit) return null;
-            win.__detailCalls!.push(hit.task.id);
+            win.__detailCalls!.push(hit.task.id as number);
             return {
-              task: hit.task,
+              task: { ...hit.task },
               log: [],
               children: [],
-              running: false,
+              running: hit.running ?? false,
               turns: 0,
               log_truncated: false,
+              ...ownerFields(hit.task),
             };
           }
+          if (cmd === "comment_task") {
+            const hit = summaries.find((s) => s.task.id === args?.id);
+            if (!hit) throw new Error("task not found");
+            win.__taskWrites!.push({
+              cmd,
+              args: JSON.parse(JSON.stringify(args ?? {})),
+            });
+            if (hit.task.status === "blocked" || hit.task.status === "review") {
+              hit.task.status = "open";
+              hit.task.closed_at = null;
+            }
+            return { ...hit.task };
+          }
           if (cmd === "set_task_status") {
+            if (failStatusWith) throw new Error(failStatusWith);
             const hit = summaries.find((s) => s.task.id === args?.id);
             if (!hit) return null;
-            const task = hit.task as Record<string, unknown>;
+            const task = hit.task;
+            if (
+              args?.status === "open" &&
+              task.status === "done" &&
+              !args.note
+            ) {
+              throw new Error("reopening a done task requires a note");
+            }
             win.__taskWrites!.push({
               cmd,
               args: JSON.parse(JSON.stringify(args ?? {})),
@@ -161,25 +255,74 @@ async function mountTasks(
               task.status === "done" || task.status === "cancelled"
                 ? now
                 : null;
-            return task;
+            return { ...task };
           }
-          if (cmd === "set_task_owner") {
-            const hit = summaries.find((s) => s.task.id === args?.id);
-            if (!hit) return null;
-            const task = hit.task as Record<string, unknown>;
+          if (cmd === "create_task") {
+            const owner =
+              typeof args?.owner_session_id === "string" &&
+              args.owner_session_id.trim()
+                ? args.owner_session_id.trim()
+                : null;
+            if (owner !== null && !sessionSet.has(owner)) {
+              throw new Error("session " + owner + " does not exist");
+            }
+            const id =
+              Math.max(0, ...summaries.map((s) => s.task.id as number)) + 1;
+            const task = {
+              id,
+              title: args?.title ?? "",
+              body: args?.body ?? "",
+              status: "open",
+              blocked_on: null,
+              blocked_reason: null,
+              blocked_at: null,
+              parent_id: null,
+              depth: 0,
+              session_id: args?.session_id ?? null,
+              creator_session_id: null,
+              owner_session_id: owner,
+              template: null,
+              project_id: null,
+              working_dir: args?.working_dir ?? "/tmp",
+              source: "gui",
+              created_at: now,
+              updated_at: now,
+              closed_at: null,
+            };
+            summaries.push({
+              task,
+              last: null,
+              last_turn: null,
+              running: false,
+              running_since: null,
+            });
             win.__taskWrites!.push({
               cmd,
               args: JSON.parse(JSON.stringify(args ?? {})),
             });
-            task.owner_session_id = args?.owner_session_id ?? null;
-            return task;
+            return { ...task };
+          }
+          if (cmd === "set_task_owner") {
+            const hit = summaries.find((s) => s.task.id === args?.id);
+            if (!hit) return null;
+            const task = hit.task;
+            win.__taskWrites!.push({
+              cmd,
+              args: JSON.parse(JSON.stringify(args ?? {})),
+            });
+            const owner = args?.owner_session_id ?? null;
+            if (owner !== null && !sessionSet.has(owner)) {
+              throw new Error("session " + owner + " does not exist");
+            }
+            task.owner_session_id = owner;
+            return { ...task };
           }
           return null;
         },
       };
       win.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
     },
-    { view, tasks },
+    { view, tasks, sessions, running, failStatusWith },
   );
 
   await page.goto("/e2e");
@@ -285,10 +428,21 @@ test("task numbers show in rows and cards and #id search can open a closed task"
   expect(await cardIds.allTextContents()).toEqual(["#77"]);
 });
 
+function readWrites(page: Page) {
+  return page.evaluate(
+    () =>
+      (
+        window as unknown as {
+          __taskWrites?: { cmd: string; args: Record<string, unknown> }[];
+        }
+      ).__taskWrites ?? [],
+  );
+}
+
 /**
  * review 态与 owner（验收流程）：
  * - Review 格独立列出待验收任务，卡片不挂 no outcome；
- * - 抽屉对 review 提供 Reopen / Done，Done 走确认弹窗后调 set_task_status(done)；
+ * - 抽屉对 review 提供 Request changes / Done，Done 走确认弹窗后调 set_task_status(done)；
  * - owner 行显示跟随来源，内联保存调 set_task_owner（清空传 null 恢复跟随 creator），
  *   保存后刷新详情。
  */
@@ -308,15 +462,7 @@ test("review tab, done confirmation and inline owner editing", async ({
   });
 
   const probe = page.locator("#tasks-probe");
-  const writes = () =>
-    page.evaluate(
-      () =>
-        (
-          window as unknown as {
-            __taskWrites?: { cmd: string; args: Record<string, unknown> }[];
-          }
-        ).__taskWrites ?? [],
-    );
+  const writes = () => readWrites(page);
 
   // Active 包含 review，review 卡片不挂 no outcome。
   const cards = probe.locator('[data-testid="task-card"]');
@@ -331,19 +477,22 @@ test("review tab, done confirmation and inline owner editing", async ({
   const drawer = page.locator('[aria-label="Task #1: 待验收任务"]');
   await expect(drawer).toBeVisible();
   await expect(
-    drawer.getByRole("button", { name: "Reopen", exact: true }),
+    drawer.getByRole("button", { name: "Request changes", exact: true }),
   ).toBeVisible();
+  await expect(
+    drawer.getByRole("button", { name: "Reopen", exact: true }),
+  ).toHaveCount(0);
   await expect(drawer.getByText("(follows creator)")).toBeVisible();
 
   await drawer.getByRole("button", { name: "Edit owner session" }).click();
   await drawer
-    .getByPlaceholder("sess_… (blank = creator)")
+    .getByPlaceholder("sess_… (blank = follows creator)")
     .fill("  sess_owner  ");
   await drawer.getByRole("button", { name: "Save", exact: true }).click();
   await expect(drawer.getByText("(explicit)")).toBeVisible();
 
   await drawer.getByRole("button", { name: "Edit owner session" }).click();
-  await drawer.getByPlaceholder("sess_… (blank = creator)").fill("");
+  await drawer.getByPlaceholder("sess_… (blank = follows creator)").fill("");
   await drawer.getByRole("button", { name: "Save", exact: true }).click();
   await expect(drawer.getByText("(follows creator)")).toBeVisible();
 
@@ -353,12 +502,236 @@ test("review tab, done confirmation and inline owner editing", async ({
   expect(ownerValues).toEqual(["sess_owner", null]);
 
   await drawer.getByRole("button", { name: "Done", exact: true }).click();
+  await page.getByLabel("Status note").fill("验收通过");
   await page.getByRole("button", { name: "Mark done", exact: true }).click();
   await expect
     .poll(async () =>
       (await writes())
         .filter((w) => w.cmd === "set_task_status")
-        .map((w) => `${w.args.id}:${w.args.status}`),
+        .map((w) => w.args),
     )
-    .toEqual(["1:done"]);
+    .toMatchObject([{ id: 1, status: "done", note: "验收通过" }]);
+});
+
+test("request changes sends draft comment and guards empty draft", async ({
+  page,
+}) => {
+  await mountTasks(page, {
+    tasks: [
+      rawTask(1, {
+        title: "待改任务",
+        status: "review",
+        session_id: "sess_worker",
+        creator_session_id: "sess_creator",
+      }),
+    ],
+  });
+
+  const probe = page.locator("#tasks-probe");
+  await probe.locator('[data-testid="task-card"]').first().click();
+  const drawer = page.locator('[aria-label="Task #1: 待改任务"]');
+  await expect(drawer).toBeVisible();
+
+  const replyBox = drawer.locator("textarea");
+  const requestButton = drawer.getByRole("button", {
+    name: "Request changes",
+    exact: true,
+  });
+
+  await requestButton.click();
+  await expect(
+    drawer.getByText(
+      "Write what needs to change first — it is sent to the assignee and reopens the task.",
+    ),
+  ).toBeVisible();
+  expect(await readWrites(page)).toEqual([]);
+
+  await replyBox.fill("把边界条件补上");
+  await expect(
+    drawer.getByText("Write what needs to change first"),
+  ).toHaveCount(0);
+  await requestButton.click();
+
+  await expect
+    .poll(async () =>
+      (await readWrites(page))
+        .filter((w) => w.cmd === "comment_task")
+        .map((w) => w.args),
+    )
+    .toEqual([{ id: 1, content: "把边界条件补上" }]);
+  const bareReopens = (await readWrites(page)).filter(
+    (w) => w.cmd === "set_task_status" && w.args.status === "open",
+  );
+  expect(bareReopens).toEqual([]);
+  await expect(replyBox).toHaveValue("");
+  await expect(drawer.locator("span.uppercase").first()).toHaveText("open");
+});
+
+test("human reopen of done requires a note in the modal", async ({ page }) => {
+  await mountTasks(page, {
+    tasks: [rawTask(5, { status: "done", title: "误关任务" })],
+  });
+
+  const probe = page.locator("#tasks-probe");
+  await probe.locator('input[aria-label="Filter tasks"]').fill("#5");
+  await probe.getByRole("button", { name: "Open #5", exact: true }).click();
+  const drawer = page.locator('[aria-label="Task #5: 误关任务"]');
+  await expect(drawer).toBeVisible();
+
+  await drawer.getByRole("button", { name: "Reopen", exact: true }).click();
+  const noteBox = page.getByLabel("Status note");
+  await expect(noteBox).toBeVisible();
+  const confirm = page.getByRole("button", {
+    name: "Reopen task",
+    exact: true,
+  });
+  await expect(confirm).toBeDisabled();
+
+  await noteBox.fill("还差回归测试");
+  await expect(confirm).toBeEnabled();
+  await confirm.click();
+
+  await expect
+    .poll(async () =>
+      (await readWrites(page))
+        .filter((w) => w.cmd === "set_task_status")
+        .map((w) => w.args),
+    )
+    .toMatchObject([{ id: 5, status: "open", note: "还差回归测试" }]);
+});
+
+test("owner session missing warning shows when explicit owner is gone", async ({
+  page,
+}) => {
+  await mountTasks(page, {
+    sessions: ["sess_creator", "sess_worker"],
+    tasks: [
+      rawTask(9, {
+        title: "owner 失效",
+        session_id: "sess_worker",
+        creator_session_id: "sess_creator",
+        owner_session_id: "sess_deleted",
+      }),
+    ],
+  });
+
+  const probe = page.locator("#tasks-probe");
+  await probe.locator('[data-testid="task-card"]').first().click();
+  const drawer = page.locator('[aria-label="Task #9: owner 失效"]');
+  await expect(drawer).toBeVisible();
+
+  await expect(
+    drawer.getByText(/owner session missing — falls back to/),
+  ).toBeVisible();
+  await expect(drawer.getByText("(explicit)", { exact: true })).toHaveCount(0);
+  await expect(drawer.getByTitle("Copy full owner session id")).toBeVisible();
+  await expect(
+    drawer.getByRole("button", { name: "Open owner session" }),
+  ).toBeVisible();
+});
+
+test("done modal pre-fills drawer draft and clears it on confirm", async ({
+  page,
+}) => {
+  await mountTasks(page, {
+    tasks: [rawTask(1, { title: "待收尾", status: "open" })],
+  });
+
+  const probe = page.locator("#tasks-probe");
+  await probe.locator('[data-testid="task-card"]').first().click();
+  const drawer = page.locator('[aria-label="Task #1: 待收尾"]');
+  await expect(drawer).toBeVisible();
+
+  const replyBox = drawer.locator("textarea");
+  await replyBox.fill("核对无误");
+  await drawer.getByRole("button", { name: "Done", exact: true }).click();
+
+  const noteBox = page.getByLabel("Status note");
+  await expect(noteBox).toBeVisible();
+  await expect(noteBox).toHaveValue("核对无误");
+  await page.getByRole("button", { name: "Mark done", exact: true }).click();
+
+  await expect
+    .poll(async () =>
+      (await readWrites(page))
+        .filter((w) => w.cmd === "set_task_status")
+        .map((w) => w.args),
+    )
+    .toMatchObject([{ id: 1, status: "done", note: "核对无误" }]);
+  await expect(replyBox).toHaveValue("");
+  await expect(noteBox).toHaveCount(0);
+});
+
+test("failed status change keeps modal open and preserves draft and note", async ({
+  page,
+}) => {
+  await mountTasks(page, {
+    tasks: [rawTask(1, { title: "并发冲突", status: "open" })],
+    failStatusWith:
+      "task 1 changed concurrently (now review); reload it and retry",
+  });
+
+  const probe = page.locator("#tasks-probe");
+  await probe.locator('[data-testid="task-card"]').first().click();
+  const drawer = page.locator('[aria-label="Task #1: 并发冲突"]');
+  await expect(drawer).toBeVisible();
+
+  const replyBox = drawer.locator("textarea");
+  await replyBox.fill("保留这段验收结论");
+  await drawer.getByRole("button", { name: "Done", exact: true }).click();
+
+  const noteBox = page.getByLabel("Status note");
+  await expect(noteBox).toBeVisible();
+  await page.getByRole("button", { name: "Mark done", exact: true }).click();
+
+  await expect(noteBox).toBeVisible();
+  await expect(noteBox).toHaveValue("保留这段验收结论");
+  await expect(replyBox).toHaveValue("保留这段验收结论");
+});
+
+test("new task dialog sends explicit owner_session_id and omits blank owner", async ({
+  page,
+}) => {
+  await mountTasks(page, { sessions: ["sess_owner", "sess_other"] });
+
+  const probe = page.locator("#tasks-probe");
+  await probe.getByRole("button", { name: "New task", exact: true }).click();
+  const dialog = page
+    .locator("form")
+    .filter({ has: page.getByPlaceholder("What needs to get done") });
+  await expect(dialog).toBeVisible();
+  await dialog
+    .getByPlaceholder("What needs to get done")
+    .fill("带 owner 的任务");
+  await dialog.locator('input[placeholder^="sess_"]').fill("  sess_owner  ");
+  await dialog.getByRole("button", { name: "Create", exact: true }).click();
+
+  await expect
+    .poll(async () =>
+      (await readWrites(page))
+        .filter((w) => w.cmd === "create_task")
+        .map((w) => w.args),
+    )
+    .toMatchObject([
+      { title: "带 owner 的任务", owner_session_id: "sess_owner" },
+    ]);
+
+  await probe.getByRole("button", { name: "New task", exact: true }).click();
+  await expect(dialog).toBeVisible();
+  await dialog
+    .getByPlaceholder("What needs to get done")
+    .fill("不填 owner 的任务");
+  await dialog.getByRole("button", { name: "Create", exact: true }).click();
+
+  await expect
+    .poll(async () =>
+      (await readWrites(page))
+        .filter((w) => w.cmd === "create_task")
+        .map((w) => w.args),
+    )
+    .toHaveLength(2);
+  const calls = (await readWrites(page))
+    .filter((w) => w.cmd === "create_task")
+    .map((w) => w.args);
+  expect(calls[1]).not.toHaveProperty("owner_session_id");
 });

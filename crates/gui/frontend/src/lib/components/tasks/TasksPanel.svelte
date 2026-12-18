@@ -35,7 +35,6 @@
   } from "../../state.svelte";
   import { activateSession } from "../../session";
   import { hasOpenModal } from "../../modal-stack";
-  import ConfirmDialog from "../ui/ConfirmDialog.svelte";
   import IconButton from "../ui/IconButton.svelte";
   import Modal from "../ui/Modal.svelte";
   import PanelHeader from "../layout/PanelHeader.svelte";
@@ -59,7 +58,10 @@
   /** 默认那一格只看没结案的（open + blocked）；Done / Cancelled 各自一格。 */
   type Filter = "active" | TaskStatus;
   type ViewMode = "cards" | "rows";
-  type Pending = null | { kind: "done" | "cancelled"; task: Task };
+  type Pending = null | {
+    kind: "done" | "cancelled" | "open-done";
+    task: Task;
+  };
 
   const VIEW_KEY = "yomi-gui-tasks-view";
   /** 一次取多少条。到顶时列表上给「Load more」，把上限加一页重取。 */
@@ -115,6 +117,8 @@
   let blockReason = $state("");
 
   let pending = $state<Pending>(null);
+  let pendingNote = $state("");
+  let drawerReply = $state("");
 
   // ── derived ──────────────────────────────────────────────────────────
 
@@ -151,7 +155,7 @@
     }
   }
 
-  /** 顺序照后端：等你的排最前，其余按最近动静新 → 旧。这里不再重排。 */
+  /** 顺序照后端：按最近一条非轮次日志的时间新 → 旧（同刻按编号倒序），这里不再重排。 */
   const visible = $derived.by(() => {
     if (!search.trim()) return tasks;
     return tasks.filter(({ task }) => matchesTaskSearch(task, search));
@@ -262,6 +266,7 @@
       closeDrawer();
       return;
     }
+    drawerReply = "";
     selectedId = id;
     detail = null;
     detailError = null;
@@ -271,6 +276,7 @@
   /** 从别处跳进来：清掉搜索、打开详情，再把这件任务所在的那一格切过来。 */
   async function openTask(id: number) {
     search = "";
+    drawerReply = "";
     selectedId = id;
     detail = null;
     detailError = null;
@@ -283,6 +289,7 @@
   }
 
   function closeDrawer() {
+    drawerReply = "";
     selectedId = null;
     detail = null;
     detailError = null;
@@ -290,15 +297,21 @@
 
   // ── actions ──────────────────────────────────────────────────────────
 
-  async function act(fn: () => Promise<unknown>, toast: string) {
-    if (busy) return;
+  /** 返回是否成功：弹窗类调用方据此决定要不要关窗并清草稿。 */
+  async function act(
+    fn: () => Promise<unknown>,
+    toast: string,
+  ): Promise<boolean> {
+    if (busy) return false;
     busy = true;
     try {
       await fn();
       showNotification(toast, "success");
       await refreshNow();
+      return true;
     } catch (e) {
       showNotification(errorMessage(e), "error");
+      return false;
     } finally {
       busy = false;
     }
@@ -322,13 +335,27 @@
     }
   }
 
-  /** 抽屉上的状态按钮：结案先确认，其余直接改。 */
-  function changeStatus(task: Task, status: "open" | "done" | "cancelled") {
+  /** 抽屉上的状态按钮：结案与重开 done 先确认，其余直接改。 */
+  function changeStatus(
+    task: Task,
+    status: "open" | "done" | "cancelled",
+    draft?: string,
+  ) {
     if (status === "open") {
-      void act(() => setTaskStatus(task.id, "open"), "Reopened");
+      if (task.status === "done") {
+        pending = { kind: "open-done", task };
+        pendingNote = draft ?? "";
+      } else {
+        void act(() => setTaskStatus(task.id, "open"), "Reopened").then(
+          (ok) => {
+            if (ok) drawerReply = "";
+          },
+        );
+      }
       return;
     }
     pending = { kind: status, task };
+    pendingNote = draft ?? "";
   }
 
   /** 抽屉里改 owner：失败时抛回抽屉，让它在控件旁显示原因。 */
@@ -433,12 +460,35 @@
     if (!selectedId) return;
     const reason = blockReason.trim();
     if (!reason) return;
-    await act(
+    const ok = await act(
       () => setTaskStatus(selectedId!, "blocked", { on: blockOn, reason }),
       "Marked blocked",
     );
-    blockOpen = false;
-    blockReason = "";
+    if (ok) {
+      blockOpen = false;
+      blockReason = "";
+    }
+  }
+
+  async function confirmPending() {
+    const target = pending;
+    if (!target || busy) return;
+    if (target.kind === "open-done" && !pendingNote.trim()) return;
+    const status = target.kind === "open-done" ? "open" : target.kind;
+    const note = pendingNote.trim() || undefined;
+    const ok = await act(
+      () => setTaskStatus(target.task.id, status, note ? { note } : {}),
+      target.kind === "done"
+        ? "Closed"
+        : target.kind === "cancelled"
+          ? "Cancelled"
+          : "Reopened",
+    );
+    if (ok) {
+      pending = null;
+      drawerReply = "";
+      pendingNote = "";
+    }
   }
 
   function pickView(next: ViewMode) {
@@ -549,6 +599,9 @@
               type="button"
               onclick={() => (filter = f.id)}
               aria-pressed={filter === f.id}
+              title={f.id === "active"
+                ? "All unfinished (open + blocked + review)"
+                : undefined}
               class="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-1.5 text-xs transition-colors {filter ===
               f.id
                 ? 'bg-secondary text-foreground'
@@ -556,9 +609,11 @@
             >
               {f.label}
               <span
-                class="text-[10px] tabular-nums {filter === f.id
-                  ? 'text-muted-foreground'
-                  : 'text-muted-foreground/70'}">{count}</span
+                class="text-[10px] tabular-nums {f.id === 'review' && count > 0
+                  ? 'text-warning font-medium'
+                  : filter === f.id
+                    ? 'text-muted-foreground'
+                    : 'text-muted-foreground/70'}">{count}</span
               >
             </button>
           {/each}
@@ -721,6 +776,7 @@
           error={detailError}
           {busy}
           now={clock}
+          bind:reply={drawerReply}
           onclose={closeDrawer}
           onretry={() => selectedId && loadDetail(selectedId)}
           onopenchat={openChat}
@@ -797,7 +853,7 @@
       <span class="micro-label">Owner session (optional)</span>
       <input
         bind:value={newOwner}
-        placeholder="sess_… — blank follows the creator"
+        placeholder="sess_… (blank = panel Review only, not pushed to a session)"
         class="h-9 rounded-md border border-border bg-background px-2 font-mono text-xs outline-none focus-visible:ring-2 focus-visible:ring-ring"
       />
     </label>
@@ -952,23 +1008,60 @@
   </div>
 </Modal>
 
-<ConfirmDialog
+<Modal
   open={pending !== null}
-  title={pending?.kind === "done" ? "Mark this done?" : "Cancel this task?"}
-  message={pending?.kind === "done"
-    ? "Done is terminal. The task closes and a running turn is stopped."
-    : "Cancelling is terminal — a running turn will be stopped. Create a new task to redo it."}
-  confirmText={pending?.kind === "done" ? "Mark done" : "Cancel task"}
-  cancelText="Keep it"
-  onConfirm={() => {
-    const target = pending;
-    pending = null;
-    if (target) {
-      void act(
-        () => setTaskStatus(target.task.id, target.kind),
-        target.kind === "done" ? "Closed" : "Cancelled",
-      );
-    }
-  }}
-  onCancel={() => (pending = null)}
-/>
+  title={pending?.kind === "done"
+    ? "Mark done"
+    : pending?.kind === "cancelled"
+      ? "Cancel task"
+      : "Reopen done task"}
+  size="sm"
+  onClose={() => (pending = null)}
+  onSubmit={() => void confirmPending()}
+>
+  <div class="flex flex-col gap-3">
+    <p class="text-sm leading-relaxed text-muted-foreground">
+      {pending?.kind === "done"
+        ? "Done closes the task. Queued task inputs are withdrawn; a turn still finishing its review summary is left to finish normally."
+        : pending?.kind === "cancelled"
+          ? "Cancelled is irreversible — a running turn for this task is stopped and queued inputs withdrawn. Create a new task to redo it."
+          : "Only a human can reopen a done task (cancelled stays closed). Log history is kept and your reason is sent to the assignee."}
+    </p>
+    <textarea
+      bind:value={pendingNote}
+      rows="3"
+      aria-label="Status note"
+      placeholder={pending?.kind === "open-done"
+        ? "Reason for reopening (required)"
+        : pending?.kind === "done"
+          ? "Acceptance note (optional, saved in task log)"
+          : "Optional note"}
+      class="rounded-md border border-border bg-background px-2 py-1.5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+    ></textarea>
+    <div class="mt-1 flex justify-end gap-2">
+      <button
+        type="button"
+        class="h-8 rounded-md border border-border bg-secondary px-3 text-xs"
+        onclick={() => (pending = null)}
+      >
+        Cancel
+      </button>
+      <button
+        type="button"
+        disabled={busy ||
+          (pending?.kind === "open-done" && !pendingNote.trim())}
+        class="h-8 rounded-md px-3 text-xs font-medium disabled:opacity-50 {pending?.kind ===
+        'cancelled'
+          ? 'bg-destructive text-destructive-foreground'
+          : 'bg-primary text-primary-foreground'}"
+        onclick={() => void confirmPending()}
+      >
+        {pending?.kind === "done"
+          ? "Mark done"
+          : pending?.kind === "cancelled"
+            ? "Cancel task"
+            : "Reopen task"}
+      </button>
+    </div>
+  </div>
+</Modal>

@@ -862,7 +862,9 @@ impl KernelServer {
                     working_dir,
                     session_id: session_id.map(|id| crate::types::SessionId::from(id.as_str())),
                     owner_session_id: owner_session_id
-                        .map(|id| crate::types::SessionId::from(id.as_str())),
+                        .map(|id| id.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| crate::types::SessionId::from(s.as_str())),
                     caller: crate::tasks::Caller::from_session(
                         caller_session_id.map(|id| crate::types::SessionId::from(id.as_str())),
                     ),
@@ -1042,7 +1044,7 @@ impl KernelServer {
                     .task_set_owner(
                         &crate::types::TaskId(id),
                         owner_session_id
-                            .map(|id| crate::types::SessionId::from(id.as_str())),
+                            .map(|id| crate::types::SessionId::from(id.as_str().trim())),
                         caller,
                     )
                     .await
@@ -1502,7 +1504,10 @@ fn parse_task_caller(
         None => None,
     };
     Ok(crate::tasks::Caller {
-        session_id: caller_session_id.map(|id| crate::types::SessionId::from(id.as_str())),
+        session_id: caller_session_id.and_then(|id| {
+            let trimmed = id.trim();
+            (!trimmed.is_empty()).then(|| crate::types::SessionId::from(trimmed))
+        }),
         fallback_author,
     })
 }

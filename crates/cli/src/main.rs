@@ -16,7 +16,7 @@ use commands::tui;
 #[command(name = "yomi")]
 #[command(
     about = "Yomi agent kernel CLI — manage sessions, cron, skills, config, channels and the daemon",
-    long_about = "Yomi is an agent kernel: a daemon hosts sessions (TUI, headless runs, channel sessions, cron-triggered runs). This CLI is its control surface, used by humans and by the agent itself for self-management.\n\nCommand map:\n  do work now       run (headless) | tui | session send (running session)\n  inspect sessions  session list | cat | search | mailbox | wait\n  schedule work     cron create | list | trigger\n  track work        task create | list | show | comment | update | status | assign | transfer\n  configure         config show | get | set | schema\n  apply config      daemon reload | daemon config\n  extend            extension install | list | remove\n  built-in manual   doc (e.g. `yomi doc skills`)",
+    long_about = "Yomi is an agent kernel: a daemon hosts sessions (TUI, headless runs, channel sessions, cron-triggered runs). This CLI is its control surface, used by humans and by the agent itself for self-management.\n\nCommand map:\n  do work now       run (headless) | tui | session send (running session)\n  inspect sessions  session list | cat | search | mailbox | wait\n  schedule work     cron create | list | trigger\n  track work        task create | list | show | comment | update | status | assign | set-owner\n  configure         config show | get | set | schema\n  apply config      daemon reload | daemon config\n  extend            extension install | list | remove\n  built-in manual   doc (e.g. `yomi doc skills`)",
     version
 )]
 struct Args {
@@ -368,7 +368,8 @@ enum TaskCommands {
         /// Assign to this existing session (alias: --session)
         #[arg(long, alias = "session")]
         assignee: Option<String>,
-        /// Follow-up/review owner session (default: the creator session)
+        /// Follow-up/review owner session, top-level session only (default: follows the
+        /// creator session). Receives assignee comments and review/blocked/done/cancelled notices
         #[arg(long)]
         owner: Option<String>,
         /// Source tag (default: cli)
@@ -377,7 +378,7 @@ enum TaskCommands {
         /// Deliver the task to the agent now, without waiting for a comment
         #[arg(long)]
         start: bool,
-        /// Print the created task as JSON (includes id and assignee session_id)
+        /// Print the created task as JSON (includes id, session_id and owner_session_id)
         #[arg(long)]
         json: bool,
     },
@@ -402,14 +403,17 @@ enum TaskCommands {
         /// Task id
         id: String,
     },
-    /// Write a comment (a human / owner / creator comment steers the assignee's
-    /// running turn for the same task, or starts a turn once idle, and reopens a
-    /// blocked or review task back to open)
+    /// Write a comment (a human comment, or an owner/creator comment when not the
+    /// assignee, steers the assignee and reopens a blocked or review task back to
+    /// open; an assignee comment reports to the owner; third-party comments only log)
     ///
-    /// Inside a task turn the task comes from `$YOMI_SESSION_ID`, so
-    /// `yomi task comment "note"` works; otherwise pass the task id first.
+    /// Omitting the id uses this shell's $YOMI_SESSION_ID to find the running task turn
+    /// (falling back to its single bound open/blocked/review task). Only omit inside an
+    /// assignee's task turn; owners, creators and humans must always pass the task id
+    /// explicitly (subagents must pass the id of a task bound to their parent session).
     Comment {
-        /// `"text"` inside a task turn, else `<id> "text"`; with --file, just the id
+        /// `"text"` inside a task turn, else `<id> "text"`; with --file, just the id.
+        /// Always pass `<id>` explicitly unless you are the assignee inside its task turn.
         #[arg(num_args = 0..=2)]
         args: Vec<String>,
         /// Read the comment from a file instead of the positional text
@@ -417,21 +421,23 @@ enum TaskCommands {
         file: Option<String>,
     },
     /// Move a task's assignee session (or a fresh one); keeps owner, does not deliver
+    /// or notify the new session
     Assign {
         /// Task id
         id: String,
-        /// Bind to this existing session; without a value = this shell's session
+        /// Bind to this existing session; without a value = $YOMI_SESSION_ID (agent shell only)
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         session: Option<String>,
         /// Bind to a new session created for this task
         #[arg(long)]
         new: bool,
     },
-    /// Change who receives follow-up notifications and reviews the task (owner); does not deliver
-    Transfer {
+    /// Set who receives updates and can mark Done (owner, not the executor); does not
+    /// deliver to the assignee. Allowed for owner, creator or a human; notifies the new owner
+    SetOwner {
         /// Task id
         id: String,
-        /// Owner session; without a value = this shell's session
+        /// Owner session (top-level session); without a value = $YOMI_SESSION_ID (agent shell only)
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         session: Option<String>,
         /// Clear the explicit owner so it follows the creator again
@@ -453,14 +459,18 @@ enum TaskCommands {
     ///
     /// `review` submits deliverables for sign-off (assignee or human) and keeps the
     /// task non-terminal; `done` is limited to the owner, the creator or a human;
-    /// `open` only reopens a blocked or review task.
+    /// `open` reopens a blocked or review task (owner, creator, assignee or human);
+    /// delivered via Steer unless the caller session is already running this task.
+    /// A human (no session id) can also reopen a `done` task with `open --note "reason"`;
+    /// `cancelled` is never reversible.
     ///
-    /// Inside a task turn the task comes from `$YOMI_SESSION_ID`, so the id
-    /// can be left out.
+    /// Omitting the id uses $YOMI_SESSION_ID to find the running task turn (falling back to its
+    /// single bound open/blocked/review task). Only omit inside an assignee's task turn; owners,
+    /// creators and humans must always pass the task id explicitly.
     Status {
-        /// open / blocked / review / done / cancelled (`open` only reopens a blocked or review task)
+        /// open / blocked / review / done / cancelled (`open` reopens blocked/review, or done for humans with --note)
         status: String,
-        /// Task id (optional inside a task turn)
+        /// Task id (omit only inside your own task turn; always pass it when acting as owner/creator/human)
         id: Option<String>,
         /// The conclusion stored with the change; several lines are fine
         #[arg(long)]
@@ -777,8 +787,8 @@ async fn run_task(args: TaskArgs) -> Result<()> {
         TaskCommands::Assign { id, session, new } => {
             commands::task::assign(&args.global, id, session, new).await
         }
-        TaskCommands::Transfer { id, session, clear } => {
-            commands::task::transfer(&args.global, id, session, clear).await
+        TaskCommands::SetOwner { id, session, clear } => {
+            commands::task::set_owner(&args.global, id, session, clear).await
         }
         TaskCommands::Status {
             status,

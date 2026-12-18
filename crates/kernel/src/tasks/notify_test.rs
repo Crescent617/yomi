@@ -41,7 +41,10 @@ async fn started_pair(h: &mut Harness, title: &str) -> (TaskId, SessionId, Sessi
     (task.id, creator, assignee)
 }
 
-fn assert_steer_to(got: Option<(SessionId, AgentInput)>, expected_sid: &SessionId) -> String {
+pub(super) fn assert_steer_to(
+    got: Option<(SessionId, AgentInput)>,
+    expected_sid: &SessionId,
+) -> String {
     let (sid, input) = got.expect("expected a Steer notification");
     assert_eq!(&sid, expected_sid);
     let AgentInput::Steer { content, origin } = input else {
@@ -51,8 +54,23 @@ fn assert_steer_to(got: Option<(SessionId, AgentInput)>, expected_sid: &SessionI
     text_of(&content)
 }
 
+/// 排空本次投递产生的全部输入消息，返回 `(收件会话, 文本)`，便于按收件人断言。
+async fn drain_texts(h: &mut Harness) -> Vec<(SessionId, String)> {
+    let mut out = Vec::new();
+    while let Some((sid, input)) = h.next_input().await {
+        let text = match input {
+            AgentInput::Steer { content, .. } | AgentInput::User { content, .. } => {
+                text_of(&content)
+            }
+            _ => panic!("expected message input"),
+        };
+        out.push((sid, text));
+    }
+    out
+}
+
 #[tokio::test]
-async fn create_records_valid_creator_and_ignores_stale_caller() {
+async fn create_records_valid_creator_and_rejects_stale_caller() {
     let h = Harness::new().await;
     let creator = h.seed_session().await;
     let assignee = h.seed_session().await;
@@ -69,7 +87,7 @@ async fn create_records_valid_creator_and_ignores_stale_caller() {
         .unwrap();
     assert_eq!(task.creator_session_id, Some(creator));
 
-    let stale = h
+    let err = h
         .service
         .create(NewTask {
             title: "失效环境".into(),
@@ -77,8 +95,8 @@ async fn create_records_valid_creator_and_ignores_stale_caller() {
             ..Default::default()
         })
         .await
-        .unwrap();
-    assert_eq!(stale.creator_session_id, None);
+        .expect_err("失效 caller_session_id 报错，不能静默当人或建无主任务");
+    assert!(err.to_string().contains("does not exist"), "{err}");
 
     let human = h.new_task("人建的").await;
     assert_eq!(human.creator_session_id, None);
@@ -163,8 +181,13 @@ async fn blocked_and_review_notify_creator_and_creator_reply_reopens() {
         .await
         .unwrap();
     let text = assert_steer_to(h.next_input().await, &creator);
-    assert!(text.contains("blocked:human"), "{text}");
+    assert!(text.contains("报阻塞（状态 → blocked:human）"), "{text}");
     assert!(text.contains("选 A 还是 B"), "{text}");
+    assert!(text.contains(&format!("yomi task comment {id}")), "{text}");
+    assert!(
+        text.contains("直接在当前聊天里回复不会送达执行方"),
+        "{text}"
+    );
 
     // creator 回答：自动解封并投给 assignee。
     h.service
@@ -238,7 +261,7 @@ async fn creator_cancel_stops_assignee_without_steering_creator() {
     assert_eq!(sid, assignee);
     assert!(matches!(
         input,
-        AgentInput::CancelTask { task_id } if task_id == id
+        AgentInput::CancelTask { task_id, stop_running: true } if task_id == id
     ));
     assert!(
         h.next_input().await.is_none(),
@@ -304,7 +327,7 @@ async fn third_party_agent_comment_only_logs_without_reopen_or_delivery() {
 }
 
 #[tokio::test]
-async fn stale_caller_session_is_treated_as_human() {
+async fn stale_caller_session_is_rejected_not_treated_as_human() {
     let mut h = Harness::new().await;
     let (id, _creator, assignee) = started_pair(&mut h, "失效 env").await;
     h.service
@@ -320,33 +343,37 @@ async fn stale_caller_session_is_treated_as_human() {
         .unwrap();
     h.next_input().await.unwrap();
 
-    // 会话已删的 `$YOMI_SESSION_ID`：按人处理，记 Human 并解封投递。
-    h.service
+    // 会话已删的 `$YOMI_SESSION_ID`：fail-closed 报错，不升格为 Human 解封投递。
+    let err = h
+        .service
         .comment(&id, comment_from("按原范围做", SessionId::new()))
         .await
-        .unwrap();
+        .expect_err("失效会话不能按人处理")
+        .to_string();
+    assert!(err.contains("does not exist"), "{err}");
+    let err = h
+        .service
+        .status(
+            &id,
+            StatusChange::Done { note: None },
+            Caller::from_session(Some(SessionId::new())),
+        )
+        .await
+        .expect_err("失效会话不能按人标 done")
+        .to_string();
+    assert!(err.contains("does not exist"), "{err}");
 
     let detail = h.service.show(&id).await.unwrap();
-    assert_eq!(detail.task.status, TaskStatus::Open);
-    let comment = detail
-        .log
-        .iter()
-        .find(|e| e.kind == LogKind::Comment)
-        .unwrap();
-    assert_eq!(comment.author, LogAuthor::Human);
-    let (sid, input) = h.next_input().await.unwrap();
-    assert_eq!(sid, assignee);
-    assert!(matches!(
-        input,
-        AgentInput::Steer {
-            origin: Some(InputOrigin::Task { .. }),
-            ..
-        }
-    ));
+    assert_eq!(detail.task.status, TaskStatus::Blocked, "状态未被改动");
+    assert!(
+        !detail.log.iter().any(|e| e.body == "按原范围做"),
+        "失效会话的评论不落账"
+    );
+    assert!(h.next_input().await.is_none(), "不投递任何输入");
 }
 
 #[tokio::test]
-async fn direct_reopen_delivers_resume_envelope_but_self_reopen_does_not() {
+async fn status_open_uses_steer_and_wakes_idle_self_unblock() {
     let mut h = Harness::new().await;
     let (id, creator, assignee) = started_pair(&mut h, "重开").await;
     h.service
@@ -368,22 +395,36 @@ async fn direct_reopen_delivers_resume_envelope_but_self_reopen_does_not() {
             StatusChange::Open {
                 note: Some("网络恢复，继续".into()),
             },
-            Caller::from_session(Some(creator)),
+            Caller::from_session(Some(creator.clone())),
         )
         .await
         .unwrap();
-    let (sid, input) = h.next_input().await.expect("creator 重开投复工信封");
+    let (sid, input) = h
+        .next_input()
+        .await
+        .expect("creator 重开以 Steer 投复工信封");
     assert_eq!(sid, assignee);
-    let AgentInput::User { content, origin } = input else {
-        panic!("expected User input");
+    let AgentInput::Steer { content, origin } = input else {
+        panic!("expected Steer input");
     };
     assert!(matches!(
         origin,
         Some(InputOrigin::Task { task_id, .. }) if task_id == id
     ));
-    assert!(text_of(&content).contains("网络恢复，继续"));
+    let text = text_of(&content);
+    assert!(text.contains("网络恢复，继续"), "{text}");
+    assert_eq!(
+        text.matches("网络恢复，继续").count(),
+        1,
+        "trigger 里的 note 不在状态说明段重复打印: {text}"
+    );
+    assert!(
+        h.next_input().await.is_none(),
+        "owner 本人解封不再回发知会给自己"
+    );
 
-    // assignee 自己重开：只改账，不重复投递。
+    // 执行方自己在空闲时解封（例如环境恢复后无需等人）：状态回 open，
+    // 同时以 Steer 投复工信封把它叫起来，并给 owner 发一条解封知会。
     h.service
         .status(
             &id,
@@ -400,10 +441,36 @@ async fn direct_reopen_delivers_resume_envelope_but_self_reopen_does_not() {
         .status(
             &id,
             StatusChange::Open { note: None },
-            Caller::from_session(Some(assignee)),
+            Caller::from_session(Some(assignee.clone())),
         )
         .await
         .unwrap();
+    let mut saw_steer = false;
+    let mut saw_owner_notice = false;
+    for _ in 0..2 {
+        let (sid, input) = h.next_input().await.expect("自解封投递 + owner 知会");
+        if sid == assignee {
+            let AgentInput::Steer { content, origin } = input else {
+                panic!("expected Steer to assignee");
+            };
+            assert!(matches!(origin, Some(InputOrigin::Task { .. })));
+            assert!(
+                text_of(&content).contains("继续处理（上次阻塞于 environment，未注明原因）"),
+                "{}",
+                text_of(&content)
+            );
+            saw_steer = true;
+        } else {
+            assert_eq!(sid, creator);
+            assert!(text_of(&match input {
+                AgentInput::Steer { content, .. } => content,
+                _ => panic!("expected Steer to owner"),
+            })
+            .contains("状态 → open"));
+            saw_owner_notice = true;
+        }
+    }
+    assert!(saw_steer && saw_owner_notice);
     assert!(h.next_input().await.is_none());
 }
 
@@ -438,7 +505,7 @@ async fn cancel_queued_task_without_open_turn_targets_bound_session() {
     assert_eq!(sid, assignee);
     assert!(matches!(
         input,
-        AgentInput::CancelTask { task_id } if task_id == task.id
+        AgentInput::CancelTask { task_id, stop_running: true } if task_id == task.id
     ));
 }
 
@@ -477,7 +544,7 @@ async fn human_status_change_notifies_creator_and_cancels_assignee() {
         .await
         .unwrap();
     let text = assert_steer_to(h.next_input().await, &creator);
-    assert!(text.contains("人：状态 → blocked:human") && text.contains("等确认"));
+    assert!(text.contains("人报阻塞（状态 → blocked:human）") && text.contains("等确认"));
     assert!(h.next_input().await.is_none(), "blocked 不取消 assignee");
 
     h.service
@@ -495,7 +562,9 @@ async fn human_status_change_notifies_creator_and_cancels_assignee() {
     for _ in 0..2 {
         let (sid, input) = h.next_input().await.expect("结案通知与定向取消");
         if sid == assignee {
-            assert!(matches!(input, AgentInput::CancelTask { task_id } if task_id == id));
+            assert!(
+                matches!(input, AgentInput::CancelTask { task_id, stop_running: true } if task_id == id)
+            );
             got_cancel = true;
         } else {
             assert_eq!(sid, creator);
@@ -591,7 +660,7 @@ async fn seed_subagent(h: &Harness, parent: &SessionId) -> SessionId {
 #[tokio::test]
 async fn reopen_without_note_carries_previous_block_reason() {
     let mut h = Harness::new().await;
-    let (id, _creator, assignee) = started_pair(&mut h, "无备注重开").await;
+    let (id, creator, assignee) = started_pair(&mut h, "无备注重开").await;
 
     h.service
         .status(
@@ -610,14 +679,18 @@ async fn reopen_without_note_carries_previous_block_reason() {
         .status(&id, StatusChange::Open { note: None }, Caller::default())
         .await
         .unwrap();
-    let (sid, input) = h.next_input().await.expect("无备注重开也投复工信封");
-    assert_eq!(sid, assignee);
-    let AgentInput::User { content, .. } = input else {
-        panic!("expected User input");
-    };
-    let text = text_of(&content);
+    let texts = drain_texts(&mut h).await;
+    assert_eq!(texts.len(), 2, "执行方信封 + owner 知会各一条");
+    let text = &texts.iter().find(|(sid, _)| sid == &assignee).unwrap().1;
     assert!(text.contains("这一轮的输入："), "{text}");
     assert!(text.contains("上次阻塞原因：缺网关凭证"), "{text}");
+    assert_eq!(
+        text.matches("上次阻塞原因：缺网关凭证").count(),
+        1,
+        "trigger 与状态说明段不重复同一句话: {text}"
+    );
+    let owner_text = &texts.iter().find(|(sid, _)| sid == &creator).unwrap().1;
+    assert!(owner_text.contains("状态 → open"), "{owner_text}");
 
     // 未填原因时退到 blocked_on，不编造原因。
     h.service
@@ -631,16 +704,14 @@ async fn reopen_without_note_carries_previous_block_reason() {
         )
         .await
         .unwrap();
-    h.next_input().await.unwrap();
+    drain_texts(&mut h).await; // 清掉 blocked 回报
     h.service
         .status(&id, StatusChange::Open { note: None }, Caller::default())
         .await
         .unwrap();
-    let (_, input) = h.next_input().await.expect("第二次重开");
-    let AgentInput::User { content, .. } = input else {
-        panic!("expected User input");
-    };
-    assert!(text_of(&content).contains("上次阻塞于 dependency，未注明原因"));
+    let texts = drain_texts(&mut h).await;
+    let text = &texts.iter().find(|(sid, _)| sid == &assignee).unwrap().1;
+    assert!(text.contains("上次阻塞于 dependency，未注明原因"), "{text}");
 }
 
 #[tokio::test]
@@ -676,7 +747,10 @@ async fn subagent_acts_on_behalf_of_parent_session() {
 
     // 发起方子代理评论：归到发起方，steer 执行方。
     h.service
-        .comment(&id, comment_from("按子代理说的方向继续", creator_sub))
+        .comment(
+            &id,
+            comment_from("按子代理说的方向继续", creator_sub.clone()),
+        )
         .await
         .unwrap();
     let (sid, input) = h.next_input().await.expect("发起方子代理评论投给执行方");
@@ -709,55 +783,113 @@ async fn subagent_acts_on_behalf_of_parent_session() {
         "子代理代交 review 不得取消父轮次"
     );
 
-    // 任务直接绑在子代理会话上并把它设为 owner：子代理本人可结案，且不自取消。
+    // 直绑子代理会话（task.session_id = creator_sub，其父会话 creator 为有效 owner）：
+    // 子代理评论/交 review 回报父会话 owner（不被 caller.actor == owner 误吞，A5）。
     let direct = h
         .service
         .create(NewTask {
             title: "直绑子代理".into(),
-            session_id: Some(assignee_sub.clone()),
-            owner_session_id: Some(assignee_sub.clone()),
+            session_id: Some(creator_sub.clone()),
+            owner_session_id: None,
             caller: Caller::from_session(Some(creator.clone())),
             ..Default::default()
         })
         .await
         .unwrap();
-    h.start_turn(&direct.id, &assignee_sub).await;
+    h.start_turn(&direct.id, &creator_sub).await;
     h.service
         .comment(
             &direct.id,
-            comment_from("直绑子代理进展", assignee_sub.clone()),
+            comment_from("直绑子代理进展", creator_sub.clone()),
         )
         .await
         .unwrap();
+    let text = assert_steer_to(h.next_input().await, &creator);
+    assert!(text.contains("直绑子代理进展"), "{text}");
+    assert!(h.next_input().await.is_none(), "回报只发 owner 一次");
+
+    // 信封的 assignee_can_done 与 status done 同口径（子代理 actor == owner/creator）：
+    // 父会话写评论触发投递时，信封里应给直绑子代理 done 命令（A5 子项 3）。
+    h.service
+        .comment(
+            &direct.id,
+            CommentInput::new(
+                "父会话补充约束",
+                Caller::from_session(Some(creator.clone())),
+            ),
+        )
+        .await
+        .unwrap();
+    let (sid, input) = h.next_input().await.expect("owner 评论投给执行方");
+    assert_eq!(sid, creator_sub);
+    let AgentInput::Steer { content, .. } = input else {
+        panic!("expected Steer");
+    };
+    let last_env = text_of(&content);
     assert!(
-        h.next_input().await.is_none(),
-        "owner 就是执行会话时不给自己发通知"
+        last_env.contains(&format!("yomi task status done {}", direct.id)),
+        "子代理 actor 是 owner 时信封给 done 命令: {last_env}"
     );
+
+    // 直绑子代理交 review：回报父会话 owner（不被 task.session_id 自跳过误伤——owner 是父会话）。
     h.service
         .status(
             &direct.id,
-            StatusChange::Done { note: None },
-            Caller::from_session(Some(assignee_sub)),
+            StatusChange::Review {
+                note: Some("子代理交件".into()),
+            },
+            Caller::from_session(Some(creator_sub.clone())),
         )
         .await
         .unwrap();
-    assert!(
-        h.next_input().await.is_none(),
-        "直绑子代理自报 done 不得自取消"
-    );
+    let text = assert_steer_to(h.next_input().await, &creator);
+    assert!(text.contains("子代理交件"), "{text}");
 
-    // 第三方 agent 改状态：回报里标明第三方 agent。
-    let third = h.seed_session().await;
+    // 直绑子代理自报 done：can_done 经 actor 通过，且不自取消在跑轮。
     h.service
+        .status(
+            &direct.id,
+            StatusChange::Done {
+                note: Some("完成".into()),
+            },
+            Caller::from_session(Some(creator_sub.clone())),
+        )
+        .await
+        .unwrap();
+    let text = assert_steer_to(h.next_input().await, &creator);
+    assert!(text.contains("状态 → done"), "{text}");
+    assert!(h.next_input().await.is_none(), "自报 done 不发 CancelTask");
+
+    // 子代理会话不能被设为 owner（A5 子项 2）。
+    let err = h
+        .service
+        .set_owner(
+            &by_sub.id,
+            Some(creator_sub.clone()),
+            Caller::from_session(Some(creator.clone())),
+        )
+        .await
+        .expect_err("子代理不能做 owner")
+        .to_string();
+    assert!(err.contains("top-level session"), "{err}");
+
+    // 纯第三方 agent 不能取消任务（D5）。
+    let third = h.seed_session().await;
+    let err = h
+        .service
         .status(
             &by_sub.id,
             StatusChange::Cancelled { note: None },
             Caller::from_session(Some(third)),
         )
         .await
-        .unwrap();
-    let text = assert_steer_to(h.next_input().await, &creator);
-    assert!(text.contains("第三方 agent：状态 → cancelled"), "{text}");
+        .expect_err("纯第三方不能 cancel")
+        .to_string();
+    assert!(err.contains("assignee, owner or creator"), "{err}");
+    assert_eq!(
+        h.service.show(&by_sub.id).await.unwrap().task.status,
+        TaskStatus::Open
+    );
 }
 
 #[tokio::test]
@@ -782,7 +914,12 @@ async fn owner_transfer_routes_reports_and_keeps_creator_right() {
         .as_deref()
         .unwrap_or("")
         .starts_with("owner →"));
-    assert!(h.next_input().await.is_none(), "转让 owner 不投递");
+    let text = assert_steer_to(h.next_input().await, &owner);
+    assert!(text.contains("你已被设为 owner"), "{text}");
+    assert!(
+        h.next_input().await.is_none(),
+        "只给新 owner 发一条通知，不投递执行方"
+    );
 
     // 执行方回报去新 owner，不去 creator。
     h.service
@@ -824,7 +961,28 @@ async fn owner_transfer_routes_reports_and_keeps_creator_right() {
         .unwrap();
     assert!(h.next_input().await.is_none(), "第三方评论只记账");
 
-    // 缺会话报错；同值重复设置幂等。
+    // 执行方自封 owner 被拒（A1）；第三方改派被拒（A1）。
+    let err = h
+        .service
+        .set_owner(
+            &id,
+            Some(assignee.clone()),
+            Caller::from_session(Some(assignee.clone())),
+        )
+        .await
+        .expect_err("执行方不能自封 owner")
+        .to_string();
+    assert!(err.contains("owner or creator"), "{err}");
+    let third = h.seed_session().await;
+    let err = h
+        .service
+        .set_owner(&id, Some(third.clone()), Caller::from_session(Some(third)))
+        .await
+        .expect_err("第三方不能改派 owner")
+        .to_string();
+    assert!(err.contains("owner or creator"), "{err}");
+
+    // 缺会话报错；空白 owner 报明确错误；同值重复设置幂等。
     let err = h
         .service
         .set_owner(&id, Some(crate::types::SessionId::new()), Caller::default())
@@ -832,6 +990,17 @@ async fn owner_transfer_routes_reports_and_keeps_creator_right() {
         .unwrap_err()
         .to_string();
     assert!(err.contains("does not exist"), "{err}");
+    let err = h
+        .service
+        .set_owner(
+            &id,
+            Some(SessionId::from("   ")),
+            Caller::from_session(Some(creator.clone())),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("must not be empty"), "{err}");
     let count_before = h.service.show(&id).await.unwrap().log.len();
     h.service
         .set_owner(&id, None, Caller::from_session(Some(creator.clone())))
@@ -884,4 +1053,405 @@ async fn done_requires_owner_creator_or_human() {
         h.service.show(&id).await.unwrap().task.status,
         TaskStatus::Done
     );
+}
+
+#[tokio::test]
+async fn explicit_owner_missing_falls_back_to_creator_and_logs_when_all_dead() {
+    let mut h = Harness::new().await;
+    let creator = h.seed_session().await;
+    let assignee = h.seed_session().await;
+    let owner = h.seed_session().await;
+    let task = h
+        .service
+        .create(NewTask {
+            title: "owner 回退".into(),
+            body: "验收标准：跑通测试".into(),
+            session_id: Some(assignee.clone()),
+            owner_session_id: Some(owner.clone()),
+            caller: Caller::from_session(Some(creator.clone())),
+            start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.next_input().await.unwrap(); // 首投给执行方
+
+    // 显式 owner 会话被删：show 标出缺失与回退目标，交 review 回退通知 creator。
+    h.sessions.delete(&owner).await.unwrap();
+    let detail = h.service.show(&task.id).await.unwrap();
+    assert!(detail.owner_session_missing);
+    assert_eq!(
+        detail.task.owner_session_id,
+        Some(owner.clone()),
+        "原始列不篡改"
+    );
+    assert_eq!(detail.resolved_owner_session_id, Some(creator.clone()));
+
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Review {
+                note: Some("已交付，测试全过".into()),
+            },
+            Caller::from_session(Some(assignee.clone())),
+        )
+        .await
+        .unwrap();
+    let text = assert_steer_to(h.next_input().await, &creator);
+    assert!(text.contains("已不存在"), "说明发生了回退: {text}");
+    assert!(text.contains("已交付，测试全过"), "{text}");
+    assert!(
+        h.next_input().await.is_none(),
+        "只回退发给 creator 一个会话"
+    );
+
+    // 信封对「实际通知效果」的描述与回退一致（通知 creator 而非不存在的 owner）。
+    h.service
+        .comment(
+            &task.id,
+            CommentInput::new(
+                "补充一点验收说明",
+                Caller::from_session(Some(creator.clone())),
+            ),
+        )
+        .await
+        .unwrap();
+    let (sid, input) = h.next_input().await.expect("creator 评论重开投给执行方");
+    assert_eq!(sid, assignee);
+    let AgentInput::Steer { content, .. } = input else {
+        panic!("expected Steer");
+    };
+    let env = text_of(&content);
+    assert!(env.contains("通知 creator（发起方）"), "{env}");
+
+    // 连 creator 也不在了：没有任何可投递目标，不静默——账本留系统说明且 detail 标 None。
+    h.sessions.delete(&creator).await.unwrap();
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Review {
+                note: Some("第二次交件".into()),
+            },
+            Caller::from_session(Some(assignee)),
+        )
+        .await
+        .unwrap();
+    assert!(h.next_input().await.is_none(), "没有存活会话可通知");
+    let detail = h.service.show(&task.id).await.unwrap();
+    assert_eq!(detail.resolved_owner_session_id, None);
+    assert!(detail.owner_session_missing);
+    assert!(
+        detail
+            .log
+            .iter()
+            .any(|e| e.author == LogAuthor::System && e.body.contains("未推送给任何会话")),
+        "断链在账本可见: {:?}",
+        detail.log.iter().map(|e| &e.body).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn owner_self_or_subagent_done_and_third_party_matrix() {
+    let mut h = Harness::new().await;
+    let creator = h.seed_session().await;
+    let assignee = h.seed_session().await;
+    let owner = h.seed_session().await;
+    let third = h.seed_session().await;
+
+    // 显式 owner ≠ creator：review 权限仅限执行方（或持有未收口轮的旧会话）/人。
+    let task = h
+        .service
+        .create(NewTask {
+            title: "权限矩阵".into(),
+            session_id: Some(assignee.clone()),
+            owner_session_id: Some(owner.clone()),
+            caller: Caller::from_session(Some(creator.clone())),
+            start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.next_input().await.unwrap();
+
+    for change in [
+        StatusChange::Review { note: None },
+        StatusChange::Blocked {
+            on: BlockedOn::Human,
+            reason: Some("第三方乱报".into()),
+        },
+        StatusChange::Done { note: None },
+        StatusChange::Cancelled { note: None },
+        StatusChange::Open {
+            note: Some("第三方指令".into()),
+        },
+    ] {
+        let err = h
+            .service
+            .status(&task.id, change, Caller::from_session(Some(third.clone())))
+            .await
+            .expect_err("纯第三方不能改状态")
+            .to_string();
+        assert!(err.contains("only "), "报错说明权限或状态限制: {err}");
+    }
+    // 第三方 assign 改绑被拒，执行方绑定不变。
+    let err = h
+        .service
+        .assign(
+            &task.id,
+            super::AssignTarget::Session(third.clone()),
+            Caller::from_session(Some(third.clone())),
+        )
+        .await
+        .expect_err("纯第三方不能改绑")
+        .to_string();
+    assert!(err.contains("reassign"), "{err}");
+    assert_eq!(
+        h.service.show(&task.id).await.unwrap().task.session_id,
+        Some(assignee.clone())
+    );
+    assert_eq!(
+        h.service.show(&task.id).await.unwrap().task.status,
+        TaskStatus::Open
+    );
+
+    // 交 review 后第三方 status open 也不能解封投指令（A2）；owner 本人可以。
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Review {
+                note: Some("交付".into()),
+            },
+            Caller::from_session(Some(assignee.clone())),
+        )
+        .await
+        .unwrap();
+    let text = assert_steer_to(h.next_input().await, &owner);
+    assert!(
+        text.contains(&format!("yomi task show {}", task.id)),
+        "review 通知给正文入口: {text}"
+    );
+    assert!(text.contains("你的评论会退回 open"), "{text}");
+    assert!(text.contains("post_message"), "说明如何找人拍板: {text}");
+
+    let err = h
+        .service
+        .status(
+            &task.id,
+            StatusChange::Open {
+                note: Some("第三方偷偷塞指令".into()),
+            },
+            Caller::from_session(Some(third)),
+        )
+        .await
+        .expect_err("第三方 status open 被拒")
+        .to_string();
+    assert!(err.contains("owner, creator or assignee"), "{err}");
+    assert_eq!(
+        h.service.show(&task.id).await.unwrap().task.status,
+        TaskStatus::Review
+    );
+    assert!(h.next_input().await.is_none());
+
+    // owner 的子代理可以标 done（matches_session 认 actor）。
+    let owner_sub = seed_subagent(&h, &owner).await;
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Done {
+                note: Some("owner 验收通过".into()),
+            },
+            Caller::from_session(Some(owner_sub)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        h.service.show(&task.id).await.unwrap().task.status,
+        TaskStatus::Done
+    );
+    // 子代理代 owner 标的 done：owner 本人收到一条状态知会（actor 是子代理 session ≠ owner），
+    // 但没有发给执行方的额外 steer。
+    while h.next_input().await.is_some() {}
+
+    // 执行方自封 owner 路径彻底封死：先 status open 不行，set_owner 也不行（在 review 任务上）。
+    let task2 = h
+        .service
+        .create(NewTask {
+            title: "防绕过".into(),
+            session_id: Some(assignee.clone()),
+            caller: Caller::from_session(Some(creator.clone())),
+            start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.next_input().await.unwrap();
+    assert!(h
+        .service
+        .set_owner(
+            &task2.id,
+            Some(assignee.clone()),
+            Caller::from_session(Some(assignee.clone())),
+        )
+        .await
+        .is_err());
+    assert!(h
+        .service
+        .status(
+            &task2.id,
+            StatusChange::Done { note: None },
+            Caller::from_session(Some(assignee)),
+        )
+        .await
+        .is_err());
+    let _ = creator;
+}
+
+#[tokio::test]
+async fn b2_cross_role_comment_reopen_notifies_effective_owner_without_loop() {
+    let mut h = Harness::new().await;
+    let creator = h.seed_session().await;
+    let assignee = h.seed_session().await;
+    let owner = h.seed_session().await;
+    let task = h
+        .service
+        .create(NewTask {
+            title: "跨角色退回".into(),
+            session_id: Some(assignee.clone()),
+            owner_session_id: Some(owner.clone()),
+            caller: Caller::from_session(Some(creator.clone())),
+            start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.next_input().await.unwrap();
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Review {
+                note: Some("初版交付".into()),
+            },
+            Caller::from_session(Some(assignee.clone())),
+        )
+        .await
+        .unwrap();
+    assert_steer_to(h.next_input().await, &owner);
+
+    // creator 退回：执行方收到 Steer 信封，有效 owner O 收到一条知会，creator 自己不收。
+    h.service
+        .comment(&task.id, comment_from("creator 退回改 X", creator.clone()))
+        .await
+        .unwrap();
+    let mut to_assignee = 0;
+    let mut to_owner = 0;
+    for _ in 0..3 {
+        let Some((sid, input)) = h.next_input().await else {
+            break;
+        };
+        let AgentInput::Steer { content, origin } = input else {
+            panic!("expected Steer");
+        };
+        let text = text_of(&content);
+        if sid == assignee {
+            assert!(matches!(origin, Some(InputOrigin::Task { .. })));
+            assert!(text.contains("creator 退回改 X"), "{text}");
+            to_assignee += 1;
+        } else if sid == owner {
+            assert_eq!(origin, None);
+            assert!(
+                text.contains("状态 → open") && text.contains("creator 退回改 X"),
+                "{text}"
+            );
+            assert!(text.contains("仅为知会"), "知会带防客套提示: {text}");
+            to_owner += 1;
+        } else {
+            panic!("unexpected recipient {sid}");
+        }
+    }
+    assert_eq!(
+        (to_assignee, to_owner),
+        (1, 1),
+        "执行方 1 封 + owner 1 条知会"
+    );
+
+    // owner 本人再退回（再交 review 后 owner 评论）：owner 自己不再收知会。
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Review {
+                note: Some("二版交付".into()),
+            },
+            Caller::from_session(Some(assignee.clone())),
+        )
+        .await
+        .unwrap();
+    assert_steer_to(h.next_input().await, &owner);
+    h.service
+        .comment(&task.id, comment_from("owner 退回改 Y", owner.clone()))
+        .await
+        .unwrap();
+    let (sid, _) = h.next_input().await.expect("owner 评论投给执行方");
+    assert_eq!(sid, assignee);
+    assert!(
+        h.next_input().await.is_none(),
+        "owner 本人操作不给自己发知会"
+    );
+}
+
+#[tokio::test]
+async fn b5_comment_and_status_logs_carry_attribution_session_and_envelope_labels() {
+    let mut h = Harness::new().await;
+    let (id, creator, assignee) = started_pair(&mut h, "归属会话").await;
+
+    h.service
+        .comment(&id, comment_from("执行方留一句", assignee.clone()))
+        .await
+        .unwrap();
+    h.next_input().await.unwrap(); // owner notice
+
+    h.service
+        .status(
+            &id,
+            StatusChange::Review {
+                note: Some("交付说明 A".into()),
+            },
+            Caller::from_session(Some(assignee.clone())),
+        )
+        .await
+        .unwrap();
+    h.next_input().await.unwrap(); // review notice
+
+    // creator 评论解封：日志 session_id 记 creator；状态日志 session_id 也是 creator（归属）。
+    h.service
+        .comment(&id, comment_from("按这个方向改", creator.clone()))
+        .await
+        .unwrap();
+    let (sid, input) = h.next_input().await.unwrap();
+    assert_eq!(sid, assignee);
+    let AgentInput::Steer { content, .. } = input else {
+        panic!("expected Steer");
+    };
+    let env = text_of(&content);
+    assert!(
+        env.contains("你（执行方）：执行方留一句"),
+        "信封区分执行方自己的历史评论: {env}"
+    );
+    assert!(env.contains("最近一条状态说明（status → review"), "{env}");
+    assert!(
+        env.contains("交付说明 A"),
+        "上轮 review 交付说明进入信封: {env}"
+    );
+
+    let log = h.log(&id).await;
+    let comment_entry = log
+        .iter()
+        .find(|e| e.kind == LogKind::Comment && e.body == "按这个方向改")
+        .unwrap();
+    assert_eq!(comment_entry.session_id, Some(creator.clone()));
+    let status_entry = log
+        .iter()
+        .find(|e| e.kind == LogKind::Status && e.reason.as_deref() == Some("review"))
+        .unwrap();
+    assert_eq!(status_entry.session_id, Some(assignee));
+    // 时间线 `log_line` / GUI 只在 assign 分支把 session_id 当改绑目标，不受 comment/status 影响。
 }

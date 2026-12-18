@@ -5,6 +5,49 @@
 > 现行行为以 `task-system.md`、`task-communication.md` 和 `crates/cli/docs/tasks.md`
 > （`yomi doc tasks`）为准；本文保留设计推理与实施核对清单，§1 的「当前」指实施前状态。
 
+> **第二轮修订（2026-12-18，四路复审后落地，同 PR #20）**：初版实施后按评审结论做了权限、身份、并发与文案收口。
+> 本节是现行行为的权威补充，**覆盖下文与之冲突的初版设计条目**；下文保留初版推理与核对清单供溯源（其中 `transfer` 一律已改名为 `set-owner`，不设 alias）。
+>
+> 1. **命令命名（覆盖 §2、§6、§7.1、§7.3、§8、§9）**：`yomi task transfer` 改名 **`yomi task set-owner`**（子命令 `SetOwner`，无 `transfer` alias；`main.rs` command map 同步改）。
+>    - `set-owner` 权限限**人、当前有效 owner 或 creator**（不是初版 `:515` 写的「owner 转让本身不限制调用方」，执行方不能自封 owner 绕过 `done` 门禁）；权限守卫在「同值幂等短路」**之前**，终态拒改。
+>    - owner 目标必须是**存在的顶层会话**：拒绝 `sub_…` 前缀或 `SessionOrigin::Subagent` 会话、不存在的会话与空白字符串（`Some("")` 报错 `pass null to clear`，清空走 `--clear` / `None`）。`create --owner` 同一校验，空串视同未指定。
+>    - 改 owner 成功后给**新的有效 owner** 发 `OwnerNotice::OwnerChanged` 接手通知（附当前状态与 `review`/`blocked` 对应指引；新 owner 等于执行方或 `caller.session` 时自跳过）。初版 §6 表格里「不发 `Steer` 通知任何人」作废。
+>    - `TaskSetOwner` 与 `TaskCreate` 的 `owner_session_id` 在 dispatcher 与服务层统一 trim。
+> 2. **身份与护栏定位（覆盖 §4.3、§5.1 身份描述，补 D4/D8）**：
+>    - `resolve_caller` 对非空 `caller_session_id` **fail-closed**：会话在本 daemon 不存在直接报错拒写，**不再按 `Human` 处理**；只有未传或空白（trim 后为空）会话 id 才是人（或旧客户端 `fallback_author`）。`Caller::from_session` 与 `parse_task_caller` 统一 trim 过滤空串。
+>    - CLI `assign`/`set-owner` 的裸 `--session`（不带值）只认 `$YOMI_SESSION_ID`（`own_session_for_write`），无则报错 `no $YOMI_SESSION_ID for bare --session...`，**不回退目录最近会话**；只读 `list --session` 保留目录回退。
+>    - 文档与错误信息明确：这是**协作护栏而非安全沙箱**（本机进程不传会话身份即为人）。owner 下拉/会话候选 GUI 选择器后置不做，owner 输入仍是手填 `sess_…`。
+> 3. **权限矩阵收口（覆盖 §4.4 表与 §10「`blocked`/`cancelled` 权限不动」）**：集中在 `TaskRoles`（`notify.rs`）+ `roles()`：
+>    - `review` / `blocked`：限执行方、**`is_open_turn` 会话**（改绑后仍持有本任务 `task_open_turn` 未收口轮的旧会话）或人；纯第三方 agent 拒。
+>    - `cancelled`：限 `is_participant()`（执行方 / 有效 owner / creator / 人），**纯第三方 agent 拒**；且 `cancelled` **对所有人不可逆**。
+>    - `status open`（`blocked`/`review` → `open`）：限 `is_participant()`（**含执行方本人**），纯第三方拒。
+>    - `done` → `open`（D2）：**仅限人**（`author == Human && caller.session.is_none()`）且 `--note` trim 后非空，走专用窄写 `TaskStore::reopen_done`（SQL `WHERE id = ? AND status = 'done'`），不改 `save_status` 的通用终态守卫。重开后给执行方 `Steer` 带原因信封，并发 `OwnerNotice::Status { label: "open（人重开已结案任务）", .. }`。
+>    - `assign`：限 `is_participant()`，或 `task.session_id` 为空（未绑执行方）时允许任何 agent 自认领；终态拒；改绑**不取消旧会话在跑轮**，若 `runtime.active_turns()` 有其他会话仍在跑本任务，在 `assign` 日志 body 与 CLI 输出第二行注明（其未收口轮仍可交 `review`，`done`/`open` 权不给它）。
+>    - `comment`：`to_assignee = is_human || ((is_creator || is_owner) && !is_assignee)`，`reopen = to_assignee && matches!(status, Blocked | Review)`（初版 §4.4 代码块口径保持）；`report_to_owner = is_assignee || is_open_turn`（持未收口轮旧会话的评论也回报 owner）；`comment`/`status` 日志的 `session_id` 写 `caller.actor`。
+> 4. **并发与幂等（覆盖 §4.4、§9「失败回退只记评论」）**：
+>    - `TaskStore::save_status(task, logs, expected_seq)` 增加 CAS：SQL 子查询比较 `MAX(seq)`（**排除 `turn_started`/`turn_ended`** 的 `max_activity_seq`）。纯轮次开收口不触发伪冲突；并发评论/状态/改绑/编辑不被旧快照覆盖。
+>    - `status` CAS 失败直接报错：`was closed meanwhile`（已被结案）或 `changed concurrently (now ...); reload it and retry`。
+>    - `comment` 解封 CAS 失败自动重读重试最多 1 次；第二次仍失败时**先把评论 `append_log` 落库**再返回 `comment saved, but task ... changed concurrently ...; reload it and decide whether to deliver`（不再静默把评论当普通评论投给执行方）。
+>    - `review → review` 幂等短路：已在 `review` 时，`--note` trim 后为空**或**与最近一条 `reason = "review"` 日志 body（trim）相同 → 直接返回，不写日志、不重复唤醒 owner（带新说明的正常记录并通知）。
+> 5. **终态取消粒度（覆盖 §4.4 `done` 行、§7.3 `ConfirmDialog` 文案）**：
+>    - `AgentInput::CancelTask` 改为 `{ task_id, stop_running: bool }`。conductor 总是先 `retract_task` 撤掉 mailbox 里该任务的排队信封；仅当 `stop_running && running_this`（当前活跃轮 `task_id` 匹配）才 `cancel_active`。
+>    - `TaskService::status` 只在 `!is_assignee` 时调 `cancel_task_turn`：`review → done` 传 `stop_running = false`（**只撤排队信封，不打断执行方收尾轮**，按原轮 `completed` 收口）；`open`/`blocked` → `done`/`cancelled` 传 `true`。执行方自己（含自派 `is_assignee`）标 `done`/`cancelled` 不发 `CancelTask`。
+> 6. **重开投递与知会（覆盖 §4.2.6、§4.4 `status open` 行、§5.1 `OwnerNotice` 枚举）**：
+>    - `OwnerNotice` 共 6 个变体：`Comment`、`Review`、`Blocked`（从 `Status` 拆出，文案带 `报阻塞（状态 → blocked:…）` 与解锁指引）、`Status`（`done`/`cancelled`/人重开 `done`，无回复引导）、`Reopen { body, actor }`（非 owner 本人解封时知会有效 owner，自跳过生效）、`OwnerChanged`。
+>    - `status open`（`blocked`/`review` → `open`）改用 **`deliver(..., steer = true)`（`Steer` + `Task` origin）** 而非初版的 `User`（`User` 只留 `create --start`），可唤醒 `sleep`；若 `caller.session` 正在跑本任务轮（`running_task_of` 命中）则不重复投递；无 note 时 fallback 带回上次 `blocked_on`/`blocked_reason`（`review` 无阻塞信息为 `继续处理。`）。
+>    - `notify_owner` 自跳过比较 `task.session_id` 与传入的 **`caller.session`**（不是初版写的 `caller.actor`），避免子代理向父会话 owner 交件被误吞。`actor_label` 第 6 档返回 `"agent"`。
+>    - owner 通知仍用 `origin: None` 的 `AgentInput::steer`（`InputOrigin::TaskNotice` 隔离留后续独立 PR）。
+> 7. **owner 可达性与信封（覆盖 §2、§5.1、§5.3）**：
+>    - `resolve_notify_target`：显式 owner 会话存在用它；不存在则回退仍存活的 `creator`（不等时），通知开头加横幅注明原 owner 已不存在并给出 `set-owner` 命令，打 `warn!`；都没有返回 `None`（不重建空白会话）。`review`/`blocked`（`is_actionable_status`）在 `None` 时往账本写一条 `LogAuthor::System` 的 `comment` 说明未推送并提示 `set-owner`；其他类型只 `warn`。
+>    - `TaskDetail` 新增带 `#[serde(default)]` 字段：`owner_session_missing`、`resolved_owner_session_id`、`running_sessions`（wire 36 内增量不升版）。`task show` 的 `owner` 行恒打，首 token 为 owner id（或 creator / `(none — panel review only)`），失效回退放括号后缀（如 `(missing — falling back to creator …)`），便于脚本取 `$2` 首词。
+>    - 信封 `envelope()`：评论改走 `list_comments` 专查（不被轮次日志挤掉），归属标签按 `entry.session_id` 比对 `task.session_id`/`effective_owner()`/`creator_session_id`（标注「你（执行方）/ owner / creator / agent」，人/系统另标）；新增 `last_status_note` 段（排除 trigger seq，跨会话/压缩找回交付说明与阻塞原因）与 `last_turn_end` 上一轮结局；`review`/`blocked`/`comment` 后缀按 `resolve_notify_target` 与 `session_can_done` 写**真实通知效果**（通知 owner / creator（发起方）/ owner 是自己不另发 / 不通知任何会话）。`session_can_done` 走完整角色口径（子代理经 `actor` 匹配父会话 creator/owner）。
+> 8. **列表与 GUI（覆盖 §7.3 第 2–4 条）**：
+>    - `list_tasks` 排序与 `activity()` 的 `last` 取最近一条**非轮次**日志（无则回退最新日志 / `updated_at`），同刻 `id DESC`；`last_turn` 仍按 `task_open_turn`/`turn_ended` 另算。CLI `task list` 五列 `ID / STATUS / AGE / TITLE / LAST`，`AGE` 取 `running_since` 或 `last.created_at`。
+>    - `review` 色改 `warning`（`statusPill`/`accent`/`entryDot`，不用 `info`），Review tab 计数 >0 时 `text-warning font-medium`；**删除 `outcomeMissing` 与全部 `no outcome` 黄标**；Active tab 加 tooltip；侧边栏 `ActivityBar` 在 `taskRevision` 变化时（带请求序号竞态守卫、不轮询）拉 `taskCounts` 给 Tasks 图标加 `review` 计数角标（`99+` 封顶）。
+>    - 抽屉按钮：`review` = `Request changes`（草稿作评论解封投递，空草稿聚焦并提示）/ `Done` / `Cancel`（无 `Reopen`）；`blocked` = `Reopen`（草稿非空走 `comment`，空走 `status open`）/ `Done` / `Cancel`；`done` = `Reopen`（弹必填原因 Modal，`pending.kind = "open-done"`）；`cancelled` 无状态按钮。`Done`/`Cancel`/`Reopen(done)` 统一用 `<Modal>` + `Status note` textarea（`ConfirmDialog` 不再用于 `pending`），草稿预填进 `pendingNote`；**`act` 返回 `Promise<boolean>`，失败时弹窗不关、说明与草稿保留**。
+>    - owner 输入 placeholder：有 creator 时 `sess_… (blank = follows creator)`，无 creator 时 `sess_… (blank = panel only)`；新建任务框 placeholder `sess_… (blank = panel Review only, not pushed to a session)`。owner 短 id 点击复制、箭头打开会话、显式 owner 缺失时显示 `owner session missing — falls back to … / not notified`。
+> 9. **CLI 输出与文档（覆盖 §7.1）**：`status` 成功首行保持 `#id  status`，在 agent shell（有 `$YOMI_SESSION_ID`）追加第二行停轮提示（`review`/`blocked`/`done|cancelled`）；`blocked` 的说明走 `--reason` 不走 `--note`（`StatusChange::parse` 对误传 `--note` 报错指明 `--reason`）。`create` 非 `--start` 输出注明 `not delivered` 及触发投递的条件；`assign` 输出首行 `#id status session` 后附「只改绑定未投递 + 自干交 review」提示与旧会话在跑提醒；`set-owner` 输出 `#id  title  (owner: <有效 owner>)`，无 owner/creator 时附只在面板处理的提示。`scripts/client.py` 协议号同步 36，`wire/mod.rs` History 36 注释写准权限与增量字段。`evals/task-ledger-e2e.sh` 用 `set-owner` 并补真 owner 路由、收尾轮立即 `done` 不停轮、纯 CLI 权限/D2/D4/B7/B1 场景。
+
 ## 1. 背景与已确认的原则
 
 当前任务的落库状态只有 `open` / `blocked` / `done` / `cancelled`（`running` 仅在内存）。
@@ -642,12 +685,13 @@ Tauri 命令（`crates/gui/src/commands/task.rs`，均在 `crates/gui/src/main.r
 - 脚本里 `$VAR` 后跟中文括号等字符时写 `${VAR}`；
 - `just ci`（含 fmt/clippy/test/feature check）跑通；GUI 前端跑 vitest、`svelte-check` 及任务面板 Playwright E2E（用隔离环境或 worktree）。
 
-## 10. 明确不做（本期边界）
+## 10. 明确不做（本期边界，已按第二轮修订更新）
 
 - 不加 `doing` / `in_progress` 状态；`running` 继续只看内存活跃轮次。
-- 不让 `done` / `cancelled` reopen；终态评论仍然只留字、不投递、不唤醒。
+- `cancelled` 永不重开；`done` 只允许**人**带必填 `--note` 原因重开（agent 不可）；终态评论仍然只留字、不投递、不唤醒。
+- 不做 `TaskNotice` 来源隔离（`notify_owner` 仍用无 origin `Steer`）、不改 mailbox 队头阻塞与 `sleep` 唤醒谓词、不做丢弃旧信封的账本重排队——这三项明确放到后续独立 PR（C1/C2/C4）。
 - 不把 `review` 的通知做成直接给飞书 `open_id` 发消息/卡片，也不加 macOS 系统通知；通知只走现有的会话 `Steer`
   和 GUI `TaskChanged` 刷新。也就是说：人自己在 GUI 建卡且不指定 `owner_session_id` 时，执行方交 `review` 后
   任务进入面板的 `Review` 格由人点 Done，不会自动推送到飞书（想推飞书就给任务指定一个飞书会话作 owner）。
 - 不改 `yomi task assign` 的语义（仍是只改执行绑定、不投递），不自动把执行方改绑等同于 owner 转让。
-- `blocked` 和 `cancelled` 的调用方权限本期不动（`done` 按原则收紧到 owner / creator / 人）。
+- `blocked` 与 `cancelled` 权限按第二轮修订收紧（见顶部修订第 3 条），不再是「所有调用方开放」。

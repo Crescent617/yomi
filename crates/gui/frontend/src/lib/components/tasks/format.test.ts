@@ -1,14 +1,16 @@
 import { describe, expect, it } from "vitest";
 import type { Task, TaskLog, TaskSummary } from "../../api";
 import {
+  accent,
   blockedOnLabel,
+  entryDot,
   inlineText,
   lastLine,
   matchesTaskSearch,
-  outcomeMissing,
   parseTaskIdQuery,
   preview,
   reasonLabel,
+  statusPill,
   turnNumber,
 } from "./format";
 
@@ -62,42 +64,12 @@ function summary(overrides: Partial<TaskSummary> = {}): TaskSummary {
   };
 }
 
-describe("outcomeMissing", () => {
-  it("开着的任务，最后一轮以 turn_ended 收口，算「没声明结局」", () => {
-    expect(
-      outcomeMissing(
-        summary({ last: log("turn_ended"), last_turn: "turn_ended" }),
-      ),
-    ).toBe(true);
-  });
-
-  it("轮次收口后 agent 又写了一条评论，仍算没声明结局", () => {
-    // 这条是 `last` 与 `last_turn` 必须分开的原因：最后一条日志是评论，
-    // 但最近一条轮次事件仍是 turn_ended。
-    expect(
-      outcomeMissing(
-        summary({
-          last: log("comment", { author: "agent" }),
-          last_turn: "turn_ended",
-        }),
-      ),
-    ).toBe(true);
-  });
-
-  it("正在跑、已结案、从没跑过都不算", () => {
-    expect(
-      outcomeMissing(summary({ running: true, last_turn: "turn_started" })),
-    ).toBe(false);
-    expect(
-      outcomeMissing(
-        summary({
-          task: task({ status: "done" }),
-          last: log("turn_ended"),
-          last_turn: "turn_ended",
-        }),
-      ),
-    ).toBe(false);
-    expect(outcomeMissing(summary())).toBe(false);
+describe("review 配色", () => {
+  it("徽章、竖线与时间线圆点都用警告色", () => {
+    const review = task({ status: "review" });
+    expect(statusPill(review)).toBe("bg-warning/10 text-warning");
+    expect(accent(review)).toBe("bg-warning");
+    expect(entryDot("status", "review")).toBe("bg-warning");
   });
 });
 

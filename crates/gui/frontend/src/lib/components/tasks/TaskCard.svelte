@@ -5,7 +5,6 @@
     accent,
     inlineText,
     lastLine,
-    outcomeMissing,
     lastTouched,
     preview,
     relative,
@@ -53,12 +52,6 @@
             <span class="size-1 animate-pulse rounded-full bg-info"></span>
           {/if}
           {task.status}
-          {#if outcomeMissing(summary)}
-            <span
-              class="ml-1 font-normal normal-case text-warning"
-              title="The turn ended without a closing status">no outcome</span
-            >
-          {/if}
         </span>
         <span
           class="font-mono text-xs tabular-nums text-muted-foreground"
