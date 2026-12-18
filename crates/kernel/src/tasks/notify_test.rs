@@ -224,10 +224,7 @@ async fn blocked_and_review_notify_creator_and_creator_reply_reopens() {
     assert!(text.contains("报阻塞（状态 → blocked:human）"), "{text}");
     assert!(text.contains("选 A 还是 B"), "{text}");
     assert!(text.contains(&format!("yomi task comment {id}")), "{text}");
-    assert!(
-        text.contains("直接在当前聊天里回复不会送达执行方"),
-        "{text}"
-    );
+    assert!(text.contains("纯文本回复不会送达执行方"), "{text}");
 
     // creator 回答：自动解封并投给 assignee。
     h.service

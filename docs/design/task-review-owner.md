@@ -5,6 +5,9 @@
 > 现行行为以 `task-system.md`、`task-communication.md` 和 `crates/cli/docs/tasks.md`
 > （`yomi doc tasks`）为准；本文保留设计推理与实施核对清单，§1 的「当前」指实施前状态。
 
+> **信封与 owner 通知文案精简修订（2026-12-18 后续，未改 wire/schema）**：
+> 在下方第三轮修订基础上再做文案收敛：① 信封尾段删去 `此前已跑 {turns} 轮`（`turn_count` 含未收口轮与跨会话轮，轮内 steer 时会虚高），固定写「一轮结束不等于任务结案；{headline}」；② 「上一轮结束于」改为仅在非 `completed` 异常结局时输出「上一次已收口轮次的异常结局：…（非任务结案，供参考）」，避免轮内 steer 误示当前轮已结束；③ 尾段补 `yomi doc tasks` 指针；④ Review/Blocked 的 `OwnerNotice` 统一「投给当前绑定的执行方」「纯文本回复不进账本也不送执行方」，并把「最终回复写待确认问题」限定在有绑定聊天时（无绑定聊天改用 `post_message` 联系 creator）；⑤ `task show` 非 `assign` 日志行尾附会话 id 后 6 位；⑥ `crates/cli/docs/tasks.md` 瘦身为纯 CLI/agent 手册（GUI 与内核实现细节以 `task-system.md` / `task-communication.md` 为准，不再在 CLI 文档重复）。下文历史模板原文保留作溯源，冲突处以本块为准。
+
 > **第三轮修订（2026-12-18，设计复盘后最小收口，未发版仍搭 wire 36）**：
 > 本节覆盖下文及第二轮修订块中与之冲突的条目（尤其是下文 `OwnerNotice::Comment`、`assign` 不投递/不改语义、§696「不改 `assign` 语义」与「执行方评论回报 owner」相关表述）：
 >

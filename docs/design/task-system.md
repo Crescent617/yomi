@@ -213,9 +213,12 @@ owner，不向执行方投递），`status open` 把 `blocked` / `review` 拉回
 信封里，本轮触发的那条评论（或重开说明）单独列在「这一轮的输入」，更早的评论专查
 `list_comments` 取最近 6 条按旧 → 新排在后面（每条压成一行并标注归属「你（执行方）/
 owner / creator / 人 / 系统」），再附最近一条非空状态说明（`last_status_note`，排除本轮
-trigger）、上一轮轮次结局（`last_turn_end`）以及按 `resolve_notify_target` 真实结果生成
-的 `review`/`blocked`/`comment` 通知效果说明。普通执行方（`session_can_done` 为假）的信封
-不出现 `yomi task status done` 完整命令串，防模型照抄。CLI `list` 输出五列
+trigger）、仅非 `completed` 时输出的上次已收口异常轮次结局（`last_turn_end` 过滤
+`completed`，避免轮内 steer 时误示当前轮已结束，文案为「上一次已收口轮次的异常结局」），
+以及按 `resolve_notify_target` 真实结果生成的 `review`/`blocked`/`comment` 通知效果说明
+（尾段不再输出 `turn_count` 的「此前已跑 N 轮」，改为固定「一轮结束不等于任务结案」，
+并附 `yomi doc tasks` 指针）。普通执行方（`session_can_done` 为假）的信封不出现
+`yomi task status done` 完整命令串，防模型照抄。CLI `list` 输出五列
 `ID / STATUS / AGE / TITLE / LAST`，`last` 与排序都取最近一条非轮次、非 system 评论
 日志（没有则 `last` 为 `None`，展示层回退正文与 `updated_at`，排序键回退 `updated_at`），
 纯轮次开关账不把卡片顶到最前。

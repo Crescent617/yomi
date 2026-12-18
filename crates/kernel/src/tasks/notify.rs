@@ -423,13 +423,18 @@ impl TaskService {
                 if !note.is_empty() {
                     let _ = write!(text, "：\n{note}");
                 }
+                let creator_hint = task
+                    .creator_session_id
+                    .as_ref()
+                    .map(|sid| format!("agent_id 填 {sid}"))
+                    .unwrap_or_else(|| "agent_id 填任务发起方会话 id".to_string());
                 let _ = write!(
                     text,
                     "\n\n当前为 review（非终态，本条为任务系统通知）。先运行 `yomi task show {id}` 核对正文完成标准与最近日志再验收：\n\
                      通过结案：`yomi task status done {id} --note \"验收结论\"`\n\
-                     退回修改：`yomi task comment {id} \"修改要求\"`（你的评论会退回 open 并投给执行方）\n\
-                     完成标准不清楚时先别标 done：缺交付细节就 comment 让执行方补充（会退回 open）；属于人要拍板的验收标准，不要直接用 comment 问执行方——在最终回复里写明待确认问题（若本会话绑定了聊天渠道会发到该聊天），或请 creator 会话转达（`post_message`，agent_id 填 creator 会话 id）。无人在线确认前保持 review。\n\
-                     （你是本任务的 owner/验收接收方：本条为任务通知，不记任务轮次；你的纯文本回复只会发到本会话绑定的聊天（如有，由渠道以新消息送达）并留在会话记录，不会写进任务账本——结论与待确认问题请在回复里写清楚。）",
+                     退回修改或补交付细节：`yomi task comment {id} \"修改要求\"`（你的评论会退回 open（已是 open 则状态不变）并投给当前绑定的执行方）\n\
+                     属于人要拍板的验收标准不要直接 comment 问执行方（会触发返工）：本会话有绑定聊天时在回复里写明待确认问题并保持 review；无绑定聊天时用 `post_message`（{creator_hint}）请任务发起方转达，无人确认前保持 review。\n\
+                     （本条不记任务轮次。你的纯文本回复不写进账本、也不投递给执行方——只留在本会话记录，有绑定聊天时才发到该聊天。）",
                     id = task.id
                 );
                 text
@@ -448,7 +453,7 @@ impl TaskService {
                 }
                 let _ = write!(
                     text,
-                    "\n\n若你能回答或协调解锁，用 `yomi task comment {} \"回答/指示\"`（会把任务退回 open 并投给执行方，直接在当前聊天里回复不会送达执行方）。若只是知会或需要别人处理，忽略本条、不必回复确认。",
+                    "\n\n若你能回答或协调解锁，用 `yomi task comment {} \"回答/指示\"`（会把任务退回 open 并投给当前绑定的执行方；纯文本回复不会送达执行方）。若只是知会或需要别人处理，忽略本条、不必回复确认。",
                     task.id
                 );
                 text
@@ -621,7 +626,7 @@ impl TaskService {
             || matches_session(task.effective_owner(), &caller))
     }
 
-    /// 任务信封：正文 + 本轮触发输入 + 最近评论 + 最近一条状态说明 + 上一轮结局
+    /// 任务信封：正文 + 本轮触发输入 + 最近评论 + 最近一条状态说明 + 上一次异常结局（如有）
     /// + 与实际通知效果一致的收尾命令。
     async fn envelope(&self, task: &Task, trigger: Option<&Trigger<'_>>) -> Result<String> {
         // 评论与状态说明各走专用查询：纯轮次/状态日志再多也不会把评论挤光。
@@ -629,7 +634,6 @@ impl TaskService {
             .store
             .list_comments(&task.id, ENVELOPE_COMMENTS + 1)
             .await?;
-        let turns = self.store.turn_count(&task.id).await?;
         let mut text = format!("[task #{}] {}\n", task.id, task.title);
         let body = task.body.trim();
         if !body.is_empty() {
@@ -703,11 +707,18 @@ impl TaskService {
             );
         }
         // 单独查最近一次收口：日志窗口有限，一轮里写了五十条评论时
-        // 在窗口里找会指到更早那一轮，agent 就照着错的结局说话。
-        if let Some(reason) = self.store.last_turn_end(&task.id).await? {
+        // 在窗口里找会指到更早那一轮。completed 是常态，写了没有增量信息；
+        // 只保留 failed/tool_loop 等异常结局供参考。措辞限定「上一次已收口」，
+        // 轮内 steer 追加时也不会被误读成当前轮已经结束。
+        if let Some(reason) = self
+            .store
+            .last_turn_end(&task.id)
+            .await?
+            .filter(|r| r.as_deref().is_some_and(|s| s != "completed"))
+        {
             let _ = write!(
                 text,
-                "\n上一轮结束于：{}（轮次结局，不是任务结案）\n",
+                "\n上一次已收口轮次的异常结局：{}（非任务结案，供参考）\n",
                 reason.as_deref().unwrap_or("unknown")
             );
         }
@@ -734,7 +745,7 @@ impl TaskService {
             None => "不通知任何会话，留在 review 等人查看，提交后结束本轮".to_string(),
         };
         // 执行方普通评论一律只记账不推送（不唤醒 owner 模型），信封如实说明。
-        let comment_effect = "只记账、不推送 owner（owner 被 review/blocked 唤醒后可见）";
+        let comment_effect = "只记账、不推送 owner，owner 被 review/blocked 唤醒后可见";
 
         // 执行会话自己兼为 creator 或有效 owner（含子代理代表父会话）时，它才有资格
         // 直接 done；普通派单只给 review / blocked / comment 三个出口，且不出现
@@ -748,9 +759,7 @@ impl TaskService {
         } else {
             "done 由 owner、creator 或人标，你不能直接标 done：".to_string()
         };
-        text.push_str(&format!(
-            "\n此前已跑 {turns} 轮。一轮结束不等于任务完成；{headline}\n"
-        ));
+        text.push_str(&format!("\n一轮结束不等于任务结案；{headline}\n"));
         if assignee_can_done {
             text.push_str(&format!(
                 "  yomi task status done {id} --note \"对照完成标准的结果与验证\"   （整体目标与完成标准都满足时结案）\n"
@@ -760,10 +769,10 @@ impl TaskService {
             "  yomi task status review {id} --note \"交付内容与验证结果\"   （交成果/阶段成果等验收；{review_effect}）\n"
         ));
         text.push_str(&format!(
-            "  yomi task status blocked {id} --on human --reason \"卡在什么上\"   （需要对方回答、拍板或外部恢复才能继续才用；--on 取 human / dependency / environment；报完结束本轮、别 sleep 或轮询）\n"
+            "  yomi task status blocked {id} --on human --reason \"卡在什么上\"   （需对方答复/拍板/外部恢复才用；--on 取 human / dependency / environment；报完结束本轮，别 sleep 轮询）\n"
         ));
         text.push_str(&format!(
-            "\n不需要 owner 立即处理且本轮继续干时用 `yomi task comment {id} \"进展摘要\"`（{comment_effect}），发完接着干、别结束本轮。需要 owner 验收或回答就报 review / blocked。交付与验证结论写进 note（最终回复不进通知/账本），长材料写文件留路径。完整历史见 `yomi task show {id}`；同会话任务见 `yomi task list --session --active`。\n"
+            "\n普通进展用 `yomi task comment {id} \"进展摘要\"`（{comment_effect}），发完接着干、别结束本轮；要 owner 处理就报 review / blocked。结论写进 note/reason（最终回复不进账本），长材料写文件留路径。参数与完整规则见 `yomi doc tasks`（或 `yomi task status --help`）；完整历史见 `yomi task show {id}`，同会话任务见 `yomi task list --session --active`。\n"
         ));
         Ok(text)
     }

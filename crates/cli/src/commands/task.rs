@@ -474,7 +474,7 @@ fn log_line(entry: &kernel::storage::TaskLog) -> String {
         LogAuthor::System => "•",
     };
     let head = format!("{}  {who:>5}", fmt_local(&entry.created_at));
-    match entry.kind {
+    let mut line = match entry.kind {
         LogKind::Comment => format!("{head}  {}", indent_after_first_line(entry.body.trim())),
         LogKind::TurnStarted => format!("{head}  turn started"),
         LogKind::TurnEnded => format!(
@@ -511,7 +511,18 @@ fn log_line(entry: &kernel::storage::TaskLog) -> String {
             let what = entry.reason.as_deref().unwrap_or("fields");
             format!("{head}  edited {what}")
         }
+    };
+    // 行尾补会话短 id（取末 6 位，避开同批 ULID 相同的时间戳前缀）：改派或多会话并存时
+    // 看得出每个轮次/状态/评论属于哪个会话；assign 行上面已单独打印目标会话，不重复加。
+    // 后缀只在行尾，保持 `status → {reason}  {note}` 等既有行内格式不变。
+    if entry.kind != LogKind::Assign {
+        if let Some(sid) = entry.session_id.as_ref() {
+            let s = sid.to_string();
+            let tail = &s[s.len().saturating_sub(6)..];
+            line.push_str(&format!("  (…{tail})"));
+        }
     }
+    line
 }
 
 /// 多行正文的续行缩进：不缩的话，后面每条日志的起始位置都被顶掉，扫不动。
