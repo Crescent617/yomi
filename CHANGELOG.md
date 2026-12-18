@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.22] - 2026-12-18
+
 ### Changed
 
 - `yomi task create --owner` 指定显式负责人且其不是执行方或建卡会话本身时，建卡后会收到负责人接手通知。
