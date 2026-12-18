@@ -226,7 +226,7 @@ pub async fn create(global: &GlobalArgs, args: CreateArgs) -> Result<()> {
             Some(session) => format!(
                 "  (assignee: {session}; not delivered — starts on a comment from a human or non-assignee owner/creator)"
             ),
-            None => "  (open — no assignee yet; not delivered — a comment starts delivery and creates a session)".to_string(),
+            None => "  (open — no assignee; not delivered — starts on a comment from a human or non-assignee owner/creator)".to_string(),
         }
     };
     println!("#{}  {}{note}", task.id, task.title);
@@ -413,10 +413,14 @@ fn print_detail(detail: &TaskDetail) {
             println!("owner    : {explicit}");
         }
     } else if let Some(creator) = &task.creator_session_id {
-        println!("owner    : {creator} (follows creator)");
+        if detail.resolved_owner_session_id.is_some() {
+            println!("owner    : {creator} (follows creator)");
+        } else {
+            println!("owner    : {creator} (follows creator — session missing, not notified)");
+        }
     } else {
         println!(
-            "owner    : (none — panel review only; review/blocked are not pushed to any session)"
+            "owner    : (none — review/blocked not pushed to any session; use `yomi task set-owner` or human CLI)"
         );
     }
     if let Some(parent) = task.parent_id {
@@ -623,24 +627,18 @@ pub async fn assign(
             .map_or("-".to_string(), ToString::to_string)
     );
     if before_session.is_some() && before_session == task.session_id {
-        println!(
-            "(already bound to the target session — no change and no duplicate envelope sent. If you are the assignee, submit with `yomi task status review {} --note \"交付内容与验证结果\"`)",
-            task.id
-        );
+        println!("(already bound to the target session — no change, no new envelope sent)");
     } else if task.status != TaskStatus::Open {
         println!(
-            "(binding updated only: task is {}; not delivered while in review/blocked — reopen with `yomi task status open {}` to deliver; any queued envelopes on a previous session are retracted on a best-effort basis)",
+            "(binding updated only: task is {}; reopen with `yomi task status open {}` to deliver)",
             task.status.as_str(),
             task.id
         );
     } else if own_session.is_some() && own_session == task.session_id {
-        println!(
-            "(bound to your current session — no duplicate envelope sent; start working now and submit with `yomi task status review {} --note \"交付内容与验证结果\"`)",
-            task.id
-        );
+        println!("(bound to your current session — no new envelope sent; start working)");
     } else {
         println!(
-            "(task envelope delivered to the new session via Steer; any queued envelopes on a previous session are retracted on a best-effort basis, its running turns are not stopped. Owner is not sent a separate assign notice)"
+            "(task envelope delivered to the new session via Steer; previous session's running turns not stopped; owner not notified separately)"
         );
     }
     if let Ok(detail) = kernel.task_show(&task_id).await {
@@ -688,8 +686,15 @@ pub async fn set_owner(
         .effective_owner()
         .map_or("none".to_string(), ToString::to_string);
     println!("#{}  {}  (owner: {owner})", task.id, task.title);
-    if task.effective_owner().is_none() {
-        println!("(no owner or creator session: updates are not pushed to any session; review on the Tasks panel)");
+    let reachable = match kernel.task_show(&task_id).await {
+        Ok(detail) => detail.resolved_owner_session_id.is_some(),
+        Err(_) => task.effective_owner().is_some(),
+    };
+    if !reachable {
+        println!(
+            "(no owner or creator session reachable: updates are not pushed to any session; inspect with `yomi task show {}` or set a live owner)",
+            task.id
+        );
     }
     Ok(())
 }
@@ -707,8 +712,8 @@ pub async fn status(
     if status == "failed" {
         anyhow::bail!(
             "a task has no 'failed' status — use `yomi task status blocked <id> --on human --reason \"what blocks you\"` \
-             when you cannot continue (or need an answer), or `yomi task status review <id> --note \"deliverables so far\"` \
-             to submit results for review (omit <id> only inside an assignee's own task turn)"
+             (cannot continue / need an answer) or `yomi task status review <id> --note \"deliverables so far\"` \
+             (submit results); omit <id> only in your own assignee task turn"
         );
     }
     if TaskId::parse(&status).is_some() {
@@ -727,15 +732,15 @@ pub async fn status(
     // agent shell 里贴近决策点提醒停轮（首行 `#id  status` 保持不变，不破坏脚本解析）。
     if caller_session_id().is_some() {
         match task.status {
-            TaskStatus::Review => println!(
-                "(submitted for review — end this turn now and wait for feedback; do not keep working on this task)"
-            ),
-            TaskStatus::Blocked => println!(
-                "(blocked — end this turn now; do not sleep or poll for unblock. New instructions arrive as new input)"
-            ),
-            TaskStatus::Done | TaskStatus::Cancelled => println!(
-                "(task closed — end this turn now; further comments are only logged and notify no one)"
-            ),
+            TaskStatus::Review => {
+                println!("(in review — end this turn now and wait for feedback)")
+            }
+            TaskStatus::Blocked => {
+                println!("(blocked — end this turn now; do not sleep or poll for unblock)")
+            }
+            TaskStatus::Done | TaskStatus::Cancelled => {
+                println!("(task closed — end this turn now)")
+            }
             TaskStatus::Open => {}
         }
     }

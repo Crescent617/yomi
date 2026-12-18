@@ -524,12 +524,12 @@ impl Tool for CronTool {
     fn desc(&self) -> &'static str {
         r"Manage cron jobs: scheduled jobs that send a message to a session (waking its agent) or run a shell command.
 Actions: list (summaries, page via limit/offset until a page comes back short), get (full detail by id or name), create, update, delete, trigger (run once now).
-Schedule: cron expression in LOCAL timezone, 5 fields ('0 9 * * 1-5') or 6 with leading seconds; day-of-week 0/7=Sun … 6=Sat, mon/tue/... accepted.
+Schedule: cron expression in LOCAL timezone: 5 fields ('0 9 * * 1-5'), 6 with leading seconds, or 7 with leading seconds and year; day-of-week 0/7=Sun … 6=Sat, mon/tue/... accepted.
 Job names are unique: create with an existing name returns that job unchanged (created=false); use update to modify it.
 send_message: omit session_id to start a fresh session per run (inherits creator's working dir/project; sessions are kept; model stays default); pass one to deliver into a fixed session. On update, a string rebinds, null switches to per-run. Job type cannot change after creation.
-update: status accepts only active/paused; other settings (name/schedule/action/max_runs/expires_at/precheck) update directly; clear them with null (0 for max_runs, zero timestamp for expires_at, '' for precheck).
+update: status accepts only active/paused; other settings update directly; pass null to clear max_runs/expires_at/precheck ('' also clears precheck).
 Shell jobs self-retire by exiting 42 (scheduled runs only, not trigger).
-precheck: optional shell gate before each scheduled trigger; non-zero skips silently, manual trigger bypasses it."
+precheck: optional shell gate before each scheduled trigger; exit 0 proceeds, non-zero/60s timeout/error skips silently; manual trigger bypasses it."
     }
 
     fn schema(&self) -> Value {
@@ -565,7 +565,7 @@ precheck: optional shell gate before each scheduled trigger; non-zero skips sile
                 },
                 "schedule": {
                     "type": "string",
-                    "description": "Cron expression in local timezone, e.g. '0 9 * * 1-5' (Mon–Fri 09:00) or 6-field '0 0 9 * * 1-5'. Day-of-week: 0/7=Sunday, 1=Monday … 6=Saturday. Required for create"
+                    "description": "Cron expression in local timezone: 5 fields ('0 9 * * 1-5'), 6 with leading seconds ('0 0 9 * * 1-5'), or 7 with year. Day-of-week: 0/7=Sunday … 6=Saturday. Required for create"
                 },
                 "type": {
                     "type": "string",
@@ -586,7 +586,7 @@ precheck: optional shell gate before each scheduled trigger; non-zero skips sile
                 },
                 "working_dir": {
                     "type": "string",
-                    "description": "Working directory for type=shell (default: current dir)"
+                    "description": "Shell cwd for type=shell only (ignored on create for send_message, rejected on update); default daemon process cwd, NOT session cwd — pass an absolute path"
                 },
                 "max_runs": {
                     "type": ["integer", "null"],
@@ -594,11 +594,11 @@ precheck: optional shell gate before each scheduled trigger; non-zero skips sile
                 },
                 "expires_at": {
                     "type": ["string", "null"],
-                    "description": "RFC3339 expiry timestamp (default: never expires; pass null or the zero timestamp on update to clear)"
+                    "description": "RFC3339 expiry timestamp (default: never expires; pass null on update to clear)"
                 },
                 "precheck": {
                     "type": ["string", "null"],
-                    "description": "Optional sensor gate: shell command run before each scheduled trigger; exit 0 proceeds (stdout appended to the message for send_message jobs), non-zero skips the run silently"
+                    "description": "Sensor gate shell command before scheduled trigger (60s fixed timeout; cwd = job working_dir or session template cwd, else daemon cwd — use absolute paths): exit 0 proceeds (stdout trimmed and capped to 2048-byte budget, then appended to send_message text), non-zero/timeout/spawn error skips silently"
                 }
             }
         })

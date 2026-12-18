@@ -1,120 +1,101 @@
 # Wire 协议（插件与外部客户端）
 
-yomi CLI、TUI、GUI 与 daemon 之间的 JSON 协议，外部插件可用来订阅事件、驱动会话。相关：`yomi doc extensions`、`yomi doc channels`、`yomi doc debug`。
+相关：`yomi doc extensions`、`yomi doc config`（监听与鉴权配置）、`yomi doc channels`（通道配置）、`yomi doc debug`（`yomi rpc`/`events`）。
 
 ## 连接与鉴权
 
-- 地址由 `YOMI_SOCKET` 指定，支持 `unix:///path/daemon.sock`、`ws://host:port`、`wss://host:port`。
-- Unix socket 靠文件系统权限控制访问，不做应用层鉴权。
-- ws/wss 在升级握手时鉴权：daemon 侧配置 `socket_auth_hash`（用 `yomi daemon auth-hash` 生成），客户端带明文 token（环境变量 `YOMI_SOCKET_AUTH`）。
-  - 原生客户端：HTTP 头 `Authorization: Bearer <token>`。
-  - 浏览器：无法设自定义头，改用子协议 `Sec-WebSocket-Protocol: yomi.v1, yomi.auth.<token>`。
+- 地址取 `YOMI_SOCKET`：`unix:///path/daemon.sock`、`ws://host:port`、`wss://host:port`。env `YOMI_EXTRA_SOCKET` 可给 daemon 另加一个监听（如本机 unix 之外再开 ws，共用同一鉴权；extra 绑定失败则启动失败）。
+- daemon 只绑 unix/ws 监听，`wss` 由反代终结 TLS 转发到 ws；客户端可直连 `wss` 地址。unix socket 权限 `0600`，靠文件权限控制访问，无应用层鉴权。
+- ws/wss 在 Upgrade 握手鉴权（未配哈希则开放，能连端口即可全量 RPC）：daemon 配 `socket_auth_hash`（`config.toml` 字段或 env `YOMI_SOCKET_AUTH_HASH`），值为 `blake3:<64 hex>` 哈希（`yomi daemon auth-hash [--generate]` 生成），格式非法启动报错；改动须 `yomi daemon restart`。
+- 客户端 token 取 `YOMI_SOCKET_AUTH` 明文：原生客户端带 HTTP 头 `Authorization: Bearer <token>`，浏览器带 `Sec-WebSocket-Protocol: yomi.v1, yomi.auth.<token>`。两者任一通过即放行；服务端只在收到 `yomi.v1` 时回显它，浏览器不带 `yomi.v1` 会因无回显拒连。失败回 HTTP 401，服务端在下次 accept 前 sleep 300ms 限流爆破。
 
 ## 帧格式与握手
 
-每帧为 4 字节大端 `u32` 长度 + JSON payload（WebSocket 下装在 binary message 里），单帧上限 8 MiB。帧类型由 `type` 字段区分：
+每帧 = 4 字节大端 `u32` 长度 + JSON payload（长度指 JSON 字节数不含前缀，WS 装在 binary message），单帧 ≤8 MiB：入站超 8 MiB 断连无错误响应，发送超 8 MiB 也报错断连：
 
 ```json
-// 请求（无参数方法 method 直接写字符串，如 "method":"hello"）
 {"type":"request","id":1,"method":{"get_session":{"session_id":"sess_…"}}}
-// 成功响应
 {"type":"response","id":1,"body":{"status":"ok","result":{}}}
-// 失败响应（code 如 session_error / unsupported_method / resolve_channel_session_failed）
-{"type":"response","id":1,"body":{"status":"err","error":{"code":"…","message":"…","detail":null}}}
-// 服务端推送：会话事件 / 通知 / 通道事件 / 心跳
-{"type":"event","session_id":"sess_…","event_id":"evt_…","event":{}}
-{"type":"noti","connection_lost":{"session_id":"sess_…"}}
-{"type":"channel_event","channel":"my-feishu","platform":"feishu","event":{"type":"bot_added_to_chat","chat_id":"oc_…"}}
-{"type":"ping"}
+{"type":"response","id":1,"body":{"status":"err","error":{"code":"session_error","message":"…"}}}
+{"type":"event","session_id":"sess_…","event_id":"evt_…","event":{"model":{"compacting":{"active":true}}}}
+{"type":"noti","title_updated":{"session_id":"sess_…","title":"…"}}
 ```
 
-连上后先调 `hello`：
+- `id`（`u64`）由响应原样带回配对；`method` 无参写字符串（`"method":"hello"`）、带参写对象。失败 `code` 如 `session_error`（此时 `detail` 带 `SessionError` JSON）、`<方法名>_failed` 或 `unsupported_method`；`detail` 为 `None` 时省略该键。
+- `event` 是外部标签单键对象（空 `{}` 非法），外层键只有 `user`/`agent`/`model`/`tool`/`btw`（`Internal` 内部事件不上 wire）；`event_id` 按字符串序比较。
+- `noti` 免订阅推给所有连接（`state_changed`/`title_updated`/`agent_activity`/`task_changed` 等）；`connection_lost` 仅 `RemoteKernel` 本地合成推送，daemon 不发。
+- 服务端每 2s 独立发 `{"type":"ping"}` 保活，客户端回 `{"type":"pong"}`（客户端发 ping 服务端也回 pong）。长 RPC 以任意可解码入站帧判活（`RemoteKernel` 6s 无可解码帧才断连）。
+- 连上先调 `hello`，`result` 例 `{"proto":36,"min_proto":36,"instance_id":"…","version":"0.13.22"}`；客户端自核窗口 `server.proto >= client.min_proto && server.min_proto <= client.proto`（响应缺 `min_proto` 按其 `proto` 计），daemon 不拒 `hello` 而不重叠须客户端断开（`RemoteKernel` 自行校验断开）。
+- 纯增量不升 `proto`：未知方法回 `unsupported_method` 不断连（受下方阈值约束）。无法解码为 `WireMsg` 的坏帧在 daemon 与 `RemoteKernel` 读循环都计**连续坏帧数**：收到任意可解码帧即清零，连续第 17 帧（`>16`）断连。未超限时 daemon 对带可提取 `u64` `id` 的 request 回 `unsupported_method`、其余跳过，客户端跳过（均记 warn）。
 
-```json
-{"type":"response","id":1,"body":{"status":"ok","result":{"proto":36,"min_proto":36,"instance_id":"…","version":"0.13.21"}}}
-```
-
-- 兼容判定是窗口重叠（`server.proto >= client.min_proto && server.min_proto <= client.proto`），不是相等。
-- 纯增量改动（新方法、新事件变体、带默认值的新可选字段）不升 `proto`：daemon 收到不认识的方法回 `unsupported_method` 而不断连；客户端收到不认识的事件/通知帧跳过即可。
-- 服务端发 `ping` 保活，客户端回 `pong`；长 RPC 期间以收到任意帧判活。
-
-## 方法发现
-
-方法名与参数 schema 由代码里的 `ReqMethod` 生成：
+## 方法发现与调用
 
 ```sh
-yomi rpc --help                                  # 列出全部方法名
-yomi rpc resolve_channel_session --help          # 单个方法的参数 JSON Schema（无需 daemon）
-yomi rpc get_session '{"session_id":"sess_…"}'   # 直接调用
+yomi rpc --help                                  # 全部方法名（无需 daemon）
+yomi rpc resolve_channel_session --help          # 参数 schema（无需 daemon；嵌套类型为示意）
+yomi rpc get_session '{"session_id":"sess_…"}'   # 调用（参数也可管道 stdin 传入）
 ```
+
+- `yomi rpc` 只回 `result` JSON，对订阅方法只拿 ack 不跟流；跟流用 `yomi events`（见 `yomi doc debug`），其输出为 NDJSON **内层对象**（无外层 `type:"event"`/`"channel_event"` 包装）。
+- Rust 插件用 `kernel::client::{KernelApi, RemoteKernel}`：`RemoteKernel` 封装 hello 校验、心跳与断线重订阅。
 
 ## 订阅模型
 
-| 方法 | 范围 | 回放 | 说明 |
-| --- | --- | --- | --- |
-| `subscribe` | 单个 `session_id` | 支持 `after_event_id` | 先补缓冲历史再切实时，按 `event_id` 去重 |
-| `subscribe_all` | 全部会话 | 无 | 实时事件流 |
-| `subscribe_channel_events` | 入站通道事件 | 无 | `unsubscribe_channel_events` 取消 |
+| 方法 | 参数与回放 |
+|---|---|
+| `subscribe` | `session_id` 必填、`after_event_id` 可选（回放其后缓冲，省略则回放全部当前缓冲；id 不在缓冲时从二分查找下标起回放当前缓冲尾部，非从头全量，也不严格过滤 `event_id`），回放后转实时 |
+| `subscribe_all` | 无参数；无回放，实时推全部会话事件 |
+| `subscribe_channel_events` | `channel`/`raw` 见 `yomi doc wire 通道事件`；无回放，只推通道事件（无通道管理器时报 `subscribe_channel_events_failed`） |
 
-- 每条 WS 连接只保留一个通道事件订阅：不同连接互不影响，可同时订阅；同一连接再次调用 `subscribe_channel_events` 会替换上一个，断开自动清理。
-- 订阅方消费慢导致服务端发送队列满时，丢弃该帧并记 warn；通道事件单帧超 4 MiB 同样丢帧保连接。
-- 断线重连需重新订阅。Rust `RemoteKernel` 会自动重订阅活跃会话与通道事件，并把多个本地订阅合并成一条 WS 订阅（并集过滤、本地分发）。
+- 订阅键按连接隔离：`subscribe` 按 `session_id` 并存、同会话替换重放，`subscribe_all` 与通道订阅各占固定键替换。三类键互不冲突——同连接混用 `subscribe` 与 `subscribe_all` 时重叠事件各推一次，须按 `event_id` 去重。取消：`unsubscribe`（`session_id`）/`unsubscribe_all`/`unsubscribe_channel_events`；断开全清。
+- 合并与交接去重只在回放阶段：合并连续流式 chunk（同 `message_id` 的文本/思考 chunk、同 `message_id` 和 `tool_id` 的工具调用 delta，合并后保留末条 `event_id`），回放与实时交接的重叠事件按 `event_id` 去重；转纯实时后不再合并或去重。`btw` 只实时推不缓冲。
+- 回放缓冲不是离线历史：每会话上限 1 万条，System/User/Assistant 消息入库（`MessageAdded`）即清空，`Stopped` 生命周期事件即删除缓冲（`Stopped` 本身仍实时推），daemon 重启即失。断线补历史消息用 `list_messages`，回放只补当前轮次的在途事件。
+- 消费慢导致发送队列满，或通道事件序列化单帧 >4 MiB 时，丢帧记 warn、保连接（消费慢导致上游广播队列溢出时同样丢事件记 warn、继续收后续事件）。非 `RemoteKernel` 客户端断线重连须重订阅。
 
 ## 通道事件格式
 
-`subscribe_channel_events { channel?: string, raw?: bool }`：`channel` 省略为全部通道，`raw` 默认 `false`。事件在通道收到后、门禁（名单 / @ 判断）之前广播，被门禁拦下的消息也会推送；机器人自己的回声不透传。
+`subscribe_channel_events`：`channel` 省略或 `null` 收全部，字符串精确匹配 `[[channels]].name`；`raw` 默认 `false`（只决定是否附加 raw 帧，6 类已解析事件照收）。名单/@ 门禁前广播（被拦的也推），不透传机器人聊天消息与 reaction 回声（bot 自发 @ 评论回复也滤掉）；raw 帧只给 WS 订阅者，不进 hub 分发。
 
-`event.type` 共 6 种已解析事件：
+下表列出 6 类已解析 `event.type`（除 `message` 外均为飞书；`event` 内为 `"type"` 加平铺字段）：所有列出字段的键都存在，标「可空」的 `Option` 字段值为 `null`（不省略键），Vec 字段为数组，其余列出字段非 null。
 
-| `event.type` | 平台 | 主要字段 |
-| --- | --- | --- |
-| `message` | 全部 | `external_chat_id`、`external_user_id`、`external_message_id`、`content`、`is_group`、`thread_id`、`root_id`、`raw_text` |
-| `message_reaction` | 飞书 | `message_id`、`emoji_type`、`operator_open_id`、`action_time`（毫秒） |
-| `doc_comment_added` | 飞书 | `file_token`、`file_type`、`comment_id`、`reply_id`、`commenter_open_id` |
-| `doc_permission_applied` | 飞书 | `file_token`、`file_type`、`permission`、`applicant_users`、`applicant_chats` |
-| `card_action` | 飞书 | `operator_open_id`、`chat_id`、`message_id`、`token`、`value`、`inputs` |
-| `bot_added_to_chat` | 飞书 | `chat_id` |
+| `event.type` | 主要字段 |
+|---|---|
+| `message` | `external_chat_id`、`external_user_id`、`is_group`、`is_mention`、`content`（`ContentBlock[]` 非字符串，文本项 `{"type":"text","text":"…"}`）；可空：`external_message_id`、`thread_id`、`root_id`、`raw_text`。飞书 `content` 的 `text` 是加工后文本（带元数据头，含 bot 与他人的 @ 标签），不是原始输入；剥掉 bot @ 的正文在 `raw_text`（其他用户 @ 仍保留为 `<@open_id>名字`） |
+| `message_reaction` | `message_id`（无 `chat_id`）、`emoji_type`、`operator_open_id`；可空：`action_time`（毫秒）。仅用户新增表情，取消表情走 raw |
+| `doc_comment_added` | `file_token`、`file_type`、`comment_id`、`commenter_open_id`、`is_mentioned`（未 @ 的评论也推，值为 `false`）、`notice_type`；可空：`reply_id`（未 @ 及其他 `notice_type` 在广播后由 hub 过滤） |
+| `doc_permission_applied` | `file_token`、`file_type`、`permission`、`applicant_users`、`applicant_chats`、`applicant_departments`（后三者数组非 null；纯部门申请时前两者为 `[]` 非 null） |
+| `card_action` | `operator_open_id`、`value`（非 null JSON）；可空：`chat_id`、`message_id`、`token`、`inputs`（回调 `action` 原始 JSON，含表单输入） |
+| `bot_added_to_chat` | `chat_id` |
 
-`raw: true` 只额外补 yomi 不解析的平台事件（如飞书 `im.message.reaction.deleted_v1`、已读回执，Telegram 非 `Message` 的 update），已解析的 6 类不重复发。飞书原始事件的 `header.token` 与顶层 `token` 已剔除：
+- `raw: true` 额外补未进 6 类的事件（飞书未识别事件、Telegram 非 `Message` update 等），6 类不重复发。raw 帧例 `{"type":"channel_event","channel":"my-feishu","platform":"feishu","event":{"type":"raw","event_type":"im.message.reaction.deleted_v1","payload":{}}}`；飞书 `payload` 已剔除 `header.token` 与顶层 `token`。
+- `card_action.token` 为 30 分钟改卡授权，`inputs` 可能含凭证：WS 帧不脱敏，须自行保密；`yomi events --channels` 把 `event.token` 换成 `"<redacted>"`（`inputs` 不脱敏）。
+- Telegram reaction 只走 `raw: true` 的 raw 帧（`event_type="message_reaction"`），须 `allowed_updates` 放行（yomi `getUpdates` 不设，默认收不到）；未知 update 可能仅带 `update_id`、`event_type` 为 `"unknown"`。
 
-```json
-{"type":"channel_event","channel":"my-feishu","platform":"feishu","event":{"type":"raw","event_type":"im.message.reaction.deleted_v1","payload":{}}}
-```
+## resolve_channel_session
 
-- `card_action.token` 是 30 分钟有效的改卡授权，`inputs` 可能含用户表单输入；`yomi events --channels` 输出会把 `token` 替换为 `"<redacted>"`。
-- 飞书 `message_reaction` 入站只有 `message_id`，不带 `chat_id`。
-- Telegram `getUpdates` 默认不下发 `message_reaction`，需在 Bot API 侧配置 `allowed_updates`；未知 update 依赖 teloxide 回填原始 JSON，未回填时只带 `update_id`，`event_type` 为 `"unknown"`。
-
-## 按通道解析会话（resolve_channel_session）
-
-通道事件不带 `session_id`（广播时可能尚未建会话）。用 `resolve_channel_session` 按入站路由规则查/建会话，再调 `send_message` / `send_steer` 或订阅会话输出：
+通道事件不带 `session_id`，先调它查/建会话再 `send_message`、steer 或 `subscribe`。wire 无独立 `send_steer` 方法：steer 用 `command` 方法传 `cmd`，其值为 JSON `{"type":"steer","content":[{"type":"text","text":"…"}]}`（CLI 用 `yomi session send --steer -s <id>`）。本 RPC 错误 `code` 为 `resolve_channel_session_failed`。
 
 | 参数 | 默认 | 说明 |
-| --- | --- | --- |
+|---|---|---|
 | `channel` | 必填 | `[[channels]].name` |
-| `chat_id` | `null` | `create = true` 时必填（作为回复目标）；纯查询可省 |
-| `thread_id` / `root_id` / `message_id` | `null` | 话题与消息 ID，用于推导 mapping key |
-| `is_group` | `true` | 是否群聊。私聊必须传 `false`（飞书私聊与群聊同为 `oc_` 前缀，私聊默认不开话题，除非单独 `/threads on`） |
-| `mapping_key` | `null` | 非空时跳过推导，直接按该 key 查/建 |
-| `create` | `false` | `false` 只读查询；`true` 未命中时创建会话并绑定 |
+| `chat_id` | `null` | `create=true` 必填非空（空串报错），纯查询可省略 |
+| `thread_id`/`root_id`/`message_id` | `null` | 推导 key 用；空串按缺失（只去空串、不去空白字符；回复锚点规则见下） |
+| `is_group` | `true` | 私聊必传 `false`（飞书私聊群聊同 `oc_`，影响默认开话题） |
+| `mapping_key` | `null` | 非空白（trim 后非空）则跳过推导直接用原字符串 |
+| `create` | `false` | `false` 只读不改映射（未命中 `session_id=null`）；`true` 未命中创建绑定 |
 
-返回 `{ "session_id": "sess_…" | null, "mapping_key": "…", "created": bool }`。`create = false` 未命中时 `session_id` 为 `null`；`create = true` 复用已有会话时 `created` 为 `false`。
+返回 `{"session_id":"sess_…","mapping_key":"…","created":false}`（`session_id` 为字符串或 `null`；`create=false` 恒 `created=false`，`create=true` 复用已有会话也 `created=false`）。
 
-mapping key 规则：
+`reply_in_thread`（开话题）：群聊默认随通道配置、私聊默认关，`/threads on|off` 按 `chat_id` 覆盖优先。`mapping_key` 非空白时直接用表中给的原字符串，否则按下面规则推导：
 
-- `reply_in_thread` 生效时（群聊默认跟随通道配置，或 `/threads on` 覆盖）：话题内先按推导键（有 `root_id` 用 `root_id`，否则用 `thread_id`）查映射，未命中再回退查载荷内另一别名（`thread_id` / `root_id`）的已有映射；仍无映射且事件缺 `root_id` 时经平台解析根消息，根消息已有会话映射则归一到该根键，否则按推导键新建。顶层消息按 `message_id`。
-- 不开话题：按 `thread_id`（无话题则 `chat_id`）。
-- 云文档评论会话：按 `doc:{file_type}:{file_token}`，一文档一会话。
-- 新建会话的回复锚点与入站一致：仅在话题内或 `reply_in_thread` 生效时记录 `message_id`，否则主流程回复不引用原消息。
+- 开话题且 `thread_id` 非空：基础键取 `root_id`（无则 `thread_id`）。
+- 开话题但 `thread_id` 缺失或为空（顶层或普通引用回复，引用回复带 `root_id` 也不并入被引用会话）：基础键取 `message_id`（无则 `chat_id`），不做下一步归一。
+- 不开话题：基础键取 `thread_id`（无则 `chat_id`）。
+- 已有映射归一（只要 `thread_id` 非空就执行，不论开不开话题）：按 `[基础键, root_id, thread_id]`（去空去重）顺序查首个已有映射并采用该映射的键；未命中且 `root_id` 非空用基础键；`root_id` 为空则查平台根消息（根有映射用根键，查询失败或无映射用基础键）。
+- `create=true` 新建会话的 `auto_approve_level` 为 `Dangerous`；映射指向已删除会话时自动重建。
 
-## Rust 客户端
+回复锚点与云文档评论：
 
-进程内或 Rust 插件用 `kernel::client::{KernelApi, RemoteKernel}`（本地 `Kernel` 与 `RemoteKernel` 实现同一 trait）：
-
-```rust
-let client = RemoteKernel::connect(&addr).await?;
-let mut rx = client.subscribe_channel_events(Some("my-feishu".into()), false).await?;
-while let Some(ev) = rx.recv().await {
-    // ev.channel / ev.platform / ev.event
-}
-```
+- 回复锚点（映射 `reply_msg_id` 列，仅 `create=true` 写入）：`thread_id` 非 `null`（含 `""`）或 `reply_in_thread` 生效时原样取 `message_id`（含 `""`），否则为 `null`（不引用原消息）。复用已有会话也会用本次值覆盖旧锚点；只查不改用 `create=false`。
+- 云文档评论：key 为 `doc:{file_type}:{file_token}`（一文档一会话），本 RPC 推导不出。查已有显式传 `mapping_key="doc:…"` 且 `create=false`（纯只读安全），新建走入站评论流程。
+- **勿用 `create=true` 传 `doc:…` 键**：不报错但会建错或改坏绑定——评论会话的 `reply_msg_id` 存的是当前投递目标 `comment_id`（或整文档 `whole` 哨兵），本 RPC 会把它覆成 `message_id` 或 `null`；未命中还会建出无评论投递标记、绑定在聊天 `chat_id` 上的普通会话。

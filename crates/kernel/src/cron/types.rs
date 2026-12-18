@@ -206,7 +206,7 @@ impl CronSchedule {
     pub fn parse(expression: &str) -> Result<Self, CronError> {
         let trimmed = expression.trim();
 
-        // croner 默认解析器：秒/年字段可选（5/6 段通吃），星期字段为
+        // croner 默认解析器：秒/年字段可选（5–7 段通吃，6 为前导秒），星期字段为
         // POSIX/UNIX 约定（0 或 7=周日，1=周一 … 6=周六）。
         let schedule = trimmed
             .parse::<croner::Cron>()

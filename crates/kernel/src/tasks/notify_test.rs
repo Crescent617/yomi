@@ -1328,7 +1328,14 @@ async fn owner_self_or_subagent_done_and_third_party_matrix() {
         "review 通知给正文入口: {text}"
     );
     assert!(text.contains("你的评论会退回 open"), "{text}");
-    assert!(text.contains("post_message"), "说明如何找人拍板: {text}");
+    assert!(
+        text.contains("yomi doc tasks owner"),
+        "指向 owner 验收/拍板规则节: {text}"
+    );
+    assert!(
+        !text.contains("已是 open 则状态不变"),
+        "不再内联嵌套解释: {text}"
+    );
 
     let err = h
         .service
@@ -1670,7 +1677,7 @@ async fn rebuilt_session_envelope_uses_actual_recipient_for_done_permission() {
     };
     let env = text_of(&content);
     assert!(
-        env.contains("done 由 owner、creator 或人标，你不能直接标 done"),
+        env.contains("done 限 owner/creator/人"),
         "新会话 S_new 不是 creator，信封不能承诺 done: {env}"
     );
     assert!(!env.contains("yomi task status done"), "{env}");
@@ -1928,7 +1935,7 @@ async fn create_with_explicit_owner_notifies_owner_with_self_skip() {
     let text = assert_steer_to(h.next_input().await, &owner);
     assert!(text.contains("你已被设为 owner"), "{text}");
     assert!(text.contains("当前状态：open"), "{text}");
-    assert!(text.contains("普通评论只记在任务里"), "{text}");
+    assert!(text.contains("普通评论只记账"), "{text}");
     assert!(
         h.next_input().await.is_none(),
         "只发 owner 一条，不投执行方"

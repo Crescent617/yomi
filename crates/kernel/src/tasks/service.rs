@@ -35,8 +35,8 @@ fn check_chars(what: &str, text: &str, max: usize) -> Result<()> {
     let len = text.trim().chars().count();
     if len > max {
         return Err(KernelError::Task(format!(
-            "{what} is {len} characters (limit {max}); put the long material in a file \
-             (in the task's working directory) and reference its path from the {what}"
+            "{what} is {len} characters (limit {max}); put long material in a file \
+             and write its absolute path in {what}"
         )));
     }
     Ok(())
@@ -612,7 +612,7 @@ impl TaskService {
                             self.store.append_log(&comment_entry).await?;
                             self.notify_changed(latest.id);
                             return Err(KernelError::Task(format!(
-                                "comment saved, but task {id} changed concurrently (now {}); reload it and decide whether to deliver",
+                                "comment saved, but task {id} changed concurrently (now {}); check with `yomi task show {id}` before deciding to deliver",
                                 latest.status.as_str()
                             )));
                         }
@@ -679,7 +679,7 @@ impl TaskService {
                 TaskLog::status(task.id, LogAuthor::Human, TaskStatus::Open.as_str(), &note);
             let Some(seqs) = self.store.reopen_done(&task, &[entry]).await? else {
                 return Err(KernelError::Task(format!(
-                    "task {id} is no longer done; reload it and decide again"
+                    "task {id} is no longer done; reload with `yomi task show {id}` and decide again"
                 )));
             };
             self.notify_changed(task.id);
@@ -825,10 +825,10 @@ impl TaskService {
         else {
             return match self.store.get_task(id).await? {
                 Some(current) if current.is_terminal() => Err(KernelError::Task(format!(
-                    "task {id} was closed meanwhile; reload it and decide again"
+                    "task {id} was closed meanwhile; reload with `yomi task show {id}` and decide again"
                 ))),
                 Some(current) => Err(KernelError::Task(format!(
-                    "task {id} changed concurrently (now {}); reload it and retry",
+                    "task {id} changed concurrently (now {}); reload with `yomi task show {id}` and retry",
                     current.status.as_str()
                 ))),
                 None => Err(KernelError::Task(format!("task {id} does not exist"))),
@@ -1031,7 +1031,7 @@ impl TaskService {
             // 后一种是调用方拿了个错的编号，别报成「刚被结案」。
             return match self.store.get_task(id).await? {
                 Some(_) => Err(KernelError::Task(format!(
-                    "task {id} was closed meanwhile; reload it and decide again"
+                    "task {id} was closed meanwhile; reload with `yomi task show {id}` and decide again"
                 ))),
                 None => Err(KernelError::Task(format!("task {id} does not exist"))),
             };
@@ -1071,7 +1071,7 @@ impl TaskService {
         }
         self.deliver(&task, None, true).await.map_err(|e| {
             KernelError::Task(format!(
-                "task {} reassigned to {session_id}, but handing it to the agent failed (binding is saved; repeating the same assign will not redeliver — post a comment on the open task from a human or non-assignee owner/creator to start delivery): {e}",
+                "task {} reassigned to {session_id}, but delivery failed (binding saved; repeating the same assign will not redeliver — post a comment on the open task from a human or non-assignee owner/creator): {e}",
                 task.id
             ))
         })
@@ -1134,7 +1134,7 @@ impl TaskService {
         if saved?.is_none() {
             return match self.store.get_task(id).await? {
                 Some(_) => Err(KernelError::Task(format!(
-                    "task {id} was closed meanwhile; reload it and decide again"
+                    "task {id} was closed meanwhile; reload with `yomi task show {id}` and decide again"
                 ))),
                 None => Err(KernelError::Task(format!("task {id} does not exist"))),
             };
