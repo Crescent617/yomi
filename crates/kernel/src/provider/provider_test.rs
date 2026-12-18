@@ -245,7 +245,7 @@ fn anthropic_thinking_budget_clamped_by_context_is_overflow() {
     let mut model_config = ModelConfig {
         provider: ModelProvider::Anthropic,
         context_window: 20_000,
-        max_tokens: None, // default 8,192 > 2,048 budget; only context clamps it
+        max_tokens: None, // default 32,768 > 2,048 budget; only context clamps it
         thinking: ThinkingConfig {
             enabled: true,
             budget_tokens: 2_048,

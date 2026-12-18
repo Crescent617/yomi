@@ -1282,9 +1282,29 @@ impl Agent {
             }
         };
 
-        let result = self
+        let mut result = self
             .collect_stream_output(&mut stream, assistant_msg_id.clone())
             .await?;
+
+        // MaxTokens can interrupt mid-tool-call: never execute partial calls or
+        // persist tool_calls followed by "continue" without tool results. If no
+        // text was produced either, drop the thinking-only remnant too so we do
+        // not persist an assistant with empty content on OpenAI (`content: []`).
+        if result.finish_reason == Some(crate::types::FinishReason::MaxTokens)
+            && !result.tool_calls.is_empty()
+        {
+            tracing::info!(
+                dropped_tool_calls = result.tool_calls.len(),
+                "dropping incomplete tool calls from MaxTokens-truncated response"
+            );
+            result.tool_calls.clear();
+            let has_text = result.content_blocks.iter().any(
+                |b| matches!(b, crate::types::ContentBlock::Text { text } if !text.is_empty()),
+            );
+            if !has_text {
+                result.content_blocks.clear();
+            }
+        }
 
         let end_content = result.content_blocks.clone();
         let has_tool_calls = !result.tool_calls.is_empty();
@@ -1985,9 +2005,11 @@ fn is_stream_completion_consistent(
 ) -> bool {
     match finish_reason {
         Some(FinishReason::ToolCalls) => has_tool_calls,
+        // `length`/MaxTokens can interrupt the model mid-tool-call; it is a
+        // truncation signal, not an inconsistent protocol completion.
+        Some(FinishReason::MaxTokens) => true,
         Some(
             FinishReason::Stop
-            | FinishReason::MaxTokens
             | FinishReason::PauseTurn
             | FinishReason::Refusal
             | FinishReason::Repeat,

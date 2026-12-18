@@ -15,7 +15,10 @@ pub use openai::OpenAIProvider;
 pub use openai_response::OpenAIResponseProvider;
 
 /// Default output budget when the model config does not specify one.
-pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 8_192;
+/// Reasoning models spend part of this budget on thinking before emitting text
+/// or tool arguments, so 8k easily truncates tool calls mid-JSON. Always
+/// clamped to remaining context minus the safety buffer in `resolve_request_config`.
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 32_768;
 /// Headroom for provider formatting and local token-estimation error.
 pub const CONTEXT_SAFETY_BUFFER_TOKENS: u32 = 4_096;
 

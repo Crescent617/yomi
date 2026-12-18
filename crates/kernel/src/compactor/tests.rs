@@ -291,13 +291,64 @@ fn test_recovery_context_excludes_dangling_calls_and_pairs_reused_ids_per_batch(
 }
 
 #[test]
-fn test_trim_oldest_context_rounds_single_round_returns_none() {
+fn test_trim_context_for_budget_single_small_round_trims_tail() {
     let messages = vec![
         Arc::new(Message::system("system")),
         Arc::new(Message::user("only round")),
         Arc::new(Message::assistant("answer")),
     ];
-    assert!(trim_oldest_context_rounds(&messages).is_none());
+    let trimmed = trim_context_for_budget(&messages, 50_000)
+        .expect("drops the message after the user anchor");
+    assert_eq!(trimmed.len(), 2);
+    assert_eq!(trimmed[0].role, Role::System);
+    assert_eq!(trimmed[1].role, Role::User);
+    assert_eq!(trimmed[1].text_content(), "only round");
+}
+
+#[test]
+fn test_trim_context_for_budget_returns_none_when_nothing_can_be_dropped() {
+    let messages = vec![
+        Arc::new(Message::system("system")),
+        Arc::new(Message::user("only round")),
+    ];
+    assert!(trim_context_for_budget(&messages, 50_000).is_none());
+}
+
+#[test]
+fn test_trim_context_for_budget_keeps_contiguous_suffix_after_optional_anchor() {
+    // One user round with 30 distinct large tool batches (step markers 0..30 in
+    // assistant text) plus another earlier user round. Prefix cache invariant for
+    // what remains: after `system` (and at most the last User anchor), messages form
+    // an exact contiguous slice of the original non-system history (no holes or
+    // rewritten bodies), which preserves cache-friendly prefix sharing.
+    let mut messages = vec![
+        Arc::new(Message::system("sys")),
+        Arc::new(Message::user("round-0-user")),
+        Arc::new(Message::assistant("round-0-answer")),
+        Arc::new(Message::user("round-1-anchor")),
+    ];
+    for i in 0..30 {
+        messages.push(Arc::new(Message::assistant(format!(
+            "step-{i} {}",
+            "x".repeat(4_000)
+        ))));
+    }
+
+    let trimmed = trim_context_for_budget(&messages, 3_000).expect("should trim");
+    let ns: Vec<&Arc<Message>> = trimmed.iter().filter(|m| m.role != Role::System).collect();
+    assert_eq!(ns[0].text_content(), "round-1-anchor");
+    // Everything after the anchor must appear consecutively in the original order.
+    let positions: Vec<usize> = ns[1..]
+        .iter()
+        .map(|m| {
+            messages
+                .iter()
+                .position(|orig| Arc::ptr_eq(orig, m))
+                .expect("retained message must be an untouched original Arc")
+        })
+        .collect();
+    assert!(positions.windows(2).all(|w| w[1] == w[0] + 1));
+    assert!(positions.len() < 30);
 }
 
 #[tokio::test]
@@ -391,7 +442,7 @@ fn test_parse_summary_xml_rejects_malformed_blocks() {
 }
 
 #[test]
-fn test_trim_oldest_context_rounds_preserves_system_and_user_boundary() {
+fn test_trim_context_for_budget_preserves_system_and_user_boundary() {
     let messages = vec![
         Arc::new(Message::system("system")),
         Arc::new(Message::user("old")),
@@ -400,7 +451,8 @@ fn test_trim_oldest_context_rounds_preserves_system_and_user_boundary() {
         Arc::new(Message::assistant("current answer")),
     ];
 
-    let trimmed = trim_oldest_context_rounds(&messages).expect("multiple rounds can be trimmed");
+    let trimmed =
+        trim_context_for_budget(&messages, 50_000).expect("multiple rounds can be trimmed");
     assert_eq!(trimmed[0].role, Role::System);
     assert_eq!(trimmed[1].role, Role::User);
     assert_eq!(trimmed[1].text_content(), "current");
@@ -1504,5 +1556,290 @@ fn recovery_context_uses_structured_tool_error_flag() {
     assert_eq!(
         recovery.skills,
         vec!["demo (/skills/demo/SKILL.md)".to_string()]
+    );
+}
+
+/// Reproduces the failure shape from the field: one user message ("继续")
+/// followed by dozens of tool steps forms a single `Role::User` round whose
+/// tool-call payloads push local `estimate_request_input_tokens` past
+/// `context_window - safety_buffer` (258,048), while the preceding `User` round
+/// is tiny. Trimming must shed complete tool batches inside that last round so
+/// the summary request actually passes local budget checks and reaches the model.
+#[tokio::test]
+async fn full_compact_local_overflow_in_single_huge_round_is_trimmed_and_sent() {
+    #[derive(Debug, Default)]
+    struct StrictBudgetSummaryProvider {
+        calls: AtomicUsize,
+        seen_payload_messages: Mutex<Vec<Vec<Arc<Message>>>>,
+    }
+
+    #[async_trait]
+    impl Provider for StrictBudgetSummaryProvider {
+        async fn stream(
+            &self,
+            messages: &[Arc<Message>],
+            tools: &[Arc<ToolDefinition>],
+            config: &ModelConfig,
+        ) -> Result<ModelStream, ProviderError> {
+            // Mirror handle_streaming's local budget gate: if the summary
+            // request cannot fit the configured context_window minus safety
+            // buffer, it fails locally before reaching the model API.
+            crate::provider::resolve_request_config(messages, tools, config)?;
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.seen_payload_messages
+                .lock()
+                .unwrap()
+                .push(messages.to_vec());
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamItem::Chunk(crate::event::ContentChunk::Text(
+                    "<summary>done</summary>".to_string(),
+                ))),
+                Ok(ModelStreamItem::ResponseMeta {
+                    response_id: Some("summary-1".to_string()),
+                    finish_reason: Some(FinishReason::Stop),
+                }),
+                Ok(ModelStreamItem::Complete),
+            ])))
+        }
+
+        fn name(&self) -> &'static str {
+            "strict-budget-summary"
+        }
+    }
+
+    let model_config = ModelConfig {
+        context_window: 262_144,
+        ..Default::default()
+    };
+
+    let mut history = vec![
+        Arc::new(Message::system("sys")),
+        Arc::new(Message::user("最初任务")),
+        Arc::new(Message::assistant("好的")),
+        Arc::new(Message::user("继续")),
+    ];
+    let big_content = "a".repeat(20_000);
+    for i in 0..40 {
+        let mut asst = Message::assistant("");
+        asst.tool_calls = Some(vec![ToolCall {
+            id: format!("call_{i}"),
+            name: "write_file".to_string(),
+            arguments: serde_json::json!({
+                "file_path": format!("src/f{i}.rs"),
+                "content": big_content,
+            }),
+        }]);
+        history.push(Arc::new(asst));
+        history.push(Arc::new(Message::tool_result(
+            MessageId::default(),
+            format!("call_{i}"),
+            "ok",
+        )));
+    }
+
+    let sanitized = crate::agent::MessageBuffer::sanitized_model_messages(&history);
+    let pre_err = crate::provider::resolve_request_config(&sanitized, &[], &model_config)
+        .expect_err("untrimmed summary input must exceed the 262k configured budget");
+    assert!(
+        matches!(pre_err, crate::provider::ProviderError::ContextOverflow(_)),
+        "expected local ContextOverflow, got {pre_err:?}"
+    );
+
+    let provider = Arc::new(StrictBudgetSummaryProvider::default());
+    let compactor = Compactor::default();
+    let result = compactor
+        .full_compact(&history, &[], provider.clone(), &model_config, None)
+        .await
+        .expect("overflow recovery must trim intra-round batches and produce a summary");
+
+    assert!(result.messages[0].text_content().contains("done"));
+    assert_eq!(
+        provider.calls.load(Ordering::SeqCst),
+        1,
+        "summary request must reach provider once after trimming"
+    );
+
+    let seen = provider.seen_payload_messages.lock().unwrap();
+    let summary_input = &seen[0][..seen[0].len() - 1];
+    // Every remaining non-system message must belong to a complete tool chain
+    // (sanitized_model_messages strips dangling assistant/tool pairs; it must strip none).
+    let non_system: Vec<Arc<Message>> = summary_input
+        .iter()
+        .filter(|m| m.role != Role::System)
+        .cloned()
+        .collect();
+    assert_eq!(non_system[0].role, Role::User);
+    assert_eq!(non_system[0].text_content(), "继续");
+    let sanitized_again = crate::agent::MessageBuffer::sanitized_model_messages(&non_system);
+    assert_eq!(
+        sanitized_again.len(),
+        non_system.len(),
+        "trimmed summary input must keep complete assistant/tool batches"
+    );
+    let kept_call_ids: Vec<&str> = summary_input
+        .iter()
+        .filter_map(|m| m.tool_call_id.as_deref())
+        .collect();
+    assert!(
+        !kept_call_ids.is_empty() && kept_call_ids.len() < 40 && !kept_call_ids.contains(&"call_0"),
+        "oldest tool batches of the single huge round must be dropped: kept {kept_call_ids:?}"
+    );
+    assert_eq!(
+        kept_call_ids.last().copied(),
+        Some("call_39"),
+        "the newest tool steps must survive trimming"
+    );
+}
+
+#[test]
+fn trim_context_for_budget_keeps_parallel_tool_batch_intact() {
+    let mut multi = Message::assistant("");
+    multi.tool_calls = Some(vec![
+        ToolCall {
+            id: "t1".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "a"}),
+        },
+        ToolCall {
+            id: "t2".into(),
+            name: "read".into(),
+            arguments: serde_json::json!({"path": "b"}),
+        },
+    ]);
+    let batch_a: Vec<Arc<Message>> = vec![
+        Arc::new(multi.clone()),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "t1",
+            "a".repeat(40_000),
+        )),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "t2",
+            "a".repeat(40_000),
+        )),
+    ];
+    let mut messages = vec![
+        Arc::new(Message::system("sys")),
+        Arc::new(Message::user("任务")),
+    ];
+    messages.extend(batch_a.clone());
+    // Several smaller single batches after it so trimming drops batch_a first.
+    for i in 0..6 {
+        let mut m = Message::assistant(format!("answer {i}"));
+        m.token_usage = Some(MessageTokenUsage {
+            prompt_tokens: 999_999,
+            completion_tokens: 1,
+            total_tokens: 1_000_000,
+        });
+        messages.push(Arc::new(m));
+    }
+
+    // Target budget sized well below the huge parallel batch (~20k est tokens)
+    // but enough for the small trailing batches (~hundreds of est tokens).
+    let trimmed = trim_context_for_budget(&messages, 2_000).expect("trimmed");
+    assert!(trimmed.iter().all(|m| m.token_usage.is_none()));
+    let non_system: Vec<Arc<Message>> = trimmed
+        .iter()
+        .filter(|m| m.role != Role::System)
+        .cloned()
+        .collect();
+    assert_eq!(non_system[0].role, Role::User);
+    let again = crate::agent::MessageBuffer::sanitized_model_messages(&non_system);
+    assert_eq!(
+        again.len(),
+        non_system.len(),
+        "oversized first batch must be dropped whole, not leaving orphan t1/t2 tools"
+    );
+    assert!(
+        !trimmed.iter().any(|m| m
+            .tool_call_id
+            .as_deref()
+            .is_some_and(|id| id == "t1" || id == "t2")),
+        "batch_a's tool results must be gone together with its assistant tool_calls"
+    );
+}
+
+/// Simulates provider-side overflow when local estimates underestimate real tokens:
+/// server keeps returning ContextOverflow above a 160k "real token" threshold even
+/// while local estimates already fit the compactor's threshold. Progressive target
+/// shrink must drive retries down to fit within MAX_CONTEXT_OVERFLOW_RETRIES.
+#[tokio::test]
+async fn full_compact_provider_only_overflow_shrinks_each_retry_and_succeeds() {
+    #[derive(Default)]
+    struct ServerOverflowProvider {
+        seen_estimates: Mutex<Vec<u32>>,
+    }
+
+    #[async_trait]
+    impl Provider for ServerOverflowProvider {
+        async fn stream(
+            &self,
+            messages: &[Arc<Message>],
+            tools: &[Arc<ToolDefinition>],
+            config: &ModelConfig,
+        ) -> Result<ModelStream, ProviderError> {
+            crate::provider::resolve_request_config(messages, tools, config)?;
+            let est = crate::utils::tokens::estimate_request_input_tokens(messages, tools);
+            self.seen_estimates.lock().unwrap().push(est);
+            if est > 160_000 {
+                return Err(ProviderError::ContextOverflow(
+                    "simulated server window exceeded".to_string(),
+                ));
+            }
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamItem::Chunk(crate::event::ContentChunk::Text(
+                    "<summary>ok</summary>".to_string(),
+                ))),
+                Ok(ModelStreamItem::ResponseMeta {
+                    response_id: Some("summary-1".to_string()),
+                    finish_reason: Some(FinishReason::Stop),
+                }),
+                Ok(ModelStreamItem::Complete),
+            ])))
+        }
+
+        fn name(&self) -> &str {
+            "server-overflow"
+        }
+    }
+
+    // One user round ("继续") with 60 tool batches of ~6k estimated tokens each
+    // (~360k local tokens total), far above the 262k local budget and threshold.
+    let mut history = vec![
+        Arc::new(Message::system("sys")),
+        Arc::new(Message::user("继续")),
+    ];
+    for i in 0..60 {
+        let mut asst = Message::assistant("");
+        asst.tool_calls = Some(vec![ToolCall {
+            id: format!("c{i}"),
+            name: "write_file".to_string(),
+            arguments: serde_json::json!({"path": format!("f{i}.txt"), "data": "a".repeat(12_000)}),
+        }]);
+        history.push(Arc::new(asst));
+        history.push(Arc::new(Message::tool_result(
+            MessageId::default(),
+            format!("c{i}"),
+            "ok",
+        )));
+    }
+
+    let provider = Arc::new(ServerOverflowProvider::default());
+    let model_config = ModelConfig {
+        context_window: 262_144,
+        ..Default::default()
+    };
+    let result = Compactor::default()
+        .full_compact(&history, &[], provider.clone(), &model_config, None)
+        .await
+        .expect("progressive budget shrink must succeed within 3 retries");
+
+    assert!(result.messages[0].text_content().contains("ok"));
+    let seen = provider.seen_estimates.lock().unwrap();
+    assert_eq!(seen.len(), 3, "expected 3 summary attempts, saw {seen:?}");
+    assert!(
+        seen[0] > seen[1] && seen[1] > seen[2] && seen[1] < seen[0] * 9 / 10,
+        "each retry must shrink input substantially, saw {seen:?}"
     );
 }

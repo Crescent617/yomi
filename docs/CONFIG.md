@@ -60,7 +60,7 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 | `model_id` | string | 实际 API 模型 ID | 空（需配置） |
 | `endpoint` | string | API 基础地址 | 空（需配置） |
 | `api_key` | string | API 密钥 | 空（需配置） |
-| `max_tokens` | integer | 单次最大输出 token | — |
+| `max_tokens` | integer | 单次最大输出 token（含思考 token；剩余上下文不足时自动按窗口压缩） | `32768` |
 | `temperature` | float | 温度 | — |
 | `sse_timeout_secs` | integer | SSE 流超时（秒） | `30` |
 | `context_window` | integer | 上下文窗口大小；会话级覆盖用 `yomi session ctx` / TUI `/ctx` / GUI ctx 仪表 / 通道 `/settings` 卡 | `131072` |

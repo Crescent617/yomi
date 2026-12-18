@@ -3505,3 +3505,583 @@ async fn active_turn_claimed_at_survives_seq_writeback_and_resets_for_next_turn(
     assert!(other > second, "异任务重新计时");
     agent.set_turn_origin(None);
 }
+
+#[test]
+fn max_tokens_completion_is_consistent_with_or_without_tool_calls() {
+    assert!(is_stream_completion_consistent(
+        Some(FinishReason::MaxTokens),
+        true
+    ));
+    assert!(is_stream_completion_consistent(
+        Some(FinishReason::MaxTokens),
+        false
+    ));
+    assert!(!is_stream_completion_consistent(
+        Some(FinishReason::ToolCalls),
+        false
+    ));
+}
+
+/// A `length` (`MaxTokens`) stream that already emitted part of a tool call must
+/// not fail with `inconsistent model stream completion` or persist dangling
+/// `tool_calls`. The partial tool calls are dropped, partial text and usage are
+/// kept, and the agent auto-continues once within the same turn.
+#[tokio::test]
+async fn max_tokens_truncated_tool_call_is_dropped_and_auto_continues() {
+    use crate::agent::{Agent, AgentShared, AgentSpawnArgs, AgentState};
+    use crate::event::StopReason;
+    use crate::provider::ModelConfig;
+    use crate::types::{Message, Role, SessionId};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let sse1 = {
+        let chunk1 = serde_json::json!({
+            "id": "chatcmpl-trunc", "object": "chat.completion.chunk", "created": 1, "model": "stub-model",
+            "choices": [{"index": 0, "delta": {"content": "准备写入文件"}, "finish_reason": null}]
+        });
+        let chunk2 = serde_json::json!({
+            "id": "chatcmpl-trunc", "object": "chat.completion.chunk", "created": 1, "model": "stub-model",
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0, "id": "call_trunc1", "type": "function",
+                "function": {"name": "write_file", "arguments": "{\"file_path\":\"a.rs\",\"content\":\"未写完"}
+            }]}, "finish_reason": null}]
+        });
+        let chunk3 = serde_json::json!({
+            "id": "chatcmpl-trunc", "object": "chat.completion.chunk", "created": 1, "model": "stub-model",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 1500, "completion_tokens": 64000, "total_tokens": 65500}
+        });
+        format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: {chunk3}\n\ndata: [DONE]\n\n")
+    };
+    let sse2 = {
+        let chunk1 = serde_json::json!({
+            "id": "chatcmpl-done", "object": "chat.completion.chunk", "created": 2, "model": "stub-model",
+            "choices": [{"index": 0, "delta": {"content": "好的，已完成。"}, "finish_reason": null}]
+        });
+        let chunk2 = serde_json::json!({
+            "id": "chatcmpl-done", "object": "chat.completion.chunk", "created": 2, "model": "stub-model",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1700, "completion_tokens": 10, "total_tokens": 1710}
+        });
+        format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n")
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_calls = Arc::new(AtomicUsize::new(0));
+    let server_calls = Arc::clone(&http_calls);
+    let seen_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let bodies = Arc::clone(&seen_bodies);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let sse1 = sse1.clone();
+            let sse2 = sse2.clone();
+            let n = &server_calls;
+            let bodies = Arc::clone(&bodies);
+            // Increment per accepted connection handled sequentially enough for stub.
+            let current = n.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let (start, len) = loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= header_end + 4 + len {
+                            break (header_end + 4, len);
+                        }
+                    }
+                };
+                let req: serde_json::Value =
+                    serde_json::from_slice(&buf[start..start + len]).unwrap();
+                bodies.lock().unwrap().push(req);
+                let body = if current == 0 { sse1 } else { sse2 };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let mut models = BTreeMap::new();
+    models.insert(
+        "test".to_string(),
+        ModelConfig {
+            name: "test".to_string(),
+            model_id: "stub-model".to_string(),
+            endpoint: format!("http://{addr}"),
+            api_key: "stub-key".to_string(),
+            context_window: 200_000,
+            ..Default::default()
+        },
+    );
+    let shared = Arc::new(AgentShared::with_data_dir(
+        crate::config::test_store(Arc::new(models), "test"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        data_dir.path().to_path_buf(),
+    ));
+    let working_dir = tempfile::tempdir().unwrap();
+    let args = AgentSpawnArgs {
+        base_prompt: "test".to_string(),
+        skills: Vec::new(),
+        history: vec![Arc::new(Message::user("写入文件"))],
+        session_id: SessionId::new().to_string(),
+        parent_session_id: None,
+        max_iterations: 10,
+        tool_loop_guard: crate::agent::LoopGuard::default(),
+        working_dir: working_dir.path().to_path_buf(),
+        cancel_token: None,
+        tool_flags: crate::tools::ToolFlags::new(false),
+        tool_blocklist: Vec::new(),
+        max_tool_output_length: 1024,
+        mailbox: Arc::new(crate::comms::Mailbox::new()),
+        input_bus: None,
+        ext_tools: Vec::new(),
+        project_instruction: None,
+    };
+    let mut agent = Agent::new(&shared, args).await;
+    agent.context.transition_to(AgentState::Streaming);
+
+    agent
+        .handle_streaming_with_retry()
+        .await
+        .expect("MaxTokens with partial tool calls must not fail the turn");
+    assert_eq!(
+        agent.context.current_state(),
+        AgentState::Streaming,
+        "MaxTokens truncation must auto-continue instead of winding down as Failed"
+    );
+    assert!(
+        !matches!(agent.last_stop_reason, Some(StopReason::Failed { .. })),
+        "must not record StopReason::Failed: {:?}",
+        agent.last_stop_reason
+    );
+    assert!(
+        !agent
+            .message_buffer
+            .messages()
+            .iter()
+            .any(|m| m.role == Role::Assistant
+                && m.tool_calls.as_ref().is_some_and(|v| !v.is_empty())),
+        "truncated tool_calls must not be persisted into assistant history"
+    );
+    assert!(
+        agent
+            .message_buffer
+            .messages()
+            .iter()
+            .any(|m| m.role == Role::Assistant
+                && m.text_content().contains("准备写入文件")
+                && m.token_usage.is_some()),
+        "partial text and usage baseline from truncated response should be kept"
+    );
+    let tail = agent.message_buffer.messages().last().cloned().unwrap();
+    assert_eq!(tail.role, Role::User);
+    assert_eq!(tail.text_content(), "continue");
+
+    agent
+        .handle_streaming_with_retry()
+        .await
+        .expect("auto-continue follow-up stream should complete normally");
+    assert_eq!(agent.context.current_state(), AgentState::WindingDown);
+    assert_eq!(http_calls.load(Ordering::SeqCst), 2);
+
+    // Prefix-cache contract: the continuation is a pure tail append — every message
+    // and tool definition from request 1 appears byte-for-byte unchanged at the front
+    // of request 2.
+    let bodies = seen_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    let m1 = bodies[0]["messages"].as_array().unwrap();
+    let m2 = bodies[1]["messages"].as_array().unwrap();
+    assert!(m2.len() > m1.len(), "request 2 appends new messages");
+    assert_eq!(
+        &m2[..m1.len()],
+        &m1[..],
+        "all prior messages (system/user) must be unchanged in the continuation request"
+    );
+    assert_eq!(bodies[0]["tools"], bodies[1]["tools"]);
+}
+
+/// Anthropic `tool_use` interrupted by `max_tokens`: `content_block_stop` flushes
+/// the partial `input_json` as a `ToolCall` while `stop_reason` is `max_tokens`.
+/// Must auto-continue once, drop partial tool calls, and stop cleanly (without
+/// Failed or a third HTTP request) when the continuation also hits `max_tokens`.
+#[tokio::test]
+async fn anthropic_max_tokens_truncated_tool_use_auto_continues_once() {
+    use crate::agent::{Agent, AgentShared, AgentSpawnArgs, AgentState};
+    use crate::config::ModelProvider;
+    use crate::event::StopReason;
+    use crate::provider::ModelConfig;
+    use crate::types::{Message, Role, SessionId};
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let partial_json = "{\"path\":\"a.rs\",\"content\":\"未写完";
+    let events = [
+        serde_json::json!({
+            "type": "message_start",
+            "message": {"id":"msg_1","type":"message","role":"assistant","content":[],"model":"claude-test","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1200,"output_tokens":1}}
+        }),
+        serde_json::json!({
+            "type": "content_block_start", "index": 0,
+            "content_block": {"type":"tool_use","id":"toolu_trunc1","name":"write_file","input":{}}
+        }),
+        serde_json::json!({
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type":"input_json_delta","partial_json": partial_json}
+        }),
+        serde_json::json!({"type": "content_block_stop", "index": 0}),
+        serde_json::json!({
+            "type": "message_delta",
+            "delta": {"stop_reason":"max_tokens","stop_sequence":null},
+            "usage": {"output_tokens": 8192}
+        }),
+        serde_json::json!({"type": "message_stop"}),
+    ];
+    let mut sse = String::new();
+    for ev in &events {
+        writeln!(sse, "data: {ev}\n").unwrap();
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_calls = Arc::new(AtomicUsize::new(0));
+    let server_calls = Arc::clone(&http_calls);
+    let seen_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let bodies = Arc::clone(&seen_bodies);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let sse = sse.clone();
+            let bodies = Arc::clone(&bodies);
+            server_calls.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let (start, len) = loop {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= header_end + 4 + len {
+                            break (header_end + 4, len);
+                        }
+                    }
+                };
+                let req: serde_json::Value =
+                    serde_json::from_slice(&buf[start..start + len]).unwrap();
+                bodies.lock().unwrap().push(req);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    sse.len(),
+                    sse
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let mut models = BTreeMap::new();
+    models.insert(
+        "test".to_string(),
+        ModelConfig {
+            name: "test".to_string(),
+            provider: ModelProvider::Anthropic,
+            model_id: "claude-test".to_string(),
+            endpoint: format!("http://{addr}"),
+            api_key: "stub-key".to_string(),
+            context_window: 200_000,
+            ..Default::default()
+        },
+    );
+    let shared = Arc::new(AgentShared::with_data_dir(
+        crate::config::test_store(Arc::new(models), "test"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        data_dir.path().to_path_buf(),
+    ));
+    let working_dir = tempfile::tempdir().unwrap();
+    let args = AgentSpawnArgs {
+        base_prompt: "test".to_string(),
+        skills: Vec::new(),
+        history: vec![Arc::new(Message::user("写文件"))],
+        session_id: SessionId::new().to_string(),
+        parent_session_id: None,
+        max_iterations: 10,
+        tool_loop_guard: crate::agent::LoopGuard::default(),
+        working_dir: working_dir.path().to_path_buf(),
+        cancel_token: None,
+        tool_flags: crate::tools::ToolFlags::new(false),
+        tool_blocklist: Vec::new(),
+        max_tool_output_length: 1024,
+        mailbox: Arc::new(crate::comms::Mailbox::new()),
+        input_bus: None,
+        ext_tools: Vec::new(),
+        project_instruction: None,
+    };
+    let mut agent = Agent::new(&shared, args).await;
+    agent.context.transition_to(AgentState::Streaming);
+
+    // First max_tokens truncation: drops partial tool_use, auto-continues once.
+    agent
+        .handle_streaming_with_retry()
+        .await
+        .expect("Anthropic MaxTokens partial tool_use must not fail");
+    assert_eq!(agent.context.current_state(), AgentState::Streaming);
+    assert!(
+        !matches!(agent.last_stop_reason, Some(StopReason::Failed { .. })),
+        "{:?}",
+        agent.last_stop_reason
+    );
+
+    // Second consecutive max_tokens: auto_continue_used already spent, so it
+    // stops cleanly as completed (MaxTokens), not Failed, without a 3rd call.
+    agent
+        .handle_streaming_with_retry()
+        .await
+        .expect("second MaxTokens must finish cleanly without error");
+    assert_eq!(agent.context.current_state(), AgentState::WindingDown);
+    assert!(
+        !matches!(agent.last_stop_reason, Some(StopReason::Failed { .. })),
+        "auto-continue loop must not end as Failed: {:?}",
+        agent.last_stop_reason
+    );
+    assert_eq!(http_calls.load(Ordering::SeqCst), 2);
+    assert!(
+        !agent
+            .message_buffer
+            .messages()
+            .iter()
+            .any(|m| m.role == Role::Assistant
+                && m.tool_calls.as_ref().is_some_and(|v| !v.is_empty())),
+        "neither truncated assistant turn may leave dangling tool_calls"
+    );
+
+    // Prefix-cache contract: Anthropic system/tools/messages history prefix stays
+    // identical; auto-continue only appends at the tail.
+    let bodies = seen_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    let m1 = bodies[0]["messages"].as_array().unwrap();
+    let m2 = bodies[1]["messages"].as_array().unwrap();
+    assert!(m2.len() > m1.len());
+    assert_eq!(&m2[..m1.len()], &m1[..]);
+    assert_eq!(bodies[0]["system"], bodies[1]["system"]);
+    assert_eq!(bodies[0]["tools"], bodies[1]["tools"]);
+}
+
+/// `MaxTokens` mid-thinking + partial tool_call (no assistant text yet): must not
+/// persist a thinking-only assistant stub that serializes on OpenAI as `content: []`
+/// without `tool_calls`. Appending `User("continue")` after prior complete messages
+/// is valid everywhere; prefix of prior messages must stay untouched.
+#[tokio::test]
+async fn max_tokens_thinking_only_partial_tool_does_not_persist_empty_assistant() {
+    use crate::agent::{Agent, AgentShared, AgentSpawnArgs, AgentState};
+    use crate::provider::ModelConfig;
+    use crate::types::{Message, Role, SessionId};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let sse1 = {
+        let c1 = serde_json::json!({
+            "id":"c1","object":"chat.completion.chunk","created":1,"model":"stub-model",
+            "choices":[{"index":0,"delta":{"reasoning_content":"让我仔细想想该怎么调用工具，思考还没结束"},"finish_reason":null}]
+        });
+        let c2 = serde_json::json!({
+            "id":"c1","object":"chat.completion.chunk","created":1,"model":"stub-model",
+            "choices":[{"index":0,"delta":{"tool_calls":[{
+                "index":0,"id":"call_x","type":"function",
+                "function":{"name":"bash","arguments":"{\"command\":\"ls /tm"}
+            }]},"finish_reason":null}]
+        });
+        let c3 = serde_json::json!({
+            "id":"c1","object":"chat.completion.chunk","created":1,"model":"stub-model",
+            "choices":[{"index":0,"delta":{},"finish_reason":"length"}],
+            "usage":{"prompt_tokens":100,"completion_tokens":8192,"total_tokens":8292}
+        });
+        format!("data: {c1}\n\ndata: {c2}\n\ndata: {c3}\n\ndata: [DONE]\n\n")
+    };
+    let sse2 = concat!(
+        "data: {\"id\":\"c2\",\"object\":\"chat.completion.chunk\",\"created\":2,\"model\":\"stub-model\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"继续完成了。\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c2\",\"object\":\"chat.completion.chunk\",\"created\":2,\"model\":\"stub-model\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    )
+    .to_string();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_calls = Arc::new(AtomicUsize::new(0));
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    tokio::spawn({
+        let http_calls = Arc::clone(&http_calls);
+        let bodies = Arc::clone(&bodies);
+        async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (sse1, sse2) = (sse1.clone(), sse2.clone());
+                let (http_calls, bodies) = (Arc::clone(&http_calls), Arc::clone(&bodies));
+                tokio::spawn(async move {
+                    let current = http_calls.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (start, len) = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(h) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = String::from_utf8_lossy(&buf[..h]).to_string();
+                            let len = headers
+                                .lines()
+                                .filter_map(|l| l.split_once(':'))
+                                .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if buf.len() >= h + 4 + len {
+                                break (h + 4, len);
+                            }
+                        }
+                    };
+                    let req: serde_json::Value =
+                        serde_json::from_slice(&buf[start..start + len]).unwrap();
+                    bodies.lock().unwrap().push(req);
+                    let body = if current == 0 { sse1 } else { sse2 };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        }
+    });
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let mut models = BTreeMap::new();
+    models.insert(
+        "test".to_string(),
+        ModelConfig {
+            name: "test".to_string(),
+            model_id: "stub-model".to_string(),
+            endpoint: format!("http://{addr}"),
+            api_key: "stub-key".to_string(),
+            context_window: 200_000,
+            ..Default::default()
+        },
+    );
+    let shared = Arc::new(AgentShared::with_data_dir(
+        crate::config::test_store(Arc::new(models), "test"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        data_dir.path().to_path_buf(),
+    ));
+    let working_dir = tempfile::tempdir().unwrap();
+    let args = AgentSpawnArgs {
+        base_prompt: "test".to_string(),
+        skills: Vec::new(),
+        history: vec![Arc::new(Message::user("想个任务"))],
+        session_id: SessionId::new().to_string(),
+        parent_session_id: None,
+        max_iterations: 10,
+        tool_loop_guard: crate::agent::LoopGuard::default(),
+        working_dir: working_dir.path().to_path_buf(),
+        cancel_token: None,
+        tool_flags: crate::tools::ToolFlags::new(false),
+        tool_blocklist: Vec::new(),
+        max_tool_output_length: 1024,
+        mailbox: Arc::new(crate::comms::Mailbox::new()),
+        input_bus: None,
+        ext_tools: Vec::new(),
+        project_instruction: None,
+    };
+    let mut agent = Agent::new(&shared, args).await;
+    agent.context.transition_to(AgentState::Streaming);
+
+    agent
+        .handle_streaming_with_retry()
+        .await
+        .expect("thinking-only MaxTokens with partial tool call must auto-continue");
+    agent
+        .handle_streaming_with_retry()
+        .await
+        .expect("continuation completes cleanly");
+
+    assert_eq!(agent.context.current_state(), AgentState::WindingDown);
+    assert_eq!(http_calls.load(Ordering::SeqCst), 2);
+    // Only the second normal reply is persisted as assistant; the truncated
+    // thinking-only response left no assistant message behind.
+    assert!(agent
+        .message_buffer
+        .messages()
+        .iter()
+        .filter(|m| m.role == Role::Assistant)
+        .all(|m| m.text_content() == "继续完成了。"));
+
+    let bodies = bodies.lock().unwrap();
+    let m1 = bodies[0]["messages"].as_array().unwrap();
+    let m2 = bodies[1]["messages"].as_array().unwrap();
+    assert_eq!(&m2[..m1.len()], &m1[..]);
+    assert!(
+        m2.iter().all(|m| m["role"] != "assistant"),
+        "no empty assistant stub sent: {m2:?}"
+    );
+}
