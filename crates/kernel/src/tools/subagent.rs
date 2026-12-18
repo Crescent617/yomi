@@ -623,19 +623,17 @@ Brief the agent like a smart colleague who just walked in — it has no context.
             }
             SubAgentMode::Sync => {
                 let (output, status) = self.run_subagent(params).await;
-                match &status {
+                match status {
                     SubAgentStatus::Completed => {
                         ToolOutput::text(agent_prefix(&session_id, &output))
                     }
                     SubAgentStatus::Failed(e) => {
-                        if output.is_empty() {
-                            ToolOutput::error(agent_prefix(&session_id, e))
+                        let text = if output.is_empty() {
+                            e
                         } else {
-                            ToolOutput::text(agent_prefix(
-                                &session_id,
-                                format!("{output}\n\n[error: {e}]"),
-                            ))
-                        }
+                            format!("{output}\n\n[error: {e}]")
+                        };
+                        ToolOutput::error(agent_prefix(&session_id, text))
                     }
                     SubAgentStatus::Cancelled => {
                         if output.is_empty() {

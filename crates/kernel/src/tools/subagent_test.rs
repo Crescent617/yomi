@@ -637,8 +637,11 @@ async fn sync_result_comes_from_event_stream_not_store() {
 }
 
 /// 驱动一次 sync spawn，可选先投一条 assistant 文本，再以给定
-/// `StopReason` 收尾，返回工具输出文本。
-async fn run_sync_until_stop(partial: Option<&str>, reason: crate::event::StopReason) -> String {
+/// `StopReason` 收尾，返回工具输出。
+async fn run_sync_until_stop(
+    partial: Option<&str>,
+    reason: crate::event::StopReason,
+) -> crate::types::ToolOutput {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -720,21 +723,56 @@ async fn run_sync_until_stop(partial: Option<&str>, reason: crate::event::StopRe
         )
         .unwrap();
 
-    let out = exec.await.unwrap().unwrap();
-    output_text(&out)
+    exec.await.unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn sync_failure_is_tool_error_with_or_without_partial_output() {
+    let reasons = [
+        (
+            crate::event::StopReason::Failed {
+                error: "provider boom".to_string(),
+            },
+            "provider boom",
+        ),
+        (
+            crate::event::StopReason::MaxIterations { reached: 10 },
+            "allowed iterations",
+        ),
+        (
+            crate::event::StopReason::ToolLoop {
+                tool: "read".to_string(),
+                count: 4,
+            },
+            "`read` was called 4 times",
+        ),
+    ];
+    for (reason, expected_error) in reasons {
+        for partial in [None, Some("已完成的检查")] {
+            let out = run_sync_until_stop(partial, reason.clone()).await;
+            assert!(out.is_error, "failed subagent must set is_error: {out:?}");
+            let text = output_text(&out);
+            assert!(text.contains(expected_error), "{text}");
+            if let Some(partial) = partial {
+                assert!(text.contains(partial), "{text}");
+            }
+        }
+    }
 }
 
 /// sync 取消的返回必须指出：会话保留、可用 `post_message` 以同一
 /// agent id 唤醒续做（原裸 "cancelled" 让 parent 无从得知可恢复）。
 #[tokio::test]
 async fn sync_cancel_without_output_hints_post_message_resume() {
-    let text = run_sync_until_stop(
+    let out = run_sync_until_stop(
         None,
         crate::event::StopReason::Cancelled {
             operation: Some("streaming".to_string()),
         },
     )
     .await;
+    assert!(!out.is_error, "cancel is not a tool error: {out:?}");
+    let text = output_text(&out);
     assert!(text.contains("cancelled"), "{text}");
     assert!(
         text.contains("by the user"),
@@ -748,11 +786,13 @@ async fn sync_cancel_without_output_hints_post_message_resume() {
 
 #[tokio::test]
 async fn sync_cancel_keeps_partial_output_and_hint() {
-    let text = run_sync_until_stop(
+    let out = run_sync_until_stop(
         Some("做了一半的答案"),
         crate::event::StopReason::Cancelled { operation: None },
     )
     .await;
+    assert!(!out.is_error, "cancel is not a tool error: {out:?}");
+    let text = output_text(&out);
     assert!(text.contains("做了一半的答案"), "{text}");
     assert!(text.contains("post_message"), "{text}");
 }
