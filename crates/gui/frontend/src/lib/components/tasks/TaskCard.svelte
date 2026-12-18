@@ -28,6 +28,7 @@
 </script>
 
 <div
+  data-testid="task-card"
   class="group relative overflow-hidden rounded-lg border bg-card transition-all duration-150 {selected
     ? 'border-primary/50 shadow-sm'
     : 'border-border hover:-translate-y-px hover:border-primary/30 hover:shadow-sm'}"
@@ -42,21 +43,27 @@
     class="block w-full px-4 py-3 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
   >
     <div class="flex items-center justify-between gap-2">
-      <span
-        class="flex shrink-0 items-center gap-1.5 rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide {statusPill(
-          task,
-        )}"
-      >
-        {#if summary.running}
-          <span class="size-1 animate-pulse rounded-full bg-info"></span>
-        {/if}
-        {task.status}
-        {#if outcomeMissing(summary)}
-          <span
-            class="ml-1 font-normal normal-case text-warning"
-            title="The turn ended without a closing status">no outcome</span
-          >
-        {/if}
+      <span class="flex min-w-0 items-center gap-2">
+        <span
+          class="flex shrink-0 items-center gap-1.5 rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide {statusPill(
+            task,
+          )}"
+        >
+          {#if summary.running}
+            <span class="size-1 animate-pulse rounded-full bg-info"></span>
+          {/if}
+          {task.status}
+          {#if outcomeMissing(summary)}
+            <span
+              class="ml-1 font-normal normal-case text-warning"
+              title="The turn ended without a closing status">no outcome</span
+            >
+          {/if}
+        </span>
+        <span
+          class="font-mono text-xs tabular-nums text-muted-foreground"
+          data-testid="task-id">#{task.id}</span
+        >
       </span>
       <span class="shrink-0 text-[11px] tabular-nums text-muted-foreground"
         >{live ? `running ${live}` : relative(lastTouched(summary), now)}</span

@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Tasks 面板的行视图与卡片视图显示任务编号（`#12`）；搜索框输入 `#12` 可直接定位并打开对应任务（即使它在其他状态分类或未加载的列表中），裸数字仍按关键词匹配。
+
 ## [0.13.20] - 2026-12-18
 
 ### Removed

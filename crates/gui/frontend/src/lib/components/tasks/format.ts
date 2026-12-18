@@ -224,3 +224,22 @@ export const COMMENT_MAX = 2000;
 export function countChars(text: string): number {
   return [...text].length;
 }
+
+/** `#12` 这种纯编号查询取出 12；其它写法返回 null。 */
+export function parseTaskIdQuery(search: string): number | null {
+  const q = search.trim().toLowerCase();
+  return /^#\d+$/.test(q) ? Number(q.slice(1)) : null;
+}
+
+/** `#12` 只按编号精确匹配；其余按标题/正文/id 子串。 */
+export function matchesTaskSearch(task: Task, search: string): boolean {
+  const q = search.trim().toLowerCase();
+  if (!q) return true;
+  const id = parseTaskIdQuery(q);
+  if (id !== null) return task.id === id;
+  return (
+    task.title.toLowerCase().includes(q) ||
+    task.body.toLowerCase().includes(q) ||
+    String(task.id).includes(q)
+  );
+}
