@@ -170,23 +170,39 @@ fn stopped(reason: StopReason) -> Event {
 }
 
 fn tool_start(name: &str) -> Event {
+    tool_start_id("t1", name)
+}
+
+fn tool_start_id(tool_id: &str, name: &str) -> Event {
     Event::Tool(ToolEvent::Start {
         message_id: crate::types::MessageId::new(),
-        tool_id: "t1".to_string(),
+        tool_id: tool_id.to_string(),
         tool_name: name.to_string(),
         arguments: None,
     })
 }
 
 fn tool_end(name: &str, elapsed_ms: u64, is_error: bool) -> Event {
+    tool_end_id("t1", name, elapsed_ms, is_error)
+}
+
+fn tool_end_id(tool_id: &str, name: &str, elapsed_ms: u64, is_error: bool) -> Event {
     Event::Tool(ToolEvent::End {
         message_id: crate::types::MessageId::new(),
-        tool_id: "t1".to_string(),
+        tool_id: tool_id.to_string(),
         tool_name: name.to_string(),
         content_blocks: vec![],
         elapsed_ms,
         is_error,
     })
+}
+
+fn header_title(card_json: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(card_json).unwrap();
+    v["header"]["title"]["content"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn request() -> Event {
@@ -475,6 +491,72 @@ async fn refresh_stale_breaker_trips_after_consecutive_patch_failures() {
 }
 
 #[tokio::test]
+async fn event_driven_patch_failures_trip_breaker_and_probe_recovers() {
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
+    let mock = MockAdapter::new();
+    let sid = sid();
+    let adapter = adapter_ref(&mock);
+
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &running())
+        .await;
+    assert_eq!(mock.patch_attempts.load(Ordering::Relaxed), 0);
+
+    // Event-driven PATCH failures trip the breaker too (previously only
+    // heartbeat failures counted, so a deleted card was patched forever
+    // while events kept arriving faster than the heartbeat threshold).
+    mock.fail_patches.store(true, Ordering::Relaxed);
+    for i in 0..super::PATCH_FAILURE_LIMIT {
+        tracker
+            .handle_event(
+                &adapter,
+                &sid,
+                "chat-1",
+                None,
+                &tool_start_id(&format!("t{i}"), "bash"),
+            )
+            .await;
+    }
+    assert_eq!(
+        mock.patch_attempts.load(Ordering::Relaxed),
+        super::PATCH_FAILURE_LIMIT as usize
+    );
+    assert_eq!(
+        tracker.states.get(&sid).unwrap().patch_failures,
+        super::PATCH_FAILURE_LIMIT
+    );
+    assert!(
+        !tracker.states.get(&sid).unwrap().send_failed,
+        "breaker counter must not touch materialize's send_failed flag"
+    );
+
+    // Heartbeats stay silent while paused.
+    tracker.refresh_stale(Duration::ZERO).await;
+    assert_eq!(
+        mock.patch_attempts.load(Ordering::Relaxed),
+        super::PATCH_FAILURE_LIMIT as usize
+    );
+
+    // Event-driven probe still fires on real events and lifts the breaker
+    // on success, re-enabling heartbeats.
+    mock.fail_patches.store(false, Ordering::Relaxed);
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_start_id("t-probe", "grep"),
+        )
+        .await;
+    assert_eq!(tracker.states.get(&sid).unwrap().patch_failures, 0);
+
+    let before = mock.patch_attempts.load(Ordering::Relaxed);
+    tracker.refresh_stale(Duration::ZERO).await;
+    assert_eq!(mock.patch_attempts.load(Ordering::Relaxed), before + 1);
+}
+
+#[tokio::test]
 async fn patch_is_throttled_within_interval() {
     let tracker = ObsTracker::with_patch_interval(Duration::from_hours(1));
     let mock = MockAdapter::new();
@@ -737,16 +819,18 @@ async fn error_event_updates_phase_but_never_settles() {
         )
         .await;
 
-    // The error phase rides the last patch (the tool start patched first).
+    // The error phase rides the last patch (the tool start patched first):
+    // header carries only the phase label, the reason moves into the panel.
     let patches = mock.patches.lock().await;
     assert_eq!(patches.len(), 2);
     let last = &patches.last().unwrap().1;
-    assert!(last.contains("⚠️ Error: rate limited"));
+    assert_eq!(header_title(last), "⚠️ Error");
+    assert!(last.contains("rate limited"), "detail in body: {last}");
     assert!(last.contains("blue"), "must not settle: {patches:?}");
 }
 
 #[tokio::test]
-async fn retrying_phase_shows_delay_and_reason() {
+async fn retrying_phase_shows_delay_in_title_and_reason_in_panel() {
     let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
     let mock = MockAdapter::new();
     let sid = sid();
@@ -772,11 +856,10 @@ async fn retrying_phase_shows_delay_and_reason() {
 
     let patches = mock.patches.lock().await;
     assert_eq!(patches.len(), 1);
+    assert_eq!(header_title(&patches[0].1), "🔁 Retrying 2/20 in 34s");
     assert!(
-        patches[0]
-            .1
-            .contains("🔁 Retrying 2/20 in 34s: HTTP error 429"),
-        "delay title: {}",
+        patches[0].1.contains("HTTP error 429"),
+        "detail: {}",
         patches[0].1
     );
     drop(patches);
@@ -796,13 +879,338 @@ async fn retrying_phase_shows_delay_and_reason() {
             }),
         )
         .await;
+    {
+        let patches = mock.patches.lock().await;
+        let last = &patches.last().unwrap().1;
+        assert_eq!(header_title(last), "🔁 Retrying 3/20");
+        assert!(last.contains("HTTP error 502"), "detail: {last}");
+        assert!(!last.contains(" in "), "no delay: {last}");
+    }
+
+    // Once normal streaming resumes, the stale retry detail leaves the panel.
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &text_chunk("recovered"))
+        .await;
     let patches = mock.patches.lock().await;
     let last = &patches.last().unwrap().1;
+    assert!(!last.contains("HTTP error 502"), "detail cleared: {last}");
+}
+
+#[tokio::test]
+async fn retry_stage_bypasses_throttle_and_survives_next_attempt_request() {
+    // Production throttle (3s) and production event order inside the retry
+    // loop (`agent.rs::handle_streaming_with_retry`): materialize → Error →
+    // Retrying → backoff sleep → `handle_streaming` re-emits `Request` at the
+    // start of the next attempt → fails again → next Retrying.
+    let tracker = ObsTracker::with_patch_interval(Duration::from_secs(3));
+    let mock = MockAdapter::new();
+    let sid = sid();
+    let adapter = adapter_ref(&mock);
+
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &running())
+        .await;
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &Event::Agent(AgentEvent::Error {
+                phase: crate::event::ErrorPhase::Streaming,
+                error: "HTTP error 429 SENTINEL_429".to_string(),
+                is_recoverable: true,
+            }),
+        )
+        .await;
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &Event::Agent(AgentEvent::Retrying {
+                attempt: 1,
+                max_attempts: 20,
+                reason: "HTTP error 429 SENTINEL_429".to_string(),
+                wait_ms: 3_500,
+            }),
+        )
+        .await;
+
+    // Despite materializing microseconds ago, Retrying PATCHes immediately;
+    // the recoverable Error right before it only updates state (no transient
+    // "⚠️ Error" flash PATCH).
+    {
+        let patches = mock.patches.lock().await;
+        assert_eq!(
+            patches.len(),
+            1,
+            "single immediate Retrying PATCH, no Error flash: {patches:?}"
+        );
+        let last = &patches.last().unwrap().1;
+        assert_eq!(header_title(last), "🔁 Retrying 1/20 in 4s");
+        assert!(last.contains("SENTINEL_429"), "reason in panel: {last}");
+    }
+
+    // Next attempt's `Request` (emitted right as backoff sleep ends) must not
+    // wipe the retry stage before chunks arrive.
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &request())
+        .await;
+    tracker.refresh_stale(Duration::ZERO).await;
+    {
+        let patches = mock.patches.lock().await;
+        let last = &patches.last().unwrap().1;
+        assert_eq!(
+            header_title(last),
+            "🔁 Retrying 1/20 in 4s",
+            "Request during retry keeps stage: {last}"
+        );
+        assert!(last.contains("SENTINEL_429"), "detail kept: {last}");
+    }
+
+    // Second failure's attempt-count label also bypasses the throttle even
+    // though the previous PATCH just went out.
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &Event::Agent(AgentEvent::Retrying {
+                attempt: 2,
+                max_attempts: 20,
+                reason: "HTTP error 429 SECOND_REASON".to_string(),
+                wait_ms: 3_200,
+            }),
+        )
+        .await;
+    {
+        let patches = mock.patches.lock().await;
+        let last = &patches.last().unwrap().1;
+        assert_eq!(header_title(last), "🔁 Retrying 2/20 in 4s");
+        assert!(last.contains("SECOND_REASON"), "detail: {last}");
+        assert!(
+            !last.contains("SENTINEL_429"),
+            "old detail replaced: {last}"
+        );
+    }
+
+    // Real output switches to Typing and clears the retry detail.
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &text_chunk("ok"))
+        .await;
+    tracker.refresh_stale(Duration::ZERO).await;
+    {
+        let patches = mock.patches.lock().await;
+        let last = &patches.last().unwrap().1;
+        assert!(
+            super::TYPING_TITLES.contains(&header_title(last).as_str()),
+            "typing title after recovery: {last}"
+        );
+        assert!(!last.contains("SECOND_REASON"), "detail cleared: {last}");
+    }
+}
+
+#[tokio::test]
+async fn model_end_clears_stage_label_before_next_turn_request() {
+    let tracker = ObsTracker::with_patch_interval(Duration::from_secs(3));
+    let mock = MockAdapter::new();
+    let sid = sid();
+    let adapter = adapter_ref(&mock);
+
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &running())
+        .await;
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &Event::Agent(AgentEvent::Retrying {
+                attempt: 1,
+                max_attempts: 20,
+                reason: "HTTP error 429".to_string(),
+                wait_ms: 1_000,
+            }),
+        )
+        .await;
+    // Retry attempt starts (Request) and completes with no text chunks
+    // (e.g. tool-call-only response); then the next turn starts (Request).
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &request())
+        .await;
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &end_without_text())
+        .await;
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &request())
+        .await;
+    tracker.refresh_stale(Duration::ZERO).await;
+
+    let patches = mock.patches.lock().await;
+    let title = header_title(&patches.last().unwrap().1);
     assert!(
-        last.contains("🔁 Retrying 3/20: HTTP error 502"),
-        "title: {last}"
+        super::THINKING_TITLES.contains(&title.as_str()),
+        "stage cleared by End, next Request returns to Thinking: {title}"
     );
-    assert!(!last.contains(" in "), "no delay: {last}");
+    assert!(!patches.last().unwrap().1.contains("HTTP error 429"));
+}
+
+#[tokio::test]
+async fn fallback_title_hides_model_names_detail_in_panel() {
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
+    let mock = MockAdapter::new();
+    let sid = sid();
+    let adapter = adapter_ref(&mock);
+
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &running())
+        .await;
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &Event::Model(ModelEvent::Fallback {
+                message_id: crate::types::MessageId::new(),
+                from: "secret-model-a".to_string(),
+                to: "secret-model-b".to_string(),
+            }),
+        )
+        .await;
+
+    let patches = mock.patches.lock().await;
+    let last = &patches.last().unwrap().1;
+    assert_eq!(header_title(last), "↪️ Fallback");
+    assert!(
+        last.contains("secret-model-a → secret-model-b"),
+        "detail: {last}"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_tools_keep_busy_tool_in_title_until_all_end() {
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
+    let mock = MockAdapter::new();
+    let sid = sid();
+    let adapter = adapter_ref(&mock);
+
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &running())
+        .await;
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_start_id("t1", "shell"),
+        )
+        .await;
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &tool_start_id("t2", "read"))
+        .await;
+
+    {
+        let patches = mock.patches.lock().await;
+        let title = header_title(&patches.last().unwrap().1);
+        assert_eq!(title, "🐹 Read 等 2 个…", "two tools: {title}");
+    }
+
+    // Fast `read` finishes while `shell` is still running: must stay on the
+    // busy tool instead of flipping back to Thinking.
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_end_id("t2", "read", 100, false),
+        )
+        .await;
+    {
+        let patches = mock.patches.lock().await;
+        let title = header_title(&patches.last().unwrap().1);
+        assert_eq!(title, "🐹 Shell…", "shell still running: {title}");
+    }
+
+    // Last running tool ends → back to Thinking.
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_end_id("t1", "shell", 500, false),
+        )
+        .await;
+    {
+        let patches = mock.patches.lock().await;
+        let title = header_title(&patches.last().unwrap().1);
+        assert!(
+            super::THINKING_TITLES.iter().any(|t| *t == title),
+            "thinking: {title}"
+        );
+    }
+
+    // Stray unclosed tool entries never leak across a new model request:
+    // a subsequent Start sees only itself (without `clear()` it would
+    // count the leftover `t3` and render "Grep 等 2 个").
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_start_id("t3", "shell"),
+        )
+        .await;
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &request())
+        .await;
+    {
+        let patches = mock.patches.lock().await;
+        let title = header_title(&patches.last().unwrap().1);
+        assert!(
+            super::THINKING_TITLES.iter().any(|t| *t == title),
+            "request resets: {title}"
+        );
+    }
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &tool_start_id("t4", "grep"))
+        .await;
+    let patches = mock.patches.lock().await;
+    let title = header_title(&patches.last().unwrap().1);
+    assert_eq!(
+        title, "🐹 Grep…",
+        "running_tools cleared on request: {title}"
+    );
+}
+
+#[test]
+fn tool_phase_caps_long_tool_name_and_drops_blank_detail() {
+    match super::tool_phase(&[("t".to_string(), "X".repeat(40))]) {
+        Phase::Tool(name) => {
+            assert_eq!(name.chars().count(), 32, "capped tool name: {name}");
+            assert!(name.ends_with('…'));
+        }
+        _ => panic!("expected tool phase"),
+    }
+
+    // Blank detail behaves as absent: no empty grey row, placeholder stays.
+    let mut s = ObsCardState::new(MockAdapter::new(), "chat-1", None);
+    s.set_phase(
+        Phase::Text("🔁 Retrying 1/20".to_string()),
+        Some("   ".to_string()),
+    );
+    assert!(s.status_detail.is_none());
+    let card = render_running(&s, &SessionId::new());
+    assert!(!card.contains("<font color='grey'></font>"), "{card}");
+    assert!(super::IDLE_PLACEHOLDERS.iter().any(|p| card.contains(p)));
 }
 
 // ── Watchdog ────────────────────────────────────────────────────────
@@ -880,6 +1288,85 @@ async fn watchdog_keeps_card_while_session_alive() {
 }
 
 // ── Standalone compact (`/compact` outside a run) ───────────────────
+
+#[tokio::test]
+async fn compact_settle_patch_failure_sends_result_card_fallback() {
+    for (summary, is_error, needle) in [
+        ("Compacted 42 messages", false, "✅ **Compacted**"),
+        ("Compaction failed: boom", true, "🙀 **Compaction failed**"),
+    ] {
+        let tracker = ObsTracker::new();
+        let mock = MockAdapter::new();
+        let sid = sid();
+        let adapter = adapter_ref(&mock);
+
+        tracker
+            .handle_event(&adapter, &sid, "chat-1", Some("msg-1"), &compacting(true))
+            .await;
+        assert_eq!(
+            mock.cards.lock().await.len(),
+            1,
+            "compact card materialized"
+        );
+
+        // In-place settle PATCH fails: since /compact suppresses its text
+        // ack when the card covers feedback, the result must land as a new
+        // card instead of leaving 📦 Compacting context… forever.
+        mock.fail_patches.store(true, Ordering::Relaxed);
+        tracker
+            .handle_event(
+                &adapter,
+                &sid,
+                "chat-1",
+                None,
+                &compacted(summary, is_error),
+            )
+            .await;
+
+        let cards = mock.cards.lock().await;
+        assert_eq!(cards.len(), 2, "fallback result card sent: {cards:?}");
+        assert!(cards[1].1.contains(needle), "body: {}", cards[1].1);
+        assert!(cards[1].1.contains(summary), "summary: {}", cards[1].1);
+        assert_eq!(cards[1].2.as_deref(), Some("msg-1"), "anchor preserved");
+        assert_eq!(
+            mock.patches.lock().await.len(),
+            0,
+            "failed patch not recorded"
+        );
+        assert!(mock.reactions_added.lock().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn settle_without_reply_patch_failure_sends_terminal_card_fallback() {
+    let tracker = ObsTracker::new();
+    let mock = MockAdapter::new();
+    let sid = sid();
+
+    drive_materialized_run(&tracker, &mock, &sid).await;
+    mock.fail_patches.store(true, Ordering::Relaxed);
+
+    // Watchdog timeout with no buffered reply: nothing for the caller to
+    // flush, so the tracker itself must deliver the terminal receipt as a
+    // new card rather than returning unsettled(None).
+    let outcome = tracker.handle_timeout(&sid, None).await;
+    assert!(outcome.unsettled.is_none());
+    assert!(outcome.message_id.is_some(), "fallback card delivered");
+
+    let cards = mock.cards.lock().await;
+    assert_eq!(cards.len(), 2, "terminal card sent as new message");
+    assert!(
+        cards[1].1.contains("⏰ **Timed out**"),
+        "receipt: {}",
+        cards[1].1
+    );
+    let v: serde_json::Value = serde_json::from_str(&cards[1].1).unwrap();
+    assert!(v.get("header").is_none(), "terminal card has no header");
+    assert!(
+        mock.reactions_added.lock().await.is_empty(),
+        "new message notifies by itself — no settle reaction"
+    );
+}
 
 #[tokio::test]
 async fn standalone_compact_materializes_and_settles_on_compacted() {
@@ -1890,20 +2377,24 @@ async fn terminal_card_freezes_without_whisper() {
 }
 
 #[test]
-fn whisper_snippet_caps_at_100_chars() {
+fn whisper_snippet_caps_at_status_max_and_keeps_newlines() {
     let long = "x".repeat(300);
     let snippet = whisper_snippet(&long);
-    assert_eq!(snippet.chars().count(), 100);
+    assert_eq!(snippet.chars().count(), super::STATUS_TEXT_MAX_CHARS);
     assert!(snippet.starts_with('…'));
 
     // Multibyte chars count as one char each.
-    let multibyte = "汉".repeat(150);
+    let multibyte = "汉".repeat(250);
     let snippet = whisper_snippet(&multibyte);
-    assert_eq!(snippet.chars().count(), 100);
+    assert_eq!(snippet.chars().count(), super::STATUS_TEXT_MAX_CHARS);
 
     assert_eq!(whisper_snippet("short text"), "short text");
-    // Newlines are flattened before measuring.
-    assert_eq!(whisper_snippet("line one\nline two"), "line one line two");
+    // Newlines are preserved; blank lines and intra-line extra spaces collapse.
+    assert_eq!(whisper_snippet("line one\nline two"), "line one\nline two");
+    assert_eq!(
+        whisper_snippet("  first   line \n\n  \n second line  "),
+        "first line\nsecond line"
+    );
 }
 
 #[test]
@@ -1970,7 +2461,7 @@ async fn trace_inline_arg_summary_is_capped() {
 }
 
 #[tokio::test]
-async fn whisper_line_is_capped_at_100_chars() {
+async fn whisper_line_is_capped_at_status_max_chars() {
     let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
     let mock = MockAdapter::new();
     let sid = sid();
@@ -2001,17 +2492,18 @@ async fn whisper_line_is_capped_at_100_chars() {
     let panel = &body["body"]["elements"][0];
     assert_eq!(panel["tag"], "collapsible_panel");
     let content = panel["elements"][0]["content"].as_str().unwrap();
-    let whisper_line = content
-        .lines()
-        .find(|l| l.contains('💬'))
-        .expect("whisper line");
-    // whisper 必须是面板的最后一行（时序底部）。
-    assert_eq!(content.lines().last().unwrap(), whisper_line);
-    // "<font color='grey'>💬 …" wrapper + ≤100-char snippet.
-    let snippet = whisper_line
-        .trim_start_matches("<font color='grey'>💬 ")
+    assert!(content.lines().last().unwrap().ends_with("</font>"));
+    let marker = "<font color='grey'>💬 ";
+    let start = content.rfind(marker).expect("whisper block");
+    let whisper_block = &content[start..];
+    let snippet = whisper_block
+        .trim_start_matches(marker)
         .trim_end_matches("</font>");
-    assert_eq!(snippet.chars().count(), 100, "snippet: {snippet}");
+    assert_eq!(
+        snippet.chars().count(),
+        super::STATUS_TEXT_MAX_CHARS,
+        "snippet: {snippet}"
+    );
     assert!(snippet.starts_with('…'));
 
     // 隐私不变量：whisper/trace/stats 全部收进面板——顶层没有 markdown
@@ -2025,6 +2517,18 @@ async fn whisper_line_is_capped_at_100_chars() {
             .all(|e| e["tag"] == "collapsible_panel" || e["tag"] == "column_set"),
         "live content must not leak into top-level markdown: {top:?}"
     );
+    drop(patches);
+
+    // Multi-line output keeps line breaks inside the grey wrapper.
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &text_chunk("alpha\nbeta"))
+        .await;
+    let patches = mock.patches.lock().await;
+    let body: serde_json::Value = serde_json::from_str(&patches.last().unwrap().1).unwrap();
+    let content = body["body"]["elements"][0]["elements"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(content.contains("alpha\nbeta"), "newline kept: {content}");
 }
 
 // ── Morph settlement (one message per run) ──────────────────────────
@@ -3236,12 +3740,11 @@ async fn sweep_rechecks_liveness_before_settling_each_card() {
     );
 }
 
-/// M2 反向用例（三审 should-fix #1）：settle 先落地（状态摘除）后，
-/// 迟到心跳必须在锁内重校验时被跳过——候选收集时 state 还在，拿锁
-/// 时已不在，`prepared=None` 分支不得发出任何 PATCH。
+/// 心跳不排队等锁：本卡 `patch_lock` 已被占用时 `try_lock` 失败即返回，
+/// 不阻塞、不发任何 PATCH（用 timeout 包裹验证调用本身立即完成）。
 #[tokio::test]
-async fn late_heartbeat_after_settle_is_skipped_by_in_lock_revalidation() {
-    let tracker = Arc::new(ObsTracker::with_patch_interval(Duration::ZERO));
+async fn heartbeat_skips_without_waiting_when_patch_lock_held() {
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
     let mock = MockAdapter::new();
     let sid = sid();
     let adapter = adapter_ref(&mock);
@@ -3251,31 +3754,85 @@ async fn late_heartbeat_after_settle_is_skipped_by_in_lock_revalidation() {
         .await;
     assert_eq!(mock.cards.lock().await.len(), 1);
 
-    // 占位锁：心跳收集到候选后被堵在锁外（模拟"候选已收集、settle
-    // 抢先落地"的时序）。
     let lock = tracker
         .states
         .get(&sid)
         .map(|e| Arc::clone(&e.patch_lock))
         .expect("state exists");
-    let hold = lock.lock().await;
+    let _hold = lock.lock().await;
+
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        tracker.refresh_stale(Duration::ZERO),
+    )
+    .await
+    .expect("heartbeat must not wait on a held patch_lock");
+    assert_eq!(mock.patch_attempts.load(Ordering::Relaxed), 0);
+}
+
+/// M2 反向用例（锁内重校验）：多候选批次里，第 1 张卡 PATCH 在飞（`.await`）
+/// 期间，后续候选卡已被收集进列表但尚未拿锁；此时第 2 张卡被 settle 摘除
+/// 或刚被事件 PATCH 更新，轮到它时 `try_lock` 必成功，只能靠锁内重校验
+/// 拦截旧渲染发出。
+#[tokio::test]
+async fn late_heartbeat_after_settle_is_skipped_by_in_lock_revalidation() {
+    let tracker = Arc::new(ObsTracker::with_patch_interval(Duration::ZERO));
+    let mock = MockAdapter::new();
+    let sid_a = sid();
+    let sid_b = sid();
+    let adapter = adapter_ref(&mock);
+
+    for s in [&sid_a, &sid_b] {
+        tracker
+            .handle_event(&adapter, s, "chat-1", None, &running())
+            .await;
+    }
+    assert_eq!(mock.cards.lock().await.len(), 2);
+
+    // Gate all PATCHes so the first candidate stalls inside send_card_patch
+    // while the second candidate is queued in `candidates` (already collected,
+    // its own `patch_lock` still free).
+    mock.gate_patches.store(true, Ordering::Relaxed);
     let hb = {
         let t = Arc::clone(&tracker);
         tokio::spawn(async move { t.refresh_stale(Duration::ZERO).await })
     };
-    tokio::time::sleep(Duration::from_millis(50)).await; // 候选已收集并堵在锁上
-                                                         // （无法直接观测"已堵锁"，盲等只可能假绿、不可能假红——四审 nit 接受）
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while mock.patch_attempts.load(Ordering::Relaxed) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first heartbeat PATCH never entered the gate"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
-    // settle 落地（状态摘除），随后放行：心跳锁内重校验见 None → 跳过。
-    tracker.states.remove(&sid);
-    drop(hold);
+    // Identify the candidate NOT currently in flight: its patch_lock is the
+    // one `try_lock` can acquire right now (the in-flight card holds its lock
+    // while blocked on `patch_gate`).
+    let (pending_sid, pending_msg_id) = tracker
+        .states
+        .iter()
+        .find_map(|e| {
+            let guard = e.patch_lock.try_lock().ok()?;
+            let msg_id = e.status_msg_id.clone();
+            drop(guard);
+            Some((e.key().clone(), msg_id))
+        })
+        .expect("second candidate not yet in PATCH");
+
+    // Settle lands on that second card while the heartbeat awaits card #1.
+    tracker.states.remove(&pending_sid);
+    mock.open_patch_gate();
     hb.await.unwrap();
 
     assert_eq!(
         mock.patch_attempts.load(Ordering::Relaxed),
-        0,
-        "late heartbeat must be skipped by in-lock re-validation"
+        1,
+        "only the first card may be patched; second card must be skipped by in-lock re-validation"
     );
+    let patches = mock.patches.lock().await;
+    assert_eq!(patches.len(), 1);
+    assert_ne!(patches[0].0, pending_msg_id);
 }
 
 /// 双终态并发（整审 should-fix）：sweep 与 worker settle 并发时，

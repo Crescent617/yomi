@@ -335,6 +335,28 @@ impl FeishuAdapter {
         self.api_json(self.client.patch(url), token, body).await
     }
 
+    async fn update_card_with_timeout(
+        &self,
+        message_id: &str,
+        card_json: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(), ChannelError> {
+        // Token fetch rides inside the same budget: an expired-token hang
+        // on the auth endpoint must not outlive the PATCH budget either.
+        tokio::time::timeout(timeout, async {
+            let token = self.get_token().await?;
+            self.api_patch(
+                &token,
+                &format!("{}/open-apis/im/v1/messages/{message_id}", self.base_url),
+                json!({ "content": card_json }),
+            )
+            .await
+        })
+        .await
+        .map_err(|_| ChannelError::Platform("card update timed out".into()))??;
+        Ok(())
+    }
+
     async fn api_get(
         &self,
         token: &str,
@@ -1205,14 +1227,12 @@ impl PlatformAdapter for FeishuAdapter {
 
     /// refer: <https://open.feishu.cn/document/server-docs/im-v1/message-card/patch>
     async fn update_card(&self, message_id: &str, card_json: &str) -> Result<(), ChannelError> {
-        let token = self.get_token().await?;
-        self.api_patch(
-            &token,
-            &format!("{}/open-apis/im/v1/messages/{message_id}", self.base_url),
-            json!({ "content": card_json }),
-        )
-        .await?;
-        Ok(())
+        // Bounded well below the 30s client default: live patches run on the
+        // session delivery actor and hold `patch_lock`, so a hung Feishu call
+        // must not stall run settlement. Settle failure falls back to a new
+        // message in the caller.
+        self.update_card_with_timeout(message_id, card_json, std::time::Duration::from_secs(5))
+            .await
     }
 
     async fn send_files(

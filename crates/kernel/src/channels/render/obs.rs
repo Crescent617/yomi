@@ -9,11 +9,15 @@
 //! settlement, every run is exactly one message (two when the user posted
 //! mid-run: the card freezes as a terminal receipt and the reply lands at
 //! the bottom).
-//! While running, the card body shows the stats line, the live run trace
-//! (most recent tool entries), and a tail of the assistant's current text
-//! ("whisper"); a rotating placeholder fills the fresh card until the
-//! first tool or text arrives, and idle phase titles rotate for fun. The
-//! stats line shows real usage once reported (providers only emit it at
+//! While running, the card header carries a short phase label (concurrent
+//! tool batches stay on a still-running tool until the batch drains; retry
+//! and error titles omit raw provider text) and the body shows the live run
+//! trace (most recent tool entries), any phase detail (retry reason, error
+//! or fallback pair), and a multi-line tail of the assistant's current text
+//! ("whisper") inside one expanded collapsible panel; a rotating placeholder
+//! fills the fresh card until the first tool, text, or phase detail arrives,
+//! and idle phase titles rotate for fun. The stats line rides the panel
+//! title and shows real usage once reported (providers only emit it at
 //! response end); a live output estimate (`out ~z`), accumulated across
 //! the whole run, stands in mid-stream.
 //! On settlement the card **morphs** into the final reply (last text +
@@ -61,23 +65,22 @@ use crate::channels::PlatformAdapter;
 /// Minimum interval between two in-place card updates (low-frequency updates).
 const PATCH_MIN_INTERVAL: Duration = Duration::from_secs(3);
 
-/// Consecutive heartbeat-patch failures before the breaker trips
-/// (`send_failed`): a PATCH that keeps failing (card deleted remotely, API
-/// down) must not be stormed every heartbeat.
+/// Consecutive card-update failures before heartbeats pause (until a
+/// real-event update succeeds): a card that keeps failing updates (deleted
+/// remotely, API down) must not be stormed every heartbeat.
 const PATCH_FAILURE_LIMIT: u32 = 3;
 /// Trace entries shown live on the status card (most recent kept).
 const STATUS_TRACE_MAX_ENTRIES: usize = 10;
 /// Error summary truncation on terminal cards.
 const ERROR_MAX_CHARS: usize = 200;
-/// Char cap for the retry/error reason in the card header title — the
-/// title is one line (same budget as tool-run titles, 48); the full
-/// error is always in logs and the terminal notice.
-const TITLE_REASON_MAX_CHARS: usize = 48;
 /// Whisper buffer cap (tail kept); bounds memory for long streamed answers.
-const WHISPER_BUFFER_CHARS: usize = 200;
-/// Max length (chars, ellipsis included) for dynamic text lines on the
-/// status card body (whisper).
-const STATUS_TEXT_MAX_CHARS: usize = 100;
+const WHISPER_BUFFER_CHARS: usize = 256;
+/// Char cap (ellipsis included) for the whisper text on the status card body.
+const STATUS_TEXT_MAX_CHARS: usize = 200;
+/// Budget (before the `…` suffix) for the phase detail line (retry reason /
+/// error / fallback pair) shown inside the collapsible panel — never in the
+/// header, which other bots read back via `extract_card_text`.
+const STATUS_DETAIL_MAX_CHARS: usize = 120;
 /// Fresh-card placeholder lines (no tools or text yet): a random -ing
 /// verb, plain text (the title already carries the fun/emoji).
 const IDLE_PLACEHOLDERS: &[&str] = &[
@@ -115,14 +118,32 @@ fn random_title(titles: &[&'static str]) -> &'static str {
 }
 
 /// Card title phase. Idle phases draw a random fun title at render time;
-/// informative phases carry their payload verbatim.
+/// informative phases carry a short stage label (details live in
+/// `status_detail` inside the collapsible panel, not the header).
 enum Phase {
     Thinking,
     Typing,
-    /// Humanized tool name (e.g. "Bash").
+    /// Humanized tool name (e.g. "Bash"), or "Name 等 N 个" when several
+    /// tools run concurrently.
     Tool(String),
-    /// Retry/error/compact/fallback — informative text as-is.
+    /// Retry/error/compact/fallback stage label — header-safe, no raw
+    /// provider error text or fallback model names.
     Text(String),
+}
+
+/// Phase for the currently running tools: empty → Thinking; otherwise the
+/// most recently started still-running tool (plus a count when several).
+/// Tool name capped at 32 chars incl. ellipsis so long MCP names don't wrap.
+fn tool_phase(running: &[(String, String)]) -> Phase {
+    let Some((_, name)) = running.last() else {
+        return Phase::Thinking;
+    };
+    let short = truncate_by_chars(name, 31, "…");
+    if running.len() == 1 {
+        Phase::Tool(short)
+    } else {
+        Phase::Tool(format!("{short} 等 {} 个", running.len()))
+    }
 }
 
 /// The card title for the current phase.
@@ -145,6 +166,13 @@ struct ObsCardState {
     started_at: Instant,
     /// Card title phase (icon + phase, rotated for idle phases).
     phase: Phase,
+    /// Detail for the current informative phase (retry reason / error /
+    /// fallback models), rendered only inside the collapsible panel.
+    status_detail: Option<String>,
+    /// Tools started but not yet ended this request, in start order
+    /// (`tool_id`, humanized name). Concurrent batches keep the title on a
+    /// still-running tool when a faster sibling finishes first.
+    running_tools: Vec<(String, String)>,
     /// The full run trace shown live on the status card.
     trace: reply::RunReplyBuffer,
     /// The session's model key, shown in the stats line; set by the hub
@@ -171,8 +199,9 @@ struct ObsCardState {
     /// Set when the materialize send failed — no more attempts this run
     /// (card APIs are best-effort; don't storm a struggling API endpoint).
     send_failed: bool,
-    /// Consecutive heartbeat-patch failures; reaching
-    /// [`PATCH_FAILURE_LIMIT`] trips `send_failed` for the rest of the run.
+    /// Consecutive update failures (event-driven and heartbeat share the
+    /// counter). Reaching [`PATCH_FAILURE_LIMIT`] pauses heartbeats until an
+    /// event-driven update succeeds.
     patch_failures: u32,
     /// Serializes every PATCH targeting this card (throttled event updates,
     /// heartbeat refreshes, and the terminal settle/freeze). Senders
@@ -198,6 +227,8 @@ impl ObsCardState {
             reply_msg_id: reply_msg_id.map(str::to_string),
             started_at: now,
             phase: Phase::Thinking,
+            status_detail: None,
+            running_tools: Vec::new(),
             trace: reply::RunReplyBuffer::new(),
             model: None,
             whisper: String::new(),
@@ -211,6 +242,33 @@ impl ObsCardState {
             patch_failures: 0,
             patch_lock: Arc::new(tokio::sync::Mutex::new(())),
             compact_only: false,
+        }
+    }
+
+    /// Set the card phase together with its panel-only detail (`None` or
+    /// blank clears any previous detail, so stale retry/error reasons never
+    /// linger once normal streaming resumes and blank reasons render no row).
+    fn set_phase(&mut self, phase: Phase, detail: Option<String>) {
+        self.phase = phase;
+        self.status_detail = detail.filter(|d| !d.trim().is_empty());
+    }
+
+    /// Record a card update outcome for the heartbeat breaker counter.
+    /// Heartbeats pause once consecutive failures reach
+    /// [`PATCH_FAILURE_LIMIT`]; while paused, event-driven updates still run
+    /// on real events as probes and a success resets the counter, resuming
+    /// heartbeats. Materialize failures never reach this path (their
+    /// `status_msg_id` is empty).
+    fn note_patch_result(&mut self, ok: bool) {
+        if ok {
+            self.patch_failures = 0;
+        } else {
+            self.patch_failures += 1;
+            if self.patch_failures == PATCH_FAILURE_LIMIT {
+                tracing::info!(
+                    "obs heartbeats paused after {PATCH_FAILURE_LIMIT} consecutive patch failures"
+                );
+            }
         }
     }
 
@@ -511,9 +569,12 @@ impl ObsTracker {
                 let tool_name = tool_name.clone();
                 let arguments = arguments.clone();
                 self.update_running(session_id, |s| {
-                    s.phase = Phase::Tool(humanize_tool_name(&tool_name));
+                    s.running_tools
+                        .push((tool_id.clone(), humanize_tool_name(&tool_name)));
                     s.trace
                         .record_tool_start(&tool_id, &tool_name, arguments.as_deref());
+                    let phase = tool_phase(&s.running_tools);
+                    s.set_phase(phase, None);
                 })
                 .await;
             }
@@ -525,8 +586,11 @@ impl ObsTracker {
             }) => {
                 self.update_running(session_id, |s| {
                     s.trace.record_tool_end(tool_id, *elapsed_ms, *is_error);
-                    // Back to thinking until the next model request.
-                    s.phase = Phase::Thinking;
+                    s.running_tools.retain(|(id, _)| id != tool_id);
+                    // Stay on a remaining in-flight tool; back to thinking
+                    // only once the batch has fully drained.
+                    let phase = tool_phase(&s.running_tools);
+                    s.set_phase(phase, None);
                 })
                 .await;
             }
@@ -537,20 +601,33 @@ impl ObsTracker {
                 wait_ms,
             }) => {
                 let retry_of = format!("🔁 Retrying {attempt}/{max_attempts}");
-                let reason = truncate_by_chars(reason, TITLE_REASON_MAX_CHARS, "…");
-                let phase = Phase::Text(match crate::event::format_retry_delay(*wait_ms) {
-                    Some(delay) => format!("{retry_of} {delay}: {reason}"),
-                    None => format!("{retry_of}: {reason}"),
-                });
-                self.update_running(session_id, |s| s.phase = phase).await;
+                let title = match crate::event::format_retry_delay(*wait_ms) {
+                    Some(delay) => format!("{retry_of} {delay}"),
+                    None => retry_of,
+                };
+                let detail = truncate_by_chars(reason, STATUS_DETAIL_MAX_CHARS, "…");
+                self.update_running(session_id, |s| {
+                    s.set_phase(Phase::Text(title), Some(detail));
+                })
+                .await;
             }
-            Event::Agent(AgentEvent::Error { error, .. }) => {
-                let phase = Phase::Text(format!(
-                    "⚠️ Error: {}",
-                    truncate_by_chars(error, TITLE_REASON_MAX_CHARS, "…")
-                ));
+            Event::Agent(AgentEvent::Error {
+                error,
+                is_recoverable,
+                ..
+            }) => {
+                let detail = truncate_by_chars(error, STATUS_DETAIL_MAX_CHARS, "…");
                 // Never settles — a mid-retry error may still recover (see design §3).
-                self.update_running(session_id, |s| s.phase = phase).await;
+                // A recoverable error is always immediately followed by
+                // `Retrying` (agent.rs emits them back-to-back): updating only
+                // state here avoids flashing "⚠️ Error" for one PATCH RTT and
+                // doubling PATCH traffic during a 429 burst; `Retrying` then
+                // PATCHes its more informative label immediately.
+                let stage_bypass = !is_recoverable;
+                self.update_running_with(session_id, stage_bypass, |s| {
+                    s.set_phase(Phase::Text("⚠️ Error".to_string()), Some(detail));
+                })
+                .await;
             }
             Event::Model(ModelEvent::Compacting { active }) => {
                 let active = *active;
@@ -560,7 +637,7 @@ impl ObsTracker {
                     // card — materialized immediately, settled by
                     // `Compacted`.
                     let mut state = ObsCardState::new(Arc::clone(adapter), chat_id, reply_msg_id);
-                    state.phase = Phase::Text("📦 Compacting context…".to_string());
+                    state.set_phase(Phase::Text("📦 Compacting context…".to_string()), None);
                     state.compact_only = true;
                     self.states.insert(session_id.clone(), state);
                     self.materialize_card(session_id).await;
@@ -573,11 +650,12 @@ impl ObsTracker {
                     if s.compact_only {
                         return;
                     }
-                    s.phase = if active {
+                    let phase = if active {
                         Phase::Text("📦 Compacting context…".to_string())
                     } else {
                         Phase::Thinking
                     };
+                    s.set_phase(phase, None);
                 })
                 .await;
             }
@@ -591,14 +669,27 @@ impl ObsTracker {
                 }
             }
             Event::Model(ModelEvent::Fallback { from, to, .. }) => {
-                let phase = Phase::Text(format!("↪️ Fallback: {from} → {to}"));
-                self.update_running(session_id, |s| s.phase = phase).await;
+                let detail =
+                    truncate_by_chars(&format!("{from} → {to}"), STATUS_DETAIL_MAX_CHARS, "…");
+                self.update_running(session_id, |s| {
+                    s.set_phase(Phase::Text("↪️ Fallback".to_string()), Some(detail));
+                })
+                .await;
             }
             Event::Model(ModelEvent::Request { .. }) => {
                 // A new model call (re-)starts: thinking until chunks arrive.
+                // `handle_streaming` emits `Request` at the top of every
+                // retry attempt (inside the retry loop), right after the
+                // backoff sleep: keep an informative `Phase::Text` stage
+                // (`Retrying` etc.) until real output (chunk / tool start)
+                // or `End` replaces it, instead of flashing `Thinking` on
+                // every attempt's HTTP call.
                 self.update_running(session_id, |s| {
-                    s.phase = Phase::Thinking;
+                    if !matches!(&s.phase, Phase::Text(_)) {
+                        s.set_phase(Phase::Thinking, None);
+                    }
                     s.whisper.clear();
+                    s.running_tools.clear();
                     s.reset_out_estimate();
                 })
                 .await;
@@ -614,7 +705,7 @@ impl ObsTracker {
                     crate::event::ContentChunk::RedactedThinking => (Phase::Thinking, None, 0),
                 };
                 self.update_running(session_id, |s| {
-                    s.phase = phase;
+                    s.set_phase(phase, None);
                     s.out_text_bytes += text_bytes;
                     if let Some(delta) = delta {
                         s.seen_text = true;
@@ -639,6 +730,12 @@ impl ObsTracker {
                 // duplicating or going stale.
                 let text = crate::channels::blocks_to_text(content);
                 self.update_running(session_id, |s| {
+                    // A response completed: any stage label from before it
+                    // (e.g. retry whose attempt returned no text chunks)
+                    // is over and must not leak into the next turn's Request.
+                    if matches!(&s.phase, Phase::Text(_)) {
+                        s.set_phase(Phase::Thinking, None);
+                    }
                     s.trace.record_model_end(&text);
                     s.whisper.clear();
                     s.fold_out_estimate();
@@ -799,9 +896,19 @@ impl ObsTracker {
         }
     }
 
-    /// Mutate a running card's state and PATCH if outside the throttle window.
-    /// Before the card is materialized this is memory-only.
+    /// Mutate a running card's state and PATCH if outside the throttle window
+    /// (or when the informative stage label changed). Before the card is
+    /// materialized this is memory-only.
     async fn update_running(&self, session_id: &SessionId, mutate: impl FnOnce(&mut ObsCardState)) {
+        self.update_running_with(session_id, true, mutate).await;
+    }
+
+    async fn update_running_with(
+        &self,
+        session_id: &SessionId,
+        stage_bypass: bool,
+        mutate: impl FnOnce(&mut ObsCardState),
+    ) {
         // 所有落在本卡上的 PATCH 都经 patch_lock 串行（M2）：与心跳、
         // 与 settle 的终态 PATCH 互斥——锁内渲染锁内发，本路径永远是
         // 最新内容，也绝不会盖过已结算的终态卡（settle 摘除状态后本
@@ -816,8 +923,25 @@ impl ObsTracker {
         let _guard = lock.lock().await;
         let patch = if let Some(mut entry) = self.states.get_mut(session_id) {
             let s = entry.value_mut();
+            let prev_stage = match &s.phase {
+                Phase::Text(label) => Some(label.clone()),
+                _ => None,
+            };
             mutate(s);
-            if s.status_msg_id.is_empty() || s.last_patch_at.elapsed() < self.patch_interval {
+            // Stage-label changes (entering retry, attempt count increment,
+            // non-recoverable error/compact/fallback label) bypass the
+            // throttle when `stage_bypass`: backoff windows can be shorter
+            // than `patch_interval`, so throttling them away lets the card
+            // never show the stage at all. Bounded by the agent's retry
+            // budget/backoff (each attempt sleeps).
+            let stage_changed = match &s.phase {
+                Phase::Text(label) => prev_stage.as_ref() != Some(label),
+                _ => false,
+            };
+            let bypass = stage_bypass && stage_changed;
+            if s.status_msg_id.is_empty()
+                || (!bypass && s.last_patch_at.elapsed() < self.patch_interval)
+            {
                 None
             } else {
                 s.last_patch_at = Instant::now();
@@ -831,7 +955,12 @@ impl ObsTracker {
             None
         };
         if let Some((card, msg_id, adapter)) = patch {
-            send_card_patch(&*adapter, &msg_id, &card).await;
+            let ok = send_card_patch(&*adapter, &msg_id, &card).await;
+            // Feed the breaker counter; while heartbeats are paused this
+            // path still runs on real events as probes (success resets it).
+            if let Some(mut entry) = self.states.get_mut(session_id) {
+                entry.value_mut().note_patch_result(ok);
+            }
         }
     }
 
@@ -845,7 +974,7 @@ impl ObsTracker {
         let mut candidates = Vec::new();
         for entry in &self.states {
             let s = entry.value();
-            if s.status_msg_id.is_empty() || s.send_failed {
+            if s.status_msg_id.is_empty() || s.patch_failures >= PATCH_FAILURE_LIMIT {
                 continue;
             }
             if s.last_patch_at.elapsed() < max_age {
@@ -867,10 +996,17 @@ impl ObsTracker {
             // 换代 status_msg_id 变、期间有更新 last_patch_at 变一律跳
             // 过）+ 锁内新鲜渲染 + 锁内发送——settle 若先到，重校验即
             // 拦截；settle 若后到，它等锁后覆盖本渲染，终态必赢。
-            let _guard = lock.lock().await;
+            // 心跳不排队等锁（try_lock）：抢不到说明已有事件 PATCH 或
+            // settle 在飞，本轮心跳直接跳过，不把锁等待叠到结算路径上。
+            let Ok(_guard) = lock.try_lock() else {
+                continue;
+            };
             let prepared = if let Some(mut entry) = self.states.get_mut(&sid) {
                 let s = entry.value_mut();
-                if s.status_msg_id != msg_id || s.last_patch_at != marked_at || s.send_failed {
+                if s.status_msg_id != msg_id
+                    || s.last_patch_at != marked_at
+                    || s.patch_failures >= PATCH_FAILURE_LIMIT
+                {
                     None
                 } else {
                     s.last_patch_at = Instant::now();
@@ -888,22 +1024,7 @@ impl ObsTracker {
                 // 锁），保留以抵御未来锁序变更（三审 nit）。
                 continue;
             };
-            let s = entry.value_mut();
-            if ok {
-                s.patch_failures = 0;
-            } else {
-                s.patch_failures += 1;
-                if s.patch_failures >= PATCH_FAILURE_LIMIT {
-                    // Trip the breaker for the rest of the run (mirrors
-                    // materialize's one-shot send_failed): the event-driven
-                    // path still patches on real events, rate-limited by
-                    // the throttle, and acts as the recovery probe.
-                    s.send_failed = true;
-                    tracing::info!(
-                        "obs heartbeat disabled after {PATCH_FAILURE_LIMIT} patch failures"
-                    );
-                }
-            }
+            entry.value_mut().note_patch_result(ok);
         }
     }
 
@@ -990,9 +1111,26 @@ impl ObsTracker {
         let outcome = match state.adapter.update_card(&state.status_msg_id, &card).await {
             Err(e) => {
                 warn!(error = %e, "obs settle card patch failed");
-                // 返回回复供调用方纯文本兜底（对齐文档承诺与 send_card
-                // 失败分支——此处曾 settled(None) 吞回复：live 卡永停
+                // 有回复时交回调用方走 flush_reply 新消息兜底（带完整正文/
+                // 图片/trace 渲染——此处曾 settled(None) 吞回复：live 卡永停
                 // "运行中"且回复整篇丢失，终审 #5 实锤的既有洞）。
+                // 无回复（崩溃/超时冻结卡）时调用方无回复可发，这里直接补发
+                // 已渲染的终态收据卡，避免旧卡永停"运行中"且无终态投递。
+                // 补发的是新消息（自身通知），不再贴 settle reaction。
+                if reply.is_none() {
+                    drop(_guard);
+                    return match state
+                        .adapter
+                        .send_card(&state.chat_id, &card, state.reply_msg_id.as_deref())
+                        .await
+                    {
+                        Ok(msg_id) => SettleOutcome::settled(msg_id),
+                        Err(send_err) => {
+                            warn!(error = %send_err, "obs settle fallback card send failed");
+                            SettleOutcome::unsettled(None)
+                        }
+                    };
+                }
                 SettleOutcome::unsettled(reply)
             }
             Ok(()) => SettleOutcome::settled(Some(state.status_msg_id.clone())),
@@ -1074,6 +1212,17 @@ impl ObsTracker {
         }
         if let Err(e) = state.adapter.update_card(&state.status_msg_id, &card).await {
             warn!(error = %e, "obs compact settle card patch failed");
+            // `/compact` 在卡片覆盖路径下没有文本 ack：PATCH 超时/失败时补发
+            // 结果回执卡（成败结果都是唯一反馈），避免原卡永远停在
+            // 📦 Compacting context… 而用户收不到任何结果。
+            drop(_guard);
+            if let Err(send_err) = state
+                .adapter
+                .send_card(&state.chat_id, &card, state.reply_msg_id.as_deref())
+                .await
+            {
+                warn!(error = %send_err, "obs compact fallback card send failed");
+            }
         }
     }
 
@@ -1152,7 +1301,7 @@ async fn send_card_patch(adapter: &dyn PlatformAdapter, message_id: &str, card_j
 
 fn render_running(s: &ObsCardState, sid: &SessionId) -> String {
     let trace = s.trace.trace_preview_lines(STATUS_TRACE_MAX_ENTRIES);
-    if trace.is_empty() && s.whisper.is_empty() && !s.seen_text {
+    if trace.is_empty() && s.whisper.is_empty() && !s.seen_text && s.status_detail.is_none() {
         // Brand-new card: a light random placeholder. Bare while the
         // timer would be its only content; once any token data exists
         // (live estimate or real usage) the stats line rides along.
@@ -1187,10 +1336,17 @@ fn render_running(s: &ObsCardState, sid: &SessionId) -> String {
     // the trace first, the live whisper tail last（与终态卡同一时序：
     // 最新内容在底部；早前 whisper 置顶会让最新文本跳到历史之上，
     // 且 End 落地时文本还要从顶部跳回时序位置——hrli 2026-08-22 定
-    // 稿不特殊处理）。Reading bots skip the whole thing (yomi strips
-    // collapsible panels from card text on every read path). The stats
-    // line rides the panel's title instead of a top element.
+    // 稿不特殊处理）。阶段详情行（retry 原因等，非时序条目）放在 trace
+    // 之后、whisper 之前，whisper 始终压底。Reading bots skip the whole
+    // panel (yomi strips collapsible panels from card text on every read
+    // path). The stats line rides the panel's title instead of a top element.
     let mut panel_lines: Vec<String> = trace;
+    if let Some(detail) = &s.status_detail {
+        panel_lines.push(format!(
+            "<font color='grey'>{}</font>",
+            reply::md_safe(&reply::flatten_ws(detail))
+        ));
+    }
     if let Some(w) = whisper_line() {
         panel_lines.push(w);
     }
@@ -1268,13 +1424,21 @@ pub(crate) fn handle_stop_action(
     kernel.cancel(&sid);
 }
 
-/// Single-line whisper tail for the card body (≤ [`STATUS_TEXT_MAX_CHARS`]).
+/// Multi-line whisper tail for the card body (≤ [`STATUS_TEXT_MAX_CHARS`]):
+/// line breaks kept, blank lines dropped, intra-line whitespace collapsed.
 fn whisper_snippet(whisper: &str) -> String {
     // whisper 只用于 markdown 渲染（外层包 font 标签）：内容原文里的结构
     // 字符先全角化，防止撑破卡片 markdown（详见 reply::md_safe）。
-    let flat = reply::md_safe(&reply::flatten_ws(whisper));
+    let safe = reply::md_safe(whisper);
+    let flat = safe
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
     if flat.chars().count() > STATUS_TEXT_MAX_CHARS {
-        format!("…{}", tail_by_chars(&flat, STATUS_TEXT_MAX_CHARS - 1))
+        let tail = tail_by_chars(&flat, STATUS_TEXT_MAX_CHARS - 1);
+        format!("…{}", tail.trim_start_matches('\n'))
     } else {
         flat
     }
