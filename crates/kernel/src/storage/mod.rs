@@ -56,10 +56,7 @@ pub use task::{
     BlockedOn, LogAuthor, LogKind, SqliteTaskStore, Task, TaskCounts, TaskFilter, TaskLog,
     TaskStatus, TaskStore, TaskTemplate, MAX_SUBTASK_DEPTH,
 };
-pub use todo::{
-    strip_system_reminders, JsonTodoStore, TodoItem, TodoListData, TodoStatus, TodoStore,
-    SYSTEM_REMINDER_END, SYSTEM_REMINDER_START,
-};
+pub use todo::{JsonTodoStore, TodoItem, TodoListData, TodoStatus, TodoStore};
 pub use usage::{SqliteUsageStore, UsageRecord, UsageStore, UsageSummary, UsageType};
 
 /// Shared helper for constructing `Storage` errors.

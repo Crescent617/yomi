@@ -485,13 +485,6 @@ impl Kernel {
         let session_store = storage.session_store();
         let message_store = storage.message_store();
         let todo_storage = storage.todo_store();
-        // Todo 提醒拦截器常驻安装，是否生效现读快照（`features.todo_tool`
-        // 是值类字段，reload 后下一个工作单元即跟随）。
-        let todo_enabled = config_store.clone();
-        let todo_interceptor = Some(Arc::new(
-            crate::agent::TodoReminderInterceptor::new(todo_storage.clone())
-                .with_enabled(move || todo_enabled.get().agent.enable_todo_tool),
-        ) as Arc<dyn crate::agent::UserMsgInterceptor>);
         let checkpoint_store = storage.checkpoint_store();
         let data_dir = storage.data_dir().to_path_buf();
         let data_dir_for_conductor = data_dir.clone();
@@ -535,11 +528,6 @@ impl Kernel {
         .with_project_store(Some(project_store.clone()))
         .with_skill_scan_depth(skill_scan_depth)
         .with_persist_pool(persist_pool);
-
-        let agent_shared = match todo_interceptor {
-            Some(interceptor) => agent_shared.with_message_interceptor(interceptor),
-            None => agent_shared,
-        };
 
         let channel_manager =
             channel_store.map(|store| Arc::new(crate::channels::hub::ChannelHub::new(store)));

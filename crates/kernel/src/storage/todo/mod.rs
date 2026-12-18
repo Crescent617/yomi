@@ -49,31 +49,5 @@ pub struct TodoListData {
     pub todos: Vec<TodoItem>,
 }
 
-// ------------------------------------------------------------------
-// System reminder helpers
-// ------------------------------------------------------------------
-
-/// Start tag for system reminders injected into user messages.
-pub const SYSTEM_REMINDER_START: &str = "<system_reminder>";
-/// End tag for system reminders injected into user messages.
-pub const SYSTEM_REMINDER_END: &str = "</system_reminder>";
-
-/// Strip `<system_reminder>...</system_reminder>` blocks from text.
-pub fn strip_system_reminders(text: &str) -> String {
-    let mut result = text.to_string();
-    while let Some(start) = result.find(SYSTEM_REMINDER_START) {
-        if let Some(end) = result[start..].find(SYSTEM_REMINDER_END) {
-            let end_pos = start + end + SYSTEM_REMINDER_END.len();
-            result.replace_range(start..end_pos, "");
-        } else {
-            break;
-        }
-    }
-    result
-}
-
 pub mod json;
 pub use json::JsonTodoStore;
-
-#[cfg(test)]
-mod tests;

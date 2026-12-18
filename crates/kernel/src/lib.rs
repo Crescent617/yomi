@@ -64,10 +64,7 @@ pub use storage::{
     message::{JsonlMessageStore, MessageStore},
     project::{ProjectStore, SqliteProjectStore},
     session::{SessionInfo, SessionStore, SqliteSessionStore},
-    todo::{
-        strip_system_reminders, JsonTodoStore, TodoItem, TodoListData, TodoStatus, TodoStore,
-        SYSTEM_REMINDER_END, SYSTEM_REMINDER_START,
-    },
+    todo::{JsonTodoStore, TodoItem, TodoListData, TodoStatus, TodoStore},
     usage::{SqliteUsageStore, UsageRecord, UsageStore, UsageSummary, UsageType},
     StorageSet,
 };
@@ -138,7 +135,6 @@ pub async fn build_agent_config(config: &Config) -> AgentConfig {
     // channel, …) only exist at session spawn, where `prompt::template`
     // renders it (including `{{name}}`).
     agent.enable_cron_tool = config.features.cron_tool_enabled();
-    agent.enable_todo_tool = config.features.todo_tool_enabled();
     agent.enable_attachments = config.features.attachments_enabled();
     agent
 }

@@ -165,7 +165,6 @@ KIMI_AGENT_API_KEY = "sk-..."
 | `all` | 开启所有未被单项覆盖的 feature | `false` |
 | `update_session_title` | 模型自动生成会话标题 | 继承 `all` |
 | `cron_tool` | 暴露 cron 工具（定时任务） | 继承 `all` |
-| `todo_tool` | 暴露 todo 工具 + 提醒拦截器 | 继承 `all` |
 | `attachments` | 教 agent `<yomi_attachments>` 附件语法 | `true`（不受 `all` 影响） |
 
 ---

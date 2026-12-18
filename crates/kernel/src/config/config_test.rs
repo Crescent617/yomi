@@ -239,7 +239,6 @@ fn features_default_to_disabled() {
 
     assert!(!features.update_session_title_enabled());
     assert!(!features.cron_tool_enabled());
-    assert!(!features.todo_tool_enabled());
     // Attachments is the exception: a default capability, not an experiment.
     assert!(features.attachments_enabled());
 }
@@ -277,6 +276,28 @@ attachments = false
 }
 
 #[test]
+fn removed_todo_feature_flag_is_ignored_in_existing_configs() {
+    let parsed: Config = toml::from_str(
+        r"
+[features]
+all = true
+todo_tool = false
+",
+    )
+    .unwrap();
+    assert!(parsed.features.cron_tool_enabled());
+
+    let parsed: Config = toml::from_str(
+        r"
+[features]
+todo_tool = true
+",
+    )
+    .unwrap();
+    assert!(!parsed.features.cron_tool_enabled());
+}
+
+#[test]
 fn features_inherit_all_and_allow_explicit_overrides() {
     let parsed: Config = toml::from_str(
         r"
@@ -289,20 +310,17 @@ update_session_title = false
 
     assert!(!parsed.features.update_session_title_enabled());
     assert!(parsed.features.cron_tool_enabled());
-    assert!(parsed.features.todo_tool_enabled());
 
     let parsed: Config = toml::from_str(
         r"
 [features]
 all = true
 cron_tool = false
-todo_tool = false
 ",
     )
     .unwrap();
 
     assert!(!parsed.features.cron_tool_enabled());
-    assert!(!parsed.features.todo_tool_enabled());
 }
 
 #[test]
@@ -312,14 +330,12 @@ fn individual_feature_can_be_enabled_when_all_is_disabled() {
 [features]
 update_session_title = true
 cron_tool = true
-todo_tool = true
 ",
     )
     .unwrap();
 
     assert!(parsed.features.update_session_title_enabled());
     assert!(parsed.features.cron_tool_enabled());
-    assert!(parsed.features.todo_tool_enabled());
 }
 
 #[test]
