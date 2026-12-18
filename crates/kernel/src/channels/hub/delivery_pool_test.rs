@@ -950,27 +950,35 @@ async fn actor_task_notice_stopped_sends_reply_without_subscriber_card() {
             },
         );
     }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    // 同会话 actor 严格串行：再投一轮普通回复作 FIFO 屏障，替代固定 sleep 负断言。
+    // 「屏障回复」发出即证明前一轮 TaskNotice 的 settle_deliver（含订阅卡判断）已执行完。
+    for event in run_once("屏障回复", None) {
+        pool.dispatch(
+            &sid,
+            DeliveryJob {
+                routing: Arc::clone(&routing),
+                event,
+            },
+        );
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
-        if adapter
-            .sent
-            .lock()
-            .await
-            .iter()
-            .any(|t| t.contains("通知轮回复"))
+        let sent = adapter.sent.lock().await;
+        if sent.iter().any(|t| t.contains("通知轮回复"))
+            && sent.iter().any(|t| t.contains("屏障回复"))
         {
             break;
         }
+        drop(sent);
         assert!(
             std::time::Instant::now() < deadline,
-            "notice reply was not delivered"
+            "notice reply or barrier reply was not delivered"
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     assert_eq!(
         adapter.direct_cards.lock().await.len(),
-        1,
-        "TaskNotice 轮不触发订阅完成卡，只保留对照组那 1 张"
+        2,
+        "对照组与屏障组各发 1 张订阅完成卡，TaskNotice 轮不发订阅卡"
     );
 }

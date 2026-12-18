@@ -1150,10 +1150,11 @@ impl TaskService {
         Ok(written)
     }
 
-    /// 暂停态（`review`/`blocked`）丢弃迟到排队输入时在账本留一条系统说明：
-    /// 面板时间线与下一次解封投递的信封（最近评论段）都能看到「有条输入被跳过」，
-    /// 而不是只落在 daemon 日志里。同一来源的连续 steer 在 mailbox 里已合并成
-    /// 一批，每次拒开轮只调一次，天然按批去重。
+    /// 暂停态（`review`/`blocked`）丢弃迟到排队输入时在账本留一条系统说明（`author = system`）：
+    /// 在面板时间线（`list_log`）可见并触发 `notify_changed`，而不只落在 daemon 日志里。
+    /// 按存储层统一口径，系统说明不进 `list_comments` 信封评论窗口、不推进 `max_activity_seq`
+    /// CAS、不参与列表最近动静排序，不会把并发解封顶出伪冲突。每次拒开轮调用写一条；同来源
+    /// 连续 steer 在 mailbox 已合并成一批（每批一条），交错来源或超批量上限拆成多批时各写一条。
     async fn note_skipped_queued_input(&self, task_id: &TaskId, status: TaskStatus) {
         let label = match status {
             TaskStatus::Review => "review（待验收）",

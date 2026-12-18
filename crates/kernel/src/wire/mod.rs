@@ -74,9 +74,9 @@ use serde::{Deserialize, Serialize};
 /// 变更抬高协议版本与兼容下限，让新旧端在 Hello 处对齐。
 /// 同一版本另含 `TaskCreate.owner_session_id`、`TaskSetOwner` 及 `TaskDetail`
 /// 带默认值的增量字段（`owner_session_missing` / `resolved_owner_session_id` /
-/// `running_sessions`）。另含 `InputOrigin` 新增 `task_notice` 变体（嵌在响应
-/// `AgentStatus::Stopped.origin` 与入站输入来源里，属响应内嵌枚举加变体，必须搭
-/// 本 breaking 版本一起发；字段 `Stopped.origin` 本身才是纯增量，见下）。
+/// `running_sessions`）。另含 `InputOrigin` 新增 `task_notice` 变体（嵌在事件
+/// `AgentStatus::Stopped.origin` 载荷里，属枚举加变体 breaking；`InputOrigin` 不
+/// 接受入站 wire 输入、不落会话 JSONL。字段 `Stopped.origin` 本身才是纯增量，见下）。
 /// 另：`fs_*` 系列（远程文件系统能力）、`AgentStatus::Stopped.origin` 与
 /// `ReqMethod::channel_connect_*` 都是纯增量，不单独占版本号——新纪律即
 /// 「增量不升版，靠 Hello 窗口内的逐帧容错」。同纪律适用于：

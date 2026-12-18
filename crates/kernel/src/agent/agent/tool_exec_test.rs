@@ -1344,6 +1344,20 @@ async fn turn_origin_reaches_tool_exec_ctx() {
     let origin = InputOrigin::TaskNotice {
         task_id: TaskId(42),
     };
+
+    // params_for 一层也要透传 self.turn_origin（防止只测 run_single_tool 漏掉取值处）。
+    let mut agent = dispatch::spawn_agent().await;
+    agent.set_turn_origin(Some(origin.clone()));
+    let call = crate::types::ToolCall {
+        id: "call-params-origin".to_string(),
+        name: "origin_probe".to_string(),
+        arguments: json!({}),
+    };
+    let message_ids = assign_message_ids(std::slice::from_ref(&call));
+    let params = agent.params_for(&call, &message_ids, &CancellationToken::new());
+    assert_eq!(params.turn_origin, Some(origin.clone()));
+    drop(agent);
+
     let data_dir = tempfile::tempdir().unwrap();
     let result = run_single_tool(RunSingleToolParams {
         tool_opt: Some(Arc::new(OriginProbe)),
@@ -1356,7 +1370,7 @@ async fn turn_origin_reaches_tool_exec_ctx() {
         data_dir: data_dir.path().to_path_buf(),
         session_id: "session".to_string(),
         turn: None,
-        turn_origin: Some(origin),
+        turn_origin: Some(origin.clone()),
         max_tool_output_length: 4096,
     })
     .await;

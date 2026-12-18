@@ -591,3 +591,52 @@ async fn task_notice_steer_isolated_during_turn_and_batched_by_source_when_idle(
     .unwrap();
     assert_eq!(v, serde_json::json!({"task_notice": {"task_id": 12}}));
 }
+
+#[tokio::test]
+async fn retract_task_and_has_task_preserve_task_notice() {
+    use crate::types::{InputOrigin, TaskId};
+
+    let mailbox = Mailbox::new();
+    let task_id = TaskId(42);
+    mailbox
+        .push(AgentInput::Steer {
+            content: vec![text("owner 通知一")],
+            origin: Some(InputOrigin::TaskNotice { task_id }),
+        })
+        .await;
+    mailbox
+        .push(AgentInput::Steer {
+            content: vec![text("执行方信封")],
+            origin: Some(InputOrigin::Task {
+                task_id,
+                turn_seq: None,
+            }),
+        })
+        .await;
+
+    assert!(
+        mailbox.has_task(task_id).await,
+        "有 Task 信封时 has_task 为真"
+    );
+    let cutoff = chrono::Utc::now();
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+    assert_eq!(
+        mailbox.retract_task(task_id, cutoff).await,
+        1,
+        "只撤 Task 信封"
+    );
+    assert!(
+        !mailbox.has_task(task_id).await,
+        "只剩 TaskNotice 时 has_task 为 false（不把它当任务待跑信封）"
+    );
+    assert_eq!(
+        mailbox.retract_task(task_id, chrono::Utc::now()).await,
+        0,
+        "再次 retract_task 也不会撤回 TaskNotice"
+    );
+
+    let (batch, origin) = mailbox.try_pull_steer(10).await;
+    assert_eq!(batch, vec![text("owner 通知一")]);
+    assert_eq!(origin, Some(InputOrigin::TaskNotice { task_id }));
+}

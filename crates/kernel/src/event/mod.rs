@@ -196,8 +196,8 @@ pub enum AgentStatus {
     /// Agent stopped (includes various end reasons)
     Stopped {
         reason: StopReason,
-        /// 触发本 turn 的输入来源（`AgentInput::User` 的 `origin` 原样
-        /// 带回）：异步发起方按身份对账，无需按 session 时序猜。
+        /// 触发本 turn 的输入来源（`AgentInput::User` 或空闲起轮 `Steer` 的
+        /// `origin` 原样带回，消费后清空）：异步发起方按身份对账，无需按 session 时序猜。
         #[serde(default)]
         origin: Option<crate::types::InputOrigin>,
     },
