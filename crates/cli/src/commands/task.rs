@@ -309,11 +309,14 @@ impl ListRow {
 }
 
 /// 最近一条非轮次日志的短摘要（多候选消歧时不用只看标题猜）。
-fn last_cell(summary: &TaskSummary) -> String {
+pub(super) fn last_cell(summary: &TaskSummary) -> String {
     let Some(entry) = &summary.last else {
         return String::new();
     };
     let raw = match entry.kind {
+        LogKind::Status if entry.body.trim().is_empty() => {
+            entry.reason.as_deref().unwrap_or("status")
+        }
         LogKind::Comment | LogKind::Status | LogKind::Assign => entry.body.trim(),
         LogKind::Edit => entry.reason.as_deref().unwrap_or("edited"),
         LogKind::TurnEnded => entry.reason.as_deref().unwrap_or("turn ended"),
@@ -392,7 +395,8 @@ fn print_detail(detail: &TaskDetail) {
     if let Some(creator) = &task.creator_session_id {
         println!("creator  : {creator}");
     }
-    // owner 行第一个空白分隔 token 恒为会话 id（脚本 `awk '{print $2}'` 取它），
+    // owner 行格式 `owner    : <id> (...)`：冒号后首 token 恒为显式 owner 会话 id
+    //（脚本取 id：`awk -F': *' '$1=="owner"{print $2}' | awk '{print $1}'`），
     // 失效回退与「跟随 creator」说明放括号后缀里。
     if let Some(explicit) = &task.owner_session_id {
         if detail.owner_session_missing {
@@ -700,3 +704,7 @@ pub async fn status(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "task_test.rs"]
+mod tests;

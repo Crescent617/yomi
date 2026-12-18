@@ -2311,3 +2311,305 @@ async fn mid_turn_cross_task_steer_waits_for_own_turn() {
 
     kernel.stop().await;
 }
+
+/// M1 回归：带旧水位 `cutoff` 的 `CancelTask` 不能撤掉水位后新投的信封，也不能停掉
+/// 水位后新认领的本任务轮；对照组（当前水位 `cutoff`）能正常停轮，且被保留的新信封
+/// 随后被真正执行。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancel_task_cutoff_spares_post_cutoff_turn_and_envelope() {
+    use crate::agent::AgentInput;
+    use crate::event::{AgentEvent, AgentStatus, Event, StopReason};
+    use crate::provider::ModelConfig;
+    use crate::tasks::NewTask;
+    use crate::types::InputOrigin;
+    use std::sync::atomic::Ordering;
+
+    // 第 1 次模型请求挂起（直到客户端断开）；后续请求立即成功返回。
+    let (addr, calls, _bodies) =
+        scripted_llm_server(|n, _| if n == 1 { None } else { Some(SSE_OK) }).await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut config = crate::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        ..Default::default()
+    };
+    config.models.clear();
+    config.models.push(ModelConfig {
+        name: "stub".to_string(),
+        model_id: "stub".to_string(),
+        endpoint: format!("http://{addr}"),
+        api_key: "stub".to_string(),
+        context_window: 128_000,
+        ..ModelConfig::default()
+    });
+    config.agent.default_model = "stub".to_string();
+    config.finalize();
+
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
+    kernel.start();
+    let mut events = kernel.event_bus().unwrap().subscribe_all();
+    let sid = kernel
+        .create_session(super::CreateSessionInput {
+            origin: crate::storage::SessionOrigin::User,
+            project_id: None,
+            working_dir: Some(tmp.path().to_path_buf()),
+            auto_approve_level: None,
+            tool_blocklist: Vec::new(),
+            model_key: None,
+            context_window: None,
+        })
+        .await
+        .unwrap();
+
+    // cutoff_turn 早于任务轮的 claimed_at：模拟一个签发得很早、调度很晚才到的取消。
+    let cutoff_turn = chrono::Utc::now();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+    let task = kernel
+        .task_create(NewTask {
+            title: "水位取消测试".into(),
+            session_id: Some(sid.clone()),
+            start: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    kernel
+        .input_bus
+        .publish(
+            sid.clone(),
+            AgentInput::Steer {
+                content: vec![ContentBlock::Text {
+                    text: "挂起的任务轮".into(),
+                }],
+                origin: Some(InputOrigin::Task {
+                    task_id: task.id,
+                    turn_seq: None,
+                }),
+            },
+        )
+        .unwrap();
+
+    // 轮已认领 origin 且 LLM 请求在飞（挂起）。
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if calls.load(Ordering::SeqCst) == 1
+                && kernel.tasks().show(&task.id).await.unwrap().running
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("task turn running and hanging on first LLM call");
+
+    // normal 队列在 Streaming 期间不被消费：依次放入水位前旧信封与水位后新信封。
+    let task_user = |body: &str| AgentInput::User {
+        content: vec![ContentBlock::Text {
+            text: body.to_string(),
+        }],
+        origin: Some(InputOrigin::Task {
+            task_id: task.id,
+            turn_seq: None,
+        }),
+    };
+    kernel
+        .input_bus
+        .publish(sid.clone(), task_user("水位前旧信封OLD"))
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while kernel.mailbox_snapshot(&sid).await.queue.len() != 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("old envelope queued");
+
+    let cutoff_env = chrono::Utc::now();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    kernel
+        .input_bus
+        .publish(sid.clone(), task_user("水位后新信封NEW"))
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while kernel.mailbox_snapshot(&sid).await.queue.len() != 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("new envelope queued");
+
+    // 1) retract cutoff：撤掉 OLD 留下 NEW（队列 2→1 即处理完成屏障）。
+    kernel
+        .input_bus
+        .publish(
+            sid.clone(),
+            AgentInput::CancelTask {
+                task_id: task.id,
+                stop_running: false,
+                cutoff: cutoff_env,
+            },
+        )
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while kernel.mailbox_snapshot(&sid).await.queue.len() != 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("old envelope retracted");
+    let snap = kernel.mailbox_snapshot(&sid).await;
+    assert_eq!(snap.queue.len(), 1);
+    assert!(
+        snap.queue[0]
+            .text
+            .as_deref()
+            .unwrap_or("")
+            .contains("水位后新信封NEW"),
+        "水位后新信封不被旧取消撤回"
+    );
+
+    // 2) running_this cutoff：cutoff_turn 早于本轮 claimed_at，旧取消不能停当前在跑轮。
+    kernel
+        .input_bus
+        .publish(
+            sid.clone(),
+            AgentInput::CancelTask {
+                task_id: task.id,
+                stop_running: true,
+                cutoff: cutoff_turn,
+            },
+        )
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert!(
+        kernel.tasks().show(&task.id).await.unwrap().running,
+        "水位后新认领的本任务轮不被旧取消停掉"
+    );
+
+    // 3) 对照：当前水位的取消正常停掉挂起轮并撤掉它之前的 NEW 信封（证明取消链路本身有效）。
+    kernel
+        .input_bus
+        .publish(
+            sid.clone(),
+            AgentInput::CancelTask {
+                task_id: task.id,
+                stop_running: true,
+                cutoff: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+
+    let mut saw_cancelled = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        let Ok(Some((_, env))) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await
+        else {
+            break;
+        };
+        if let Event::Agent(AgentEvent::Lifecycle {
+            state: AgentStatus::Stopped { reason, .. },
+        }) = &env.event
+        {
+            if matches!(reason, StopReason::Cancelled { .. }) {
+                saw_cancelled = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_cancelled, "当前水位取消应停掉旧挂起轮");
+    assert!(
+        kernel.mailbox_snapshot(&sid).await.queue.is_empty(),
+        "当前水位取消把水位前的 NEW 信封一并撤掉"
+    );
+    kernel.stop().await;
+}
+
+/// M1 端到端回归：人 `done` 落库发出 `CancelTask` 后紧接着人 `reopen_done` 投复工信封，
+/// 即便 Conductor 对两条输入并发 spawn 导致旧 `CancelTask` 后执行，复工信封也必须送达模型。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn done_then_immediate_reopen_delivers_every_reopen_envelope() {
+    use crate::provider::ModelConfig;
+    use crate::tasks::{Caller, NewTask, StatusChange};
+
+    let (addr, _calls, bodies) = scripted_llm_server(|_, _| Some(SSE_OK)).await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut config = crate::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        ..Default::default()
+    };
+    config.models.clear();
+    config.models.push(ModelConfig {
+        name: "stub".to_string(),
+        model_id: "stub".to_string(),
+        endpoint: format!("http://{addr}"),
+        api_key: "stub".to_string(),
+        context_window: 128_000,
+        ..ModelConfig::default()
+    });
+    config.agent.default_model = "stub".to_string();
+    config.finalize();
+
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
+    kernel.start();
+    let sid = kernel
+        .create_session(super::CreateSessionInput {
+            origin: crate::storage::SessionOrigin::User,
+            project_id: None,
+            working_dir: Some(tmp.path().to_path_buf()),
+            auto_approve_level: None,
+            tool_blocklist: Vec::new(),
+            model_key: None,
+            context_window: None,
+        })
+        .await
+        .unwrap();
+    let task = kernel
+        .task_create(NewTask {
+            title: "结案即重开循环".into(),
+            session_id: Some(sid.clone()),
+            start: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    for round in 1..=8 {
+        kernel
+            .tasks()
+            .status(
+                &task.id,
+                StatusChange::Done {
+                    note: Some("先结案".into()),
+                },
+                Caller::default(),
+            )
+            .await
+            .unwrap();
+        let marker = format!("重开标记第{round}轮XYZ");
+        kernel
+            .tasks()
+            .status(
+                &task.id,
+                StatusChange::Open {
+                    note: Some(marker.clone()),
+                },
+                Caller::default(),
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !bodies.lock().unwrap().iter().any(|b| b.contains(&marker)) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("第 {round} 轮重开信封未到达模型（被迟到的 CancelTask 撤回/取消）")
+        });
+    }
+
+    kernel.stop().await;
+}

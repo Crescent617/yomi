@@ -55,9 +55,12 @@ pub enum AgentInput {
     /// 按任务定向取消：撤回该任务的排队/待注入信封；`stop_running` 为真且当前
     /// 在跑轮次属于该任务时才停轮，保留同会话其他排队输入（区别于会话级 `Cancel`）。
     /// `review → done` 传 `false`：执行方交件后的收尾话让它正常说完，只撤未跑信封。
+    /// `cutoff` 是签发时刻水位：只撤入队时间不晚于它的信封、只停在它之前已认领的轮次，
+    /// 避免迟到的旧取消误撤/误停在它之后重开投出的新信封与新轮。
     CancelTask {
         task_id: crate::types::TaskId,
         stop_running: bool,
+        cutoff: chrono::DateTime<chrono::Utc>,
     },
     /// Ephemeral side question payload (bus-side only): the conductor
     /// answers it directly off a read-only snapshot of public sources

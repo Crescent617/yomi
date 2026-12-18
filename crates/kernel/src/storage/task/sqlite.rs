@@ -151,9 +151,9 @@ fn to_sql_limit(limit: usize) -> i64 {
 // sqlx 0.9 要求 SQL 为 `&'static str`，故逐条写成字面量而不是 `format!`。
 const SQL_GET_TASK: &str = "SELECT id, title, body, status, blocked_on, blocked_reason, blocked_at, parent_id, depth, session_id, creator_session_id, owner_session_id, template, project_id, working_dir, source, created_at, updated_at, closed_at FROM tasks WHERE id = ?";
 const SQL_LIST_LOG: &str = "SELECT task_id, seq, kind, author, body, session_id, reason, ref_seq, created_at FROM task_log WHERE task_id = ? ORDER BY seq DESC LIMIT ?";
-const SQL_LIST_COMMENTS: &str = "SELECT task_id, seq, kind, author, body, session_id, reason, ref_seq, created_at FROM task_log WHERE task_id = ? AND kind = 'comment' AND TRIM(body) != '' ORDER BY seq DESC LIMIT ?";
+const SQL_LIST_COMMENTS: &str = "SELECT task_id, seq, kind, author, body, session_id, reason, ref_seq, created_at FROM task_log WHERE task_id = ? AND kind = 'comment' AND author != 'system' AND TRIM(body) != '' ORDER BY seq DESC LIMIT ?";
 const SQL_LAST_STATUS_NOTE: &str = "SELECT task_id, seq, kind, author, body, session_id, reason, ref_seq, created_at FROM task_log WHERE task_id = ?1 AND kind = 'status' AND TRIM(body) != '' AND (?2 IS NULL OR seq != ?2) ORDER BY seq DESC LIMIT 1";
-const SQL_MAX_ACTIVITY_SEQ: &str = "SELECT COALESCE(MAX(seq), 0) FROM task_log WHERE task_id = ? AND kind NOT IN ('turn_started', 'turn_ended')";
+const SQL_MAX_ACTIVITY_SEQ: &str = "SELECT COALESCE(MAX(seq), 0) FROM task_log WHERE task_id = ? AND kind NOT IN ('turn_started', 'turn_ended') AND NOT (kind = 'comment' AND author = 'system')";
 const SQL_LAST_TURN_END: &str = "SELECT reason FROM task_log WHERE task_id = ? AND kind = 'turn_ended' ORDER BY seq DESC LIMIT 1";
 const SQL_TURN_COUNT: &str =
     "SELECT COUNT(*) FROM task_log WHERE task_id = ? AND kind = 'turn_started'";
@@ -179,10 +179,10 @@ const SQL_SAVE_DOC: &str = "UPDATE tasks SET title = ?, body = ?, updated_at = ?
 /// 而不是把 `done` 覆盖成 `blocked`；非轮次日志 `MAX(seq)` 做乐观并发守卫（CAS），
 /// 读快照之后落地的评论/状态/改绑同样挡住晚到的状态覆盖（子查询在 `UPDATE`
 /// 拿到写锁后求值，与并发写事务串行）。轮次开关账不算冲突。
-const SQL_SAVE_STATUS: &str = "UPDATE tasks SET status = ?, blocked_on = ?, blocked_reason = ?, blocked_at = ?, closed_at = ?, updated_at = ? WHERE id = ? AND status NOT IN ('done', 'cancelled') AND (SELECT COALESCE(MAX(seq), 0) FROM task_log WHERE task_id = tasks.id AND kind NOT IN ('turn_started', 'turn_ended')) = ?";
+const SQL_SAVE_STATUS: &str = "UPDATE tasks SET status = ?, blocked_on = ?, blocked_reason = ?, blocked_at = ?, closed_at = ?, updated_at = ? WHERE id = ? AND status NOT IN ('done', 'cancelled') AND (SELECT COALESCE(MAX(seq), 0) FROM task_log WHERE task_id = tasks.id AND kind NOT IN ('turn_started', 'turn_ended') AND NOT (kind = 'comment' AND author = 'system')) = ?";
 
-/// 人重开已 `done` 任务的专用窄写：只允许 `done` → 新状态，不碰 `cancelled`。
-const SQL_REOPEN_DONE: &str = "UPDATE tasks SET status = ?, blocked_on = ?, blocked_reason = ?, blocked_at = ?, closed_at = ?, updated_at = ? WHERE id = ? AND status = 'done'";
+/// 人重开已 `done` 任务的专用窄写：只允许 `done` → `open`，不碰 `cancelled`。
+const SQL_REOPEN_DONE: &str = "UPDATE tasks SET status = 'open', blocked_on = ?, blocked_reason = ?, blocked_at = ?, closed_at = ?, updated_at = ? WHERE id = ? AND status = 'done'";
 
 /// 只写绑定那一列：换会话不该把状态或文档顺手带走。
 const SQL_SAVE_SESSION: &str = "UPDATE tasks SET session_id = ?, updated_at = ? WHERE id = ? AND status NOT IN ('done', 'cancelled')";
@@ -348,7 +348,8 @@ impl TaskStore for SqliteTaskStore {
         // 时刻相同的按编号倒序，顺序稳定。
         qb.push(
             " ORDER BY COALESCE((SELECT created_at FROM task_log WHERE task_id = tasks.id \
-             AND kind NOT IN ('turn_started', 'turn_ended') ORDER BY seq DESC LIMIT 1), \
+             AND kind NOT IN ('turn_started', 'turn_ended') \
+             AND NOT (kind = 'comment' AND author = 'system') ORDER BY seq DESC LIMIT 1), \
              updated_at) DESC, id DESC",
         );
         // 调用方传 0 或天文数字时给一个能编进 SQL 的值：`LIMIT -1` 在
@@ -429,7 +430,6 @@ impl TaskStore for SqliteTaskStore {
 
     async fn reopen_done(&self, task: &Task, logs: &[TaskLog]) -> Result<Option<Vec<i64>>> {
         let query = sqlx::query(SQL_REOPEN_DONE)
-            .bind(task.status.as_str())
             .bind(task.blocked_on.map(BlockedOn::as_str))
             .bind(&task.blocked_reason)
             .bind(task.blocked_at.map(ts::fmt))
@@ -570,7 +570,8 @@ impl TaskStore for SqliteTaskStore {
              FROM task_log l \
              WHERE l.seq = COALESCE( \
                (SELECT MAX(seq) FROM task_log t WHERE t.task_id = l.task_id \
-                AND t.kind NOT IN ('turn_started', 'turn_ended')), \
+                AND t.kind NOT IN ('turn_started', 'turn_ended') \
+                AND NOT (t.kind = 'comment' AND t.author = 'system')), \
                (SELECT MAX(seq) FROM task_log t2 WHERE t2.task_id = l.task_id)) \
                AND l.task_id IN (",
         );

@@ -107,7 +107,7 @@
       <tab.icon class="w-5 h-5" />
       {#if tab.id === "tasks" && reviewCount > 0}
         <span
-          class="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-warning px-1 text-[10px] font-semibold text-background"
+          class="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-warning px-1 text-[10px] font-semibold text-warning-foreground"
           data-testid="tasks-review-badge"
           >{reviewCount > 99 ? "99+" : reviewCount}</span
         >

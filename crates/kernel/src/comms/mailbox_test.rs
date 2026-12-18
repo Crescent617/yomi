@@ -1,6 +1,13 @@
 use super::Mailbox;
 use crate::types::ContentBlock;
 
+fn text_of_user(blocks: &[ContentBlock]) -> String {
+    match &blocks[0] {
+        ContentBlock::Text { text } => text.clone(),
+        _ => String::new(),
+    }
+}
+
 fn text(value: &str) -> ContentBlock {
     ContentBlock::Text {
         text: value.to_string(),
@@ -267,10 +274,14 @@ async fn retract_task_removes_only_matching_task_envelopes() {
     assert!(mailbox.has_task(task_a).await, "normal + steer 里有任务 A");
     assert!(mailbox.has_task(task_b).await);
     assert!(!mailbox.has_task(TaskId(99)).await);
-    assert_eq!(mailbox.retract_task(task_a).await, 2);
+    assert_eq!(mailbox.retract_task(task_a, chrono::Utc::now()).await, 2);
     assert!(!mailbox.has_task(task_a).await, "撤回后双队列都无任务 A");
     assert!(mailbox.has_task(task_b).await);
-    assert_eq!(mailbox.retract_task(task_a).await, 0, "重复撤回幂等");
+    assert_eq!(
+        mailbox.retract_task(task_a, chrono::Utc::now()).await,
+        0,
+        "重复撤回幂等"
+    );
 
     let (steers, origin) = mailbox.try_pull_steer(20).await;
     assert_eq!(steers, vec![text("plain-steer")]);
@@ -398,4 +409,63 @@ async fn plain_chat_turn_defers_task_steer() {
     let (batch, _) = mailbox.try_pull_turn_steer(20, None).await;
     assert_eq!(batch, vec![text("chat-steer")]);
     assert_eq!(mailbox.lens().await.0, 1, "普通对话轮不吞任务 steer");
+}
+
+#[tokio::test]
+async fn retract_task_only_removes_entries_at_or_before_cutoff() {
+    use crate::types::{InputOrigin, TaskId};
+
+    let mailbox = Mailbox::new();
+    let task_a = TaskId(7);
+    let task_b = TaskId(8);
+    let task_user = |id, body: &str| AgentInput::User {
+        content: vec![text(body)],
+        origin: Some(InputOrigin::Task {
+            task_id: id,
+            turn_seq: None,
+        }),
+    };
+
+    mailbox.push(task_user(task_a, "a-old-normal")).await;
+    mailbox
+        .push(AgentInput::Steer {
+            content: vec![text("a-old-steer")],
+            origin: Some(InputOrigin::Task {
+                task_id: task_a,
+                turn_seq: None,
+            }),
+        })
+        .await;
+    let cutoff = chrono::Utc::now();
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    mailbox.push(task_user(task_a, "a-new-normal")).await;
+    mailbox
+        .push(AgentInput::Steer {
+            content: vec![text("a-new-steer")],
+            origin: Some(InputOrigin::Task {
+                task_id: task_a,
+                turn_seq: None,
+            }),
+        })
+        .await;
+    mailbox.push(task_user(task_b, "b-normal")).await;
+
+    assert_eq!(
+        mailbox.retract_task(task_a, cutoff).await,
+        2,
+        "只撤水位前两件 A"
+    );
+    assert!(mailbox.has_task(task_a).await, "水位后新投的 A 信封仍保留");
+    assert!(mailbox.has_task(task_b).await);
+
+    let (steers, _) = mailbox.try_pull_steer(10).await;
+    assert_eq!(steers, vec![text("a-new-steer")]);
+    let queued = mailbox.try_pull(10).await;
+    assert_eq!(queued.len(), 2);
+    assert!(
+        matches!(&queued[0], AgentInput::User { content, .. } if text_of_user(content) == "a-new-normal")
+    );
+    assert!(
+        matches!(&queued[1], AgentInput::User { content, .. } if text_of_user(content) == "b-normal")
+    );
 }

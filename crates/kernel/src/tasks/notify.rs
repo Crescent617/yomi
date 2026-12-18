@@ -41,7 +41,7 @@ pub(super) enum OwnerNotice<'a> {
         note: &'a str,
         actor: &'static str,
     },
-    /// 非 owner 本人把 `review`/`blocked` 退回 `open` 时给有效 owner 的知会。
+    /// 非 owner 本人把 `review`/`blocked` 退回 `open` 且已实际投递给执行方后，给有效 owner 的知会。
     Reopen {
         body: &'a str,
         actor: &'static str,
@@ -145,15 +145,14 @@ impl TaskService {
     }
 
     /// 评论或状态操作是否来自当前绑定的执行方（含代表父会话行事的子代理，以及
-    /// 直接绑定的子代理会话本身）。旧客户端只传 `author=agent` 而无会话 id 时按
-    /// 执行方处理（这种调用几乎都来自任务轮内 shell；它没有 `done` 权，只能交
-    /// `review` 或写评论回报 owner）。
+    /// 直接绑定的子代理会话本身）。必须带有效会话 id；只传 `author=agent` 而无
+    /// 会话 id 的匿名调用方不算执行方（否则匿名身份反而比带会话的第三方 agent 权限大）。
     pub(super) fn is_assignee(task: &Task, caller: &ResolvedCaller) -> bool {
         if caller.author != LogAuthor::Agent {
             return false;
         }
         let Some(raw) = &caller.session else {
-            return true;
+            return false;
         };
         let bound = task.session_id.as_ref();
         bound == Some(raw) || bound == caller.actor.as_ref()
@@ -235,7 +234,11 @@ impl TaskService {
         steer: bool,
     ) -> Result<Task> {
         let session_id = self.session_for(task).await?;
-        let text = self.envelope(task, trigger.as_ref()).await?;
+        // `session_for` 可能新建了会话（首投未绑卡或原绑定会话被回收）：信封按实际
+        // 投递目标算绑定归属与 done 资格，不能拿入参里的旧 `session_id`。
+        let mut bound_task = task.clone();
+        bound_task.session_id = Some(session_id.clone());
+        let text = self.envelope(&bound_task, trigger.as_ref()).await?;
         let content = vec![ContentBlock::Text { text }];
         let origin = Some(InputOrigin::Task {
             task_id: task.id,
@@ -339,9 +342,10 @@ impl TaskService {
         Ok(id)
     }
 
-    /// 解析通知投递目标：显式 owner 存活用它；显式 owner 已不存在而 creator
-    /// 存活则回退给 creator（仍只发一个会话）；显式 owner 为空则用存活的 creator。
-    /// 都不存活返回 `None`（owner 不做空白重建：重建出的会话没有原渠道绑定与上下文）。
+    /// 解析通知投递目标（纯解析，不打 `warn!`——调用方含只读 `show`/`envelope`）：
+    /// 显式 owner 存活用它；显式 owner 已不存在时，回退给「存活、不等于该 owner、且
+    /// 不等于任务执行会话（自跳过目标）」的 creator；显式 owner 为空则用存活的 creator。
+    /// 都不满足返回 `None`（owner 不做空白重建：重建出的会话没有原渠道绑定与上下文）。
     pub(super) async fn resolve_notify_target(&self, task: &Task) -> Result<Option<NotifyTarget>> {
         if let Some(owner) = &task.owner_session_id {
             if self.sessions.get(owner).await?.is_some() {
@@ -351,10 +355,11 @@ impl TaskService {
                     fell_back_from: None,
                 }));
             }
-            tracing::warn!(task = %task.id, owner = %owner, "explicit owner session no longer exists");
             if let Some(creator) = &task.creator_session_id {
-                if creator != owner && self.sessions.get(creator).await?.is_some() {
-                    tracing::warn!(task = %task.id, creator = %creator, "falling back task notifications to creator");
+                if creator != owner
+                    && Some(creator) != task.session_id.as_ref()
+                    && self.sessions.get(creator).await?.is_some()
+                {
                     return Ok(Some(NotifyTarget {
                         session_id: creator.clone(),
                         is_explicit_owner: false,
@@ -379,8 +384,8 @@ impl TaskService {
     /// 向有效 owner 回报执行方的评论或状态变化（无任务 origin 的 `Steer`，
     /// 不污染 owner 的轮次账）。`caller_session` 传实际操作会话（`caller.session`，
     /// 不折算父会话——直绑子代理的任务操作者是子代理，owner 是它的父会话时仍应送达）。
-    /// 通知失败或目标不可达只记 `warn`（状态类断链另在账本留一条系统说明），
-    /// 不影响已落库的账本。
+    /// 通知目标不可达或投递通道失败只记 `warn`（`review`/`blocked` 状态类断链另在账本留
+    /// 一条系统说明），不影响已落库的账本。
     pub(super) async fn notify_owner(
         &self,
         task: &Task,
@@ -395,7 +400,12 @@ impl TaskService {
             }
         };
         let Some(target) = target else {
-            self.note_unreachable_owner(task, &notice).await;
+            self.note_unreachable_owner(
+                task,
+                &notice,
+                "没有存活的 owner/creator 会话（或回退目标即执行方自身）",
+            )
+            .await;
             return;
         };
         if Some(&target.session_id) == task.session_id.as_ref()
@@ -511,12 +521,20 @@ impl TaskService {
             AgentInput::steer(vec![ContentBlock::Text { text }]),
         ) {
             tracing::warn!(task = %task.id, owner = %target.session_id, "failed to notify owner: {e}");
+            let reason = format!("投递通道不可用：{e}");
+            self.note_unreachable_owner(task, &notice, &reason).await;
+        } else if target.fell_back_from.is_some() {
+            tracing::warn!(
+                task = %task.id,
+                owner = %target.session_id,
+                "explicit owner session missing: delivered task notification to fallback creator"
+            );
         }
     }
 
-    /// owner 不可达时在账本留一条系统说明（只针对交件/阻塞这类等人处理的断链），
+    /// 状态回报断链时在账本留一条系统说明（只针对交件/阻塞这类等人处理的断链），
     /// 打开面板或 `task show` 能直接看到为什么没人收到通知。
-    async fn note_unreachable_owner(&self, task: &Task, notice: &OwnerNotice<'_>) {
+    async fn note_unreachable_owner(&self, task: &Task, notice: &OwnerNotice<'_>, reason: &str) {
         if !notice.is_actionable_status() {
             return;
         }
@@ -525,7 +543,7 @@ impl TaskService {
             task.id,
             LogAuthor::System,
             format!(
-                "本次状态回报未推送给任何会话（没有存活的 owner/creator 会话）；请在面板处理，或用 `yomi task set-owner {} --session <会话>` 指定有效 owner。",
+                "本次状态回报未推送给任何会话（{reason}）；请在面板处理，或用 `yomi task set-owner {} --session <会话>` 指定有效 owner。",
                 task.id
             ),
         );
@@ -543,7 +561,15 @@ impl TaskService {
     /// 会话」，再加上当前绑定会话（兜底）。只动本任务，不误伤同会话其他任务。
     /// `stop_running = false` 用于 `review → done`（执行方交件后仍在写收尾话，
     /// 让它正常说完；`turn_ended` 仍按原轮 `completed` 收口）。
-    pub(super) async fn cancel_task_turn(&self, task: &Task, stop_running: bool) {
+    /// `exclude_session` 传发起本次状态变更的 `caller.session`（它自己的当前轮正执行
+    /// 这条 RPC，不自停）；子代理代父会话操作时只排除子代理自身，仍停父会话执行轮。
+    pub(super) async fn cancel_task_turn(
+        &self,
+        task: &Task,
+        stop_running: bool,
+        exclude_session: Option<&SessionId>,
+    ) {
+        let cutoff = chrono::Utc::now();
         let mut targets: Vec<SessionId> = match self.runtime() {
             Some(runtime) => runtime.cancel_targets(&task.id).await,
             None => Vec::new(),
@@ -554,6 +580,9 @@ impl TaskService {
             }
         }
         for session_id in targets {
+            if exclude_session.is_some_and(|ex| ex == &session_id) {
+                continue;
+            }
             if self
                 .input_bus
                 .publish(
@@ -561,6 +590,7 @@ impl TaskService {
                     AgentInput::CancelTask {
                         task_id: task.id,
                         stop_running,
+                        cutoff,
                     },
                 )
                 .is_err()
@@ -572,14 +602,18 @@ impl TaskService {
 
     /// 执行会话自己是否有 `done` 资格（与 `status done` 的 `can_done` 完全同口径：
     /// 子代理经 `actor` 匹配父会话 creator / 有效 owner）。
-    async fn session_can_done(&self, task: &Task, sid: &SessionId) -> Result<bool> {
-        let actor = match self.sessions.get(sid).await? {
+    async fn actor_of_session(&self, sid: &SessionId) -> Result<SessionId> {
+        Ok(match self.sessions.get(sid).await? {
             Some(info) => match (info.origin, info.parent_id) {
                 (SessionOrigin::Subagent, Some(parent)) => parent,
                 _ => sid.clone(),
             },
             None => sid.clone(),
-        };
+        })
+    }
+
+    async fn session_can_done(&self, task: &Task, sid: &SessionId) -> Result<bool> {
+        let actor = self.actor_of_session(sid).await?;
         let caller = ResolvedCaller {
             author: LogAuthor::Agent,
             session: Some(sid.clone()),
@@ -623,16 +657,22 @@ impl TaskService {
                     LogAuthor::Human => "人",
                     LogAuthor::System => "系统",
                     LogAuthor::Agent => {
+                        // `entry.session_id` 记实际操作会话；owner/creator 另比归属 `actor`，
+                        // 使直绑子代理自己的评论命中执行方、owner 子代理代发的评论仍标 owner。
+                        let entry_actor = match entry.session_id.as_ref() {
+                            Some(sid) => Some(self.actor_of_session(sid).await?),
+                            None => None,
+                        };
                         if entry.session_id.is_some()
                             && entry.session_id.as_ref() == task.session_id.as_ref()
                         {
                             "你（执行方）"
-                        } else if entry.session_id.is_some()
-                            && entry.session_id.as_ref() == task.effective_owner()
+                        } else if entry_actor.is_some()
+                            && entry_actor.as_ref() == task.effective_owner()
                         {
                             "owner"
-                        } else if entry.session_id.is_some()
-                            && entry.session_id.as_ref() == task.creator_session_id.as_ref()
+                        } else if entry_actor.is_some()
+                            && entry_actor.as_ref() == task.creator_session_id.as_ref()
                         {
                             "creator"
                         } else {

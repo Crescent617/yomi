@@ -200,6 +200,7 @@ pub(super) fn text_of(content: &[ContentBlock]) -> String {
         .join("")
 }
 
+/// 无会话匿名 `author=agent` 调用方：只走第三方只记账评论路径，不代表执行方。
 pub(super) fn agent_caller() -> Caller {
     Caller {
         session_id: None,
@@ -291,7 +292,7 @@ async fn human_comment_reopens_blocked_task() {
                 on: BlockedOn::Human,
                 reason: Some("选 A 还是 B".into()),
             },
-            agent_caller(),
+            Caller::default(),
         )
         .await
         .unwrap();
@@ -335,7 +336,7 @@ async fn done_closes_task_and_stops_running_turn() {
     assert_eq!(cancelled_session, session_id);
     assert!(matches!(
         input,
-        crate::agent::AgentInput::CancelTask { task_id, stop_running: true } if task_id == task.id
+        crate::agent::AgentInput::CancelTask { task_id, stop_running: true, .. } if task_id == task.id
     ));
 
     // 内存轮次尚未释放（agent 还在收尾）时仍算在跑；释放后即不在跑。
@@ -390,14 +391,14 @@ async fn closing_stops_the_turn_in_the_session_it_runs_in() {
     );
     assert!(matches!(
         input,
-        crate::agent::AgentInput::CancelTask { task_id, stop_running: true } if task_id == task.id
+        crate::agent::AgentInput::CancelTask { task_id, stop_running: true, .. } if task_id == task.id
     ));
     // 当前绑定会话也收到定向撤回（清掉可能还在排队的本任务信封）。
     let (bound, input) = h.next_input().await.expect("绑定会话也撤回本任务排队信封");
     assert_eq!(bound, new_session);
     assert!(matches!(
         input,
-        crate::agent::AgentInput::CancelTask { task_id, stop_running: true } if task_id == task.id
+        crate::agent::AgentInput::CancelTask { task_id, stop_running: true, .. } if task_id == task.id
     ));
 }
 
@@ -655,7 +656,7 @@ async fn list_marks_running_from_live_runtime_only() {
                 on: BlockedOn::Human,
                 reason: None,
             },
-            agent_caller(),
+            Caller::default(),
         )
         .await
         .unwrap();
@@ -763,7 +764,7 @@ async fn human_done_stops_the_turn_even_after_agent_commented() {
     assert_eq!(target, session_id);
     assert!(matches!(
         input,
-        crate::agent::AgentInput::CancelTask { task_id, stop_running: true } if task_id == task.id
+        crate::agent::AgentInput::CancelTask { task_id, stop_running: true, .. } if task_id == task.id
     ));
 }
 
@@ -1346,15 +1347,23 @@ type SaveHook =
 struct HookStore {
     inner: Arc<SqliteTaskStore>,
     fire_on: TaskStatus,
-    hook: Mutex<Option<SaveHook>>,
+    hooks: Mutex<std::collections::VecDeque<SaveHook>>,
 }
 
 impl HookStore {
     fn new(inner: Arc<SqliteTaskStore>, fire_on: TaskStatus, hook: SaveHook) -> Arc<Self> {
+        Self::with_hooks(inner, fire_on, vec![hook])
+    }
+
+    fn with_hooks(
+        inner: Arc<SqliteTaskStore>,
+        fire_on: TaskStatus,
+        hooks: Vec<SaveHook>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner,
             fire_on,
-            hook: Mutex::new(Some(hook)),
+            hooks: Mutex::new(hooks.into()),
         })
     }
 }
@@ -1396,9 +1405,7 @@ impl TaskStore for HookStore {
         expected_seq: i64,
     ) -> crate::types::Result<Option<Vec<i64>>> {
         let hook = if task.status == self.fire_on {
-            {
-                self.hook.lock().unwrap().take()
-            }
+            self.hooks.lock().unwrap().pop_front()
         } else {
             None
         };
@@ -1729,6 +1736,7 @@ async fn review_to_done_does_not_cancel_running_summary_turn() {
             crate::agent::AgentInput::CancelTask {
                 task_id,
                 stop_running,
+                ..
             } if task_id == task.id => {
                 assert!(!stop_running, "review → done 只撤排队信封，不停当前轮");
                 cancels += 1;
@@ -2173,4 +2181,294 @@ async fn envelope_includes_status_note_and_describes_real_notify_effects() {
         "{found}"
     );
     assert!(found.contains(&format!("yomi task show {}", self_owner_task.id)));
+}
+
+#[tokio::test]
+async fn comment_reopen_second_cas_conflict_saves_comment_once_and_does_not_deliver() {
+    let mut h = Harness::with_custom_store(|inner| {
+        let hooks: Vec<SaveHook> = vec![
+            Box::new(|inner| {
+                Box::pin(async move {
+                    let tasks = inner.list_tasks(&TaskFilter::default()).await.unwrap();
+                    inner
+                        .append_log(&crate::storage::TaskLog::comment(
+                            tasks[0].id,
+                            LogAuthor::Human,
+                            "第一次并发评论",
+                        ))
+                        .await
+                        .unwrap();
+                })
+            }),
+            Box::new(|inner| {
+                Box::pin(async move {
+                    let tasks = inner.list_tasks(&TaskFilter::default()).await.unwrap();
+                    inner
+                        .append_log(&crate::storage::TaskLog::comment(
+                            tasks[0].id,
+                            LogAuthor::Human,
+                            "第二次并发评论",
+                        ))
+                        .await
+                        .unwrap();
+                })
+            }),
+        ];
+        HookStore::with_hooks(inner, TaskStatus::Open, hooks)
+    })
+    .await;
+
+    let creator = h.seed_session().await;
+    let assignee = h.seed_session().await;
+    let task = h
+        .service
+        .create(NewTask {
+            title: "二次冲突".into(),
+            session_id: Some(assignee.clone()),
+            caller: Caller::from_session(Some(creator.clone())),
+            start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.next_input().await.unwrap();
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Review {
+                note: Some("交件".into()),
+            },
+            Caller::from_session(Some(assignee.clone())),
+        )
+        .await
+        .unwrap();
+    h.next_input().await.unwrap();
+
+    let err = h
+        .service
+        .comment(&task.id, "必须落库但不投递的退回")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("comment saved"), "{err}");
+    assert!(err.contains("changed concurrently"), "{err}");
+
+    let detail = h.service.show(&task.id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Review, "二次冲突不改状态");
+    assert_eq!(
+        detail
+            .log
+            .iter()
+            .filter(|e| e.body == "必须落库但不投递的退回" && e.kind == LogKind::Comment)
+            .count(),
+        1,
+        "失败事务回滚后只补落一次评论"
+    );
+    assert!(detail.log.iter().any(|e| e.body == "第一次并发评论"));
+    assert!(detail.log.iter().any(|e| e.body == "第二次并发评论"));
+    assert!(
+        h.next_input().await.is_none(),
+        "未解封成功不投递执行方，也不发 Reopen 知会"
+    );
+}
+
+#[tokio::test]
+async fn comment_reopen_concurrent_terminal_race_saves_comment_without_delivery() {
+    let mut h = Harness::with_custom_store(|inner| {
+        HookStore::new(
+            inner,
+            TaskStatus::Open,
+            Box::new(|inner| {
+                Box::pin(async move {
+                    let tasks = inner.list_tasks(&TaskFilter::default()).await.unwrap();
+                    let mut t = tasks[0].clone();
+                    let expected = inner.max_activity_seq(&t.id).await.unwrap();
+                    t.set_status(TaskStatus::Done);
+                    inner
+                        .save_status(
+                            &t,
+                            &[crate::storage::TaskLog::status(
+                                t.id,
+                                LogAuthor::Human,
+                                "done",
+                                "并发验收",
+                            )],
+                            expected,
+                        )
+                        .await
+                        .unwrap();
+                })
+            }),
+        )
+    })
+    .await;
+
+    let creator = h.seed_session().await;
+    let assignee = h.seed_session().await;
+    let task = h
+        .service
+        .create(NewTask {
+            title: "并发结案".into(),
+            session_id: Some(assignee.clone()),
+            caller: Caller::from_session(Some(creator.clone())),
+            start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.next_input().await.unwrap();
+    h.service
+        .status(
+            &task.id,
+            StatusChange::Review {
+                note: Some("交件".into()),
+            },
+            Caller::from_session(Some(assignee.clone())),
+        )
+        .await
+        .unwrap();
+    h.next_input().await.unwrap();
+
+    let returned = h
+        .service
+        .comment(&task.id, "撞上结案也要留下的评论")
+        .await
+        .expect("并发已结案降级为只落评论");
+    assert_eq!(returned.status, TaskStatus::Done);
+    let detail = h.service.show(&task.id).await.unwrap();
+    assert_eq!(detail.task.status, TaskStatus::Done);
+    assert_eq!(
+        detail
+            .log
+            .iter()
+            .filter(|e| e.body == "撞上结案也要留下的评论" && e.kind == LogKind::Comment)
+            .count(),
+        1
+    );
+    assert!(
+        h.next_input().await.is_none(),
+        "终态不投递也不发 owner 通知"
+    );
+}
+
+#[tokio::test]
+async fn set_owner_permission_guard_runs_before_same_value_idempotency() {
+    let mut h = Harness::new().await;
+    let creator = h.seed_session().await;
+    let assignee = h.seed_session().await;
+    let owner2 = h.seed_session().await;
+    let third = h.seed_session().await;
+    let task = h
+        .service
+        .create(NewTask {
+            title: "owner 守卫顺序".into(),
+            session_id: Some(assignee.clone()),
+            caller: Caller::from_session(Some(creator.clone())),
+            start: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(task.owner_session_id, None);
+
+    let exec_caller = || Caller::from_session(Some(assignee.clone()));
+    assert!(
+        h.service
+            .set_owner(&task.id, None, exec_caller())
+            .await
+            .is_err(),
+        "owner 已是 None 时未授权执行方传同值 None 也不能被幂等短路放行"
+    );
+
+    h.service
+        .set_owner(&task.id, Some(owner2.clone()), Caller::default())
+        .await
+        .unwrap();
+    h.next_input().await.unwrap(); // OwnerChanged 通知
+
+    assert!(h
+        .service
+        .set_owner(&task.id, Some(owner2.clone()), exec_caller())
+        .await
+        .is_err());
+    assert!(h
+        .service
+        .set_owner(
+            &task.id,
+            Some(owner2.clone()),
+            Caller::from_session(Some(third.clone()))
+        )
+        .await
+        .is_err());
+    assert!(
+        h.service
+            .set_owner(
+                &task.id,
+                Some(owner2.clone()),
+                Caller::from_session(Some(owner2.clone()))
+            )
+            .await
+            .is_ok(),
+        "有权限的当前 owner 同值设置仍允许幂等通过"
+    );
+}
+
+#[tokio::test]
+async fn subagent_cancelling_parent_bound_task_stops_parent_turn_not_subagent() {
+    let mut h = Harness::new().await;
+    let parent = h.seed_session().await;
+    let sub = crate::types::SessionId::new_subagent();
+    h.sessions
+        .create(crate::storage::NewSession {
+            parent_id: Some(parent.clone()),
+            origin: crate::storage::SessionOrigin::Subagent,
+            ..crate::storage::NewSession::new(sub.clone())
+        })
+        .await
+        .unwrap();
+
+    let task = h
+        .service
+        .create(NewTask {
+            title: "父会话绑定子代理取消".into(),
+            session_id: Some(parent.clone()),
+            caller: Caller::from_session(Some(parent.clone())),
+            start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    h.next_input().await.unwrap(); // 首投
+    h.start_turn(&task.id, &parent).await;
+
+    let cancelled = h
+        .service
+        .status(
+            &task.id,
+            StatusChange::Cancelled {
+                note: Some("子代理代为取消".into()),
+            },
+            Caller::from_session(Some(sub.clone())),
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled.status, TaskStatus::Cancelled);
+
+    let mut cancel_to_parent = 0;
+    while let Some((sid, input)) = h.next_input().await {
+        if let crate::agent::AgentInput::CancelTask {
+            task_id,
+            stop_running,
+            ..
+        } = input
+        {
+            assert_eq!(task_id, task.id);
+            assert!(stop_running, "cancelled 要停在跑轮");
+            assert_eq!(sid, parent, "CancelTask 应发给父会话而不是子代理自身");
+            cancel_to_parent += 1;
+        } else {
+            panic!("unexpected non-CancelTask input after cancel");
+        }
+    }
+    assert_eq!(cancel_to_parent, 1, "父会话收到一次定向取消");
 }

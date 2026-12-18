@@ -221,9 +221,9 @@ pub struct TaskSummary {
     pub task: Task,
     #[serde(default)]
     pub last: Option<TaskLog>,
-    /// 最近一轮的历史账状态：未收口 = `Some(TurnStarted)`；已收口 =
-    /// `Some(TurnEnded)`；从没跑过 = `None`。界面判断「跑过但没结案」看它，
-    /// 不能看 `last`（轮内 agent 可能刚写过评论），也不能当「在跑」（看 `running`）。
+    /// 最近一条轮次开关日志的类型（未收口 `Some(TurnStarted)` / 已收口
+    /// `Some(TurnEnded)` / 没跑过 `None`）。C5 移除「跑过没结案」黄标后前端已不读它，
+    /// 作为兼容字段保留（wire 36 内不删字段）；判断「在跑」看 `running`。
     #[serde(default)]
     pub last_turn: Option<LogKind>,
     /// 「正在做」= 内存中有活跃 agent 持有该任务的轮次（[`super::TaskRuntime`]），
@@ -253,8 +253,10 @@ pub struct TaskDetail {
     /// 显式 `owner_session_id` 指向的会话已不存在（`owner_session_id` 非空且查不到会话）。
     #[serde(default)]
     pub owner_session_missing: bool,
-    /// 当前实际会接收通知的会话（显式 owner 存活时为它；缺失回退 creator 时为 creator；
-    /// 为 `None` 表示通知不会推给任何会话）。
+    /// `resolve_notify_target` 解析出的通知目标（显式 owner 存活时为它；显式 owner 缺失
+    /// 且回退 creator 存活、非执行方自身时为 creator；无显式 owner 时为存活 creator）。
+    /// 为 `None` 表示显式 owner 缺失且无可回退的 creator；若该值等于 `task.session_id`
+    /// （无显式 owner 的自派卡），`notify_owner` 按自跳过不另发通知。
     #[serde(default)]
     pub resolved_owner_session_id: Option<SessionId>,
     /// 当前在内存中持有本任务活跃轮次的会话（通常一个；改绑后旧轮未结束时可能有多个）。
@@ -543,7 +545,7 @@ impl TaskService {
                 let mut task = self.require_task(id).await?;
                 if task.is_terminal() {
                     let mut entry = TaskLog::comment(task.id, caller.author, body);
-                    entry.session_id = caller.actor.clone();
+                    entry.session_id = caller.session.clone();
                     self.store.append_log(&entry).await?;
                     self.notify_changed(task.id);
                     return Ok(task);
@@ -562,7 +564,7 @@ impl TaskService {
                 );
 
                 let mut comment_entry = TaskLog::comment(task.id, caller.author, body);
-                comment_entry.session_id = caller.actor.clone();
+                comment_entry.session_id = caller.session.clone();
 
                 if reopen {
                     task.set_status(TaskStatus::Open);
@@ -579,7 +581,7 @@ impl TaskService {
                             let latest = self.require_task(id).await?;
                             if latest.is_terminal() {
                                 let mut entry = TaskLog::comment(task.id, caller.author, body);
-                                entry.session_id = caller.actor.clone();
+                                entry.session_id = caller.session.clone();
                                 self.store.append_log(&entry).await?;
                                 self.notify_changed(latest.id);
                                 return Ok(latest);
@@ -606,9 +608,12 @@ impl TaskService {
         };
 
         if to_assignee {
+            let delivered = self
+                .deliver(&task, Some(Trigger { seq, body }), true)
+                .await?;
             if reopened {
-                // 跨角色干预（非有效 owner 本人退回）知会有效 owner；`notify_owner`
-                // 自跳过 owner==操作者或 owner==执行方，日常不广播。
+                // 跨角色干预（非有效 owner 本人退回）且已实际投递后知会有效 owner；
+                // `notify_owner` 自跳过 owner==操作者或 owner==执行方，日常不广播。
                 self.notify_owner(
                     &task,
                     caller.session.as_ref(),
@@ -616,7 +621,7 @@ impl TaskService {
                 )
                 .await;
             }
-            return self.deliver(&task, Some(Trigger { seq, body }), true).await;
+            return Ok(delivered);
         }
         if report_to_owner {
             self.notify_owner(
@@ -798,7 +803,7 @@ impl TaskService {
         });
         let actor = Self::actor_label(caller.author, is_assignee, is_owner, is_creator);
         let mut entry = TaskLog::status(task.id, caller.author, label.clone(), note.clone());
-        entry.session_id = caller.actor.clone();
+        entry.session_id = caller.session.clone();
         // 终态守卫 + 非轮次日志 CAS 都在 SQL 里：并发结案或读快照后落地的评论/
         // 解封都不会被晚到的状态盖掉。
         let Some(seqs) = self
@@ -819,17 +824,16 @@ impl TaskService {
         };
 
         // 先落库再通知：通知失败最多留下一轮在跑或漏一次提醒，账上不会
-        // 出现「说结案了但没落库」。执行方自己报 done 时它的轮次正要正常
-        // 结束，替它发取消会把结局改写成 cancelled。
+        // 出现「说结案了但没落库」。向除 caller 自身所在会话外的目标发定向取消，
+        // 既不在调用方自己的 RPC 轮里自停，也能在子代理代父会话结案时停掉父会话执行轮。
         self.notify_changed(task.id);
         if task.is_terminal() {
-            if !is_assignee {
-                // `review → done` 只撤回排队信封，不停正在写收尾话的执行轮；
-                // 其他非执行方结案才停当前属于本任务的在跑轮。
-                let stop_running = !(prior_status == TaskStatus::Review
-                    && matches!(change, StatusChange::Done { .. }));
-                self.cancel_task_turn(&task, stop_running).await;
-            }
+            // `review → done` 只撤回排队信封，不停正在写收尾话的执行轮；
+            // 其他结案停当前属于本任务且在签发水位前已认领的在跑轮。
+            let stop_running = !(prior_status == TaskStatus::Review
+                && matches!(change, StatusChange::Done { .. }));
+            self.cancel_task_turn(&task, stop_running, caller.session.as_ref())
+                .await;
             self.notify_owner(
                 &task,
                 caller.session.as_ref(),
@@ -872,22 +876,24 @@ impl TaskService {
                         (None, None) => "继续处理。".to_string(),
                     };
                     let body = if note.is_empty() { &fallback } else { &note };
-                    // 非 owner 本人解封时知会有效 owner（自跳过由 notify_owner 处理）。
-                    self.notify_owner(
-                        &task,
-                        caller.session.as_ref(),
-                        OwnerNotice::Reopen { body, actor },
-                    )
-                    .await;
                     // 已在跑本任务轮的会话（如执行方自解封）不往自己当前轮塞重复信封；
                     // 其余一律 Steer（同评论解封：唤醒 sleep、空闲独立起轮、忙时纠偏）。
                     let already_running_here = caller.session.as_ref().is_some_and(|sid| {
                         self.runtime().and_then(|r| r.running_task_of(sid)) == Some(task.id)
                     });
                     if !already_running_here {
-                        return self
+                        // 实际投递成功后再知会 owner，避免投递失败时发出「已重新投给执行方」的失实知会。
+                        let delivered = self
                             .deliver(&task, Some(Trigger { seq: seqs[0], body }), true)
-                            .await;
+                            .await?;
+                        // 非 owner 本人解封时知会有效 owner（自跳过由 notify_owner 处理）。
+                        self.notify_owner(
+                            &task,
+                            caller.session.as_ref(),
+                            OwnerNotice::Reopen { body, actor },
+                        )
+                        .await;
+                        return Ok(delivered);
                     }
                 }
                 _ => {}
