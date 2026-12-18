@@ -576,6 +576,7 @@ pub(crate) async fn deliver_reply(
     mid_run_split: bool,
     session_id: &SessionId,
     kind: SettleKind<'_>,
+    origin: Option<&crate::types::InputOrigin>,
     kernel: &std::sync::Weak<Kernel>,
 ) -> Option<String> {
     // Doc-comment sessions have no chat surface at all — the reply goes
@@ -615,10 +616,15 @@ pub(crate) async fn deliver_reply(
         // message carrying the reply — same landing path as mid-run posts.
         // Scan every text of the run, not just the body: a mention left
         // in the collapsed process panel must still ping.
+        //
+        // TaskNotice（任务验收/进展通知轮）同样强制新发消息：原地改卡只
+        // PATCH 不触发飞书新消息提醒，owner 的验收结论容易被人漏看；冻结
+        // 原状态卡（freeze 不贴 DONE 表情）并新发回复，也不污染上一条真人消息。
+        let is_task_notice = matches!(origin, Some(crate::types::InputOrigin::TaskNotice { .. }));
         let has_mention = reply
             .as_ref()
             .is_some_and(|r| r.all_texts().any(crate::channels::utils::contains_mention));
-        if (mid_run_split && obs.has_mid_run_posts(session_id)) || has_mention {
+        if is_task_notice || (mid_run_split && obs.has_mid_run_posts(session_id)) || has_mention {
             // The reply lands as a new message below the user's mid-run
             // posts, carrying the run trace; the status card then freezes
             // in place as a terminal receipt. Flush first and freeze with

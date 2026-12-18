@@ -1115,6 +1115,11 @@ impl TaskService {
                 "task {task_id} is in review; reopen it before starting a turn"
             )));
         }
+        if task.status == TaskStatus::Blocked {
+            return Err(KernelError::Task(format!(
+                "task {task_id} is blocked; reopen it before starting a turn"
+            )));
+        }
         self.append_turn_started(task_id, session_id).await
     }
 
@@ -1143,6 +1148,30 @@ impl TaskService {
             self.notify_changed(*task_id);
         }
         Ok(written)
+    }
+
+    /// 暂停态（`review`/`blocked`）丢弃迟到排队输入时在账本留一条系统说明：
+    /// 面板时间线与下一次解封投递的信封（最近评论段）都能看到「有条输入被跳过」，
+    /// 而不是只落在 daemon 日志里。同一来源的连续 steer 在 mailbox 里已合并成
+    /// 一批，每次拒开轮只调一次，天然按批去重。
+    async fn note_skipped_queued_input(&self, task_id: &TaskId, status: TaskStatus) {
+        let label = match status {
+            TaskStatus::Review => "review（待验收）",
+            TaskStatus::Blocked => "blocked（阻塞中）",
+            _ => return,
+        };
+        let body = format!(
+            "一条排队中的任务输入因任务处于 {label}，未执行（已跳过开轮）；如需处理请查看后重发，或由 owner/人通过评论或 `status open` 解封。"
+        );
+        if let Err(e) = self
+            .store
+            .append_log(&TaskLog::comment(*task_id, LogAuthor::System, body))
+            .await
+        {
+            tracing::warn!(task = %task_id, "failed to log skipped queued input note: {e}");
+        } else {
+            self.notify_changed(*task_id);
+        }
     }
 
     /// 启动对账：daemon 起来时，`before` 之前开始、至今没结束的轮次补一条
@@ -1197,8 +1226,9 @@ impl TurnTracker for TaskService {
                 tracing::warn!(task = %task_id, %session_id, status = %task.status.as_str(), "drop queued task input: task is closed");
                 super::TurnStart::Closed
             }
-            Ok(task) if task.status == TaskStatus::Review => {
-                tracing::warn!(task = %task_id, %session_id, "drop queued task input: task is in review");
+            Ok(task) if matches!(task.status, TaskStatus::Review | TaskStatus::Blocked) => {
+                tracing::warn!(task = %task_id, %session_id, status = %task.status.as_str(), "drop queued task input: task is paused");
+                self.note_skipped_queued_input(task_id, task.status).await;
                 super::TurnStart::Closed
             }
             Ok(_) => match self.append_turn_started(task_id, session_id).await {

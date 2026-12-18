@@ -485,6 +485,7 @@ impl Agent {
             data_dir: self.shared.data_dir.clone(),
             session_id: self.session_id.0.to_string(),
             turn: self.current_turn.clone(),
+            turn_origin: self.turn_origin.clone(),
             max_tool_output_length: self.max_tool_output_length,
         }
     }
@@ -666,6 +667,7 @@ struct RunSingleToolParams {
     data_dir: std::path::PathBuf,
     session_id: String,
     turn: Option<Arc<crate::agent::Turn>>,
+    turn_origin: Option<crate::types::InputOrigin>,
     max_tool_output_length: usize,
 }
 
@@ -713,6 +715,7 @@ async fn run_single_tool(p: RunSingleToolParams) -> ToolExecutionResult {
         .with_cancel_token(Some(p.cancel_token));
     ctx.message_id = p.message_id.clone();
     ctx.turn = p.turn;
+    ctx.turn_origin = p.turn_origin;
     ctx.max_tool_output_length = p.max_tool_output_length;
 
     let self_manages_truncation = p

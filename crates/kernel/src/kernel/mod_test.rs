@@ -2613,3 +2613,137 @@ async fn done_then_immediate_reopen_delivers_every_reopen_envelope() {
 
     kernel.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn task_notice_turn_skips_task_ledger_and_ignores_cancel_task() {
+    use crate::agent::AgentInput;
+    use crate::event::{AgentEvent, Event, StopReason};
+    use crate::provider::ModelConfig;
+    use crate::tasks::NewTask;
+    use crate::types::{InputOrigin, TaskId};
+
+    let gate = std::sync::Arc::new(FirstRequestGate::default());
+    let addr = scripted_llm_server_gated(|_, _| Some(SSE_OK), Some(std::sync::Arc::clone(&gate)))
+        .await
+        .0;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut config = crate::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        ..Default::default()
+    };
+    config.models.clear();
+    config.models.push(ModelConfig {
+        name: "stub".to_string(),
+        model_id: "stub".to_string(),
+        endpoint: format!("http://{addr}"),
+        api_key: "stub".to_string(),
+        context_window: 128_000,
+        ..ModelConfig::default()
+    });
+    config.agent.default_model = "stub".to_string();
+    config.finalize();
+
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
+    kernel.start();
+
+    let sid = kernel
+        .create_session(super::CreateSessionInput {
+            origin: crate::storage::SessionOrigin::User,
+            project_id: None,
+            working_dir: Some(tmp.path().to_path_buf()),
+            auto_approve_level: None,
+            tool_blocklist: Vec::new(),
+            model_key: None,
+            context_window: None,
+        })
+        .await
+        .unwrap();
+    let task = kernel
+        .task_create(NewTask {
+            title: "通知隔离任务".into(),
+            owner_session_id: Some(sid.clone()),
+            start: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let mut events = kernel.subscribe_session_events(&sid);
+    kernel
+        .input_bus
+        .publish(
+            sid.clone(),
+            AgentInput::Steer {
+                content: vec![ContentBlock::Text {
+                    text: "[task notice] 请验收".into(),
+                }],
+                origin: Some(InputOrigin::TaskNotice { task_id: task.id }),
+            },
+        )
+        .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified())
+        .await
+        .expect("notice turn reached LLM request");
+
+    // 通知轮在跑期间：不占任务 running、不记 turn_started、不进 running_sessions。
+    let detail = kernel.tasks().show(&task.id).await.unwrap();
+    assert_eq!(detail.turns, 0, "TaskNotice 不写 turn_started 账");
+    assert!(
+        !detail.running && detail.running_sessions.is_empty(),
+        "{detail:?}"
+    );
+    assert!(detail
+        .log
+        .iter()
+        .all(|l| l.kind != crate::storage::LogKind::TurnStarted));
+
+    // 即使直接往该会话发 stop_running=true 的 CancelTask，也不停通知轮。
+    kernel
+        .input_bus
+        .publish(
+            sid.clone(),
+            AgentInput::CancelTask {
+                task_id: task.id,
+                stop_running: true,
+                cutoff: chrono::Utc::now(),
+            },
+        )
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    gate.release.notify_one();
+
+    let mut saw_stopped = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        let Ok(Some((_sid, env))) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), events.recv()).await
+        else {
+            break;
+        };
+        if let Event::Agent(AgentEvent::Lifecycle {
+            state: crate::event::AgentStatus::Stopped { reason, origin },
+        }) = &env.event
+        {
+            assert!(
+                matches!(reason, StopReason::Completed { .. }),
+                "通知轮未被 CancelTask 打断，正常完成：{reason:?}"
+            );
+            assert_eq!(origin, &Some(InputOrigin::TaskNotice { task_id: task.id }));
+            saw_stopped = true;
+            break;
+        }
+    }
+    assert!(saw_stopped, "通知轮正常发出 Stopped 事件");
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    let after = kernel.tasks().show(&task.id).await.unwrap();
+    assert_eq!(after.turns, 0, "通知轮收尾也不写 turn_started/turn_ended");
+    assert!(after
+        .log
+        .iter()
+        .all(|l| l.kind != crate::storage::LogKind::TurnEnded));
+    assert!(!after.running);
+    let _ = TaskId(0);
+    kernel.stop().await;
+}

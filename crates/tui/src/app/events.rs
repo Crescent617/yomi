@@ -286,79 +286,99 @@ impl Model {
                         AgentStatus::Running => {
                             // Agent started - could show in status bar if needed
                         }
-                        AgentStatus::Stopped { reason, .. } => match reason {
-                            StopReason::Completed { finish_reason } => {
-                                match finish_reason {
-                                    Some(FinishReason::MaxTokens) => {
-                                        self.stop_streaming(StreamingStatus::Failed);
-                                        self.show_error_message(
-                                            "Response truncated: max tokens reached",
-                                        );
-                                    }
-                                    Some(FinishReason::ContentFilter) => {
-                                        self.stop_streaming(StreamingStatus::Failed);
-                                        self.show_error_message(
-                                            "Response blocked: content filter triggered",
-                                        );
-                                    }
-                                    _ => {
-                                        if self.state.is_streaming {
-                                            self.finalize_assistant_message();
-                                            self.stop_streaming(StreamingStatus::Completed);
+                        AgentStatus::Stopped { reason, origin } => {
+                            // TaskNotice 是任务发给 owner 的内部通知回合：照常做 UI
+                            // 收尾，但不弹桌面通知（任务可能刚交 review 或报 blocked，
+                            // 避免「Task completed」误导；owner 回复走渠道新消息）。
+                            let is_task_notice = matches!(
+                                origin,
+                                Some(kernel::types::InputOrigin::TaskNotice { .. })
+                            );
+                            match reason {
+                                StopReason::Completed { finish_reason } => {
+                                    match finish_reason {
+                                        Some(FinishReason::MaxTokens) => {
+                                            self.stop_streaming(StreamingStatus::Failed);
+                                            self.show_error_message(
+                                                "Response truncated: max tokens reached",
+                                            );
+                                        }
+                                        Some(FinishReason::ContentFilter) => {
+                                            self.stop_streaming(StreamingStatus::Failed);
+                                            self.show_error_message(
+                                                "Response blocked: content filter triggered",
+                                            );
+                                        }
+                                        _ => {
+                                            if self.state.is_streaming {
+                                                self.finalize_assistant_message();
+                                                self.stop_streaming(StreamingStatus::Completed);
+                                            }
                                         }
                                     }
+                                    let message = "😸 Task completed";
+                                    if !is_task_notice {
+                                        self.send_desktop_notification("Yomi", message);
+                                    }
+                                    self.show_notification(
+                                        &crate::components::info_bar::Notification::success(
+                                            message, 5000,
+                                        ),
+                                    );
+                                    self.state.should_redraw = true;
                                 }
-                                let message = "😸 Task completed";
-                                self.send_desktop_notification("Yomi", message);
-                                self.show_notification(
-                                    &crate::components::info_bar::Notification::success(
-                                        message, 5000,
-                                    ),
-                                );
-                                self.state.should_redraw = true;
-                            }
-                            StopReason::Cancelled { operation } => {
-                                // Cancelled - no desktop notification, just update UI
-                                let message = operation.map_or_else(
-                                    || " Cancelled".to_string(),
-                                    |op| format!(" Cancelled: {op}"),
-                                );
-                                self.handle_streaming_error(StreamingStatus::Cancelled, message);
-                            }
-                            StopReason::Shutdown => {
-                                // daemon 关停打断——同取消的 UI 收尾，文案可辨。
-                                self.handle_streaming_error(
-                                    StreamingStatus::Cancelled,
-                                    " Interrupted: daemon shutdown".to_string(),
-                                );
-                            }
-                            StopReason::Failed { error } => {
-                                let message = format!(" Task failed: {error}");
-                                self.send_desktop_notification("Yomi - Error", &message);
-                                self.handle_streaming_error(
-                                    StreamingStatus::Failed,
-                                    format!("Agent error: {error}"),
-                                );
-                            }
-                            StopReason::MaxIterations { reached } => {
-                                let message = format!(" Max iterations reached ({reached})");
-                                self.send_desktop_notification("Yomi - Stopped", &message);
-                                self.handle_streaming_error(
-                                    StreamingStatus::MaxIterations,
-                                    format!("Reached maximum iterations ({reached})"),
-                                );
-                            }
-                            StopReason::ToolLoop { tool, count } => {
-                                let message = format!(" Tool loop: `{tool}` ×{count}");
-                                self.send_desktop_notification("Yomi - Stopped", &message);
-                                self.handle_streaming_error(
+                                StopReason::Cancelled { operation } => {
+                                    // Cancelled - no desktop notification, just update UI
+                                    let message = operation.map_or_else(
+                                        || " Cancelled".to_string(),
+                                        |op| format!(" Cancelled: {op}"),
+                                    );
+                                    self.handle_streaming_error(
+                                        StreamingStatus::Cancelled,
+                                        message,
+                                    );
+                                }
+                                StopReason::Shutdown => {
+                                    // daemon 关停打断——同取消的 UI 收尾，文案可辨。
+                                    self.handle_streaming_error(
+                                        StreamingStatus::Cancelled,
+                                        " Interrupted: daemon shutdown".to_string(),
+                                    );
+                                }
+                                StopReason::Failed { error } => {
+                                    let message = format!(" Task failed: {error}");
+                                    if !is_task_notice {
+                                        self.send_desktop_notification("Yomi - Error", &message);
+                                    }
+                                    self.handle_streaming_error(
+                                        StreamingStatus::Failed,
+                                        format!("Agent error: {error}"),
+                                    );
+                                }
+                                StopReason::MaxIterations { reached } => {
+                                    let message = format!(" Max iterations reached ({reached})");
+                                    if !is_task_notice {
+                                        self.send_desktop_notification("Yomi - Stopped", &message);
+                                    }
+                                    self.handle_streaming_error(
+                                        StreamingStatus::MaxIterations,
+                                        format!("Reached maximum iterations ({reached})"),
+                                    );
+                                }
+                                StopReason::ToolLoop { tool, count } => {
+                                    let message = format!(" Tool loop: `{tool}` ×{count}");
+                                    if !is_task_notice {
+                                        self.send_desktop_notification("Yomi - Stopped", &message);
+                                    }
+                                    self.handle_streaming_error(
                                     StreamingStatus::Failed,
                                     format!(
                                         "Tool loop detected: `{tool}` repeated with identical results (×{count})"
                                     ),
                                 );
+                                }
                             }
-                        },
+                        }
                     }
                 }
                 // Error events - recoverable or non-recoverable

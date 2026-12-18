@@ -510,10 +510,16 @@ export type StopReason =
   | { tool_loop: { tool: string; count: number } }
   | { completed: { finish_reason?: string | null } };
 
+export type InputOrigin =
+  | { cron: { job_id: string } }
+  | { task: { task_id: number; turn_seq?: number | null } }
+  | { task_notice: { task_id: number } };
+
 export interface AgentLifecycleStopped {
   state: {
     stopped: {
       reason: StopReason;
+      origin?: InputOrigin | null;
     };
   };
 }
