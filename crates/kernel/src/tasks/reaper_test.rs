@@ -283,3 +283,100 @@ async fn a_late_stopped_event_closes_its_own_turn_only() {
     assert_eq!(detail.turns, 2);
     shutdown.cancel();
 }
+
+#[tokio::test]
+async fn stopped_with_task_notice_origin_does_not_close_task_turn() {
+    let service = service().await;
+    let task = service
+        .create(NewTask {
+            title: "任务A".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let other = service
+        .create(NewTask {
+            title: "对照任务B".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let session = crate::types::SessionId::new();
+    service
+        .record_turn_started(&task.id, &session)
+        .await
+        .unwrap();
+    service
+        .record_turn_started(&other.id, &session)
+        .await
+        .unwrap();
+
+    let event_bus = Arc::new(EventBus::new());
+    let shutdown = CancellationToken::new();
+    spawn_turn_reaper(Arc::clone(&service), &event_bus, shutdown.clone());
+
+    // 依次发 TaskNotice、None、正常 Task 共三条 Stopped，第三条作 FIFO 水位线：
+    // 订阅通道有序，等第三条（对照任务）结算落库即可确定前两条已被 reaper 处理且跳过。
+    let other_turn_seq = service
+        .show(&other.id)
+        .await
+        .unwrap()
+        .log
+        .iter()
+        .find(|l| l.kind == LogKind::TurnStarted)
+        .map(|l| l.seq);
+    for origin in [
+        Some(InputOrigin::TaskNotice { task_id: task.id }),
+        None,
+        Some(InputOrigin::Task {
+            task_id: other.id,
+            turn_seq: other_turn_seq,
+        }),
+    ] {
+        event_bus
+            .publish(
+                session.clone(),
+                Envelope::new(
+                    session.clone(),
+                    Event::Agent(AgentEvent::Lifecycle {
+                        state: AgentStatus::Stopped {
+                            reason: StopReason::Completed {
+                                finish_reason: None,
+                            },
+                            origin,
+                        },
+                    }),
+                ),
+            )
+            .unwrap();
+    }
+
+    for _ in 0..50 {
+        if service
+            .show(&other.id)
+            .await
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l.kind == LogKind::TurnEnded)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        service
+            .show(&other.id)
+            .await
+            .unwrap()
+            .log
+            .iter()
+            .any(|l| l.kind == LogKind::TurnEnded),
+        "对照任务轮次应正常收口"
+    );
+    let a_log = service.show(&task.id).await.unwrap().log;
+    assert!(
+        !a_log.iter().any(|l| l.kind == LogKind::TurnEnded),
+        "TaskNotice 或无 origin 的 Stopped 不得结算任务轮次：{a_log:?}"
+    );
+}

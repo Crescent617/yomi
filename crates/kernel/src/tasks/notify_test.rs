@@ -67,7 +67,10 @@ pub(super) fn assert_steer_to(
     let AgentInput::Steer { content, origin } = input else {
         panic!("expected Steer");
     };
-    assert_eq!(origin, None, "回报 creator 不挂任务 origin，不污染其轮次账");
+    assert!(
+        matches!(origin, Some(InputOrigin::TaskNotice { .. })),
+        "owner 通知挂 TaskNotice origin（不记任务轮次账、可过滤完成信号），实际 {origin:?}"
+    );
     text_of(&content)
 }
 
@@ -1401,7 +1404,7 @@ async fn b2_cross_role_comment_reopen_notifies_effective_owner_without_loop() {
             assert!(text.contains("creator 退回改 X"), "{text}");
             to_assignee += 1;
         } else if sid == owner {
-            assert_eq!(origin, None);
+            assert!(matches!(origin, Some(InputOrigin::TaskNotice { .. })));
             assert!(
                 text.contains("状态 → open") && text.contains("creator 退回改 X"),
                 "{text}"
@@ -1822,7 +1825,7 @@ async fn status_open_while_already_running_skips_delivery_and_reopen_notice() {
         .await
         .unwrap();
     while h.next_input().await.is_some() {}
-    h.start_turn(&task.id, &assignee).await;
+    // 第一个 h.start_turn 开的轮仍在跑（模拟执行方在自己轮内报 blocked 再自解封）。
 
     h.service
         .status(

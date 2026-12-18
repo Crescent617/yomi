@@ -1,6 +1,11 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { sessionState, streamingMessages } from "./state.svelte";
-import { createSessionState } from "./session";
+import { createSessionState, sendDesktopNotification } from "./session";
+
+vi.mock("./session", async (importOriginal) => {
+  const mod = await importOriginal<typeof import("./session")>();
+  return { ...mod, sendDesktopNotification: vi.fn() };
+});
 import { isActiveSessionPhase } from "./session-phase";
 import {
   buildDisplayItems,
@@ -413,4 +418,74 @@ describe("run output accumulation", () => {
     handleEvent(sessionId, "chunk-1-retry", textChunk("m1b", 40));
     expect(session.out_stream?.text).toBe(40);
   });
+});
+
+describe("Stopped desktop notifications and origin", () => {
+  const stopCases: { label: string; reason: Record<string, unknown> }[] = [
+    { label: "completed", reason: { completed: {} } },
+    { label: "cancelled", reason: { cancelled: {} } },
+    { label: "failed", reason: { failed: { error: "boom" } } },
+    { label: "max_iterations", reason: { max_iterations: { reached: 3 } } },
+    {
+      label: "tool_loop",
+      reason: { tool_loop: { tool: "bash", count: 3 } },
+    },
+  ];
+
+  test.each(stopCases)(
+    "TaskNotice $label flushes state without desktop toast",
+    ({ label, reason }) => {
+      vi.mocked(sendDesktopNotification).mockClear();
+      const sessionId = `task-notice-${label}`;
+      const session = createSessionState({ id: sessionId });
+      sessionState.sessions.push(session);
+      streamingMessages[sessionId] = [];
+      handleEvent(sessionId, "running", {
+        agent: { lifecycle: { state: "running" } },
+      });
+      handleEvent(sessionId, "chunk", {
+        model: {
+          chunk: { message_id: `m-${label}`, content: { text: "验收结论" } },
+        },
+      });
+
+      handleEvent(sessionId, "stopped", {
+        agent: {
+          lifecycle: {
+            state: {
+              stopped: {
+                reason,
+                origin: { task_notice: { task_id: 12 } },
+              },
+            },
+          },
+        },
+      });
+
+      expect(sendDesktopNotification).not.toHaveBeenCalled();
+      expect(session.phase).toBe("idle");
+      expect(session.messages.some((m) => m.id === `m-${label}`)).toBe(true);
+    },
+  );
+
+  test.each(stopCases)(
+    "ordinary $label turn still sends its desktop notification",
+    ({ label, reason }) => {
+      vi.mocked(sendDesktopNotification).mockClear();
+      const sessionId = `ordinary-${label}`;
+      const session = createSessionState({ id: sessionId });
+      sessionState.sessions.push(session);
+      streamingMessages[sessionId] = [];
+
+      handleEvent(sessionId, "stopped", {
+        agent: {
+          lifecycle: {
+            state: { stopped: { reason, origin: null } },
+          },
+        },
+      });
+
+      expect(sendDesktopNotification).toHaveBeenCalledTimes(1);
+    },
+  );
 });

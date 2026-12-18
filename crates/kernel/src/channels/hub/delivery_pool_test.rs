@@ -10,8 +10,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use tokio::sync::mpsc as tokio_mpsc;
 
 /// 极简 adapter：只记录 `send_message` 的文本（typing 用默认 no-op）。
+#[derive(Default)]
 struct MockAdapter {
     sent: tokio::sync::Mutex<Vec<String>>,
+    direct_cards: tokio::sync::Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -44,6 +46,15 @@ impl PlatformAdapter for MockAdapter {
             .unwrap_or_default();
         self.sent.lock().await.push(text);
         Ok(Some("m-1".into()))
+    }
+
+    async fn send_direct_card(
+        &self,
+        _user_id: &str,
+        card_json: &str,
+    ) -> Result<Option<String>, ChannelError> {
+        self.direct_cards.lock().await.push(card_json.to_string());
+        Ok(Some("dm-card-1".into()))
     }
 }
 
@@ -84,6 +95,7 @@ async fn actor_delivers_reply_on_stopped() {
 
     let adapter = Arc::new(MockAdapter {
         sent: tokio::sync::Mutex::new(Vec::new()),
+        direct_cards: tokio::sync::Mutex::new(Vec::new()),
     });
     let mut config = ChannelConfig {
         name: "feishu".to_string(),
@@ -184,6 +196,7 @@ async fn actor_settles_reply_when_stopped_lost() {
 
     let adapter = Arc::new(MockAdapter {
         sent: tokio::sync::Mutex::new(Vec::new()),
+        direct_cards: tokio::sync::Mutex::new(Vec::new()),
     });
     let mut config = ChannelConfig {
         name: "feishu".to_string(),
@@ -257,6 +270,7 @@ async fn channel_flags_maps_config_by_name() {
 
     let adapter = Arc::new(MockAdapter {
         sent: tokio::sync::Mutex::new(Vec::new()),
+        direct_cards: tokio::sync::Mutex::new(Vec::new()),
     });
     let mut config = ChannelConfig {
         name: "feishu".to_string(),
@@ -307,6 +321,7 @@ async fn setup_pool(
 
     let adapter = Arc::new(MockAdapter {
         sent: tokio::sync::Mutex::new(Vec::new()),
+        direct_cards: tokio::sync::Mutex::new(Vec::new()),
     });
     let mut config = ChannelConfig {
         name: "feishu".to_string(),
@@ -782,6 +797,7 @@ async fn tool_trace_defaults_per_platform() {
         let store: Arc<dyn ChannelStore> = Arc::new(SqliteChannelStore::new(db));
         let adapter = Arc::new(MockAdapter {
             sent: tokio::sync::Mutex::new(Vec::new()),
+            direct_cards: tokio::sync::Mutex::new(Vec::new()),
         });
         let config = ChannelConfig {
             name: "feishu".to_string(),
@@ -820,4 +836,149 @@ async fn tool_trace_defaults_per_platform() {
     // 显式配置盖过平台默认，两个方向都算。
     assert!(flags_for(weixin.clone(), Some(true)).await);
     assert!(!flags_for(feishu, Some(false)).await);
+}
+
+/// 任务给 owner 的通知轮（TaskNotice origin）：owner 的文本回复照常投递给渠道聊天，
+/// 但不触发「the run you subscribed to finished」订阅完成卡（任务可能还在 review）。
+#[tokio::test]
+async fn actor_task_notice_stopped_sends_reply_without_subscriber_card() {
+    let db = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    run_migrations(&db).await.unwrap();
+    let store: Arc<dyn ChannelStore> = Arc::new(SqliteChannelStore::new(db));
+    let sid = SessionId::from("sess_actor_notice");
+    store
+        .save_mapping(
+            "feishu",
+            "chat-1",
+            &sid,
+            "chat-1",
+            None,
+            MappingKind::Normal,
+        )
+        .await
+        .unwrap();
+    store
+        .save_run_subscription("feishu", "chat-1", "chat-1", false, "ou_dm", None)
+        .await
+        .unwrap();
+
+    let adapter = Arc::new(MockAdapter::default());
+    let mut config = ChannelConfig {
+        name: "feishu".to_string(),
+        enabled: true,
+        ..ChannelConfig::default()
+    };
+    config.observability = false;
+    let instances: Arc<DashMap<String, ChannelInstance>> = Arc::new(DashMap::new());
+    instances.insert(
+        "feishu".to_string(),
+        ChannelInstance::test_instance(config, adapter.clone()),
+    );
+
+    let pool = DeliveryPool::new(
+        Arc::new(ObsTracker::new()),
+        Arc::new(AskCardRegistry::new()),
+        store,
+        instances,
+        std::sync::Weak::new(),
+        CancellationToken::new(),
+    );
+    let routing = test_routing();
+
+    let run_once = |reply_text: &str, origin: Option<crate::types::InputOrigin>| {
+        [
+            Event::Agent(AgentEvent::Lifecycle {
+                state: AgentStatus::Running,
+            }),
+            Event::Model(ModelEvent::End {
+                message_id: "m-1".into(),
+                content: vec![ContentBlock::Text {
+                    text: reply_text.to_string(),
+                }],
+            }),
+            Event::Agent(AgentEvent::Lifecycle {
+                state: AgentStatus::Stopped {
+                    reason: StopReason::Completed {
+                        finish_reason: None,
+                    },
+                    origin,
+                },
+            }),
+        ]
+    };
+
+    for event in run_once("普通回复", None) {
+        pool.dispatch(
+            &sid,
+            DeliveryJob {
+                routing: Arc::clone(&routing),
+                event,
+            },
+        );
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while adapter.direct_cards.lock().await.is_empty()
+        || !adapter
+            .sent
+            .lock()
+            .await
+            .iter()
+            .any(|t| t.contains("普通回复"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "control group not delivered"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    for event in run_once(
+        "通知轮回复",
+        Some(crate::types::InputOrigin::TaskNotice {
+            task_id: crate::types::TaskId(9),
+        }),
+    ) {
+        pool.dispatch(
+            &sid,
+            DeliveryJob {
+                routing: Arc::clone(&routing),
+                event,
+            },
+        );
+    }
+    // 同会话 actor 严格串行：再投一轮普通回复作 FIFO 屏障，替代固定 sleep 负断言。
+    // 「屏障回复」发出即证明前一轮 TaskNotice 的 settle_deliver（含订阅卡判断）已执行完。
+    for event in run_once("屏障回复", None) {
+        pool.dispatch(
+            &sid,
+            DeliveryJob {
+                routing: Arc::clone(&routing),
+                event,
+            },
+        );
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let sent = adapter.sent.lock().await;
+        if sent.iter().any(|t| t.contains("通知轮回复"))
+            && sent.iter().any(|t| t.contains("屏障回复"))
+        {
+            break;
+        }
+        drop(sent);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "notice reply or barrier reply was not delivered"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        adapter.direct_cards.lock().await.len(),
+        2,
+        "对照组与屏障组各发 1 张订阅完成卡，TaskNotice 轮不发订阅卡"
+    );
 }

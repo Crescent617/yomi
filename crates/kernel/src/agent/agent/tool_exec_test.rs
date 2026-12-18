@@ -25,6 +25,7 @@ async fn preassigned_message_id_is_preserved_by_tool_result() {
         data_dir: std::env::temp_dir(),
         session_id: "session".to_string(),
         turn: None,
+        turn_origin: None,
         max_tool_output_length: 1024,
     })
     .await;
@@ -98,6 +99,7 @@ async fn run_single_tool_spills_oversized_output_under_data_dir() {
         data_dir: data_dir.path().to_path_buf(),
         session_id: "session".to_string(),
         turn: None,
+        turn_origin: None,
         max_tool_output_length: 1024,
     })
     .await;
@@ -1311,4 +1313,73 @@ async fn post_tool_use_persists_batch_first_and_cancels_promptly() {
         .map(|m| m.text_content())
         .collect();
     assert_eq!(markers, vec!["[interrupted: daemon shutdown]"]);
+}
+
+#[tokio::test]
+async fn turn_origin_reaches_tool_exec_ctx() {
+    use crate::tools::{Tool, ToolExecCtx};
+    use crate::types::{InputOrigin, Result, TaskId, ToolOutput};
+    use async_trait::async_trait;
+    use serde_json::Value;
+    use std::sync::Arc;
+
+    struct OriginProbe;
+
+    #[async_trait]
+    impl Tool for OriginProbe {
+        fn name(&self) -> &'static str {
+            "origin_probe"
+        }
+        fn desc(&self) -> &'static str {
+            "echoes turn_origin"
+        }
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        async fn exec(&self, _args: Value, ctx: ToolExecCtx<'_>) -> Result<ToolOutput> {
+            Ok(ToolOutput::text(format!("{:?}", ctx.turn_origin)))
+        }
+    }
+
+    let origin = InputOrigin::TaskNotice {
+        task_id: TaskId(42),
+    };
+
+    // params_for 一层也要透传 self.turn_origin（防止只测 run_single_tool 漏掉取值处）。
+    let mut agent = dispatch::spawn_agent().await;
+    agent.set_turn_origin(Some(origin.clone()));
+    let call = crate::types::ToolCall {
+        id: "call-params-origin".to_string(),
+        name: "origin_probe".to_string(),
+        arguments: json!({}),
+    };
+    let message_ids = assign_message_ids(std::slice::from_ref(&call));
+    let params = agent.params_for(&call, &message_ids, &CancellationToken::new());
+    assert_eq!(params.turn_origin, Some(origin.clone()));
+    drop(agent);
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let result = run_single_tool(RunSingleToolParams {
+        tool_opt: Some(Arc::new(OriginProbe)),
+        call_id: "tool-call-origin".to_string(),
+        call_name: "origin_probe".to_string(),
+        arguments: json!({}),
+        message_id: crate::types::MessageId::new(),
+        cancel_token: CancellationToken::new(),
+        working_dir: std::path::PathBuf::from("."),
+        data_dir: data_dir.path().to_path_buf(),
+        session_id: "session".to_string(),
+        turn: None,
+        turn_origin: Some(origin.clone()),
+        max_tool_output_length: 4096,
+    })
+    .await;
+
+    let text = result
+        .message
+        .content
+        .iter()
+        .filter_map(|b| b.as_text())
+        .collect::<String>();
+    assert!(text.contains("TaskNotice") && text.contains("42"), "{text}");
 }

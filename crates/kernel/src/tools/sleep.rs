@@ -36,13 +36,20 @@ impl SleepTool {
     }
 }
 
-/// Only steer messages wake a sleeping agent early: they carry async results
-/// the agent is typically waiting for (background shell output, reminders,
-/// subagent messages). User input and control signals are left queued in the
-/// mailbox and handled after the sleep; `Cancel` still works via the cancel
-/// token.
-fn should_wake(input: &AgentInput) -> bool {
-    matches!(input, AgentInput::Steer { .. })
+/// Only steer messages that the current turn can actually consume before its next
+/// model call wake a sleeping agent early: plain steer (background shell output,
+/// reminders, subagent messages, human steer) and same-source task steer. Steer
+/// belonging to a different task (or a `TaskNotice` not merged into this turn)
+/// would stay queued in `DuringTurn` — waking for it used to tell the model
+/// "a message arrived" while nothing was injected. User input and control signals
+/// are left queued and `Cancel` still works via the cancel token.
+fn should_wake(input: &AgentInput, current_origin: Option<&crate::types::InputOrigin>) -> bool {
+    match input {
+        AgentInput::Steer { origin, .. } => {
+            crate::comms::steer_accepted_during_turn(origin.as_ref(), current_origin)
+        }
+        _ => false,
+    }
 }
 
 #[async_trait]
@@ -52,7 +59,7 @@ impl Tool for SleepTool {
     }
 
     fn desc(&self) -> &'static str {
-        "Sleep for a specified number of seconds. Use when an external process needs time to settle or requires waiting. Wakes up early if a steer message (e.g. a background shell's result) arrives for the current session."
+        "Sleep for a specified number of seconds. Use when an external process needs time to settle or requires waiting. Wakes up early when a steer message the current turn can handle arrives (background shell results, reminders, or steers for this task), not for unrelated tasks' steers."
     }
 
     fn schema(&self) -> Value {
@@ -85,8 +92,11 @@ impl Tool for SleepTool {
         // so any steer published after this point is seen by `recv_wake`.
         // The subscription is a fan-out peek: messages are still queued to
         // the session mailbox by the conductor and processed after we return.
+        let current_origin = ctx.turn_origin.clone();
         let mut subscriber = self.input_bus.as_ref().map(|bus| {
-            bus.subscribe_filtered(SessionId::from(ctx.session_id.clone()), should_wake)
+            bus.subscribe_filtered(SessionId::from(ctx.session_id.clone()), move |input| {
+                should_wake(input, current_origin.as_ref())
+            })
         });
 
         let start = tokio::time::Instant::now();

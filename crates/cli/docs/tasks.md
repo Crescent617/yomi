@@ -17,8 +17,10 @@
 任务编号就是列表里那个 `#12`；命令里写 `12` 或 `#12` 都行。
 
 任务五态：`open` / `blocked` / `review` / `done` / `cancelled`。
+
 - `review`：执行方交了阶段成果或成品，等 owner / creator / 人验收的非终态。
-  验收通过才标 `done`，不会自己结案；在 `review` 期间，未解封的旧排队信封不会起新轮。
+  验收通过才标 `done`，不会自己结案；在 `review` 期间，未解封的旧排队信封不会起新轮
+  （丢弃并在时间线记一条系统说明评论，`blocked` 暂停态同样处理）。
 - `done`：验收结案。只有 owner、creator 或人（无会话身份的调用）能标；**只有人**
   能带原因把它重开回 `open`（`status open <编号> --note "原因"`），agent 不能重开 `done`。
 - `cancelled`：取消结案，**对所有人都不可逆**（人和 agent 都不能重开）。
@@ -44,14 +46,14 @@
 
 日志是只追加的一条流，六种条目：
 
-| 条目 | 谁写 | 含义 |
-|---|---|---|
-| 评论 | 人 / agent / 系统 | 一句人话（系统也会写 owner 断链说明） |
-| 一轮开始 | 内核 | agent 取走了输入，记下跑在哪个会话 |
-| 一轮结束 | 内核 | 这一轮怎么结束的（`completed` / `cancelled` / `max_iterations` …） |
+| 条目     | 谁写              | 含义                                                                                        |
+| -------- | ----------------- | ------------------------------------------------------------------------------------------- |
+| 评论     | 人 / agent / 系统 | 一句人话（系统也会写 owner 断链说明）                                                       |
+| 一轮开始 | 内核              | agent 取走了输入，记下跑在哪个会话                                                          |
+| 一轮结束 | 内核              | 这一轮怎么结束的（`completed` / `cancelled` / `max_iterations` …）                          |
 | 状态变化 | 人 / agent / 内核 | `open` / `blocked:human` / `review` / `done` / `cancelled`，`body` 存 `--note` / `--reason` |
-| 改绑 | 人 / agent / 内核 | 换执行会话（首次投递不记，换绑和会话被回收后重建才记） |
-| 改文档 | 人 / agent | 改了标题、正文或 owner（`edited title` / `edited owner → sess_…`） |
+| 改绑     | 人 / agent / 内核 | 换执行会话（首次投递不记，换绑和会话被回收后重建才记）                                      |
+| 改文档   | 人 / agent        | 改了标题、正文或 owner（`edited title` / `edited owner → sess_…`）                          |
 
 ## 权限速查（调用方 → 能做什么）
 
@@ -60,16 +62,16 @@
 子代理本身）；不传会话身份才是人。**传了已删除/不存在的会话 id 会直接报错**
 （fail-closed），不会把你当人放行，也不会把状态改掉。
 
-| 动作 | 允许谁（除「人」外指会话角色） | 被拒绝的情况 |
-|---|---|---|
-| `status review` / `status blocked` | 执行方（含改绑后仍有本任务未收口轮的旧执行会话）、人 | 纯第三方 agent |
-| `status done` | 有效 owner、creator、人 | 普通执行方（除非它自己也是有效 owner 或 creator）、第三方 agent |
-| `status cancelled` | 执行方、owner、creator、人 | 纯第三方 agent |
-| `status open`（从 `blocked` / `review`） | owner、creator、assignee、人 | 纯第三方 agent；当前不在 `blocked`/`review` 时 |
-| `status open`（从 `done` 重开） | 仅限人，且 `--note` 必填非空原因 | 一切 agent（含 owner/creator）；`cancelled` 永远不可重开 |
-| `comment` 触发解封 | 人，或不是执行方本人的 owner / creator | 第三方 agent 不解封；执行方本人评论只记账不解封 |
-| `assign`（改执行方） | 相关方（执行方 / owner / creator / 人）；未绑会话的卡允许自认领 | 纯第三方 agent 改绑别人已绑定的任务 |
-| `set-owner`（改 owner） | 当前有效 owner、creator、人 | 执行方自封 owner、第三方改派、目标为子代理会话或不存在会话、空白会话 id |
+| 动作                                     | 允许谁（除「人」外指会话角色）                                  | 被拒绝的情况                                                            |
+| ---------------------------------------- | --------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| `status review` / `status blocked`       | 执行方（含改绑后仍有本任务未收口轮的旧执行会话）、人            | 纯第三方 agent                                                          |
+| `status done`                            | 有效 owner、creator、人                                         | 普通执行方（除非它自己也是有效 owner 或 creator）、第三方 agent         |
+| `status cancelled`                       | 执行方、owner、creator、人                                      | 纯第三方 agent                                                          |
+| `status open`（从 `blocked` / `review`） | owner、creator、assignee、人                                    | 纯第三方 agent；当前不在 `blocked`/`review` 时                          |
+| `status open`（从 `done` 重开）          | 仅限人，且 `--note` 必填非空原因                                | 一切 agent（含 owner/creator）；`cancelled` 永远不可重开                |
+| `comment` 触发解封                       | 人，或不是执行方本人的 owner / creator                          | 第三方 agent 不解封；执行方本人评论只记账不解封                         |
+| `assign`（改执行方）                     | 相关方（执行方 / owner / creator / 人）；未绑会话的卡允许自认领 | 纯第三方 agent 改绑别人已绑定的任务                                     |
+| `set-owner`（改 owner）                  | 当前有效 owner、creator、人                                     | 执行方自封 owner、第三方改派、目标为子代理会话或不存在会话、空白会话 id |
 
 并发冲突保护：改状态（`status` 以及评论触发解封）在事务里带乐观并发守卫——
 如果你读快照之后别人写了新评论、改了状态或改了绑定，晚到的状态写入不会覆盖
@@ -139,6 +141,7 @@ owner 会话 id 用 `awk -F': *' '$1=="owner"{print $2}' | awk '{print $1}'`。
 
 `comment` / `status` 省略 `<编号>` 时，CLI 用**原始 `$YOMI_SESSION_ID`** 查
 `TaskCurrent` 回查候选：
+
 1. `running` 非空：取当前内存里正在跑的任务轮（只看 `origin = Task` 的活跃任务轮）。
 2. `running` 为空：退到 `bound`——本会话绑定的所有未结案任务（含 `open`、
    `blocked`、`review`）——里唯一的那件；多件时列出候选并报错要求显式给 id。
@@ -173,11 +176,24 @@ yomi task status cancelled 7 --note "方向变了"
 
 - **`Steer` + `InputOrigin::Task`**（评论、`status open` 重开）：同任务正在跑时下一步模型调用前
   注入当前轮纠偏（不覆盖当前轮 origin、不打断在飞工具）；正在跑别的任务或空闲时，
-  留在 steer 队列等空闲为该任务独立起轮并记轮次；能唤醒 `sleep` 中的执行方。
-- **`User` + `InputOrigin::Task`**（仅 `create --start`）：排普通队列逐件独立开轮，
-  不提前唤醒 `sleep`。
-- **无 origin 的 `Steer`**（发给 owner 的通知）：在 owner 会话不记任务轮次，只作
-  进展/验收提醒。
+  留在 steer 队列等空闲为该任务独立起轮并记轮次。运行中消费 steer 采用**跳过不匹配项
+  继续向后扫**：即使队头排着别的任务的评论，也不会堵住当前任务的纠偏或排在后面的人类
+  无来源 steer（无来源 steer 总是可并入当前轮）。空闲起轮按到达顺序取同来源前缀批次：
+  若 `[甲1, 乙, 甲2]` 交错到达，会分成甲1 → 乙 → 甲2 三轮依次执行，甲2 排在乙整轮之后。
+- **`User` + `InputOrigin::Task`**（仅 `create --start`）：排普通队列逐件独立开轮。
+- **`Steer` + `InputOrigin::TaskNotice { task_id }`**（`notify_owner` 发给 owner 的通知）：
+  在 owner 会话**不记任务轮次账**（`turns` 不涨、不算任务 `running`、不被任务终态/`review`/
+  `blocked` 门禁或 `CancelTask` 停轮/撤信封），且因为 `task_id` 不同或来源不同，不会并入 owner 正在跑的
+  其他任务轮或普通聊天轮——空闲时独立起普通模型轮（同 `task_id` 的连续通知可合并）。
+  `Stopped` 事件带回该 `origin`，下游据此隔离完成信号：
+  - 绑定了飞书等聊天渠道（非 watch 会话）时：owner 的最终回复**强制以新消息发出**
+    （而不是只原地 PATCH 状态卡导致飞书无新消息提醒），已物化的运行状态卡冻结为终态收据，
+    **不在上一条真人用户消息上贴 DONE 表情**；
+  - **不触发**「运行已完成」订阅者通知卡，TUI（原先发桌面通知的四个终态分支）与 GUI（全部 5 个 `Stopped` 分支）也**不弹**桌面通知
+    （`"Task completed"` 及失败/异常等桌面提示，取消在 TUI 本就不弹；GUI 非可恢复的 `"Agent error"` 桌面错误提醒
+    因 `Error` 事件不带 `origin` 仍保留，避免通知轮真失败时静默丢单）；
+  - 注意：`Running` 期间实时状态卡仍会照常物化/更新（收尾冻结）；通知轮在 GUI 时间线里仍显示为
+    steer 消息（模型看到的是通知正文与处理指引，owner 职责说明写在 review 通知末尾）。
 
 具体路由（非终态任务）：
 
@@ -198,7 +214,8 @@ yomi task status cancelled 7 --note "方向变了"
   非 owner 本人解封同样给有效 owner 发一条简短知会。
 - **执行方（或持有本任务未收口轮的会话）/ 人报 `review`**：记 `status`（`reason="review"`，
   `body` 为 `--note`），给有效 owner 发 `提交待验收（状态 → review）` 通知（附 `note`、
-  `task show` 入口、`done` 与 `comment` 命令与确认路径），不投给执行方、不停轮。
+  `task show` 入口、`done` 与 `comment` 命令与确认路径，以及 owner 职责说明——纯文本回复只发
+  到本会话绑定聊天（如有）并留会话记录、不写进任务账本），不投给执行方、不停执行方轮。
   任务已在 `review` 时重复提交**空 `--note` 或与最近一条 review 说明相同**的 `review`
   会幂等短路（不写日志、不重复唤醒 owner）；带新说明则正常记录并通知。
 - **报 `blocked`**：记 `status`（`reason="blocked:<on>"`），给有效 owner 发带解封命令
@@ -224,6 +241,7 @@ yomi task status cancelled 7 --note "方向变了"
 会话——直绑在子代理会话上的任务由子代理操作时，父会话 owner 仍会收到通知）时不发。
 
 `assign` 与 `set-owner` 都不向执行方投递、不改状态：
+
 - `assign` 只改执行绑定，日志记 `assigned → …`（若原会话仍有本任务在跑轮次，日志与
   CLI 输出会注明该会话未取消、其未收口轮仍可交 `review`）。`assign` 后的普通对话轮
   不是任务轮，要正式开任务轮需要评论或显式重开。
@@ -276,15 +294,20 @@ owner / creator 收到 review 通知后：
    转达；没确认前保持 `review`。
 
 任务改成 `done` / `cancelled` 时，会向除操作者当前会话外的相关目标会话发定向取消
-（`CancelTask`）：撤回该任务在这次取消签发前已入队、还没消费的信封，并且只在
-`open` / `blocked`（非 `review`）结案时停掉签发前已在跑、属于该任务的轮次；同一会话
-里排队的其他任务不受影响。操作者自己的当前会话不给自己发取消（由它正常说完收尾话）；
-子代理代父会话取消时只跳过子代理自身，仍停父会话的执行轮。`review → done` 只撤排队
-信封、不停在跑轮。因为定向取消只认「签发前已入队/已认领」的部分，所以刚 `done` 又立刻
-重开 `open` 时，晚到的旧取消不会撤掉新投的复工信封、也不会停掉新起的轮次。
-若因极端并发仍有旧信封被 agent 从邮箱取出，内核会按 `review`/终态守卫丢弃它
-（不执行），并打 `warn` 日志；旧信封里的指令若已被写成评论或状态说明，仍可在
-账本与后续解封信封里看到。
+（`CancelTask`）：撤回该任务在这次取消签发前已入队、还没消费的本任务信封（保留 owner
+通知轮 `TaskNotice` 的输入），并且只在 `open` / `blocked`（非 `review`）结案时停掉签发前
+已在跑、属于该任务的轮次；同一会话里排队的其他任务不受影响。操作者自己的当前会话不给
+自己发取消（由它正常说完收尾话）；子代理代父会话取消时只跳过子代理自身，仍停父会话的
+执行轮。`review → done` 只撤排队信封、不停在跑轮。因为定向取消只认「签发前已入队/已认领」
+的部分，所以刚 `done` 又立刻重开 `open` 时，晚到的旧取消不会撤掉新投的复工信封、也不会
+停掉新起的轮次。
+若因极端并发仍有旧信封被 agent 从邮箱取出，内核在 `review`/`blocked`（暂停态）或终态
+守卫下丢弃它（不执行）并打 `warn` 日志；其中 `review`/`blocked` 暂停态丢弃会在账本追加
+一条 `系统` 评论说明「有一条排队输入因暂停未执行」（在面板时间线可见；它属于系统说明，
+不进信封的最近评论窗口、不干扰并发版本校验，也不顶列表最近动静）。正常解封均先落库
+`open` 再投递（主竞态由版本校验拦截）。被丢弃旧信封里未写成评论/状态说明的新指令不做
+自动重排队。若某个会话开启了 `sleep` 工具（当前版本未默认注册），其提前唤醒也使用同一
+套「当前轮可消费」谓词：异任务 steer 不会把它叫醒。
 
 daemon 重启或被杀会把没结束的轮次补一条「一轮结束（shutdown）」。`review` 状态
 不会因轮次结束被改写：它表示停在验收点，不是「正在跑」。
@@ -348,6 +371,7 @@ Review / Done / Cancelled 各占一格，共六格。每格一页 200 条，到�
 处于 `blocked` / `review` 时提示 `answering also reopens the task`（优先于 running 提示）。
 
 抽屉状态按钮按当前状态显示：
+
 - `open`：`Block`（弹窗填阻塞原因）/ `Done` / `Cancel`。
 - `blocked`：`Reopen`（草稿非空时把草稿作为回答走评论解封投递；为空时走 `status open`
   自动带回上次阻塞原因）/ `Done` / `Cancel`。
