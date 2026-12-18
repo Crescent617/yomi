@@ -130,8 +130,8 @@ owner 会话 id 用 `awk -F': *' '$1=="owner"{print $2}' | awk '{print $1}'`。
 `list --session` 只看一个会话挂着的事：`--session <id>` 指定会话，裸 `--session`
 在 agent shell 认 `$YOMI_SESSION_ID`、在人的终端回退到当前目录最后用过的会话；
 `--active` 只列未结案的（`open` + `blocked` + `review`）。`list` 列
-`ID / STATUS / AGE / TITLE / LAST`，`LAST` 是最近一条非轮次日志摘要，方便多候选时消歧。
-列表排序按最近一条非轮次日志时间新 → 旧（纯轮次开始/结束不把任务顶到最前）。
+`ID / STATUS / AGE / TITLE / LAST`，`LAST` 是最近一条非轮次、非 system 评论日志摘要（没有时留空，不显示 `turn ended`），方便多候选时消歧。
+列表排序与 `AGE`、卡片时间同口径：有上述日志按日志时间新 → 旧，纯轮次或仅系统说明的任务回退任务更新时间（纯轮次开关不把任务顶到最前）。
 
 **写操作的裸 `--session` 不猜目录最近会话**：`assign` 和 `set-owner` 的
 `--session` 不带值时只认 `$YOMI_SESSION_ID`；没有这个环境变量就报错
@@ -252,13 +252,17 @@ yomi task status cancelled 7 --note "方向变了"
 
 `assign` 与 `set-owner` 都不改任务状态，也不互相改对方的绑定列：
 
-- `assign`（换执行会话）：改绑并记 `assigned → …` 日志后，**向新执行会话投递任务信封**
-  （`Steer` + `Task`，含正文、最近评论与上次阻塞说明，会正常记任务轮次）；同时向原执行会话发
-  `CancelTask`（只撤排队、不停在跑轮）**撤回其未消费的旧任务排队信封**，避免新旧执行方重复开工。
-  例外：
+- `assign`（换执行会话）：改绑并记 `assigned → …` 日志后，向原执行会话发
+  `CancelTask`（只撤排队、不停在跑轮）**尽力撤回其未消费的旧任务排队信封**（撤回失败只记后台日志），
+  避免新旧执行方重复开工。任务为 `open` 且目标不是操作者当前会话时，**向新执行会话投递任务信封**
+  （`Steer` + `Task`，含正文、最近评论与上次阻塞说明，会正常记任务轮次）。例外：
   - 目标会话与当前绑定相同时幂等返回（不写重复日志、不重复投递）；
-  - 操作者把任务指派给自己的当前会话（相关方在会话里 `assign --session` 给自己）时，不往自己
-    正在跑的轮里塞重复信封（撤回旧会话排队信封仍执行），CLI 提示直接开始干活并交 `review`。
+  - 操作者把任务指派给自己的当前会话时，不往自己正在跑的轮里塞重复信封（撤回旧会话排队信封仍执行），
+    CLI 提示直接开始干活并交 `review`；
+  - 任务处于 `review`/`blocked` 时只改绑与撤回旧排队信封，**不投递**（暂停门禁会丢弃任务输入并写
+    「已跳过开轮」说明）；后续解封（`yomi task status open` 或评论解封）会带最新上下文投递给新执行方。
+  投递失败时绑定与日志已落库不回滚，报 `reassigned … but handing it to the agent failed`：
+  重跑同值 `assign` 不会再投递；`open` 任务需由人或非执行方 owner/creator 写一条评论触发投递。
   旧会话已经在跑的轮次不会被取消（日志与 CLI 输出会注明哪些会话仍在跑），其未收口轮仍可交
   `review` 或报 `blocked`，其普通评论只记账不解封。`assign` 不改 owner，不给 owner 发接手通知。
 - `set-owner` 改派成功后给**新的有效 owner** 发一条接手通知（写明当前状态；若当前是
@@ -351,7 +355,7 @@ shell 绑 `$YOMI_SESSION_ID`），`--new` 按模板新建一个会话。`--new` 
 配置重算审批等级、下限 `caution`；`--session` 换到哪个会话就跟着那个会话的等级。
 `assign` 不取消旧执行会话还在跑的轮次：旧会话把那一轮做完时仍可交 `review`（用
 `task_open_turn` 里未收口轮判定，轮次收口后该资格自动失效），但仍不能 `done` 或
-自解封；新执行方的投递仍由评论触发。
+自解封；新执行方的投递时机与失败恢复见上文 `assign` 条目。
 
 `set-owner` 换跟进/验收方：`--session <sess_…>` 指定新 owner（必须是存在的顶层会话），
 `--clear` 清空显式 owner、恢复跟随 creator。日志记 `edited owner → …`；重复设同值幂等

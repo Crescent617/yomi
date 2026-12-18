@@ -596,8 +596,9 @@ pub async fn assign(
     let before_session = kernel
         .task_show(&task_id)
         .await
-        .ok()
-        .and_then(|d| d.task.session_id);
+        .context("Failed to read task before assign")?
+        .task
+        .session_id;
     let task = kernel
         .task_assign(&task_id, target, caller())
         .await
@@ -612,7 +613,13 @@ pub async fn assign(
     );
     if before_session.is_some() && before_session == task.session_id {
         println!(
-            "(already bound to this session — no change and no duplicate envelope sent. If you are the assignee, submit with `yomi task status review {} --note \"交付内容与验证结果\"`)",
+            "(already bound to the target session — no change and no duplicate envelope sent. If you are the assignee, submit with `yomi task status review {} --note \"交付内容与验证结果\"`)",
+            task.id
+        );
+    } else if task.status != TaskStatus::Open {
+        println!(
+            "(binding updated only: task is {}; not delivered while in review/blocked — reopen with `yomi task status open {}` to deliver; any queued envelopes on a previous session are retracted on a best-effort basis)",
+            task.status.as_str(),
             task.id
         );
     } else if own_session.is_some() && own_session == task.session_id {
@@ -622,7 +629,7 @@ pub async fn assign(
         );
     } else {
         println!(
-            "(task envelope delivered to the new session via Steer; queued envelopes on a previous session are retracted, its running turns are not stopped. Owner is not sent a separate assign notice)"
+            "(task envelope delivered to the new session via Steer; any queued envelopes on a previous session are retracted on a best-effort basis, its running turns are not stopped. Owner is not sent a separate assign notice)"
         );
     }
     if let Ok(detail) = kernel.task_show(&task_id).await {

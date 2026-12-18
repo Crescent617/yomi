@@ -1631,7 +1631,7 @@ export interface TaskLog {
 
 export interface TaskSummary {
   task: Task;
-  /** 最近一条非轮次日志，全是轮次日志时回退最新日志。 */
+  /** 最近一条非轮次、非 system 评论日志，没有则为 `null`。 */
   last: TaskLog | null;
   /** 最近一条轮次开关日志类型；兼容保留字段，前端不据此判断任务状态。 */
   last_turn: LogKind | null;

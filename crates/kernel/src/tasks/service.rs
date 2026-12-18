@@ -2,7 +2,8 @@
 //!
 //! 投递与通知路由在 [`super::notify`]：人/非执行方 owner/creator 的评论与重开投给
 //! assignee，assignee 的普通评论只记账、状态变化（review/blocked/终态）回报有效 owner，
-//! 结案定向取消该任务；改派执行会话（`assign`）给新会话投递信封并撤回旧会话未消费信封。
+//! 结案定向取消该任务；改派执行会话（`assign`）撤回旧会话未消费信封，并在任务为 `open`
+//! 且非投给操作者当前会话时给新会话投递信封（`review`/`blocked` 留待解封时投递）。
 
 use super::notify::{OwnerNotice, Trigger};
 use super::TurnTracker;
@@ -215,7 +216,8 @@ pub enum AssignTarget {
     New,
 }
 
-/// 列表行：任务本体 + 最近一条非轮次日志（全是轮次日志时回退最新日志，没有就是 `None`）。
+/// 列表行：任务本体 + 最近一条非轮次、非 system 评论日志（没有则为 `None`）。
+/// 与列表 SQL 排序子查询的过滤口径完全一致。
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct TaskSummary {
@@ -368,9 +370,13 @@ impl TaskService {
                     Some((_, since)) => (true, Some(since)),
                     None => (false, None),
                 };
-                let (last, last_turn) = activity
-                    .remove(&task.id)
-                    .map_or((None, None), |a| (Some(a.last), a.last_turn));
+                let (last, last_turn) = activity.remove(&task.id).map_or((None, None), |a| {
+                    // 纯轮次任务不回退展示 turn_started/turn_ended：预览与时间回退到
+                    // 任务正文与 updated_at，和 SQL 列表排序键保持同一口径。
+                    let keep = !matches!(a.last.kind, LogKind::TurnStarted | LogKind::TurnEnded)
+                        && !(a.last.kind == LogKind::Comment && a.last.author == LogAuthor::System);
+                    (keep.then_some(a.last), a.last_turn)
+                });
                 TaskSummary {
                     task,
                     last,
@@ -947,10 +953,10 @@ impl TaskService {
     }
 
     /// 把任务改绑到另一个会话（或按模板新建一个）。落库 `session_id` 与 `assign` 日志后，
-    /// 撤回原执行会话未消费的旧任务
-    /// 排队信封（`CancelTask` 水位撤回，`stop_running=false` 不停它在跑的轮、不唤醒模型），
-    /// 并把任务信封 `Steer` 投递给新执行会话（带最近评论与状态说明）。同值幂等返回不重复投递；
-    /// 操作者把任务指派给自己当前会话时不往自己正在跑的轮里塞重复信封。
+    /// 撤回原执行会话未消费的旧任务排队信封（`CancelTask` 水位撤回，`stop_running=false`
+    /// 不停它在跑的轮、不唤醒模型）。任务为 `open` 且目标不是操作者当前会话时，向新执行会话
+    /// `Steer` 投递任务信封（带最近评论与状态说明）；`review`/`blocked` 只改绑不投递，
+    /// 留待解封时投递。同值幂等返回不重复投递。
     pub async fn assign(&self, id: &TaskId, target: AssignTarget, caller: Caller) -> Result<Task> {
         let caller = self.resolve_caller(caller).await?;
         let mut task = self.require_task(id).await?;
@@ -1056,13 +1062,16 @@ impl TaskService {
             }
         }
 
-        // 改派给另一个会话时直接把任务信封投给新执行方（含最近评论与上次阻塞说明）。
-        if caller.session.as_ref() == Some(&session_id) {
+        // 只有 `open` 且目标不是调用者当前会话时才投递信封：
+        // - 投给自己当前会话属于重复信封（正在跑的轮就是发起改派的轮）；
+        // - `review`/`blocked` 处于暂停门禁，投出会被 `turn_started` 丢弃并写「已跳过开轮」
+        //   说明；改绑已生效，后续解封（`status open` 或评论解封）会带最新上下文重新投递。
+        if task.status != TaskStatus::Open || caller.session.as_ref() == Some(&session_id) {
             return Ok(task);
         }
         self.deliver(&task, None, true).await.map_err(|e| {
             KernelError::Task(format!(
-                "task {} reassigned to {session_id}, but handing it to the agent failed: {e}",
+                "task {} reassigned to {session_id}, but handing it to the agent failed (binding is saved; repeating the same assign will not redeliver — post a comment on the open task from a human or non-assignee owner/creator to start delivery): {e}",
                 task.id
             ))
         })
