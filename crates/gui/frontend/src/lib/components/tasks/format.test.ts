@@ -4,7 +4,9 @@ import {
   blockedOnLabel,
   inlineText,
   lastLine,
+  matchesTaskSearch,
   outcomeMissing,
+  parseTaskIdQuery,
   preview,
   reasonLabel,
   turnNumber,
@@ -172,5 +174,42 @@ describe("blockedOnLabel", () => {
     expect(blockedOnLabel(task({ blocked_on: "environment" }))).toBe(
       "environment — credentials, machine",
     );
+  });
+});
+
+describe("parseTaskIdQuery", () => {
+  it("只认 `#` 加纯数字", () => {
+    expect(parseTaskIdQuery("#12")).toBe(12);
+    expect(parseTaskIdQuery("  #7 ")).toBe(7);
+    expect(parseTaskIdQuery("12")).toBeNull();
+    expect(parseTaskIdQuery("#abc")).toBeNull();
+    expect(parseTaskIdQuery("#")).toBeNull();
+    expect(parseTaskIdQuery("")).toBeNull();
+  });
+});
+
+describe("matchesTaskSearch", () => {
+  const t12 = task({ id: 12, title: "普通任务", body: "写点什么" });
+  const t112 = task({ id: 112, title: "另一个任务" });
+  const mention = task({ id: 300, title: "回归 #12 那个问题" });
+
+  it("空查询与空白查询全部命中", () => {
+    expect(matchesTaskSearch(t12, "")).toBe(true);
+    expect(matchesTaskSearch(t12, "  ")).toBe(true);
+  });
+
+  it("#编号只按编号精确匹配，不带出 112 或提到它的任务", () => {
+    expect(matchesTaskSearch(t12, "#12")).toBe(true);
+    expect(matchesTaskSearch(t112, "#12")).toBe(false);
+    expect(matchesTaskSearch(mention, "#12")).toBe(false);
+  });
+
+  it("裸数字保持子串匹配，标题与正文子串也能搜到", () => {
+    expect(matchesTaskSearch(t12, "12")).toBe(true);
+    expect(matchesTaskSearch(t112, "12")).toBe(true);
+    expect(matchesTaskSearch(mention, "12")).toBe(true);
+    expect(matchesTaskSearch(t12, "普通")).toBe(true);
+    expect(matchesTaskSearch(t12, "写点")).toBe(true);
+    expect(matchesTaskSearch(t112, "不存在词")).toBe(false);
   });
 });

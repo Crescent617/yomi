@@ -41,7 +41,13 @@
   import TaskCard from "./TaskCard.svelte";
   import TaskDrawer from "./TaskDrawer.svelte";
   import TaskRow from "./TaskRow.svelte";
-  import { BODY_MAX, TITLE_MAX, countChars } from "./format";
+  import {
+    BODY_MAX,
+    TITLE_MAX,
+    countChars,
+    matchesTaskSearch,
+    parseTaskIdQuery,
+  } from "./format";
 
   interface Props {
     onToggleLeftPanel?: () => void;
@@ -137,25 +143,26 @@
 
   /** 顺序照后端：等你的排最前，其余按最近动静新 → 旧。这里不再重排。 */
   const visible = $derived.by(() => {
-    const needle = search.trim().toLowerCase();
-    if (!needle) return tasks;
-    return tasks.filter(
-      ({ task }) =>
-        task.title.toLowerCase().includes(needle) ||
-        task.body.toLowerCase().includes(needle) ||
-        String(task.id).includes(needle),
-    );
+    if (!search.trim()) return tasks;
+    return tasks.filter(({ task }) => matchesTaskSearch(task, search));
   });
+
+  /** `#12` 这种纯编号查询：不在当前页也能按 id 直接打开。 */
+  const idQuery = $derived(parseTaskIdQuery(search));
 
   const truncated = $derived(tasks.length >= pageLimit);
 
   function emptyTitle(): string {
+    if (idQuery !== null) return `Task #${idQuery} isn't in this view`;
     if (search.trim()) return "No match";
     if (total === 0) return "Nothing here yet";
     return "Nothing in this filter";
   }
 
   function emptyHint(): string {
+    if (idQuery !== null) {
+      return "Open it directly, or switch to the status tab where it lives.";
+    }
     if (search.trim()) {
       // 搜索只覆盖已加载的那一页：被截断时说清去哪儿找更早的。
       return truncated
@@ -545,7 +552,7 @@
           <input
             bind:value={search}
             aria-label="Filter tasks"
-            placeholder="Filter tasks"
+            placeholder="Filter or #id"
             class="h-7 w-full rounded-md border border-border bg-background pl-7 pr-2 text-xs outline-none transition-colors focus-visible:border-primary/40 focus-visible:ring-1 focus-visible:ring-ring"
           />
         </div>
@@ -618,6 +625,15 @@
                 {emptyHint()}
               </p>
             </div>
+            {#if idQuery !== null}
+              <button
+                type="button"
+                onclick={() => idQuery !== null && void openTask(idQuery)}
+                class="text-xs font-medium text-primary hover:underline"
+              >
+                Open #{idQuery}
+              </button>
+            {/if}
             {#if total === 0}
               <button
                 type="button"
