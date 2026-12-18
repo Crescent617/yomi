@@ -421,9 +421,8 @@ pub(crate) async fn handle_incoming_message(
             // claimed as the override anchor (inheritance applies at
             // creation, the explicit key wins) — never fanned out. Key
             // drift is tolerated: an event without root_id plus a failed
-            // thread_root_id lookup anchors to the thread_id key; the
-            // conversation self-heals on the root key and gc reclaims
-            // the orphan.
+            // thread_root_id lookup anchors to the thread_id key, and
+            // later root-carrying messages fall back to that same row.
             //
             // A doc comment has no chat, so it takes the thread-style
             // session-scoped path below: switch *the document's session*

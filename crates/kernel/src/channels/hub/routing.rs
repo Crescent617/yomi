@@ -6,7 +6,7 @@ use crate::storage::SessionStore;
 use crate::types::{Result, SessionId};
 
 use std::sync::Arc;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::channels::{
     ChannelConfig, ChannelMessage, ChannelStore, HistoryContainer, PlatformAdapter, PlatformConfig,
@@ -250,18 +250,18 @@ pub(crate) fn session_mapping_key(
     }
 }
 
-/// The canonical session mapping key: a message inside a thread keys by
-/// the thread's ROOT message, one conversation per thread — regardless
-/// of chat type (group or private), of `reply_in_thread` mode, and of
-/// how the thread started (`/thread` one-shots key by the command
-/// message, which IS the future root, so follow-ups resolve to the same
-/// key with no special-casing).
+/// The session mapping key, reusing an existing thread mapping row across
+/// `root_id` / `thread_id` payload shapes.
 ///
-/// Events don't always carry `root_id` (private chats, older shapes);
-/// the root is then resolved from the platform (cached by the adapter —
-/// see [`PlatformAdapter::thread_root_id`]). Resolution failure falls
-/// back to the plain key (a fresh thread-id-keyed session, the pre-fix
-/// behavior) — never an error.
+/// A thread's mapping row may be keyed by its root message id (`/thread`,
+/// `reply_in_thread` with `root_id`) or by `thread_id` (events lacking
+/// `root_id`). Returns the first existing mapping among the plain
+/// [`session_mapping_key`] and payload aliases so a `root_id` appearing
+/// later never forks the thread. Only when `root_id` is absent and no
+/// alias row exists does it resolve the platform root (cached — see
+/// [`PlatformAdapter::thread_root_id`]) to adopt an existing root-keyed
+/// session. With no mapping under any candidate, returns the plain key
+/// for creation; root lookup failure degrades to `thread_id` keying.
 pub(crate) async fn effective_mapping_key(
     store: &Arc<dyn ChannelStore>,
     adapter: &Arc<dyn PlatformAdapter>,
@@ -271,36 +271,49 @@ pub(crate) async fn effective_mapping_key(
     reply_in_thread: bool,
 ) -> Result<String> {
     let key = session_mapping_key(msg, chat_id, reply_in_thread);
-    if msg.thread_id.is_none() {
+    if msg.doc_comment.is_some() {
         return Ok(key);
     }
-    // Fast path: this thread already maps to a session under the
-    // computed key.
-    if store.find_mapping(channel_name, &key).await?.is_some() {
+    let Some(thread_id) = msg.thread_id.as_deref().filter(|t| !t.is_empty()) else {
+        return Ok(key);
+    };
+    // 先查载荷内已有键，零平台调用。
+    let root_id = msg.root_id.as_deref().filter(|r| !r.is_empty());
+    if let Some(hit) = find_first_mapping(
+        store,
+        channel_name,
+        [key.as_str(), root_id.unwrap_or(""), thread_id],
+    )
+    .await?
+    {
+        if hit.0 != key {
+            debug!(
+                channel = %channel_name,
+                thread_id,
+                mapping_key = %hit.0,
+                "thread resolves via alias mapping"
+            );
+        }
+        return Ok(hit.0);
+    }
+    if root_id.is_some() {
         return Ok(key);
     }
-    // Canonical key: the thread's root message.
-    let root_id = match msg.root_id.as_deref() {
-        Some(r) => Some(r.to_string()),
-        None => adapter
-            .thread_root_id(msg.thread_id.as_deref().unwrap_or_default())
-            .await
-            .unwrap_or_else(|e| {
-                warn!(error = %e, "thread root lookup failed, starting a fresh session");
-                None
-            }),
-    };
-    let Some(root_id) = root_id.filter(|r| *r != key) else {
-        return Ok(key);
-    };
-    if store.find_mapping(channel_name, &root_id).await?.is_some() {
-        info!(
-            channel = %channel_name,
-            thread_id = msg.thread_id.as_deref().unwrap_or(""),
-            root_id,
-            "thread resolves to the root message's session"
-        );
-        return Ok(root_id);
+    // 平台根解析：认领已有根键会话（如 /thread）。
+    let resolved_root = adapter.thread_root_id(thread_id).await.unwrap_or_else(|e| {
+        warn!(error = %e, "thread root lookup failed, using thread key");
+        None
+    });
+    if let Some(r) = resolved_root.filter(|r| !r.is_empty() && r != &key) {
+        if store.find_mapping(channel_name, &r).await?.is_some() {
+            info!(
+                channel = %channel_name,
+                thread_id,
+                root_id = %r,
+                "thread resolves to the root message's session"
+            );
+            return Ok(r);
+        }
     }
     Ok(key)
 }
@@ -332,10 +345,33 @@ pub(crate) fn command_session_key<'a>(
     }
 }
 
+/// First candidate (non-empty, deduped, in priority order) with an existing mapping row,
+/// returning `(mapping_key, session_id)`.
+pub(crate) async fn find_first_mapping<'a>(
+    store: &Arc<dyn ChannelStore>,
+    channel_name: &str,
+    candidates: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<(String, SessionId)>> {
+    let mut seen: Vec<&str> = Vec::new();
+    for key in candidates {
+        if key.is_empty() || seen.contains(&key) {
+            continue;
+        }
+        seen.push(key);
+        if let Some(sid) = store.find_mapping(channel_name, key).await? {
+            return Ok(Some((key.to_string(), sid)));
+        }
+    }
+    Ok(None)
+}
+
 /// The subscription scope key for a `/subscribe`/`/unsubscribe` command:
 /// the chat id at chat level (never the per-message `reply_in_thread`
 /// key — subscriptions bind the conversation, not the command message's
-/// own session), the thread's mapping key inside a thread.
+/// own session), the thread's mapping key inside a thread. Inside a thread
+/// it matches the session's `mapping_key` once a mapping row exists; if
+/// `/subscribe` runs before any row and the first trigger lands on another
+/// alias key, `scope_key` can still differ from `mapping_key`.
 pub(crate) async fn subscription_scope_key(
     store: &Arc<dyn ChannelStore>,
     adapter: &Arc<dyn PlatformAdapter>,

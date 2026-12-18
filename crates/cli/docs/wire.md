@@ -102,7 +102,7 @@ yomi rpc get_session '{"session_id":"sess_…"}'   # 直接调用
 
 mapping key 规则：
 
-- `reply_in_thread` 生效时（群聊默认跟随通道配置，或 `/threads on` 覆盖）：话题内按 `root_id`；缺 `root_id` 时先用 `thread_id` 查，若平台查到的根消息已有会话映射则归一到该根消息，否则仍用 `thread_id`。顶层消息按 `message_id`。
+- `reply_in_thread` 生效时（群聊默认跟随通道配置，或 `/threads on` 覆盖）：话题内先按推导键（有 `root_id` 用 `root_id`，否则用 `thread_id`）查映射，未命中再回退查载荷内另一别名（`thread_id` / `root_id`）的已有映射；仍无映射且事件缺 `root_id` 时经平台解析根消息，根消息已有会话映射则归一到该根键，否则按推导键新建。顶层消息按 `message_id`。
 - 不开话题：按 `thread_id`（无话题则 `chat_id`）。
 - 云文档评论会话：按 `doc:{file_type}:{file_token}`，一文档一会话。
 - 新建会话的回复锚点与入站一致：仅在话题内或 `reply_in_thread` 生效时记录 `message_id`，否则主流程回复不引用原消息。
