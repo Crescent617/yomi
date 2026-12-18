@@ -1284,7 +1284,7 @@ async fn subtasks_stop_at_the_depth_limit() {
 }
 
 #[tokio::test]
-async fn envelope_keeps_the_trigger_apart_and_names_the_previous_outcome() {
+async fn envelope_keeps_the_trigger_apart_and_reports_only_abnormal_turn_end() {
     let mut h = Harness::new().await;
     let task = h.new_task("巡检").await;
     h.service.comment(&task.id, "第一句").await.unwrap();
@@ -1311,8 +1311,8 @@ async fn envelope_keeps_the_trigger_apart_and_names_the_previous_outcome() {
     assert!(text.contains("更早的评论（旧 → 新）"));
     assert!(text.contains("第一句"));
     assert!(
-        text.contains("上一轮结束于：failed（轮次结局，不是任务结案）"),
-        "轮次结局不能被读成任务结案: {text}"
+        text.contains("上一次已收口轮次的异常结局：failed（非任务结案，供参考）"),
+        "异常轮次结局不能被读成任务结案: {text}"
     );
     assert!(text.contains("--on human --reason"));
     assert!(
@@ -1356,6 +1356,61 @@ async fn envelope_carries_explicit_task_id_commands() {
         "信封附同会话待办查询: {text}"
     );
     assert!(text.contains("交付内容与验证结果"), "{text}");
+}
+
+#[tokio::test]
+async fn envelope_omits_completed_turn_end_and_turn_count_on_comment_steer() {
+    let mut h = Harness::new().await;
+    let owner = h.seed_session().await;
+    let assignee = h.seed_session().await;
+    let task = h
+        .service
+        .create(NewTask {
+            title: "开发".into(),
+            body: "实现功能 X".into(),
+            session_id: Some(assignee.clone()),
+            owner_session_id: Some(owner.clone()),
+            caller: Caller::from_session(Some(assignee.clone())),
+            start: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let initial = h.drain_inputs().await;
+    assert!(initial.iter().any(|(sid, _)| sid == &assignee));
+    let turn = h.start_turn(&task.id, &assignee).await;
+    h.end_turn(&task.id, &assignee, turn, "completed").await;
+
+    // open 状态下 owner 评论（非解封）：以 Steer 投递给当前绑定执行方，但信封不得出现轮次计数或「上一轮结束」字样。
+    h.service
+        .comment(
+            &task.id,
+            CommentInput {
+                body: "补充一条约束".into(),
+                caller: Caller::from_session(Some(owner)),
+            },
+        )
+        .await
+        .unwrap();
+    let inputs = h.drain_inputs().await;
+    let Some((_, AgentInput::Steer { content, .. })) =
+        inputs.iter().find(|(sid, _)| sid == &assignee)
+    else {
+        panic!("expected steer input to assignee");
+    };
+    let text = text_of(content);
+    assert!(text.contains("补充一条约束"), "{text}");
+    assert!(
+        text.contains("实现功能 X"),
+        "新轮/补充信封保持正文自包含: {text}"
+    );
+    assert!(!text.contains("此前已跑"), "不再输出轮次计数: {text}");
+    assert!(
+        !text.contains("上一轮结束于"),
+        "completed 不再输出上一轮结束段: {text}"
+    );
+    assert!(!text.contains("上一次已收口轮次"), "{text}");
+    assert!(text.contains("yomi doc tasks"), "信封指向权威文档: {text}");
 }
 
 #[tokio::test]
