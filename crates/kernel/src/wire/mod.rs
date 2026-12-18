@@ -67,9 +67,11 @@ use serde::{Deserialize, Serialize};
 /// 而不是在扫码流程中间收到未知方法。同一版本里还含下面这些纯增量。
 /// 36: `Task.status` 的类型 `storage::TaskStatus` 新增 `review` 取值——`Task` 嵌在
 /// 响应 `Task` / `TaskSummary` / `TaskDetail` 里，旧客户端按单次响应严格反序列化
-/// 会失败；同时任务权限收紧为协作护栏（`done` 限 owner / creator / 人，`open` /
-/// `cancelled` / `assign` / `set-owner` 限任务相关方，失效 `caller_session_id`
-/// 不再按人处理而是报错，人可带原因重开 `done`；`author`/`by` 只接受 `human`/`agent`
+/// 会失败；同时任务权限收紧为协作护栏（`done` 与 `set-owner` 限 owner / creator /
+/// 人，`cancelled`、从 `blocked`/`review` 的 `open` 与 `assign` 限任务相关方，
+/// `review`/`blocked` 限执行方（含改绑后仍有未收口轮次的旧执行会话）或人，失效
+/// `caller_session_id` 不再按人处理而是报错，人可带原因重开 `done`；
+/// `author`/`by` 只接受 `human`/`agent`
 /// 且 `by = "agent"` 不带有效 `caller_session_id` 不再按执行方处理），既有流程语义变化。按破坏性
 /// 变更抬高协议版本与兼容下限，让新旧端在 Hello 处对齐。
 /// 同一版本另含 `TaskCreate.owner_session_id`、`TaskSetOwner` 及 `TaskDetail`
