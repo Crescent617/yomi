@@ -398,8 +398,8 @@ impl<'a> SystemPromptBuilder<'a> {
         }
 
         if !self.tool_namespaces.is_empty() {
-            prompt.push_str("\n\n");
             prompt.push_str(&render_tool_namespaces_section(&self.tool_namespaces));
+            prompt.push_str("\n\n");
         }
 
         prompt.push_str("# Environment\n");
@@ -464,7 +464,9 @@ fn render_tool_namespaces_section(namespaces: &[crate::tools::ToolNamespace]) ->
             format!("- {}: {}\n", ns.name, summary)
         };
         if body.len() + line.len() > TOOL_NAMESPACES_MAX_BYTES {
-            body.push_str("- ...\n");
+            if body.len() + 6 <= TOOL_NAMESPACES_MAX_BYTES {
+                body.push_str("- ...\n");
+            }
             break;
         }
         body.push_str(&line);

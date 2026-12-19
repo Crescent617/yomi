@@ -27,7 +27,7 @@ pub enum McpCommands {
     },
     /// Probe one MCP server with an independent temporary connection
     Test {
-        /// Server name in mcp.json
+        /// Server name in mcp.toml
         name: String,
         /// Print raw JSON
         #[arg(long)]
@@ -42,7 +42,7 @@ pub enum McpCommands {
         #[arg(long, conflicts_with = "name")]
         all: bool,
     },
-    /// Reload mcp.json from disk with diff-based hot apply
+    /// Reload mcp.toml from disk with diff-based hot apply
     Reload {
         /// Print raw JSON
         #[arg(long)]
@@ -83,13 +83,17 @@ pub async fn run(args: McpArgs) -> Result<()> {
         }
         McpCommands::Reload { json } => {
             let result = kernel.mcp_reload().await.context("MCP reload failed")?;
-            if !json {
-                println!("Reloaded MCP configuration.");
-            }
             print_list(&result, json)?;
-            Ok(())
+            ensure_reload_ok(&result)
         }
     }
+}
+
+pub(crate) fn ensure_reload_ok(result: &McpListResult) -> Result<()> {
+    if result.config_error.is_some() {
+        anyhow::bail!("MCP configuration error; previous configuration kept");
+    }
+    Ok(())
 }
 
 fn print_list(result: &McpListResult, json: bool) -> Result<()> {
@@ -126,7 +130,7 @@ pub(crate) fn render_list_text(result: &McpListResult) -> String {
         out.push_str("No MCP servers configured.\n");
         let _ = writeln!(
             out,
-            "Add entries under \"mcpServers\" in {} (Claude/Cursor compatible).",
+            "Add entries under [servers.<name>] in {}.",
             result.path
         );
         return out;

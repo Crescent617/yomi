@@ -62,6 +62,7 @@ async fn omitted_wait_for_completion_defaults_to_async() {
             }),
             crate::tools::ToolExecCtx {
                 cancel_token: Some(cancel),
+                tool_search_context: None,
                 ..ToolExecCtx::new("call_1", ".", parent_id.as_str())
             },
         ),
@@ -1103,6 +1104,7 @@ async fn async_cancel_reclaims_subagent_claim() {
             }),
             crate::tools::ToolExecCtx {
                 cancel_token: Some(cancel.clone()),
+                tool_search_context: None,
                 ..ToolExecCtx::new("call_1", ".", parent_id.as_str())
             },
         )
@@ -1194,6 +1196,7 @@ async fn async_direct_cancel_keeps_partial_output_and_hint() {
             }),
             crate::tools::ToolExecCtx {
                 cancel_token: Some(cancel.clone()),
+                tool_search_context: None,
                 ..ToolExecCtx::new("call_1", ".", parent_id.as_str())
             },
         )

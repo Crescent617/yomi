@@ -1,5 +1,6 @@
 use super::tool_mode::{
-    plan_tool_projection, resolve_tool_wire_mode, ToolProjectionFallback, ToolWireMode,
+    plan_tool_projection, resolve_tool_wire_mode, ToolProjectionFallback, ToolProjectionPlan,
+    ToolWireMode,
 };
 use super::tool_wire::deltas_by_index;
 use crate::event::ContentChunk;
@@ -24,6 +25,14 @@ use tokio::time::timeout;
 // 2-minute idle timeout to detect stalled connections
 const IDLE_TIMEOUT: Duration = Duration::from_mins(2);
 
+fn body_mode(mode: ToolWireMode, plan: &ToolProjectionPlan) -> ToolWireMode {
+    if plan.force_top_level || (mode == ToolWireMode::SystemTools && plan.deltas.is_empty()) {
+        ToolWireMode::TopLevel
+    } else {
+        mode
+    }
+}
+
 pub struct OpenAIProvider {
     client: Arc<Client>,
     name: String,
@@ -37,6 +46,12 @@ impl OpenAIProvider {
             name: "openai".to_string(),
             tool_fallback: ToolProjectionFallback::new(),
         })
+    }
+
+    #[must_use]
+    pub fn with_tool_fallback(mut self, fb: ToolProjectionFallback) -> Self {
+        self.tool_fallback = fb;
+        self
     }
 
     // 工具图片缓冲后合并为一条 user 消息
@@ -90,6 +105,18 @@ impl OpenAIProvider {
         let mut out = Vec::with_capacity(messages.len());
         let mut pending_images: Vec<OpenAIContentBlock> = Vec::new();
 
+        let push_delta = |out: &mut Vec<OpenAIWireMessage>,
+                          pending_images: &mut Vec<OpenAIContentBlock>,
+                          bucket: &[Arc<ToolDefinition>]| {
+            // 先 flush 图片保持前缀稳定
+            if let Some(img_msg) = Self::take_pending_images(pending_images) {
+                out.push(OpenAIWireMessage::Message(img_msg));
+            }
+            out.push(OpenAIWireMessage::SystemTools {
+                role: "system",
+                tools: Self::convert_tools(bucket),
+            });
+        };
         for (i, m) in messages.iter().enumerate() {
             if matches!(m.role, Role::Internal) {
                 continue;
@@ -104,14 +131,7 @@ impl OpenAIProvider {
                 &mut pending_images,
             )));
             if let Some(bucket) = deltas.get(&i) {
-                // 先 flush 图片保持前缀稳定
-                if let Some(img_msg) = Self::take_pending_images(&mut pending_images) {
-                    out.push(OpenAIWireMessage::Message(img_msg));
-                }
-                out.push(OpenAIWireMessage::SystemTools {
-                    role: "system",
-                    tools: Self::convert_tools(bucket),
-                });
+                push_delta(&mut out, &mut pending_images, bucket);
             }
         }
 
@@ -263,19 +283,28 @@ impl Provider for OpenAIProvider {
             messages,
             crate::utils::image::MAX_REQUEST_IMAGES,
         );
-        let plan = plan_tool_projection(messages, tools);
+        let requested = resolve_tool_wire_mode(config);
+        let effective = self.tool_fallback.effective_mode(config, requested);
+        let plan_holder = if effective == ToolWireMode::TopLevel {
+            None
+        } else {
+            Some(plan_tool_projection(messages, tools))
+        };
+        let mut mode = match &plan_holder {
+            Some(plan) => body_mode(effective, plan),
+            None => ToolWireMode::TopLevel,
+        };
         let build_body = |mode: ToolWireMode, reasoning_effort: Option<String>| {
-            let (wire_messages, wire_tools) = if mode == ToolWireMode::SystemTools {
-                (
-                    Self::convert_messages_with_deltas(messages, &deltas_by_index(&plan)),
+            let (wire_messages, wire_tools) = match (mode, plan_holder.as_ref()) {
+                (ToolWireMode::SystemTools, Some(plan)) => (
+                    Self::convert_messages_with_deltas(messages, &deltas_by_index(plan)),
                     if plan.baseline.is_empty() {
                         None
                     } else {
                         Some(Self::convert_tools(&plan.baseline))
                     },
-                )
-            } else {
-                (
+                ),
+                _ => (
                     Self::convert_messages(messages)
                         .into_iter()
                         .map(OpenAIWireMessage::Message)
@@ -285,7 +314,7 @@ impl Provider for OpenAIProvider {
                     } else {
                         Some(Self::convert_tools(tools))
                     },
-                )
+                ),
             };
             OpenAIRequest {
                 model: config.model_id.clone(),
@@ -316,8 +345,6 @@ impl Provider for OpenAIProvider {
                 .send()
         };
 
-        let requested = resolve_tool_wire_mode(config);
-        let mut mode = self.tool_fallback.effective_mode(config, requested);
         let mut request_body = build_body(mode, config.thinking.reasoning_effort());
         if request_body.has_image {
             let body_json = serde_json::to_string_pretty(&request_body).unwrap_or_default();
@@ -330,15 +357,18 @@ impl Provider for OpenAIProvider {
 
         let mut response = send(&request_body).await?;
         if response.status() == reqwest::StatusCode::BAD_REQUEST && mode != ToolWireMode::TopLevel {
+            let failed_mode = mode;
             let text = response.text().await.unwrap_or_default();
             tracing::debug!(
                 "OpenAI tool projection rejected ({}); retrying top-level tools",
                 text.chars().take(200).collect::<String>()
             );
-            self.tool_fallback.mark_degraded(config, mode);
             mode = ToolWireMode::TopLevel;
             request_body = build_body(mode, request_body.reasoning_effort.clone());
             response = send(&request_body).await?;
+            if response.status().is_success() {
+                self.tool_fallback.mark_degraded(config, failed_mode);
+            }
         }
         if response.status() == reqwest::StatusCode::BAD_REQUEST
             && request_body.reasoning_effort.is_some()

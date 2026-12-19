@@ -2,18 +2,21 @@
 
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::config::redact_secrets;
+use super::manager::McpManagerConfig;
 use super::McpManager;
-use crate::tools::{Tool, ToolExecCtx};
+use crate::tools::{Tool, ToolCatalog, ToolExecCtx};
 use crate::types::ToolOutput;
 
 static UNIQUE_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -52,360 +55,7 @@ pub(crate) fn python3_available() -> bool {
     })
 }
 
-pub(crate) const MOCK_SERVER_PY: &str = r#"import json
-import os
-import select
-import signal
-import subprocess
-import sys
-import time
-
-def write_stderr(text):
-    os.write(2, (text + "\n").encode("utf-8", "replace"))
-
-def send(obj):
-    data = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
-    os.write(1, data)
-
-def on_term(signum, frame):
-    sys.exit(0)
-
-signal.signal(signal.SIGTERM, on_term)
-if os.environ.get("MOCK_IGNORE_TERM") == "1":
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-
-grandchild = None
-if os.environ.get("MOCK_SPAWN_GRANDCHILD") == "1":
-    grandchild = subprocess.Popen(
-        ["sleep", "300"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-
-pid_file = os.environ.get("MOCK_PID_FILE")
-if pid_file:
-    payload = json.dumps({
-        "pid": os.getpid(),
-        "grandchild": grandchild.pid if grandchild else None,
-    })
-    tmp = pid_file + ".tmp." + str(os.getpid())
-    with open(tmp, "w") as f:
-        f.write(payload)
-    os.replace(tmp, pid_file)
-
-secret_for_stderr = os.environ.get("MOCK_STDERR_SECRET")
-if secret_for_stderr:
-    write_stderr("boot diagnostic token=" + secret_for_stderr)
-
-if os.environ.get("MOCK_NO_TOOLS_CAP") == "1":
-    SERVER_CAPS = {}
-else:
-    SERVER_CAPS = {"tools": {"listChanged": True}}
-
-pending_slow = {}
-cancelled_ids = set()
-tools_mode = 0
-call_counter = 0
-
-def all_tools():
-    global tools_mode
-    tools = [
-        {
-            "name": "echo",
-            "description": "Echo input text",
-            "inputSchema": {
-                "type": "object",
-                "properties": {"text": {"type": "string"}},
-                "required": ["text"],
-            },
-        },
-        {
-            "name": "structured_only",
-            "description": "Return only structured content",
-            "inputSchema": {"type": "object"},
-        },
-        {
-            "name": "no_type_schema",
-            "description": "Schema without root type",
-            "inputSchema": {"properties": {"value": {"type": "string"}}},
-        },
-        {
-            "name": "fail_tool",
-            "description": "Always fails",
-            "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}},
-        },
-        {
-            "name": "slow_tool",
-            "description": "Sleeps until cancelled or timeout",
-            "inputSchema": {"type": "object"},
-        },
-        {
-            "name": "env_probe",
-            "description": "Inspect child environment",
-            "inputSchema": {"type": "object"},
-        },
-        {
-            "name": "secret_error",
-            "description": "Fails with configured token in message",
-            "inputSchema": {"type": "object"},
-        },
-        {
-            "name": "rich_content",
-            "description": "Multiple content block kinds",
-            "inputSchema": {"type": "object"},
-        },
-        {
-            "name": "read_only_tool",
-            "description": "Annotated readOnlyHint true",
-            "annotations": {"readOnlyHint": True},
-            "inputSchema": {"type": "object"},
-        },
-        {
-            "name": "bad_schema_tool",
-            "description": "Has dollar property name",
-            "inputSchema": {
-                "type": "object",
-                "properties": {"$vectorSearch": {"type": "string"}, "ok": {"type": "string"}},
-            },
-        },
-        {
-            "name": "crash_tool",
-            "description": "Exits process immediately",
-            "inputSchema": {"type": "object"},
-        },
-        {
-            "name": "notify_change",
-            "description": "Emits tools/list_changed and toggles catalog",
-            "inputSchema": {"type": "object"},
-        },
-    ]
-    if tools_mode == 1:
-        tools = [t for t in tools if t["name"] != "echo"]
-        tools.append({
-            "name": "added_after_change",
-            "description": "Appeared after list_changed",
-            "inputSchema": {"type": "object"},
-        })
-    return tools
-
-def record_call(name, args):
-    global call_counter
-    call_counter += 1
-    path = os.environ.get("MOCK_CALL_LOG")
-    if path:
-        with open(path, "a") as f:
-            f.write(json.dumps({"seq": call_counter, "name": name, "args": args}) + "\n")
-
-def handle(msg):
-    global tools_mode
-    method = msg.get("method")
-    mid = msg.get("id")
-    params = msg.get("params") or {}
-
-    if method == "initialize":
-        if os.environ.get("MOCK_HANG_INIT") == "1":
-            return
-        req_ver = params.get("protocolVersion", "2025-11-25")
-        known = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]
-        ver = req_ver if req_ver in known else "2025-11-25"
-        instructions = os.environ.get("MOCK_INSTRUCTIONS", "Mock server instructions\nSecond line should not appear")
-        result = {
-            "protocolVersion": ver,
-            "capabilities": SERVER_CAPS,
-            "serverInfo": {"name": os.environ.get("MOCK_SERVER_NAME", "mock"), "version": "1.0"},
-            "instructions": instructions,
-        }
-        send({"jsonrpc": "2.0", "id": mid, "result": result})
-        return
-
-    if method == "notifications/initialized":
-        return
-
-    if method == "notifications/cancelled":
-        rid = params.get("requestId")
-        cancelled_ids.add(rid)
-        if rid in pending_slow:
-            del pending_slow[rid]
-            send({
-                "jsonrpc": "2.0",
-                "id": rid,
-                "error": {"code": -32800, "message": "Request cancelled by peer"},
-            })
-        return
-
-    if method == "ping":
-        send({"jsonrpc": "2.0", "id": mid, "result": {}})
-        return
-
-    if method == "tools/list":
-        tools = all_tools()
-        cursor = params.get("cursor")
-        if os.environ.get("MOCK_PAGINATE") == "1":
-            page1 = tools[:3]
-            if cursor is None:
-                send({
-                    "jsonrpc": "2.0",
-                    "id": mid,
-                    "result": {"tools": page1, "nextCursor": "page-2"},
-                })
-                return
-            tools = tools[3:]
-        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": tools}})
-        return
-
-    if method == "tools/call":
-        name = params.get("name", "")
-        args = params.get("arguments") or {}
-        record_call(name, args)
-
-        if name == "echo":
-            text = args.get("text", "")
-            send({
-                "jsonrpc": "2.0",
-                "id": mid,
-                "result": {
-                    "content": [{"type": "text", "text": text}],
-                    "structuredContent": {"echoed": text},
-                    "isError": False,
-                },
-            })
-            return
-
-        if name == "structured_only":
-            send({
-                "jsonrpc": "2.0",
-                "id": mid,
-                "result": {
-                    "content": [],
-                    "structuredContent": {"echoed": args.get("text", "structured-default"), "count": 3},
-                    "isError": False,
-                },
-            })
-            return
-
-        if name == "no_type_schema" or name == "read_only_tool" or name == "added_after_change":
-            send({
-                "jsonrpc": "2.0",
-                "id": mid,
-                "result": {"content": [{"type": "text", "text": name}], "isError": False},
-            })
-            return
-
-        if name == "fail_tool":
-            send({
-                "jsonrpc": "2.0",
-                "id": mid,
-                "result": {"content": [{"type": "text", "text": "boom from fail_tool"}], "isError": True},
-            })
-            return
-
-        if name == "env_probe":
-            info = {
-                "allowed": os.environ.get("MOCK_ALLOWED"),
-                "secret": os.environ.get("MOCK_SECRET_SHOULD_NOT_LEAK"),
-                "yomi_var": os.environ.get("YOMI_MCP_SENTINEL_PARENT"),
-                "token": os.environ.get("MOCK_TOKEN"),
-                "cwd": os.getcwd(),
-            }
-            send({
-                "jsonrpc": "2.0",
-                "id": mid,
-                "result": {"content": [{"type": "text", "text": json.dumps(info)}]},
-            })
-            return
-
-        if name == "secret_error":
-            tok = os.environ.get("MOCK_TOKEN", "")
-            send({
-                "jsonrpc": "2.0",
-                "id": mid,
-                "result": {"content": [{"type": "text", "text": "failed using token " + tok}], "isError": True},
-            })
-            return
-
-        if name == "rich_content":
-            send({
-                "jsonrpc": "2.0",
-                "id": mid,
-                "result": {
-                    "content": [
-                        {"type": "text", "text": "rich text"},
-                        {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"},
-                        {"type": "audio", "data": "QUJD", "mimeType": "audio/wav"},
-                        {"type": "resource", "resource": {"uri": "file:///a.txt", "text": "abc", "mimeType": "text/plain"}},
-                        {"type": "resource", "resource": {"uri": "file:///b.png", "blob": "iVBORw0KGgo=", "mimeType": "image/png"}},
-                        {"type": "resource", "resource": {"uri": "file:///b.bin", "blob": "QUJD", "mimeType": "application/octet-stream"}},
-                        {"type": "resource_link", "uri": "https://example.com/r", "name": "link1", "description": "desc"},
-                    ],
-                    "structuredContent": {"should_not_appear": 1},
-                    "isError": False,
-                },
-            })
-            return
-
-        if name == "crash_tool":
-            write_stderr("crash_tool exiting now with token=" + os.environ.get("MOCK_TOKEN", ""))
-            os._exit(1)
-
-        if name == "slow_tool":
-            pending_slow[mid] = time.monotonic() + 5.0
-            return
-
-        if name == "notify_change":
-            tools_mode = 1 if tools_mode == 0 else 0
-            send({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
-            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": "notified"}]}})
-            return
-
-        send({
-            "jsonrpc": "2.0",
-            "id": mid,
-            "error": {"code": -32602, "message": "unknown tool " + name},
-        })
-        return
-
-    if mid is not None:
-        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}})
-
-def process_slow_timeouts():
-    now = time.monotonic()
-    for rid, deadline in list(pending_slow.items()):
-        if now >= deadline:
-            del pending_slow[rid]
-            if rid in cancelled_ids:
-                continue
-            send({
-                "jsonrpc": "2.0",
-                "id": rid,
-                "result": {"content": [{"type": "text", "text": "slow finished"}]},
-            })
-
-buf = bytearray()
-while True:
-    timeout_s = 0.05 if pending_slow else 0.5
-    ready, _, _ = select.select([0], [], [], timeout_s)
-    if ready:
-        chunk = os.read(0, 65536)
-        if not chunk:
-            if os.environ.get("MOCK_IGNORE_TERM") == "1":
-                time.sleep(0.2)
-                continue
-            break
-        buf.extend(chunk)
-        messages = []
-        while True:
-            idx = buf.find(b"\n")
-            if idx < 0:
-                break
-            line = bytes(buf[:idx])
-            del buf[:idx + 1]
-            if line.strip():
-                messages.append(json.loads(line.decode("utf-8")))
-        for m in messages:
-            handle(m)
-    process_slow_timeouts()
-"#;
+pub(crate) const MOCK_SERVER_PY: &str = include_str!("test_support/mock_server.py");
 
 pub(crate) fn write_mock_script(dir: &Path) -> PathBuf {
     let path = dir.join("mock_server.py");
@@ -433,22 +83,71 @@ pub(crate) fn mock_stdio_entry(script: &Path, extra: Value) -> Value {
     base
 }
 
+#[derive(Serialize)]
+struct McpTomlDoc {
+    enabled: bool,
+    servers: BTreeMap<String, toml::Value>,
+}
+
+fn strip_json_nulls(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|_, v| !v.is_null());
+            for v in map.values_mut() {
+                strip_json_nulls(v);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                strip_json_nulls(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn write_mcp_toml(path: &Path, value: &Value) -> PathBuf {
+    let enabled = value
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let servers_val = value
+        .get("servers")
+        .or_else(|| value.get("mcp_servers"))
+        .or_else(|| value.get("mcpServers"))
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let mut servers = BTreeMap::new();
+    if let Some(map) = servers_val.as_object() {
+        for (name, raw) in map {
+            let mut cleaned = raw.clone();
+            strip_json_nulls(&mut cleaned);
+            let tv = toml::Value::try_from(&cleaned).expect("server entry toml value");
+            servers.insert(name.clone(), tv);
+        }
+    }
+    let text =
+        toml::to_string_pretty(&McpTomlDoc { enabled, servers }).expect("serialize mcp.toml");
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(path, text).expect("write mcp.toml");
+    path.to_path_buf()
+}
+
 pub(crate) fn write_mcp_servers(path: &Path, servers: Value) -> PathBuf {
     let mut map = serde_json::Map::new();
     map.insert("enabled".to_string(), Value::Bool(true));
-    map.insert("mcpServers".to_string(), servers);
-    let root = Value::Object(map);
-    std::fs::write(path, serde_json::to_string_pretty(&root).unwrap()).expect("write mcp.json");
-    path.to_path_buf()
+    map.insert("servers".to_string(), servers);
+    write_mcp_toml(path, &Value::Object(map))
 }
 
 pub(crate) fn write_mcp_root(path: &Path, root: &Value) -> PathBuf {
-    std::fs::write(path, serde_json::to_string_pretty(root).unwrap()).expect("write mcp.json root");
-    path.to_path_buf()
+    write_mcp_toml(path, root)
 }
 
-pub(crate) fn fast_manager_config(config_path: PathBuf) -> super::McpManagerConfig {
-    super::McpManagerConfig {
+pub(crate) fn fast_manager_config(config_path: PathBuf) -> McpManagerConfig {
+    McpManagerConfig {
         config_path,
         idle_scan_interval: Duration::from_millis(500),
         auto_retry_delays: Vec::new(),
@@ -463,6 +162,14 @@ pub(crate) fn find_tool(manager: &McpManager, name: &str) -> Option<Arc<dyn Tool
         .catalog_tools()
         .into_iter()
         .find(|t| t.name() == name)
+}
+
+/// 测试同步辅助：轮询首轮 prewarm 批完成标记（初轮完成后置位，停机也置位）。
+pub(crate) async fn wait_initial_catalog(mgr: &McpManager, timeout: Duration) -> bool {
+    poll_until(timeout, || async {
+        mgr.initial_batch_done.load(Ordering::Acquire)
+    })
+    .await
 }
 
 pub(crate) fn output_text(out: &ToolOutput) -> String {
@@ -505,7 +212,28 @@ pub(crate) fn pid_is_running(pid: u32) -> bool {
             _ => false,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let filter = format!("PID eq {pid}");
+        let output = std::process::Command::new("tasklist")
+            .args(["/FI", &filter, "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let needle = pid.to_string();
+                text.lines().any(|line| {
+                    line.split(',')
+                        .nth(1)
+                        .is_some_and(|f| f.trim_matches('"') == needle)
+                })
+            }
+            _ => false,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         false

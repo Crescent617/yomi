@@ -173,8 +173,8 @@ pub fn resolve_tool_wire_mode(config: &ModelConfig) -> ToolWireMode {
                 && OPENAI_ADDITIONAL_TOOLS_MODEL_IDS.contains(&config.model_id.as_str())
             {
                 ToolWireMode::AdditionalTools
-            } else if is_kimi_host(host.as_deref())
-                && config.model_id.to_ascii_lowercase().starts_with("kimi")
+            } else if host.as_deref() == Some("api.kimi.com")
+                && config.model_id == "kimi-for-coding"
             {
                 ToolWireMode::AdditionalTools
             } else {
@@ -182,30 +182,14 @@ pub fn resolve_tool_wire_mode(config: &ModelConfig) -> ToolWireMode {
             }
         }
         ModelProvider::Anthropic => {
-            if supports_claude_mid_convo_changes(&config.model_id) {
+            if host.as_deref() == Some("api.anthropic.com")
+                && supports_claude_mid_convo_changes(&config.model_id)
+            {
                 ToolWireMode::InlineTools
             } else {
                 ToolWireMode::TopLevel
             }
         }
-    }
-}
-
-/// Anthropic inline tools also need a non-empty initial active tool set.
-pub fn effective_wire_mode(config: &ModelConfig, requested: ToolWireMode) -> ToolWireMode {
-    match requested {
-        ToolWireMode::InlineTools if config.provider != ModelProvider::Anthropic => {
-            ToolWireMode::TopLevel
-        }
-        ToolWireMode::SystemTools if config.provider != ModelProvider::OpenAI => {
-            ToolWireMode::TopLevel
-        }
-        ToolWireMode::AdditionalTools | ToolWireMode::ToolSearch
-            if config.provider != ModelProvider::OpenAIResponse =>
-        {
-            ToolWireMode::TopLevel
-        }
-        other => other,
     }
 }
 
@@ -217,6 +201,9 @@ pub struct ToolProjectionPlan {
     /// `(flush_after_index, tools)` in increasing `flush_after_index` order.
     /// Emit items right after converting `messages[flush_after_index]`.
     pub deltas: Vec<(usize, Vec<Arc<ToolDefinition>>)>,
+    /// Non-additive history (an `_meta` unlock is missing from `tools`): caller
+    /// must emit `TopLevel` (body and headers), ignoring incremental modes.
+    pub force_top_level: bool,
 }
 
 /// Boundary rule: never emit between an assistant tool-call batch and its tool
@@ -231,37 +218,58 @@ fn is_flush_boundary(messages: &[Arc<Message>], i: usize) -> bool {
 
 /// Build a deterministic projection plan. Guarantees `baseline ∪ all deltas`
 /// equals `tools` (deduplicated by name) and buckets are non-overlapping.
+/// `Role::Internal` messages never anchor or carry buckets. If `_meta` unlocks a
+/// name absent from `tools` (blocklist/reload/unload shrink), returns a
+/// `TopLevel` plan with `force_top_level = true` (`deltas` empty, all `tools` in
+/// `baseline`).
 #[must_use]
 pub fn plan_tool_projection(
     messages: &[Arc<Message>],
     tools: &[Arc<ToolDefinition>],
 ) -> ToolProjectionPlan {
+    let mut sorted_tools = tools.to_vec();
+    sorted_tools.sort_by(|a, b| a.name.cmp(&b.name));
+    sorted_tools.dedup_by(|a, b| a.name == b.name);
+
     let by_name: HashMap<&str, &Arc<ToolDefinition>> =
-        tools.iter().map(|t| (t.name.as_str(), t)).collect();
+        sorted_tools.iter().map(|t| (t.name.as_str(), t)).collect();
 
     let mut first_anchor: HashMap<String, usize> = HashMap::new();
+    let mut has_missing = false;
     for (i, m) in messages.iter().enumerate() {
+        if m.role == Role::Internal {
+            continue;
+        }
         for name in added_tool_names(m) {
             if by_name.contains_key(name.as_str()) {
                 first_anchor.entry(name).or_insert(i);
+            } else {
+                has_missing = true;
             }
         }
     }
+    if has_missing {
+        return ToolProjectionPlan {
+            baseline: sorted_tools,
+            deltas: Vec::new(),
+            force_top_level: true,
+        };
+    }
 
-    let unlocked_set: HashSet<&str> = first_anchor.keys().map(String::as_str).collect();
-    let mut baseline: Vec<Arc<ToolDefinition>> = tools
+    let baseline: Vec<Arc<ToolDefinition>> = sorted_tools
         .iter()
-        .filter(|t| !unlocked_set.contains(t.name.as_str()))
+        .filter(|t| !first_anchor.contains_key(t.name.as_str()))
         .cloned()
         .collect();
-    baseline.sort_by(|a, b| a.name.cmp(&b.name));
-    baseline.dedup_by(|a, b| a.name == b.name);
 
     let mut grouped: BTreeMap<usize, Vec<Arc<ToolDefinition>>> = BTreeMap::new();
+    let mut flush_cache: HashMap<usize, usize> = HashMap::new();
     for (name, idx) in first_anchor {
-        let flush_idx = (idx..messages.len())
-            .find(|j| is_flush_boundary(messages, *j))
-            .unwrap_or_else(|| messages.len().saturating_sub(1));
+        let flush_idx = *flush_cache.entry(idx).or_insert_with(|| {
+            (idx..messages.len())
+                .find(|j| messages[*j].role != Role::Internal && is_flush_boundary(messages, *j))
+                .unwrap_or_else(|| messages.len().saturating_sub(1))
+        });
         if let Some(def) = by_name.get(name.as_str()) {
             grouped.entry(flush_idx).or_default().push((*def).clone());
         }
@@ -274,43 +282,62 @@ pub fn plan_tool_projection(
         })
         .collect();
 
-    ToolProjectionPlan { baseline, deltas }
+    ToolProjectionPlan {
+        baseline,
+        deltas,
+        force_top_level: false,
+    }
 }
 
-/// Session/provider-instance cache of endpoints that rejected a projection
-/// mode with HTTP 400. Thread-safe and shared by all three providers.
-#[derive(Debug, Default)]
+/// Cache of `(endpoint, model_id, mode)` that failed with HTTP 400 and succeeded
+/// on a `TopLevel` retry. `new()` is isolated per instance; `shared()` is the
+/// process-wide cache used by `create_provider_for_model` across providers.
+#[derive(Debug, Clone)]
 pub struct ToolProjectionFallback {
-    degraded: Mutex<HashSet<String>>,
+    degraded: Arc<Mutex<HashSet<(String, String, ToolWireMode)>>>,
+}
+
+static SHARED: LazyLock<ToolProjectionFallback> = LazyLock::new(ToolProjectionFallback::new);
+
+impl Default for ToolProjectionFallback {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ToolProjectionFallback {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            degraded: Arc::new(Mutex::new(HashSet::new())),
+        }
     }
 
-    fn key(config: &ModelConfig, mode: ToolWireMode) -> String {
-        format!("{}|{}|{}", config.endpoint, config.model_id, mode.as_str())
+    /// Process-wide shared fallback cache.
+    pub fn shared() -> Self {
+        SHARED.clone()
+    }
+
+    fn key(config: &ModelConfig, mode: ToolWireMode) -> (String, String, ToolWireMode) {
+        (config.endpoint.clone(), config.model_id.clone(), mode)
     }
 
     /// Effective mode for this request after applying remembered 400 degrades.
     pub fn effective_mode(&self, config: &ModelConfig, requested: ToolWireMode) -> ToolWireMode {
-        let mode = effective_wire_mode(config, requested);
-        if mode == ToolWireMode::TopLevel {
-            return mode;
+        if requested == ToolWireMode::TopLevel {
+            return ToolWireMode::TopLevel;
         }
         let Ok(guard) = self.degraded.lock() else {
-            return mode;
+            return requested;
         };
-        if guard.contains(&Self::key(config, mode)) {
+        if guard.contains(&Self::key(config, requested)) {
             ToolWireMode::TopLevel
         } else {
-            mode
+            requested
         }
     }
 
-    /// Remember that `mode` failed with 400 on this model+endpoint; returns
-    /// true only on the first mark (safe to log once).
+    /// Record a confirmed degrade (incremental 400 followed by `TopLevel` 2xx);
+    /// returns true only on the first mark (safe to log once).
     pub fn mark_degraded(&self, config: &ModelConfig, mode: ToolWireMode) -> bool {
         if mode == ToolWireMode::TopLevel {
             return false;
@@ -324,7 +351,7 @@ impl ToolProjectionFallback {
                 model = %config.model_id,
                 endpoint = %config.endpoint,
                 mode = mode.as_str(),
-                "tool projection rejected with HTTP 400; degrading to top-level tools"
+                "tool projection retry with top-level tools succeeded after HTTP 400; caching degrade"
             );
         }
         inserted

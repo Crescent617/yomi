@@ -114,3 +114,51 @@ fn schema_text_follows_local_refs_and_avoids_cycles() {
     let docs = vec![doc("search_issues", &text)];
     assert_eq!(rank_documents("label tag", &docs, 8), vec!["search_issues"]);
 }
+
+#[test]
+fn schema_ref_chain_depth_is_capped() {
+    let mut defs = serde_json::Map::new();
+    for i in 0..5000 {
+        if i + 1 < 5000 {
+            defs.insert(
+                format!("d{i}"),
+                json!({
+                    "description": format!("node_{i}_marker"),
+                    "$ref": format!("#/$defs/d{}", i + 1),
+                }),
+            );
+        } else {
+            defs.insert(
+                format!("d{i}"),
+                json!({"description": format!("node_{i}_marker")}),
+            );
+        }
+    }
+    let schema = json!({
+        "type": "object",
+        "properties": {"root": {"$ref": "#/$defs/d0"}},
+        "$defs": serde_json::Value::Object(defs),
+    });
+    // Runs on default test stack and must terminate quickly (depth capped at 64).
+    let text = tool_search_text("chain", &schema);
+    assert!(text.contains("node_0_marker"), "{text}");
+    assert!(
+        !text.contains("node_4999_marker"),
+        "chain must stop at depth cap"
+    );
+}
+
+#[test]
+fn schema_deep_properties_nesting_is_capped() {
+    let mut node = json!({"type": "string", "description": "deep_leaf_marker"});
+    for i in (0..500).rev() {
+        node = json!({
+            "description": format!("level_{i}_marker"),
+            "properties": {"child": node},
+        });
+    }
+    let schema = json!({"type": "object", "properties": {"root": node}});
+    let text = tool_search_text("deep", &schema);
+    assert!(text.contains("level_0_marker"));
+    assert!(!text.contains("deep_leaf_marker"));
+}

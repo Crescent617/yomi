@@ -469,6 +469,8 @@ impl Compactor {
         // the original system prompt separately. Both the summary input and the
         // retained suffix come from the same sanitized provider-facing view.
         let mut summary_input = crate::agent::MessageBuffer::sanitized_model_messages(messages);
+        let unlocked =
+            crate::tools::exposure::unlocked_tool_names(summary_input.iter().map(|m| m.as_ref()));
         let mut non_system: Vec<_> = summary_input
             .iter()
             .filter(|message| message.role != Role::System)
@@ -548,8 +550,6 @@ impl Compactor {
         // Carry unlocked deferred tool names on the summary `_meta`: original
         // `tool_search` results outside `recent` are dropped, and folding after
         // compaction must yield the same unlocked set as before.
-        let unlocked =
-            crate::tools::exposure::unlocked_tool_names(messages.iter().map(|m| m.as_ref()));
         crate::tools::exposure::attach_unlocks_to_message(&mut summary, &unlocked);
         // Reconstruct: summary + recent (system_msgs NOT included)
         let mut result: Vec<Arc<Message>> =

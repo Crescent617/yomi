@@ -17,17 +17,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- 新增 MCP 客户端，支持 stdio 与 Streamable HTTP（`http`）两种传输，在 `<data_dir>/mcp.json`（默认 `~/.yomi/mcp.json`）的 `mcpServers` 下配置 server；OAuth、独立 resources/prompts、sampling/elicitation、tasks、legacy SSE、项目级配置与 GUI 配置面板本版暂不支持。
-- 新增 `yomi mcp list`、`yomi mcp test <name>`、`yomi mcp reconnect <name>`（或 `--all`）与 `yomi mcp reload` 命令，通过运行中的 daemon 查看状态、独立探测（失败时非零退出）、重连与热加载 `mcp.json`；`list`、`test`、`reload` 支持 `--json`，`reconnect` 不带名字时需显式加 `--all`。
-- 新增工具延迟暴露与 `tool_search` 工具：配置 `agent.defer_tools`（默认 `[]`，glob 模式）或 MCP `exposure` 设为 `"deferred"`（MCP 默认值，另可选 `"direct"` 直接进首轮工具列表、`"hidden"` 对模型隐藏）的工具不占用首轮声明，模型用 `tool_search` 搜索加载后从下一次模型请求开始可用，同轮抢跑调用会被拦截并提示先搜索。
-- MCP 工具的权限级别 `level` 默认为 `"caution"`（可选 `"safe"`、`"dangerous"`），沿用调用前后钩子、权限审批与按工具名批准、超时与取消链，stdio 子进程连同孙进程在连接关闭或 daemon 停止时整棵收尾。
-- 新增模型配置 `models[].tool_support`（默认 `"auto"`），可选 `"auto"`、`"none"`、`"system_tools"`、`"additional_tools"`、`"tool_search"`、`"inline_tools"`，让已验证支持的模型在会话中途以增量方式接收新激活的工具声明，遇 HTTP 400 自动改用顶层工具列表重发一次并记住降级。
+- 新增 MCP 客户端，支持标准输入输出（stdio）与流式 HTTP（Streamable HTTP，配置 `type` 为 `"http"`）两种传输，server 配在用户级 `mcp.toml`（默认 `~/.yomi/mcp.toml`）的 `[servers.<name>]` 下，顶层开关 `enabled` 默认 `true`。
+- 本版 MCP 只接入工具，暂不支持 OAuth 授权（可在请求头配置静态令牌）、独立的资源与提示词读取、sampling、elicitation、tasks 等协议原语、旧版 HTTP+SSE 传输、项目级配置文件与 GUI 配置面板。
+- 新增 `yomi mcp list` 与 `yomi mcp reload` 命令，分别查看 server 状态与单独热加载 `mcp.toml`，均支持 `--json` 且通过运行中的 daemon 执行。
+- 热更 `mcp.toml` 时会关闭并回收其中已删除 server 的连接与子进程。
+- 删除整个 `mcp.toml` 文件后热更则清空全部 MCP server（按 `enabled = true`、0 个 server 处理）。
+- 新增 `yomi mcp test <name>` 命令用独立临时连接探测指定 server（支持 `--json`），允许探测已停用的 server，配置非法或探测失败时非零退出。
+- 新增 `yomi mcp reconnect <name>` 命令重连指定 server，重连失败、server 不存在、已停用或配置非法时非零退出。
+- 新增 `yomi mcp reconnect --all` 命令尽力重连全部已启用 server（不带 server 名的 `reconnect` 须显式加 `--all`），批次内单台失败不影响命令退出码。
+- 新增配置项 `agent.defer_tools`（默认 `[]`，通配符模式列表），命中的非隐藏工具不在首轮声明，需经 `tool_search` 激活后从下一次模型请求起可用。
+- 延迟工具激活在客户端完成并随会话消息保存，全量上下文压缩后保留在摘要记录中，回退会话或 `/clear` 时同步回退。
+- 未声明的延迟工具调用在钩子与权限检查前被拦截并返回工具错误，仅在 `tool_search` 可用且目标工具可搜索时提示先调用 `tool_search`。
+- 新增 `tool_search` 工具用于按关键词搜索并激活延迟工具，每次加载数量默认 8 个、最多 50 个，不被 `agent.defer_tools` 延迟，但受 `agent.tool_blocklist`（默认 `[]`）约束。
+- 当存在未加载的匹配工具，且满足「最靠前的未加载匹配精确命中（全名或末段短名与搜索词忽略大小写相同）」或「已加载匹配中没有精确命中项」之一时，`tool_search` 加载排序最前的对应数量个未加载工具，激活记录随会话保存并从下一次模型请求起生效（当前批不可调用）。
+- 当已加载匹配中有精确命中项，而未加载匹配为空或最靠前的未加载匹配未精确命中时，`tool_search` 不加载新工具，只列出精确命中的已加载工具并提示可直接调用，不写入激活记录。
+- 没有未加载匹配也没有精确命中的已加载工具、但有其他已加载匹配工具时，`tool_search` 列出排序最前的对应数量个已加载匹配并提示可直接调用，不写入激活记录。
+- 已加载与未加载的候选工具都无匹配时，`tool_search` 返回无匹配提示且不写入激活记录。
+- MCP server 配置项 `exposure` 默认 `"deferred"`，另可选 `"direct"`（直接声明）与 `"hidden"`（不声明也不能执行）。
+- 新增模型配置项 `models[].tool_support`（默认 `"auto"`），可选 `"none"`、`"system_tools"`、`"additional_tools"`、`"tool_search"`、`"inline_tools"`，`"auto"` 只对已验证端点与型号开启增量声明，其余使用顶层全量工具列表。
+- 增量工具声明请求被服务端以 HTTP 400 拒绝时自动改用顶层全量工具列表重发一次，仅重发返回 2xx 成功时在本次进程内记录该降级供后续请求使用（daemon 重启后清空）。
+- MCP server 配置项 `level` 默认 `"caution"`（可选 `"safe"`、`"dangerous"`），MCP 工具与内置工具一样经过钩子、权限审批与按工具名批准。
+- MCP server 的 `level` 与 `exposure` 修改经热更后对已存在会话生效，新增或改为延迟的 MCP 工具也会同步进已有会话供 `tool_search` 搜索（system prompt 的静态命名空间说明在新会话生效）。
+- stdio MCP 子进程连同后代进程在连接关闭、空闲回收或 daemon 停止时按整棵进程树终止。
 
 ### Changed
 
 - 飞书状态卡标题栏颜色随阶段变化，重试为橙色、报错为红色、模型切换为青绿色、上下文压缩为紫色，其余运行阶段为蓝色。
 - 飞书状态卡在工具调用期间会在副标题显示命令或参数摘要，并在标题旁显示模型名和上下文占用百分比标签。
 - 其他机器人读取飞书状态卡文本时不会拿到新增的副标题和标签内容。
+- `yomi daemon reload` 除 `config.toml` 外同时重读并热更 `mcp.toml`，整份配置校验或文件解析失败时两份运行配置都不改动（单个 MCP server 配置错误只隔离该台，不影响其余 server）。
+- `yomi daemon reload` 在两份配置都无变化时输出 `Config unchanged; nothing to reload` 且不改动现有连接。
 - 飞书状态卡的重试、报错与模型切换标题只显示阶段和重试等待时间，报错原因与切换详情移到折叠面板内展示，不再出现在卡片标题里。
 - 飞书状态卡运行时的正文预览上限从 100 字放宽到 200 字并保留换行，多行内容更容易阅读。
 

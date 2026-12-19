@@ -291,6 +291,8 @@ pub fn tool_search_text(description: &str, schema: &Value) -> String {
         .join(" ")
 }
 
+const MAX_SCHEMA_DEPTH: usize = 64;
+
 fn schema_text<'a>(
     schema: &'a Value,
     root: &'a Value,
@@ -298,6 +300,21 @@ fn schema_text<'a>(
     seen: &mut HashSet<String>,
     ptr: &str,
 ) {
+    schema_text_inner(schema, root, parts, seen, ptr, 0);
+}
+
+// Cap `$ref` chain depth so flat `$defs` chains cannot overflow worker stacks.
+fn schema_text_inner<'a>(
+    schema: &'a Value,
+    root: &'a Value,
+    parts: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+    ptr: &str,
+    depth: usize,
+) {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return;
+    }
     if !seen.insert(ptr.to_string()) {
         return;
     }
@@ -307,7 +324,7 @@ fn schema_text<'a>(
     if let Some(r) = map.get("$ref").and_then(Value::as_str) {
         if r.starts_with('#') {
             if let Some(target) = resolve_local_ref(root, r) {
-                schema_text(target, root, parts, seen, r);
+                schema_text_inner(target, root, parts, seen, r, depth + 1);
             }
         }
     }
@@ -321,19 +338,19 @@ fn schema_text<'a>(
             parts.push(name.clone());
             let child_ptr = format!("{ptr}/properties/{}", escape_pointer(name));
             if let Some(prop) = props.get(name.as_str()) {
-                schema_text(prop, root, parts, seen, &child_ptr);
+                schema_text_inner(prop, root, parts, seen, &child_ptr, depth + 1);
             }
         }
     }
     if let Some(items) = map.get("items") {
         let child_ptr = format!("{ptr}/items");
-        schema_text(items, root, parts, seen, &child_ptr);
+        schema_text_inner(items, root, parts, seen, &child_ptr, depth + 1);
     }
     for key in ["anyOf", "oneOf", "allOf"] {
         if let Some(arr) = map.get(key).and_then(Value::as_array) {
             for (i, item) in arr.iter().enumerate() {
                 let child_ptr = format!("{ptr}/{key}/{i}");
-                schema_text(item, root, parts, seen, &child_ptr);
+                schema_text_inner(item, root, parts, seen, &child_ptr, depth + 1);
             }
         }
     }

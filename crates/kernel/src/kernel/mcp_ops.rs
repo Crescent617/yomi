@@ -6,43 +6,38 @@ use crate::wire::mcp::{McpListResult, McpServerTestReport};
 
 #[cfg(feature = "mcp")]
 impl Kernel {
-    fn mcp_handle(&self) -> Result<std::sync::Arc<crate::mcp::McpManager>> {
-        self.mcp_manager
-            .clone()
-            .ok_or_else(|| KernelError::config("MCP manager is not initialized"))
-    }
-
-    pub fn mcp_manager(&self) -> Option<std::sync::Arc<crate::mcp::McpManager>> {
+    fn mcp_handle(&self) -> std::sync::Arc<crate::mcp::McpManager> {
         self.mcp_manager.clone()
     }
 
     pub async fn mcp_list_rpc(&self) -> Result<McpListResult> {
-        Ok(self.mcp_handle()?.list_result())
+        Ok(self.mcp_handle().list_result())
     }
 
     pub async fn mcp_test_rpc(&self, name: String) -> Result<McpServerTestReport> {
-        self.mcp_handle()?
+        self.mcp_handle()
             .test_server(&name)
             .await
             .map_err(KernelError::config)
     }
 
     pub async fn mcp_reconnect_rpc(&self, name: Option<String>) -> Result<McpListResult> {
-        let mgr = self.mcp_handle()?;
-        match name.filter(|n| !n.trim().is_empty()) {
+        let mgr = self.mcp_handle();
+        match name {
             Some(server) => mgr
                 .reconnect_server(&server)
                 .await
                 .map_err(KernelError::config)?,
-            None => mgr.reconnect_all().await,
+            None => mgr.reconnect_all().await.map_err(KernelError::config)?,
         }
         Ok(mgr.list_result())
     }
 
     pub async fn mcp_reload_rpc(&self) -> Result<McpListResult> {
-        let mgr = self.mcp_handle()?;
-        mgr.reload().await.map_err(KernelError::config)?;
-        Ok(mgr.list_result())
+        self.mcp_handle()
+            .reload()
+            .await
+            .map_err(KernelError::config)
     }
 }
 
@@ -70,6 +65,10 @@ fn mcp_disabled_err() -> KernelError {
     KernelError::config("mcp feature disabled")
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mcp"))]
 #[path = "mcp_ops_test.rs"]
 mod tests;
+
+#[cfg(all(test, not(feature = "mcp")))]
+#[path = "mcp_ops_disabled_test.rs"]
+mod disabled_tests;

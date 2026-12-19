@@ -7,6 +7,7 @@ default:
 # Run clippy linting
 lint:
     cargo clippy --all-features
+    cargo clippy -p kernel --no-default-features --features all-channels,websearch --lib
 
 # Auto-fix clippy warnings where possible
 lint-fix:
@@ -30,9 +31,11 @@ ci: check lint test fmt-check
 
 test:
     cargo test
+    cargo test -p kernel --no-default-features --features all-channels,websearch --lib mcp
 
 check:
     cargo check
+    cargo check -p kernel --no-default-features --features all-channels,websearch --lib
     cargo check -p kernel --no-default-features
     cargo check -p kernel --no-default-features --features mcp
     cargo check -p kernel --no-default-features --features feishu

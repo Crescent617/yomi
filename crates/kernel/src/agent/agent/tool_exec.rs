@@ -9,6 +9,7 @@
 //!   └─ collect_pending_tool_calls()   — skip already-completed calls (resume)
 //!   └─ execute_tools()
 //!        ├─ emit ToolEvent::Start     — for every pending call
+//!        ├─ declaration gate         — declared-set check before hooks
 //!        ├─ pre_tool_use hooks        — filesystem gate, first veto
 //!        ├─ permission check          — split into approved / denied
 //!        ├─ emit + save denied        — immediately persisted
@@ -47,6 +48,7 @@ use crate::event::{Event, StopReason, ToolEvent};
 use crate::tools::executor::{
     execute_single_tool, log_tool_result, ToolExecutionResult, ToolResultParams,
 };
+use crate::tools::tool_search::ToolSearchContext;
 use crate::tools::{
     Tool, ToolExecCtx, CRON_TOOL_NAME, EDIT_TOOL_NAME, GLOB_TOOL_NAME, GREP_TOOL_NAME,
     READ_TOOL_NAME, REMINDER_TOOL_NAME, WRITE_TOOL_NAME,
@@ -225,26 +227,26 @@ impl Agent {
 
         self.emit_start_events(&pending_calls, &message_ids);
 
-        // Declaration gate: tools in the registry but absent from this turn's
-        // declared set (deferred and not yet unlocked, or unlocked only by a
-        // `tool_search` in this same batch) never reach hooks, permission
-        // prompts or execution. Results still pair with every tool_call.
-        // Compute from current buffer before any result of this batch lands;
-        // only persisted `_meta` unlocks count, so this batch's own `tool_calls`
-        // cannot authorize deferred calls. Dynamic registrations and rewinds
-        // are reflected because nothing is cached across turns.
-        let gate_declared = crate::tools::tool_search::gate_declared_names(
-            &self.tool_exposure_policy,
-            &self.tool_registry,
-            self.message_buffer.messages(),
+        // Declaration gate before hooks/permissions: only persisted `_meta` unlocks
+        // count (this batch cannot self-unlock); denials still pair with results.
+        let unlocked = crate::tools::exposure::unlocked_tool_names(
+            self.message_buffer.messages().iter().map(|m| m.as_ref()),
         );
         let mut gated_denied = Vec::new();
         let mut hook_candidates = Vec::with_capacity(pending_calls.len());
         for call in &pending_calls {
-            if !gate_declared.contains(&call.name) {
-                if let Some(tool) = self.tool_registry.get(&call.name) {
-                    let reason = if self.tool_exposure_policy.exposure_of(tool.as_ref())
-                        == crate::tools::ToolExposure::Deferred
+            if let Some(tool) = self.tool_registry.get(&call.name) {
+                if !self
+                    .tool_exposure_policy
+                    .is_declared(tool.as_ref(), &unlocked)
+                {
+                    let can_load_via_search = !self.tool_exposure_policy.is_blocked(&call.name)
+                        && self
+                            .tool_registry
+                            .has(crate::tools::tool_search::TOOL_SEARCH_TOOL_NAME);
+                    let reason = if can_load_via_search
+                        && self.tool_exposure_policy.exposure_of(tool.as_ref())
+                            == crate::tools::ToolExposure::Deferred
                     {
                         format!(
                             "Tool '{}' is deferred and not loaded yet. Call tool_search first; \
@@ -315,7 +317,19 @@ impl Agent {
         if approved.is_empty() {
             return Ok(());
         }
-        self.run_batch(approved, &message_ids).await
+        let tool_search_ctx = if approved
+            .iter()
+            .any(|c| c.name == crate::tools::tool_search::TOOL_SEARCH_TOOL_NAME)
+        {
+            Some(Arc::new(ToolSearchContext {
+                registry: self.tool_registry.clone(),
+                unlocked,
+            }))
+        } else {
+            None
+        };
+        self.run_batch(approved, &message_ids, tool_search_ctx)
+            .await
     }
 
     /// Emit `ToolEvent::Start` for every pending call.
@@ -430,10 +444,17 @@ impl Agent {
         &mut self,
         approved: Vec<ToolCall>,
         message_ids: &BTreeMap<String, MessageId>,
+        tool_search_ctx: Option<Arc<ToolSearchContext>>,
     ) -> Result<(), AgentError> {
         let cancel_token = self.create_runtime_token();
         let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_CALLS));
-        let mut join_set = self.spawn_pool_tasks(&approved, message_ids, &cancel_token, &permits);
+        let mut join_set = self.spawn_pool_tasks(
+            &approved,
+            message_ids,
+            &cancel_token,
+            &permits,
+            &tool_search_ctx,
+        );
         let mut results: HashMap<String, ToolExecutionResult> = HashMap::new();
 
         // No `spawn` here — issue order is the whole point. Cancel is
@@ -445,7 +466,7 @@ impl Agent {
                     .cancel_batch(&approved, &mut results, message_ids, &mut join_set)
                     .await);
             }
-            let params = self.params_for(call, message_ids, &cancel_token);
+            let params = self.params_for(call, message_ids, &cancel_token, &tool_search_ctx);
             let result = execute_call_guarded(params).await;
             results.insert(result.tool_call_id.clone(), result);
         }
@@ -511,6 +532,7 @@ impl Agent {
         call: &ToolCall,
         message_ids: &BTreeMap<String, MessageId>,
         cancel_token: &tokio_util::sync::CancellationToken,
+        tool_search_context: &Option<Arc<ToolSearchContext>>,
     ) -> RunSingleToolParams {
         let tool_opt = self.tool_registry.get(&call.name);
         if tool_opt.is_none() {
@@ -533,6 +555,7 @@ impl Agent {
             turn: self.current_turn.clone(),
             turn_origin: self.turn_origin.clone(),
             max_tool_output_length: self.max_tool_output_length,
+            tool_search_context: tool_search_context.clone(),
         }
     }
 
@@ -640,10 +663,11 @@ impl Agent {
         message_ids: &BTreeMap<String, MessageId>,
         cancel_token: &tokio_util::sync::CancellationToken,
         permits: &Arc<tokio::sync::Semaphore>,
+        tool_search_ctx: &Option<Arc<ToolSearchContext>>,
     ) -> JoinSet<ToolExecutionResult> {
         let mut join_set = JoinSet::new();
         for call in calls.iter().filter(|c| !runs_inline(c)) {
-            let params = self.params_for(call, message_ids, cancel_token);
+            let params = self.params_for(call, message_ids, cancel_token, tool_search_ctx);
             let permits = Arc::clone(permits);
             join_set.spawn(
                 async move {
@@ -715,6 +739,7 @@ struct RunSingleToolParams {
     turn: Option<Arc<crate::agent::Turn>>,
     turn_origin: Option<crate::types::InputOrigin>,
     max_tool_output_length: usize,
+    tool_search_context: Option<Arc<ToolSearchContext>>,
 }
 
 /// Execute one tool call with panic containment: a panicking tool becomes
@@ -763,6 +788,7 @@ async fn run_single_tool(p: RunSingleToolParams) -> ToolExecutionResult {
     ctx.turn = p.turn;
     ctx.turn_origin = p.turn_origin;
     ctx.max_tool_output_length = p.max_tool_output_length;
+    ctx.tool_search_context = p.tool_search_context.clone();
 
     let self_manages_truncation = p
         .tool_opt

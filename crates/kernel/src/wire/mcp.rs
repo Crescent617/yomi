@@ -79,5 +79,4 @@ pub struct McpListResult {
     pub path: String,
     pub servers: Vec<McpServerSummary>,
     pub config_error: Option<String>,
-    pub has_deferred: bool,
 }

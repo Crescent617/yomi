@@ -946,11 +946,11 @@ async fn reasoning_effort_sent_and_dropped_on_400() {
 mod tool_projection {
     use super::super::*;
     use crate::config::ModelProvider;
-    use crate::provider::tool_mode::ToolSupportConfig;
-    use crate::provider::tool_wire::deltas_by_index;
-    use crate::provider::tool_wire::test_support::{
+    use crate::provider::test_support::{
         drain_stream, error_400, spawn_mock_server, sse_response, streamed_text, MockServer,
     };
+    use crate::provider::tool_mode::ToolSupportConfig;
+    use crate::provider::tool_wire::deltas_by_index;
     use crate::types::{ContentBlock, TOOL_ADDITIONS_META_KEY};
     use serde_json::{json, Value};
 
@@ -1452,12 +1452,24 @@ mod tool_projection {
             vec!["base_a", "d1"]
         );
 
-        // Second stream call: cached TopLevel directly (1 new request).
+        // TopLevel retry above got 400 from reasoning_effort (not from tools), so
+        // tool degradation is NOT cached. Second call tries SystemTools again;
+        // its TopLevel retry now succeeds (reasoning was rejected only once),
+        // which causally confirms the tool-mode failure and caches TopLevel.
         run_stream_ok(&provider, &messages, &tools, &cfg).await;
-        assert_eq!(srv.call_count(), 4);
+        assert_eq!(srv.call_count(), 5);
         let captured = srv.captured();
-        assert!(!has_system_tools(&captured[3].body));
+        assert!(has_system_tools(&captured[3].body));
         assert_eq!(captured[3].body["reasoning_effort"], "medium");
+        assert!(!has_system_tools(&captured[4].body));
+        assert_eq!(captured[4].body["reasoning_effort"], "medium");
+
+        // Third stream call: now cached TopLevel directly (1 new request).
+        run_stream_ok(&provider, &messages, &tools, &cfg).await;
+        assert_eq!(srv.call_count(), 6);
+        let captured = srv.captured();
+        assert!(!has_system_tools(&captured[5].body));
+        assert_eq!(captured[5].body["reasoning_effort"], "medium");
     }
 
     #[tokio::test]
@@ -1471,5 +1483,250 @@ mod tool_projection {
         assert_eq!(resolve_tool_wire_mode(&cfg), ToolWireMode::SystemTools);
         let auto_cfg = config("http://127.0.0.1:9/v1", ToolSupportConfig::Auto);
         assert_eq!(resolve_tool_wire_mode(&auto_cfg), ToolWireMode::TopLevel);
+    }
+
+    #[tokio::test]
+    async fn system_tools_deltas_empty_uses_top_level_directly() {
+        let srv = spawn_mock_server(|_, _| sse_response(OPENAI_SSE)).await;
+        let provider = OpenAIProvider::new().unwrap();
+        let messages = vec![
+            Arc::new(assistant_calls(&[("c1", "base_a")])),
+            Arc::new(tool_result("c1", "out")),
+        ];
+        let tools = defs(&["base_a", "d1"]);
+
+        run_stream_ok(
+            &provider,
+            &messages,
+            &tools,
+            &config(&srv.endpoint, ToolSupportConfig::SystemTools),
+        )
+        .await;
+        run_stream_ok(
+            &provider,
+            &messages,
+            &tools,
+            &config(&srv.endpoint, ToolSupportConfig::None),
+        )
+        .await;
+
+        assert_eq!(srv.call_count(), 2, "empty deltas must not trigger retry");
+        let captured = srv.captured();
+        assert_eq!(captured[0].body, captured[1].body);
+        assert!(!has_system_tools(&captured[0].body));
+        assert_eq!(
+            tool_names_json(&captured[0].body["tools"]),
+            vec!["base_a", "d1"]
+        );
+
+        // Even if plain TopLevel body gets 400, SystemTools empty-deltas does not mark degrade.
+        let srv400 = spawn_mock_server(|_, _| error_400("bad request")).await;
+        let cfg = config(&srv400.endpoint, ToolSupportConfig::SystemTools);
+        for _ in 0..2 {
+            let err = provider
+                .stream(&messages, &tools, &cfg)
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(err, ProviderError::Http(_)));
+        }
+        assert_eq!(
+            srv400.call_count(),
+            2,
+            "each call makes 1 plain TopLevel attempt"
+        );
+        for req in srv400.captured() {
+            assert!(!has_system_tools(&req.body));
+        }
+    }
+
+    #[tokio::test]
+    async fn system_tools_400_retry_also_400_not_cached() {
+        let srv = spawn_mock_server(|_, _| error_400("Invalid request Error")).await;
+        let provider = OpenAIProvider::new().unwrap();
+        let cfg = config(&srv.endpoint, ToolSupportConfig::SystemTools);
+        let messages = vec![
+            Arc::new(assistant_calls(&[("c1", "base_a")])),
+            with_unlocks(tool_result("c1", "out"), &["d1"]),
+        ];
+        let tools = defs(&["base_a", "d1"]);
+
+        for round in 0..2 {
+            let err = provider
+                .stream(&messages, &tools, &cfg)
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(err, ProviderError::Http(_)));
+            assert_eq!(srv.call_count(), 2 * (round + 1));
+            let captured = srv.captured();
+            assert!(
+                has_system_tools(&captured[2 * round].body),
+                "uncached failure must retry incremental on next call"
+            );
+            assert!(!has_system_tools(&captured[2 * round + 1].body));
+        }
+    }
+
+    #[tokio::test]
+    async fn system_tools_500_does_not_mark_degraded() {
+        let srv = spawn_mock_server(|_, _| {
+            (
+                "500 Internal Server Error",
+                "application/json",
+                json!({"error": {"message": "boom"}}).to_string(),
+            )
+        })
+        .await;
+        let provider = OpenAIProvider::new().unwrap();
+        let cfg = config(&srv.endpoint, ToolSupportConfig::SystemTools);
+        let messages = vec![
+            Arc::new(assistant_calls(&[("c1", "base_a")])),
+            with_unlocks(tool_result("c1", "out"), &["d1"]),
+        ];
+        let tools = defs(&["base_a", "d1"]);
+
+        for round in 0..2 {
+            let err = provider
+                .stream(&messages, &tools, &cfg)
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(err, ProviderError::Http(_)));
+            assert_eq!(srv.call_count(), round + 1);
+            assert!(has_system_tools(&srv.captured()[round].body));
+        }
+    }
+
+    #[tokio::test]
+    async fn system_tools_shrink_guard_emits_top_level_body() {
+        let messages = vec![
+            Arc::new(assistant_calls(&[("c1", "d1")])),
+            with_unlocks(tool_result("c1", "out"), &["d1"]),
+        ];
+        // d1 was unlocked in _meta but removed from current tools (blocklist/hidden/unload).
+        let tools = defs(&["base_a", "base_b"]);
+
+        let srv = spawn_mock_server(|_, _| sse_response(OPENAI_SSE)).await;
+        let provider = OpenAIProvider::new().unwrap();
+        run_stream_ok(
+            &provider,
+            &messages,
+            &tools,
+            &config(&srv.endpoint, ToolSupportConfig::SystemTools),
+        )
+        .await;
+        run_stream_ok(
+            &provider,
+            &messages,
+            &tools,
+            &config(&srv.endpoint, ToolSupportConfig::None),
+        )
+        .await;
+        let captured = srv.captured();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].body, captured[1].body);
+        assert!(!has_system_tools(&captured[0].body));
+        assert_eq!(
+            tool_names_json(&captured[0].body["tools"]),
+            vec!["base_a", "base_b"]
+        );
+    }
+
+    #[test]
+    fn convert_messages_with_deltas_planner_never_anchors_on_internal() {
+        let mut internal = Message {
+            role: Role::Internal,
+            content: vec![ContentBlock::Text {
+                text: "internal note".to_string(),
+            }],
+            ..Default::default()
+        };
+        internal.metadata = Some(std::collections::HashMap::from([(
+            TOOL_ADDITIONS_META_KEY.to_string(),
+            "[\"late_ignored\"]".to_string(),
+        )]));
+
+        let img = ContentBlock::ImageUrl {
+            image_url: crate::types::ImageUrl {
+                url: "data:image/png;base64,QUJD".to_string(),
+                detail: None,
+            },
+        };
+        let mut t1 = tool_result("c1", "out1");
+        t1.content.push(img.clone());
+        let t1 = with_unlocks(t1, &["late_x"]);
+        let mut t2 = tool_result("c2", "out2");
+        t2.content.push(img);
+        let msgs = vec![t1, Arc::new(internal), Arc::new(t2)];
+        let tools = defs(&["base", "late_x"]);
+        let plan = crate::provider::tool_mode::plan_tool_projection(&msgs, &tools);
+        assert!(!plan.force_top_level);
+        let deltas = deltas_by_index(&plan);
+        assert_eq!(deltas.len(), 1);
+        assert!(deltas.keys().all(|&i| msgs[i].role != Role::Internal));
+
+        let wire: Vec<Value> = OpenAIProvider::convert_messages_with_deltas(&msgs, &deltas)
+            .into_iter()
+            .map(|m| serde_json::to_value(m).unwrap())
+            .collect();
+        let roles: Vec<&str> = wire.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        let sys_positions: Vec<usize> = roles
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| **r == "system")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(sys_positions.len(), 1, "{wire:?}");
+        let sys_pos = sys_positions[0];
+        let last_tool_pos = roles.iter().rposition(|r| *r == "tool").unwrap();
+        assert!(sys_pos > last_tool_pos, "{wire:?}");
+        assert_eq!(wire[sys_pos]["tools"][0]["function"]["name"], "late_x");
+
+        // baseline ∪ emitted covers every tool, nothing lost.
+        let baseline = defs(&["base"]);
+        let mut all: Vec<String> = baseline.iter().map(|t| t.name.clone()).collect();
+        for m in &wire {
+            if let Some(ts) = m.get("tools").and_then(Value::as_array) {
+                for t in ts {
+                    all.push(t["function"]["name"].as_str().unwrap().to_string());
+                }
+            }
+        }
+        all.sort();
+        assert_eq!(all, vec!["base", "late_x"]);
+    }
+
+    #[tokio::test]
+    async fn with_tool_fallback_builder_shares_cloned_cache() {
+        let srv = spawn_mock_server(|_, body| {
+            if has_system_tools(body) {
+                error_400("bad system tools")
+            } else {
+                sse_response(OPENAI_SSE)
+            }
+        })
+        .await;
+        let fb = crate::provider::tool_mode::ToolProjectionFallback::new();
+        let p1 = OpenAIProvider::new()
+            .unwrap()
+            .with_tool_fallback(fb.clone());
+        let p2 = OpenAIProvider::new().unwrap().with_tool_fallback(fb);
+        let messages = vec![
+            Arc::new(assistant_calls(&[("c1", "base_a")])),
+            with_unlocks(tool_result("c1", "out"), &["d1"]),
+        ];
+        let tools = defs(&["base_a", "d1"]);
+        let cfg = config(&srv.endpoint, ToolSupportConfig::SystemTools);
+
+        run_stream_ok(&p1, &messages, &tools, &cfg).await;
+        assert_eq!(srv.call_count(), 2);
+        run_stream_ok(&p2, &messages, &tools, &cfg).await;
+        assert_eq!(
+            srv.call_count(),
+            3,
+            "cloned fallback cache shared via builder"
+        );
+        assert!(!has_system_tools(&srv.captured()[2].body));
     }
 }

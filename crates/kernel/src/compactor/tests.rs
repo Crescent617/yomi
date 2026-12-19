@@ -2022,3 +2022,160 @@ async fn full_compact_preserves_unlocked_deferred_tools_via_summary_meta() {
     );
     assert_eq!(plan.deltas[0].1[0].name, "mcp__s__echo");
 }
+
+#[test]
+fn micro_compact_preserves_meta_unlocks_on_cleared_and_retained_results() {
+    use crate::tools::exposure::unlocked_tool_names;
+    use crate::types::{TOOL_ADDITIONS_META_KEY, TOOL_ERROR_META_KEY};
+
+    let compactor = Compactor::new(0.5, 0, 2);
+    let mut old_search = Message::tool_result(MessageId::default(), "c1", "old search output");
+    old_search.metadata = Some(std::collections::HashMap::from([
+        (
+            TOOL_ADDITIONS_META_KEY.to_string(),
+            "[\"mcp__s__echo\"]".to_string(),
+        ),
+        (TOOL_ERROR_META_KEY.to_string(), "false".to_string()),
+    ]));
+    let mut retained_search = Message::tool_result(MessageId::default(), "c3", "recent output");
+    retained_search.metadata = Some(std::collections::HashMap::from([(
+        TOOL_ADDITIONS_META_KEY.to_string(),
+        "[\"mcp__s__other\"]".to_string(),
+    )]));
+
+    let messages: Vec<Arc<Message>> = vec![
+        Arc::new(Message::user("start")),
+        Arc::new(old_search),
+        Arc::new(Message::tool_result(
+            MessageId::default(),
+            "c2",
+            "old plain output",
+        )),
+        Arc::new(retained_search.clone()),
+        Arc::new(Message::user("continue")),
+    ];
+    let unlocked_before = unlocked_tool_names(messages.iter().map(|m| m.as_ref()));
+    assert_eq!(unlocked_before.len(), 2);
+
+    let compacted = compactor
+        .micro_compact(&messages)
+        .expect("old tool results cleared");
+    // Index 1 cleared: content replaced but metadata (_meta + tool_error) intact.
+    assert_eq!(
+        compacted[1].text_content(),
+        "[Old tool result content cleared]"
+    );
+    assert_eq!(compacted[1].metadata, messages[1].metadata);
+    // Retained index 3 untouched including _meta.
+    assert_eq!(compacted[3].metadata, messages[3].metadata);
+    assert_eq!(compacted[3].text_content(), "recent output");
+
+    let unlocked_after = unlocked_tool_names(compacted.iter().map(|m| m.as_ref()));
+    assert_eq!(unlocked_after, unlocked_before);
+}
+
+#[tokio::test]
+async fn full_compact_ignores_orphan_meta_unlocks_outside_recent() {
+    use crate::tools::exposure::unlocked_tool_names;
+    use crate::types::{FinishReason, Role, TOOL_ADDITIONS_META_KEY};
+
+    let provider: Arc<dyn Provider> = Arc::new(FixedStreamProvider {
+        items: vec![
+            ModelStreamItem::Chunk(crate::event::ContentChunk::Text("summary text".to_string())),
+            ModelStreamItem::ResponseMeta {
+                response_id: Some("r-orphan".to_string()),
+                finish_reason: Some(FinishReason::Stop),
+            },
+            ModelStreamItem::Complete,
+        ],
+    });
+
+    let asst_call = |id: &str| {
+        Arc::new(Message {
+            role: Role::Assistant,
+            tool_calls: Some(vec![ToolCall {
+                id: id.to_string(),
+                name: "tool_search".to_string(),
+                arguments: serde_json::json!({"query": "keep"}),
+            }]),
+            ..Default::default()
+        })
+    };
+    let tool_msg = |call_id: &str, text: &str, unlocks: &[&str]| {
+        let mut m = Message {
+            role: Role::Tool,
+            tool_call_id: Some(call_id.to_string()),
+            content: vec![crate::types::ContentBlock::Text {
+                text: text.to_string(),
+            }],
+            ..Default::default()
+        };
+        if !unlocks.is_empty() {
+            let list: Vec<String> = unlocks.iter().map(|s| (*s).to_string()).collect();
+            m.metadata = Some(std::collections::HashMap::from([(
+                TOOL_ADDITIONS_META_KEY.to_string(),
+                serde_json::to_string(&list).unwrap(),
+            )]));
+        }
+        Arc::new(m)
+    };
+
+    let history = vec![
+        Arc::new(Message::system("sys")),
+        Arc::new(Message::user("old task")),
+        asst_call("c_search"),
+        tool_msg("c_search", "loaded keep", &["mcp__srv__keep"]),
+        // Duplicate id after a completed assistant batch: sanitize drops the extra result.
+        tool_msg(
+            "c_search",
+            "late duplicate with meta",
+            &["mcp__srv__dup_orphan"],
+        ),
+        // Plain orphan tool result with no preceding assistant call.
+        tool_msg("c_orphan_none", "orphan result", &["mcp__srv__orphan"]),
+        Arc::new(Message::assistant("old answer")),
+        Arc::new(Message::user("recent 1")),
+        Arc::new(Message::assistant("recent answer 1")),
+        Arc::new(Message::user("recent 2")),
+    ];
+
+    let mk_def = |name: &str| {
+        Arc::new(ToolDefinition {
+            name: name.to_string(),
+            description: "deferred stub".to_string(),
+            parameters: serde_json::json!({"type": "object", "properties": {}}),
+            estimated_tokens: 8,
+        })
+    };
+    let tools = vec![
+        mk_def("mcp__srv__keep"),
+        mk_def("mcp__srv__orphan"),
+        mk_def("mcp__srv__dup_orphan"),
+    ];
+
+    let sanitized = crate::agent::MessageBuffer::sanitized_model_messages(&history);
+    let expected_unlocked = unlocked_tool_names(sanitized.iter().map(|m| m.as_ref()));
+    assert_eq!(
+        expected_unlocked,
+        std::collections::BTreeSet::from(["mcp__srv__keep".to_string()])
+    );
+    // Without sanitization the raw fold would pick up the orphan unlocks (bug trigger).
+    let raw_unlocked = unlocked_tool_names(history.iter().map(|m| m.as_ref()));
+    assert!(raw_unlocked.contains("mcp__srv__orphan"));
+    assert!(raw_unlocked.contains("mcp__srv__dup_orphan"));
+
+    let result = Compactor::new(0.9, 3, 5)
+        .full_compact(&history, &tools, provider, &ModelConfig::default(), None)
+        .await
+        .expect("full compact succeeds");
+
+    let summary = &result.messages[0];
+    assert_eq!(summary.role, Role::User);
+    let summary_unlocks = unlocked_tool_names([summary.as_ref()]);
+    assert!(summary_unlocks.contains("mcp__srv__keep"));
+    assert!(!summary_unlocks.contains("mcp__srv__orphan"));
+    assert!(!summary_unlocks.contains("mcp__srv__dup_orphan"));
+
+    let post_unlocked = unlocked_tool_names(result.messages.iter().map(|m| m.as_ref()));
+    assert_eq!(post_unlocked, expected_unlocked);
+}

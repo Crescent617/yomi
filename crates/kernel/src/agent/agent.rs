@@ -121,8 +121,6 @@ pub struct Agent {
     // Tool registry - each agent has its own set of tools
     tool_registry: crate::tools::ToolRegistry,
     tool_exposure_policy: crate::tools::exposure::ToolExposurePolicy,
-    tool_blocklist: Vec<String>,
-    dynamic_tool_sources: Vec<Arc<dyn crate::tools::ToolCatalog>>,
     // Permission checker for tool execution
     permission_checker: Option<Arc<Checker>>,
     // Working directory for tool execution
@@ -188,20 +186,8 @@ impl Agent {
             })),
         );
 
-        let mut dynamic_tool_sources: Vec<Arc<dyn crate::tools::ToolCatalog>> =
-            shared.tool_catalogs.clone();
-        for src in &args.dynamic_tool_sources {
-            if !dynamic_tool_sources.iter().any(|e| Arc::ptr_eq(e, src)) {
-                dynamic_tool_sources.push(Arc::clone(src));
-            }
-        }
         let tool_blocklist = args.tool_blocklist.clone();
-        let defer_tools = if args.defer_tools.is_empty() {
-            shared.snapshot().agent.defer_tools.clone()
-        } else {
-            args.defer_tools.clone()
-        };
-        let enable_tool_search_cfg = shared.snapshot().agent.enable_tool_search;
+        let defer_tools = args.defer_tools.clone();
 
         let shared = shared.clone();
         let base_registry = ToolRegistry::assemble(
@@ -219,8 +205,7 @@ impl Agent {
             base_registry,
             &tool_blocklist,
             &defer_tools,
-            enable_tool_search_cfg,
-            dynamic_tool_sources.clone(),
+            shared.tool_catalogs.clone(),
         );
 
         let system_prompt = SystemPromptBuilder::new()
@@ -242,7 +227,6 @@ impl Agent {
         let crate::tools::tool_search::SessionToolSet {
             registry: tool_registry,
             policy: tool_exposure_policy,
-            sources: dynamic_tool_sources,
             namespaces: _,
         } = session_tools;
 
@@ -278,8 +262,6 @@ impl Agent {
             tool_loop_guard: args.tool_loop_guard,
             tool_registry,
             tool_exposure_policy,
-            tool_blocklist,
-            dynamic_tool_sources,
             permission_checker,
             working_dir: args.working_dir,
             mailbox,
@@ -1249,9 +1231,26 @@ impl Agent {
     }
 
     pub(crate) fn sync_dynamic_tools(&mut self) {
-        for source in &self.dynamic_tool_sources {
+        for source in &self.shared.tool_catalogs {
             self.tool_registry
-                .sync_catalog_add_only(source.catalog_tools(), &self.tool_blocklist);
+                .sync_catalog_add_only(source.catalog_tools(), |name| {
+                    self.tool_exposure_policy.is_blocked(name)
+                });
+        }
+
+        // Self-heal tool_search when deferred tools arrive after spawn; static
+        // prompt namespaces intentionally stay a spawn-time snapshot for caching.
+        let ts_name = crate::tools::tool_search::TOOL_SEARCH_TOOL_NAME;
+        if !self.tool_registry.has(ts_name) && !self.tool_exposure_policy.is_blocked(ts_name) {
+            let has_deferred = self.tool_registry.any_tool(|t| {
+                self.tool_exposure_policy.exposure_of(t) == crate::tools::ToolExposure::Deferred
+            });
+            if has_deferred {
+                self.tool_registry
+                    .register(crate::tools::tool_search::ToolSearchTool::new(
+                        self.tool_exposure_policy.clone(),
+                    ));
+            }
         }
     }
 
@@ -1273,7 +1272,6 @@ impl Agent {
         }
 
         // 2. Prepare streaming
-        self.sync_dynamic_tools();
         tracing::debug!(
             "iteration {}/{}",
             self.context.iteration_count(),
@@ -1523,6 +1521,7 @@ impl Agent {
                 return Err(CompactError::Failed(error));
             }
         };
+        self.message_buffer.sanitize();
         self.sync_dynamic_tools();
         let Some(compactor) = self.shared.compactor.as_ref() else {
             let error = "No compactor configured".to_string();
@@ -1766,6 +1765,7 @@ impl Agent {
         provider: &Arc<dyn crate::provider::Provider>,
         model_config: &crate::provider::ModelConfig,
     ) -> Result<bool, AgentError> {
+        self.message_buffer.sanitize();
         self.sync_dynamic_tools();
         let Some(compactor) = self.shared.compactor.as_ref() else {
             return Ok(false); // No compactor configured, skip

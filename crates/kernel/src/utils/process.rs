@@ -160,9 +160,40 @@ pub const CANCEL_GRACE: Duration = Duration::from_secs(1);
 /// 睡眠（D 状态）时不能把收尾方一起挂住。
 const REAP_GRACE: Duration = Duration::from_secs(1);
 
-/// 收掉整棵树并收割主进程。unix：先向进程组发 SIGTERM，最多等
-/// `grace`（超时用 [`TERMINATE_GRACE`]、用户取消用 [`CANCEL_GRACE`]）；
-/// 主进程退出或宽限期满后对组补 SIGKILL（组不存在静默 ESRCH），再收割。
+/// 同步向进程组发 SIGKILL（非阻塞）：供 Drop 兜底在 future 被取消或
+/// runtime 退出时仍能清掉整组；windows 终止 Job Object。
+pub fn kill_process_tree_sync(tree: &ProcessTree) {
+    #[cfg(unix)]
+    {
+        if tree.pgid > 0 {
+            // SAFETY: 对进程组发信号，组不存在时返回 ESRCH，无副作用。
+            unsafe { kill(-tree.pgid, SIGKILL) };
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(job) = &tree.job {
+            let _ = job.terminate(1);
+        }
+    }
+}
+
+/// 探测 unix 进程组是否仍有成员（信号 0 只探测存在性，不投递信号）。
+#[cfg(unix)]
+pub fn process_group_alive(tree: &ProcessTree) -> bool {
+    if tree.pgid <= 0 {
+        return false;
+    }
+    // SAFETY: 信号 0 无副作用；EPERM 表示组仍在，仅 ESRCH 表示组不存在。
+    if unsafe { kill(-tree.pgid, 0) } == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() != Some(ESRCH)
+}
+
+/// 收掉整棵树并收割主进程。unix：先向进程组发 SIGTERM，轮询组存活最多等
+/// `grace`（超时用 [`TERMINATE_GRACE`]、用户取消用 [`CANCEL_GRACE`]；主进程
+/// 先退也为后裔保留宽限）；组散尽或宽限期满后补组 SIGKILL，再收割主进程。
 /// windows：Job Object 无温和档，`TerminateJobObject` 一步到位，无 job 时
 /// 退化为只杀主进程。
 pub async fn terminate_tree(
@@ -176,16 +207,26 @@ pub async fn terminate_tree(
             // SAFETY: 对进程组发信号，pid 无效时返回 ESRCH，无副作用。
             unsafe { kill(-tree.pgid, SIGTERM) };
         }
-        // 主进程走了也可能留下忽略 TERM 的后裔（持锁、持管道）；补
-        // SIGKILL 让整组清零，不留孤儿。
-        let reaped = tokio::time::timeout(grace, child.wait()).await.is_ok();
+        // 先收割已退出的主进程，避免组长僵尸让 kill(-pgid, 0) 恒真。
+        let deadline = tokio::time::Instant::now() + grace;
+        let mut reaped = false;
+        while tokio::time::Instant::now() < deadline {
+            if !reaped {
+                reaped = matches!(child.try_wait(), Ok(Some(_)));
+            }
+            if !process_group_alive(tree) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if !reaped {
+            reaped = matches!(child.try_wait(), Ok(Some(_)));
+        }
         if tree.pgid > 0 {
             // SAFETY: 同上。
             unsafe { kill(-tree.pgid, SIGKILL) };
         }
         if !reaped {
-            // 收割通常瞬间完成；进程卡在不可中断睡眠里时不能把调用方一起
-            // 挂死，超时就交给 OS/init 兜底。
             let _ = tokio::time::timeout(REAP_GRACE, child.wait()).await;
         }
     }
