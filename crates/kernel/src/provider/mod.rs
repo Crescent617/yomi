@@ -10,6 +10,7 @@ pub mod anthropic;
 pub mod openai;
 pub mod openai_response;
 pub mod tool_mode;
+pub mod tool_wire;
 
 pub use anthropic::AnthropicProvider;
 pub use openai::OpenAIProvider;

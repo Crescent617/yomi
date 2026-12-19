@@ -940,3 +940,536 @@ async fn reasoning_effort_sent_and_dropped_on_400() {
     assert_eq!(text, "<summary>ok</summary>");
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+// ==== tool projection (SystemTools) and 400 fallback ====
+
+mod tool_projection {
+    use super::super::*;
+    use crate::config::ModelProvider;
+    use crate::provider::tool_mode::ToolSupportConfig;
+    use crate::provider::tool_wire::deltas_by_index;
+    use crate::provider::tool_wire::test_support::{
+        drain_stream, error_400, spawn_mock_server, sse_response, streamed_text, MockServer,
+    };
+    use crate::types::{ContentBlock, TOOL_ADDITIONS_META_KEY};
+    use serde_json::{json, Value};
+
+    const OPENAI_SSE: &str = concat!(
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    fn def(name: &str) -> Arc<ToolDefinition> {
+        Arc::new(ToolDefinition {
+            name: name.to_string(),
+            description: format!("desc {name}"),
+            parameters: json!({"type": "object", "properties": {}}),
+            estimated_tokens: 0,
+        })
+    }
+
+    fn defs(names: &[&str]) -> Vec<Arc<ToolDefinition>> {
+        let mut list: Vec<Arc<ToolDefinition>> = names.iter().map(|n| def(n)).collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list
+    }
+
+    fn tool_names_json(tools: &Value) -> Vec<String> {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn with_unlocks(mut msg: Message, names: &[&str]) -> Arc<Message> {
+        if !names.is_empty() {
+            let list: Vec<String> = names.iter().map(|s| (*s).to_string()).collect();
+            msg.metadata = Some(std::collections::HashMap::from([(
+                TOOL_ADDITIONS_META_KEY.to_string(),
+                serde_json::to_string(&list).unwrap(),
+            )]));
+        }
+        Arc::new(msg)
+    }
+
+    fn assistant_calls(calls: &[(&str, &str)]) -> Message {
+        Message {
+            role: Role::Assistant,
+            tool_calls: Some(
+                calls
+                    .iter()
+                    .map(|(id, name)| crate::types::ToolCall {
+                        id: (*id).to_string(),
+                        name: (*name).to_string(),
+                        arguments: json!({}),
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    fn tool_result(call_id: &str, text: &str) -> Message {
+        Message {
+            role: Role::Tool,
+            content: vec![ContentBlock::Text {
+                text: text.to_string(),
+            }],
+            tool_call_id: Some(call_id.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn config(endpoint: &str, support: ToolSupportConfig) -> ModelConfig {
+        ModelConfig {
+            provider: ModelProvider::OpenAI,
+            model_id: "stub".to_string(),
+            endpoint: endpoint.to_string(),
+            api_key: "test-key".to_string(),
+            max_tokens: Some(512),
+            tool_support: support,
+            ..Default::default()
+        }
+    }
+
+    fn is_system_tools_msg(m: &Value) -> bool {
+        m.get("tools").is_some()
+    }
+
+    fn has_system_tools(body: &Value) -> bool {
+        body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(is_system_tools_msg)
+    }
+
+    #[test]
+    fn system_tools_exact_payload_parallel_tool_results() {
+        let messages = vec![
+            Arc::new(Message::system("sys")),
+            Arc::new(Message::user("run two")),
+            Arc::new(assistant_calls(&[
+                ("c1", "alpha_base"),
+                ("c2", "zeta_base"),
+            ])),
+            with_unlocks(tool_result("c1", "first"), &["gamma_unlock", "beta_unlock"]),
+            with_unlocks(tool_result("c2", "second"), &["gamma_unlock"]),
+            Arc::new(Message::user("next question")),
+            Arc::new(Message::assistant("ok")),
+        ];
+        let tools = defs(&["zeta_base", "gamma_unlock", "alpha_base", "beta_unlock"]);
+        let plan = plan_tool_projection(&messages, &tools);
+        assert_eq!(
+            plan.baseline
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha_base", "zeta_base"]
+        );
+        assert_eq!(plan.deltas.len(), 1);
+        assert_eq!(plan.deltas[0].0, 4);
+
+        let wire = OpenAIProvider::convert_messages_with_deltas(&messages, &deltas_by_index(&plan));
+        let body = json!({
+            "tools": OpenAIProvider::convert_tools(&plan.baseline),
+            "messages": wire,
+        });
+        assert_eq!(
+            tool_names_json(&body["tools"]),
+            vec!["alpha_base", "zeta_base"]
+        );
+
+        let wire_msgs = body["messages"].as_array().unwrap();
+        let roles: Vec<&str> = wire_msgs
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            roles,
+            vec![
+                "system",
+                "user",
+                "assistant",
+                "tool",
+                "tool",
+                "system",
+                "user",
+                "assistant"
+            ]
+        );
+        assert!(wire_msgs[3].get("tools").is_none());
+        assert!(wire_msgs[4].get("tools").is_none());
+        assert_eq!(wire_msgs[2]["tool_calls"].as_array().unwrap().len(), 2);
+
+        let delta = &wire_msgs[5];
+        let keys: std::collections::BTreeSet<&str> = delta
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, std::collections::BTreeSet::from(["role", "tools"]));
+        assert_eq!(
+            delta["tools"],
+            json!([
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "beta_unlock",
+                        "description": "desc beta_unlock",
+                        "parameters": {"type": "object", "properties": {}}
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "gamma_unlock",
+                        "description": "desc gamma_unlock",
+                        "parameters": {"type": "object", "properties": {}}
+                    }
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn system_tools_image_flush_order_and_growing_prefix_with_images() {
+        let image = ContentBlock::ImageUrl {
+            image_url: crate::types::ImageUrl {
+                url: "data:image/png;base64,QUJD".to_string(),
+                detail: None,
+            },
+        };
+        let mut t1 = tool_result("c1", "");
+        t1.content.push(image);
+        let round1 = vec![
+            Arc::new(assistant_calls(&[("c1", "search_tools")])),
+            Arc::new(t1.clone()),
+        ];
+        let round2 = vec![
+            Arc::new(assistant_calls(&[("c1", "search_tools")])),
+            with_unlocks(t1, &["d_img"]),
+            Arc::new(Message::assistant("looked at image")),
+            Arc::new(Message::user("next")),
+        ];
+        let tools1 = defs(&["core", "search_tools"]);
+        let tools2 = defs(&["core", "d_img", "search_tools"]);
+
+        let send_round = |msgs: &[Arc<Message>], tools: &[Arc<ToolDefinition>]| {
+            let plan = plan_tool_projection(msgs, tools);
+            let wire: Vec<Value> =
+                OpenAIProvider::convert_messages_with_deltas(msgs, &deltas_by_index(&plan))
+                    .into_iter()
+                    .map(|m| serde_json::to_value(m).unwrap())
+                    .collect();
+            (
+                serde_json::to_value(OpenAIProvider::convert_tools(&plan.baseline)).unwrap(),
+                wire,
+            )
+        };
+
+        let (top1, w1) = send_round(&round1, &tools1);
+        let (top2, w2) = send_round(&round2, &tools2);
+        assert_eq!(top1, top2);
+        assert_eq!(&w2[..w1.len()], &w1[..]);
+        let roles2: Vec<&str> = w2.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(
+            roles2,
+            vec!["assistant", "tool", "user", "system", "assistant", "user"]
+        );
+        assert_eq!(
+            w2[2]["content"][0]["text"],
+            "[Images from preceding tool results]"
+        );
+        assert_eq!(w2[3]["tools"][0]["function"]["name"], "d_img");
+    }
+
+    #[test]
+    fn system_tools_growing_prefix_across_turns_and_compaction_summary() {
+        let base_msgs = vec![
+            Arc::new(Message::system("base prompt")),
+            Arc::new(Message::user("first")),
+        ];
+        let tools_r1 = defs(&["search_tools", "base_b", "base_a"]);
+
+        // Round 2: append tool result unlocking d1.
+        let mut msgs_r2 = base_msgs.clone();
+        msgs_r2.push(Arc::new(assistant_calls(&[("c1", "search_tools")])));
+        msgs_r2.push(with_unlocks(tool_result("c1", "found d1"), &["d1"]));
+        msgs_r2.push(Arc::new(Message::user("after first load")));
+        let tools_r2 = defs(&["base_a", "base_b", "d1", "search_tools"]);
+
+        // Round 3: parallel tool results, second unlocks two tools.
+        let mut msgs_r3 = msgs_r2.clone();
+        msgs_r3.push(Arc::new(assistant_calls(&[
+            ("c2a", "search_tools"),
+            ("c2b", "base_a"),
+        ])));
+        msgs_r3.push(with_unlocks(
+            tool_result("c2a", "found two"),
+            &["d2_b", "d2_a"],
+        ));
+        msgs_r3.push(tool_result_arc("c2b", "plain"));
+        msgs_r3.push(Arc::new(Message::user("after second load")));
+        let tools_r3 = defs(&["base_a", "base_b", "d1", "d2_a", "d2_b", "search_tools"]);
+
+        let render = |msgs: &[Arc<Message>], tools: &[Arc<ToolDefinition>]| {
+            let plan = plan_tool_projection(msgs, tools);
+            let body = json!({
+                "tools": if plan.baseline.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::to_value(OpenAIProvider::convert_tools(&plan.baseline)).unwrap()
+                },
+                "messages": OpenAIProvider::convert_messages_with_deltas(
+                    msgs,
+                    &deltas_by_index(&plan),
+                ),
+            });
+            body
+        };
+
+        let bodies = [
+            render(&base_msgs, &tools_r1),
+            render(&msgs_r2, &tools_r2),
+            render(&msgs_r3, &tools_r3),
+        ];
+        for pair in bodies.windows(2) {
+            assert_eq!(pair[0]["tools"], pair[1]["tools"]);
+            let prev = pair[0]["messages"].as_array().unwrap();
+            let next = pair[1]["messages"].as_array().unwrap();
+            assert_eq!(&next[..prev.len()], &prev[..]);
+        }
+        // Unlocked tools never re-enter top-level tools.
+        for b in &bodies {
+            assert_eq!(
+                tool_names_json(&b["tools"]),
+                vec!["base_a", "base_b", "search_tools"]
+            );
+        }
+
+        // Compaction summary at head carries unlocked tool _meta.
+        let mut summary = Message {
+            role: Role::System,
+            content: vec![ContentBlock::Text {
+                text: "compacted summary".to_string(),
+            }],
+            ..Default::default()
+        };
+        summary.metadata = Some(std::collections::HashMap::from([(
+            TOOL_ADDITIONS_META_KEY.to_string(),
+            "[\"d1\",\"d2_a\",\"d2_b\"]".to_string(),
+        )]));
+        let sum_msgs_1 = vec![
+            Arc::new(summary.clone()),
+            Arc::new(Message::user("after compact")),
+        ];
+        let sum_msgs_2 = vec![
+            Arc::new(summary),
+            Arc::new(Message::user("after compact")),
+            Arc::new(Message::assistant("continuing")),
+            Arc::new(Message::user("more")),
+        ];
+        let s_tools1 = defs(&["base_a", "base_b", "d1", "d2_a", "d2_b", "search_tools"]);
+        let s_tools2 = defs(&["base_a", "base_b", "d1", "d2_a", "d2_b", "search_tools"]);
+        let sb1 = render(&sum_msgs_1, &s_tools1);
+        let sb2 = render(&sum_msgs_2, &s_tools2);
+        assert_eq!(sb1["tools"], sb2["tools"]);
+        assert_eq!(
+            tool_names_json(&sb1["tools"]),
+            vec!["base_a", "base_b", "search_tools"]
+        );
+        let p1 = sb1["messages"].as_array().unwrap();
+        let p2 = sb2["messages"].as_array().unwrap();
+        assert_eq!(&p2[..p1.len()], &p1[..]);
+    }
+
+    fn tool_result_arc(call_id: &str, text: &str) -> Arc<Message> {
+        Arc::new(tool_result(call_id, text))
+    }
+
+    #[tokio::test]
+    async fn top_level_wire_json_matches_legacy_shape() {
+        let srv = spawn_mock_server(|_, _| sse_response(OPENAI_SSE)).await;
+        let provider = OpenAIProvider::new().unwrap();
+        let tools = defs(&["core_a"]);
+        let messages = vec![Arc::new(Message::user("hi"))];
+
+        for support in [ToolSupportConfig::None, ToolSupportConfig::Auto] {
+            let cfg = config(&srv.endpoint, support);
+            let stream = provider.stream(&messages, &tools, &cfg).await.unwrap();
+            let items = drain_stream(stream).await.unwrap();
+            assert_eq!(streamed_text(&items), "ok");
+        }
+
+        let captured = srv.captured();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].body, captured[1].body);
+        assert_eq!(
+            captured[0].body,
+            json!({
+                "model": "stub",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "text", "text": "hi"}],
+                    "reasoning_content": ""
+                }],
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "core_a",
+                        "description": "desc core_a",
+                        "parameters": {"type": "object", "properties": {}}
+                    }
+                }],
+                "stream": true,
+                "stream_options": {"include_usage": true},
+                "max_tokens": 512
+            })
+        );
+    }
+
+    async fn run_stream_ok(
+        provider: &OpenAIProvider,
+        messages: &[Arc<Message>],
+        tools: &[Arc<ToolDefinition>],
+        cfg: &ModelConfig,
+    ) {
+        let stream = provider.stream(messages, tools, cfg).await.unwrap();
+        let items = drain_stream(stream).await.unwrap();
+        assert_eq!(streamed_text(&items), "ok");
+    }
+
+    #[tokio::test]
+    async fn system_tools_400_degrades_once_and_caches() {
+        let srv: MockServer = spawn_mock_server(|_, body| {
+            if has_system_tools(body) {
+                error_400("Invalid request Error")
+            } else {
+                sse_response(OPENAI_SSE)
+            }
+        })
+        .await;
+        let provider = OpenAIProvider::new().unwrap();
+        let messages = vec![
+            Arc::new(assistant_calls(&[("c1", "base_a")])),
+            with_unlocks(tool_result("c1", "out"), &["d1"]),
+        ];
+        let tools = defs(&["base_a", "d1"]);
+        let cfg = config(&srv.endpoint, ToolSupportConfig::SystemTools);
+
+        run_stream_ok(&provider, &messages, &tools, &cfg).await;
+        assert_eq!(srv.call_count(), 2);
+        let captured = srv.captured();
+        assert!(has_system_tools(&captured[0].body));
+        assert_eq!(tool_names_json(&captured[0].body["tools"]), vec!["base_a"]);
+
+        assert!(!has_system_tools(&captured[1].body));
+        assert_eq!(
+            tool_names_json(&captured[1].body["tools"]),
+            vec!["base_a", "d1"]
+        );
+
+        run_stream_ok(&provider, &messages, &tools, &cfg).await;
+        assert_eq!(srv.call_count(), 3);
+        let captured = srv.captured();
+        assert!(!has_system_tools(&captured[2].body));
+        assert_eq!(
+            tool_names_json(&captured[2].body["tools"]),
+            vec!["base_a", "d1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn top_level_400_does_not_trigger_tool_retry() {
+        let srv = spawn_mock_server(|_, _| error_400("Invalid request Error")).await;
+        let provider = OpenAIProvider::new().unwrap();
+        let cfg = config(&srv.endpoint, ToolSupportConfig::None);
+        let messages = vec![Arc::new(Message::user("hi"))];
+        let err = provider
+            .stream(&messages, &defs(&["base_a"]), &cfg)
+            .await
+            .err()
+            .expect("TopLevel 400 must fail");
+        assert!(matches!(err, ProviderError::Http(_)));
+        assert_eq!(srv.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn system_tools_fallback_combines_with_reasoning_effort_retry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let rejected_once = AtomicBool::new(false);
+        let srv = spawn_mock_server(move |_, body| {
+            let has_effort = body.get("reasoning_effort").is_some();
+            if has_system_tools(body) {
+                error_400("Invalid request Error")
+            } else if has_effort && !rejected_once.swap(true, Ordering::SeqCst) {
+                (
+                    "400 Bad Request",
+                    "application/json",
+                    json!({
+                        "error": {
+                            "param": "reasoning_effort",
+                            "code": "unsupported_parameter",
+                            "message": "Unrecognized request argument supplied: reasoning_effort"
+                        }
+                    })
+                    .to_string(),
+                )
+            } else {
+                sse_response(OPENAI_SSE)
+            }
+        })
+        .await;
+        let provider = OpenAIProvider::new().unwrap();
+        let messages = vec![
+            Arc::new(assistant_calls(&[("c1", "base_a")])),
+            with_unlocks(tool_result("c1", "out"), &["d1"]),
+        ];
+        let tools = defs(&["base_a", "d1"]);
+        let mut cfg = config(&srv.endpoint, ToolSupportConfig::SystemTools);
+        cfg.thinking.effort = Some("medium".to_string());
+
+        run_stream_ok(&provider, &messages, &tools, &cfg).await;
+        assert_eq!(srv.call_count(), 3);
+        let captured = srv.captured();
+        assert!(has_system_tools(&captured[0].body));
+        assert_eq!(captured[0].body["reasoning_effort"], "medium");
+        assert!(!has_system_tools(&captured[1].body));
+        assert_eq!(captured[1].body["reasoning_effort"], "medium");
+        assert_eq!(
+            tool_names_json(&captured[1].body["tools"]),
+            vec!["base_a", "d1"]
+        );
+        assert!(!has_system_tools(&captured[2].body));
+        assert!(captured[2].body.get("reasoning_effort").is_none());
+        assert_eq!(
+            tool_names_json(&captured[2].body["tools"]),
+            vec!["base_a", "d1"]
+        );
+
+        // Second stream call: cached TopLevel directly (1 new request).
+        run_stream_ok(&provider, &messages, &tools, &cfg).await;
+        assert_eq!(srv.call_count(), 4);
+        let captured = srv.captured();
+        assert!(!has_system_tools(&captured[3].body));
+        assert_eq!(captured[3].body["reasoning_effort"], "medium");
+    }
+
+    #[tokio::test]
+    async fn auto_kimi_config_resolves_system_tools_in_wire() {
+        let cfg = ModelConfig {
+            provider: ModelProvider::OpenAI,
+            model_id: "kimi-for-coding".to_string(),
+            endpoint: "https://api.kimi.com/coding/v1".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_tool_wire_mode(&cfg), ToolWireMode::SystemTools);
+        let auto_cfg = config("http://127.0.0.1:9/v1", ToolSupportConfig::Auto);
+        assert_eq!(resolve_tool_wire_mode(&auto_cfg), ToolWireMode::TopLevel);
+    }
+}
