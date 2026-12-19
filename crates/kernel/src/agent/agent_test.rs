@@ -5978,3 +5978,222 @@ async fn hot_added_deferred_tools_do_not_register_blocked_tool_search() {
     assert!(agent.tool_registry.has("mcp__late__echo"));
     assert!(!agent.tool_registry.has("tool_search"));
 }
+
+mod release_defer_lifecycle_tests {
+    use crate::agent::{Agent, AgentShared, AgentSpawnArgs};
+    use crate::config::ModelProvider;
+    use crate::provider::tool_mode::{resolve_tool_wire_mode, ToolSupportConfig, ToolWireMode};
+    use crate::provider::ModelConfig;
+    use crate::tools::{Tool, ToolCatalog, ToolNamespace};
+    use crate::types::SessionId;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    struct StubCatalog {
+        ns: String,
+        deferred: bool,
+    }
+
+    impl ToolCatalog for StubCatalog {
+        fn catalog_tools(&self) -> Vec<Arc<dyn Tool>> {
+            Vec::new()
+        }
+        fn has_deferred_tools(&self) -> bool {
+            self.deferred
+        }
+        fn static_namespaces(&self) -> Vec<ToolNamespace> {
+            vec![ToolNamespace {
+                name: self.ns.clone(),
+                description: Some(format!("tools of {}", self.ns)),
+            }]
+        }
+    }
+
+    fn spawn_args(session_id: &SessionId, workdir: &std::path::Path) -> AgentSpawnArgs {
+        let mut args = AgentSpawnArgs::new(
+            "base prompt",
+            session_id.0.clone(),
+            Arc::new(crate::comms::Mailbox::new()),
+            workdir.to_path_buf(),
+        );
+        args.tool_flags = crate::tools::ToolFlags::new(false);
+        args
+    }
+
+    fn build_shared(
+        model: ModelConfig,
+        catalogs: Vec<Arc<dyn ToolCatalog>>,
+        data_dir: &std::path::Path,
+    ) -> Arc<AgentShared> {
+        let key = "m1".to_string();
+        let mut models = BTreeMap::new();
+        models.insert(key.clone(), model);
+        let mut shared = AgentShared::with_data_dir(
+            crate::config::test_store(Arc::new(models), &key),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+            data_dir.to_path_buf(),
+        );
+        shared.tool_catalogs = catalogs;
+        Arc::new(shared)
+    }
+
+    fn system_prompt_of(agent: &Agent) -> String {
+        agent.message_buffer.messages()[0]
+            .content
+            .iter()
+            .find_map(|b| match b {
+                crate::types::ContentBlock::Text { text } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn agent_resolve_model_gates_auto_tool_support_on_defer_active() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                ModelProvider::OpenAIResponse,
+                "https://api.openai.com/v1",
+                "gpt-5.6-sol",
+                ToolWireMode::AdditionalTools,
+            ),
+            (
+                ModelProvider::Anthropic,
+                "https://api.anthropic.com",
+                "claude-sonnet-5-5",
+                ToolWireMode::InlineTools,
+            ),
+        ];
+        for (provider, endpoint, model_id, expected_wire) in cases {
+            let model = ModelConfig {
+                provider,
+                endpoint: endpoint.to_string(),
+                model_id: model_id.to_string(),
+                api_key: "dummy-test-key".to_string(),
+                tool_support: ToolSupportConfig::Auto,
+                ..ModelConfig::default()
+            };
+            let model_template = model.clone();
+            let shared = build_shared(model, Vec::new(), data_dir.path());
+
+            // No defer_tools, no deferred MCP catalog: Auto resolves to None.
+            let mut plain_agent =
+                Agent::new(&shared, spawn_args(&SessionId::new(), work_dir.path())).await;
+            let (_, cfg) = plain_agent.resolve_model().await.unwrap();
+            assert_eq!(cfg.tool_support, ToolSupportConfig::None);
+            assert_eq!(resolve_tool_wire_mode(&cfg), ToolWireMode::TopLevel);
+
+            // defer_tools non-empty (or deferred catalog) -> Auto kept.
+            let mut args = spawn_args(&SessionId::new(), work_dir.path());
+            args.defer_tools = vec!["mcp__*".to_string()];
+            let mut defer_agent = Agent::new(&shared, args).await;
+            let (_, cfg) = defer_agent.resolve_model().await.unwrap();
+            assert_eq!(cfg.tool_support, ToolSupportConfig::Auto);
+            assert_eq!(resolve_tool_wire_mode(&cfg), expected_wire);
+
+            // Deferred MCP catalog alone also activates defer.
+            let shared_cat = build_shared(
+                model_template.clone(),
+                vec![Arc::new(StubCatalog {
+                    ns: "mcp__files".to_string(),
+                    deferred: true,
+                })],
+                data_dir.path(),
+            );
+            let mut cat_agent =
+                Agent::new(&shared_cat, spawn_args(&SessionId::new(), work_dir.path())).await;
+            let (_, cfg) = cat_agent.resolve_model().await.unwrap();
+            assert_eq!(cfg.tool_support, ToolSupportConfig::Auto);
+
+            // Explicit tool_support is respected even without defer.
+            let explicit = ModelConfig {
+                tool_support: ToolSupportConfig::AdditionalTools,
+                ..ModelConfig {
+                    provider: ModelProvider::OpenAIResponse,
+                    endpoint: "https://api.openai.com/v1".to_string(),
+                    model_id: "gpt-5.6-sol".to_string(),
+                    api_key: "dummy-test-key".to_string(),
+                    tool_support: ToolSupportConfig::Auto,
+                    ..ModelConfig::default()
+                }
+            };
+            let explicit_shared = build_shared(explicit, Vec::new(), data_dir.path());
+            let mut explicit_agent = Agent::new(
+                &explicit_shared,
+                spawn_args(&SessionId::new(), work_dir.path()),
+            )
+            .await;
+            let (_, cfg) = explicit_agent.resolve_model().await.unwrap();
+            assert_eq!(cfg.tool_support, ToolSupportConfig::AdditionalTools);
+            assert_eq!(resolve_tool_wire_mode(&cfg), ToolWireMode::AdditionalTools);
+        }
+    }
+
+    #[tokio::test]
+    async fn policy_and_namespaces_snapshot_per_agent_instance() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let work_dir = tempfile::tempdir().unwrap();
+        let model = ModelConfig {
+            provider: ModelProvider::OpenAI,
+            endpoint: "http://127.0.0.1:9/v1".to_string(),
+            model_id: "plain-model".to_string(),
+            tool_support: ToolSupportConfig::None,
+            ..ModelConfig::default()
+        };
+        let shared = build_shared(
+            model,
+            vec![Arc::new(StubCatalog {
+                ns: "mcp__one".to_string(),
+                deferred: true,
+            })],
+            data_dir.path(),
+        );
+        let sid = SessionId::new();
+
+        let mut args1 = spawn_args(&sid, work_dir.path());
+        args1.tool_blocklist = vec!["^shell$".to_string()];
+        let agent1 = Agent::new(&shared, args1).await;
+        assert!(agent1.tool_exposure_policy.is_blocked("shell"));
+        assert!(system_prompt_of(&agent1).contains("mcp__one"));
+
+        // Simulate hot reload + respawn of the same session with updated config.
+        let shared2 = build_shared(
+            plain_model(),
+            vec![Arc::new(StubCatalog {
+                ns: "mcp__two".to_string(),
+                deferred: true,
+            })],
+            data_dir.path(),
+        );
+        let mut args2 = spawn_args(&sid, work_dir.path());
+        args2.tool_blocklist = Vec::new();
+        let agent2 = Agent::new(&shared2, args2).await;
+        assert!(!agent2.tool_exposure_policy.is_blocked("shell"));
+        assert!(system_prompt_of(&agent2).contains("mcp__two"));
+        assert!(!system_prompt_of(&agent2).contains("mcp__one"));
+
+        // Alive agent1 keeps its original policy and prompt snapshot.
+        assert!(agent1.tool_exposure_policy.is_blocked("shell"));
+        assert!(system_prompt_of(&agent1).contains("mcp__one"));
+        assert!(!system_prompt_of(&agent1).contains("mcp__two"));
+
+        fn plain_model() -> ModelConfig {
+            ModelConfig {
+                provider: ModelProvider::OpenAI,
+                endpoint: "http://127.0.0.1:9/v1".to_string(),
+                model_id: "plain-model".to_string(),
+                tool_support: ToolSupportConfig::None,
+                ..ModelConfig::default()
+            }
+        }
+    }
+}

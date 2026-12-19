@@ -122,8 +122,23 @@ fn supports_claude_mid_convo_changes(model_id: &str) -> bool {
     CLAUDE_MID_CONVO_RES.iter().any(|re| re.is_match(&id))
 }
 
+/// Effective `tool_support` for a session: `auto` only opts into incremental
+/// wire formats when deferred tools are active; without defer it stays TopLevel.
+pub fn session_tool_support(
+    configured: ToolSupportConfig,
+    defer_active: bool,
+) -> ToolSupportConfig {
+    if matches!(configured, ToolSupportConfig::Auto) && !defer_active {
+        ToolSupportConfig::None
+    } else {
+        configured
+    }
+}
+
 /// Resolve `ToolSupportConfig` into a concrete `ToolWireMode`. Explicit modes
-/// that do not match `config.provider` fall back to `TopLevel` safely.
+/// that do not match `config.provider` fall back to `TopLevel` safely. Agent and
+/// `btw` sessions pass `tool_support` through `session_tool_support` first so
+/// `Auto` only selects incremental formats when deferred tools are active.
 pub fn resolve_tool_wire_mode(config: &ModelConfig) -> ToolWireMode {
     match config.tool_support {
         ToolSupportConfig::None => return ToolWireMode::TopLevel,

@@ -499,3 +499,63 @@ fn fallback_cache_isolation_clone_and_shared() {
         ToolWireMode::TopLevel
     );
 }
+
+#[test]
+fn session_tool_support_gates_auto_on_defer_active() {
+    // (provider, endpoint, model_id, expected incremental mode when defer active)
+    let cases = [
+        (
+            ModelProvider::OpenAIResponse,
+            "https://api.openai.com/v1",
+            "gpt-5.6-sol",
+            ToolWireMode::AdditionalTools,
+        ),
+        (
+            ModelProvider::OpenAIResponse,
+            "https://api.kimi.com/v1",
+            "kimi-for-coding",
+            ToolWireMode::AdditionalTools,
+        ),
+        (
+            ModelProvider::Anthropic,
+            "https://api.anthropic.com",
+            "claude-sonnet-5-5",
+            ToolWireMode::InlineTools,
+        ),
+        (
+            ModelProvider::OpenAI,
+            "https://api.kimi.com/coding/v1",
+            "kimi-for-coding",
+            ToolWireMode::SystemTools,
+        ),
+    ];
+    for (provider, endpoint, id, expected_incremental) in cases {
+        let m = model(provider, endpoint, id); // tool_support defaults to Auto
+        assert_eq!(m.tool_support, ToolSupportConfig::Auto);
+
+        // Without defer active: Auto degrades to None -> TopLevel wire mode.
+        let support = session_tool_support(m.tool_support, false);
+        assert_eq!(support, ToolSupportConfig::None);
+        let mut cfg = m.clone();
+        cfg.tool_support = support;
+        assert_eq!(resolve_tool_wire_mode(&cfg), ToolWireMode::TopLevel);
+
+        // With defer active: Auto keeps whitelist incremental format.
+        let support = session_tool_support(m.tool_support, true);
+        assert_eq!(support, ToolSupportConfig::Auto);
+        cfg.tool_support = support;
+        assert_eq!(resolve_tool_wire_mode(&cfg), expected_incremental);
+
+        // Explicit non-Auto mode is respected regardless of defer_active.
+        cfg.tool_support = ToolSupportConfig::AdditionalTools;
+        assert_eq!(
+            session_tool_support(cfg.tool_support, false),
+            ToolSupportConfig::AdditionalTools
+        );
+        cfg.tool_support = ToolSupportConfig::None;
+        assert_eq!(
+            session_tool_support(cfg.tool_support, true),
+            ToolSupportConfig::None
+        );
+    }
+}

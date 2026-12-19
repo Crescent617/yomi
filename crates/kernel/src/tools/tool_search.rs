@@ -23,6 +23,7 @@ pub struct SessionToolSet {
     pub registry: ToolRegistry,
     pub policy: ToolExposurePolicy,
     pub namespaces: Vec<ToolNamespace>,
+    pub defer_active: bool,
 }
 
 /// Pure session defer plan shared by `build_session_tools` and prompt preview.
@@ -93,6 +94,7 @@ pub fn build_session_tools(
         registry,
         policy,
         namespaces: plan.namespaces,
+        defer_active: plan.defer_active,
     }
 }
 

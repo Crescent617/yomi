@@ -121,6 +121,7 @@ pub struct Agent {
     // Tool registry - each agent has its own set of tools
     tool_registry: crate::tools::ToolRegistry,
     tool_exposure_policy: crate::tools::exposure::ToolExposurePolicy,
+    defer_active: bool,
     // Permission checker for tool execution
     permission_checker: Option<Arc<Checker>>,
     // Working directory for tool execution
@@ -228,6 +229,7 @@ impl Agent {
             registry: tool_registry,
             policy: tool_exposure_policy,
             namespaces: _,
+            defer_active,
         } = session_tools;
 
         let permission_checker = shared
@@ -262,6 +264,7 @@ impl Agent {
             tool_loop_guard: args.tool_loop_guard,
             tool_registry,
             tool_exposure_policy,
+            defer_active,
             permission_checker,
             working_dir: args.working_dir,
             mailbox,
@@ -1049,6 +1052,12 @@ impl Agent {
             .resolve_model(&self.session_id)
             .await
             .map_err(|e| AgentError::Other(format!("Model resolution failed: {e}")))?;
+        let mut effective_config = (*model_config).clone();
+        effective_config.tool_support = crate::provider::tool_mode::session_tool_support(
+            effective_config.tool_support,
+            self.defer_active,
+        );
+        let model_config = Arc::new(effective_config);
         self.current_provider = Some(Arc::clone(&provider));
         self.current_model_config = Some(Arc::clone(&model_config));
         Ok((provider, model_config))
