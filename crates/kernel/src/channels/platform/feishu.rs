@@ -72,8 +72,7 @@ pub(crate) struct TokenCache {
     expires_at: std::time::Instant,
 }
 
-/// Bounded dedup of forwarded message IDs: Feishu resends events whose ACK
-/// was lost; redeliveries land within seconds, so a few thousand is ample.
+/// 去重表容量上限：覆盖重投窗口且内存有界。
 const DEDUP_CAP: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 
 /// Cap for the thread-root cache (`thread_id` → root message id). Threads
@@ -89,6 +88,99 @@ const USER_NAME_CAP: NonZeroUsize = DEDUP_CAP;
 /// re-fetching; the full text is one `msg_id` away via the lark skill.
 const REACTION_EXCERPT_CAP: usize = 200;
 
+#[derive(Clone, Copy)]
+struct DedupEntry {
+    token: u64,
+    expires_at: Option<std::time::Instant>,
+}
+
+/// 入站事件去重表，由同一通道实例的蓝绿 adapter 共享。
+pub(crate) struct FeishuDedup {
+    entries: std::sync::Mutex<LruCache<String, DedupEntry>>,
+    next_token: std::sync::atomic::AtomicU64,
+}
+
+/// 未提交占位守卫：提前返回或失败时撤回本次占位。
+pub(crate) struct DedupReservation<'a> {
+    dedup: &'a FeishuDedup,
+    key: Option<String>,
+    token: u64,
+}
+
+impl DedupReservation<'_> {
+    pub(crate) fn commit(mut self) {
+        self.key = None;
+    }
+}
+
+impl Drop for DedupReservation<'_> {
+    fn drop(&mut self) {
+        let Some(key) = self.key.take() else {
+            return;
+        };
+        let mut entries = self.dedup.entries.lock().unwrap();
+        if entries
+            .peek(&key)
+            .is_some_and(|entry| entry.token == self.token)
+        {
+            entries.pop(&key);
+        }
+    }
+}
+
+impl FeishuDedup {
+    pub(crate) fn new() -> Self {
+        Self::with_capacity(DEDUP_CAP)
+    }
+
+    fn with_capacity(cap: NonZeroUsize) -> Self {
+        Self {
+            entries: std::sync::Mutex::new(LruCache::new(cap)),
+            next_token: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    pub(crate) fn reserve(
+        &self,
+        key: String,
+        ttl: Option<std::time::Duration>,
+    ) -> Option<DedupReservation<'_>> {
+        self.reserve_at(key, ttl, std::time::Instant::now())
+    }
+
+    fn reserve_at(
+        &self,
+        key: String,
+        ttl: Option<std::time::Duration>,
+        now: std::time::Instant,
+    ) -> Option<DedupReservation<'_>> {
+        // 锁内原子检查并占位，临界区不跨 await。
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(existing) = entries.get(&key).copied() {
+            let live = existing.expires_at.is_none_or(|expires| expires > now);
+            if live {
+                return None;
+            }
+        }
+        let token = self
+            .next_token
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let expires_at = ttl.map(|duration| now + duration);
+        entries.put(key.clone(), DedupEntry { token, expires_at });
+        drop(entries);
+        Some(DedupReservation {
+            dedup: self,
+            key: Some(key),
+            token,
+        })
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.lock().unwrap().len()
+    }
+}
+
 // ── Adapter ─────────────────────────────────────────────────────────
 
 pub struct FeishuAdapter {
@@ -98,7 +190,8 @@ pub struct FeishuAdapter {
     base_url: String,
     token_cache: Mutex<Option<TokenCache>>, // tenant_access_token 内存缓存（2h 有效期）
     bot_open_id: tokio::sync::Mutex<Option<String>>,
-    pub(crate) seen_messages: Mutex<LruCache<String, ()>>,
+    /// 入站去重表：同名蓝绿实例共享。
+    pub(crate) dedup: std::sync::Arc<FeishuDedup>,
     /// Thread id → root message id, filled by `thread_root_id`. Memory
     /// only: a cold cache after restart costs one refetch per thread.
     thread_roots: tokio::sync::Mutex<LruCache<String, String>>,
@@ -205,12 +298,17 @@ impl FeishuAdapter {
             base_url: FEISHU_BASE_URL.to_string(),
             token_cache: Mutex::new(None),
             bot_open_id: tokio::sync::Mutex::new(None),
-            seen_messages: Mutex::new(LruCache::new(DEDUP_CAP)),
+            dedup: std::sync::Arc::new(FeishuDedup::new()),
             thread_roots: tokio::sync::Mutex::new(LruCache::new(THREAD_ROOT_CAP)),
             user_names: tokio::sync::Mutex::new(LruCache::new(USER_NAME_CAP)),
             ready: tokio::sync::watch::channel(None).0,
             raw_subscribers: crate::channels::RawSubscriberState::default(),
         }
+    }
+
+    pub(crate) fn with_dedup(mut self, dedup: std::sync::Arc<FeishuDedup>) -> Self {
+        self.dedup = dedup;
+        self
     }
 
     pub(crate) fn wants_raw(&self) -> bool {
