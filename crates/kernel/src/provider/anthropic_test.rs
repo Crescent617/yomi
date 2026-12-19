@@ -779,3 +779,544 @@ fn test_convert_tool_result_http_image_dropped_text_kept() {
         other => panic!("expected ToolResult, got {other:?}"),
     }
 }
+
+// ==== tool projection (InlineTools) and 400 fallback ====
+
+mod tool_projection {
+    use super::*;
+    use crate::config::ModelProvider;
+    use crate::provider::tool_mode::ToolSupportConfig;
+    use crate::provider::tool_wire::test_support::{
+        drain_stream, error_400, spawn_mock_server, sse_response, streamed_text, CapturedRequest,
+    };
+    use crate::types::{ContentBlock, TOOL_ADDITIONS_META_KEY};
+    use serde_json::{json, Value};
+
+    const ANTHROPIC_SSE: &str = concat!(
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":5}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+
+    fn def(name: &str) -> Arc<ToolDefinition> {
+        Arc::new(ToolDefinition {
+            name: name.to_string(),
+            description: format!("desc {name}"),
+            parameters: json!({"type": "object", "properties": {}}),
+            estimated_tokens: 0,
+        })
+    }
+
+    fn defs(names: &[&str]) -> Vec<Arc<ToolDefinition>> {
+        let mut list: Vec<Arc<ToolDefinition>> = names.iter().map(|n| def(n)).collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list
+    }
+
+    fn with_unlocks(msg: Message, names: &[&str]) -> Arc<Message> {
+        let mut msg = msg;
+        if !names.is_empty() {
+            let list: Vec<String> = names.iter().map(|s| (*s).to_string()).collect();
+            msg.metadata = Some(std::collections::HashMap::from([(
+                TOOL_ADDITIONS_META_KEY.to_string(),
+                serde_json::to_string(&list).unwrap(),
+            )]));
+        }
+        Arc::new(msg)
+    }
+
+    fn assistant_calls(calls: &[(&str, &str)]) -> Message {
+        Message {
+            role: Role::Assistant,
+            tool_calls: Some(
+                calls
+                    .iter()
+                    .map(|(id, name)| ToolCall {
+                        id: (*id).to_string(),
+                        name: (*name).to_string(),
+                        arguments: json!({}),
+                    })
+                    .collect(),
+            ),
+            ..Default::default()
+        }
+    }
+
+    fn tool_msg(call_id: &str, text: &str) -> Message {
+        Message {
+            role: Role::Tool,
+            content: vec![ContentBlock::Text {
+                text: text.to_string(),
+            }],
+            tool_call_id: Some(call_id.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn config(endpoint: &str, support: ToolSupportConfig) -> ModelConfig {
+        ModelConfig {
+            provider: ModelProvider::Anthropic,
+            model_id: "stub".to_string(),
+            endpoint: endpoint.to_string(),
+            api_key: "test-key".to_string(),
+            max_tokens: Some(512),
+            tool_support: support,
+            ..Default::default()
+        }
+    }
+
+    fn placeholder_json() -> Value {
+        json!({
+            "name": "__yomi_deferred_placeholder__",
+            "description": "Reserved placeholder. Never available. Never call this.",
+            "input_schema": {"type": "object", "properties": {}, "required": []},
+            "defer_loading": true
+        })
+    }
+
+    fn has_tool_addition(body: &Value) -> bool {
+        body["messages"].as_array().unwrap().iter().any(|m| {
+            m["content"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|b| b["type"] == "tool_addition"))
+        })
+    }
+
+    fn beta_tokens(req: &CapturedRequest) -> Vec<String> {
+        let values = req.header_values("anthropic-beta");
+        assert!(
+            values.len() <= 1,
+            "expected at most one anthropic-beta header, got {values:?}"
+        );
+        values
+            .first()
+            .map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    async fn run_ok(
+        provider: &AnthropicProvider,
+        messages: &[Arc<Message>],
+        tools: &[Arc<ToolDefinition>],
+        cfg: &ModelConfig,
+    ) {
+        let stream = provider.stream(messages, tools, cfg).await.unwrap();
+        let items = drain_stream(stream).await.unwrap();
+        assert_eq!(streamed_text(&items), "ok");
+    }
+
+    type Round = (Vec<Arc<Message>>, Vec<Arc<ToolDefinition>>);
+
+    async fn capture_bodies(
+        support: ToolSupportConfig,
+        headers: Vec<(&str, &str)>,
+        rounds: &[Round],
+    ) -> Vec<CapturedRequest> {
+        let srv = spawn_mock_server(|_, _| sse_response(ANTHROPIC_SSE)).await;
+        let provider = AnthropicProvider::new().unwrap();
+        let mut cfg = config(&srv.endpoint, support);
+        for (k, v) in headers {
+            cfg.headers.insert(k.to_string(), v.to_string());
+        }
+        for (msgs, tools) in rounds {
+            run_ok(&provider, msgs, tools, &cfg).await;
+        }
+        srv.captured()
+    }
+
+    #[tokio::test]
+    async fn inline_tools_exact_payload_and_beta_header() {
+        let messages = vec![
+            Arc::new(Message::system("system prompt")),
+            Arc::new(Message::user("hello")),
+            Arc::new(assistant_calls(&[("c1", "base_a"), ("c2", "base_b")])),
+            with_unlocks(tool_msg("c1", "out1"), &["late_b", "late_a"]),
+            Arc::new(tool_msg("c2", "out2")),
+            Arc::new(Message::user("next")),
+        ];
+        let tools = defs(&["late_b", "base_b", "late_a", "base_a"]);
+        let captured = capture_bodies(
+            ToolSupportConfig::InlineTools,
+            vec![
+                (
+                    "Anthropic-Beta",
+                    "custom-beta-1, inline-tools-2026-09-15, custom-beta-1",
+                ),
+                ("X-Custom", "keep-me"),
+            ],
+            &[(messages, tools)],
+        )
+        .await;
+        assert_eq!(captured.len(), 1);
+        let req = &captured[0];
+        let body = &req.body;
+
+        assert!(body.get("betas").is_none());
+        assert_eq!(body["system"], "system prompt");
+        assert_eq!(
+            body["tools"],
+            json!([
+                {
+                    "name": "base_a",
+                    "description": "desc base_a",
+                    "input_schema": {"type": "object", "properties": {}}
+                },
+                {
+                    "name": "base_b",
+                    "description": "desc base_b",
+                    "input_schema": {"type": "object", "properties": {}}
+                },
+                placeholder_json()
+            ])
+        );
+
+        let wire = body["messages"].as_array().unwrap();
+        let roles: Vec<&str> = wire.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(
+            roles,
+            vec!["user", "assistant", "user", "user", "system", "user"]
+        );
+        // tool_result blocks immediately follow assistant tool_use with no system between.
+        assert_eq!(wire[1]["content"][0]["type"], "tool_use");
+        assert_eq!(wire[2]["content"][0]["type"], "tool_result");
+        assert_eq!(wire[2]["content"][0]["tool_use_id"], "c1");
+        assert_eq!(wire[3]["content"][0]["tool_use_id"], "c2");
+
+        assert_eq!(
+            wire[4],
+            json!({
+                "role": "system",
+                "content": [
+                    {
+                        "type": "tool_addition",
+                        "tool": {
+                            "type": "tool_definition",
+                            "definition": {
+                                "name": "late_a",
+                                "description": "desc late_a",
+                                "input_schema": {"type": "object", "properties": {}}
+                            }
+                        }
+                    },
+                    {
+                        "type": "tool_addition",
+                        "tool": {
+                            "type": "tool_definition",
+                            "definition": {
+                                "name": "late_b",
+                                "description": "desc late_b",
+                                "input_schema": {"type": "object", "properties": {}}
+                            }
+                        }
+                    }
+                ]
+            })
+        );
+
+        let mut tokens = beta_tokens(req);
+        tokens.sort();
+        assert_eq!(
+            tokens,
+            vec![
+                "custom-beta-1".to_string(),
+                "inline-tools-2026-09-15".to_string()
+            ]
+        );
+        assert_eq!(req.header_values("x-custom"), vec!["keep-me"]);
+    }
+
+    #[tokio::test]
+    async fn inline_tools_keeps_tool_results_adjacent_past_system_message() {
+        let messages = vec![
+            Arc::new(Message::user("hi")),
+            Arc::new(assistant_calls(&[("c1", "base_a"), ("c2", "base_a")])),
+            with_unlocks(tool_msg("c1", "r1"), &["d1"]),
+            Arc::new(Message::system("mid system note")),
+            Arc::new(tool_msg("c2", "r2")),
+            Arc::new(Message::user("after")),
+        ];
+        let tools = defs(&["base_a", "d1"]);
+        let captured =
+            capture_bodies(ToolSupportConfig::InlineTools, vec![], &[(messages, tools)]).await;
+        let wire = captured[0].body["messages"].as_array().unwrap();
+        // system at index 3 is skipped and also skipped by flush boundary check,
+        // so both tool results flush before the delta at index 4.
+        assert_eq!(
+            wire.iter()
+                .map(|m| m["role"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["user", "assistant", "user", "user", "system", "user"]
+        );
+        assert_eq!(wire[2]["content"][0]["type"], "tool_result");
+        assert_eq!(wire[3]["content"][0]["type"], "tool_result");
+        assert_eq!(wire[4]["content"][0]["type"], "tool_addition");
+        assert_eq!(wire[4]["content"][0]["tool"]["definition"]["name"], "d1");
+    }
+
+    #[tokio::test]
+    async fn inline_tools_empty_baseline_falls_back_to_top_level() {
+        let messages = vec![
+            Arc::new(Message::user("hi")),
+            Arc::new(assistant_calls(&[("c1", "d1")])),
+            with_unlocks(tool_msg("c1", "out"), &["d1", "d2"]),
+        ];
+        let tools = defs(&["d2", "d1"]);
+        let captured = capture_bodies(
+            ToolSupportConfig::InlineTools,
+            vec![("anthropic-beta", "custom-beta")],
+            &[(messages, tools)],
+        )
+        .await;
+        assert_eq!(captured.len(), 1);
+        let body = &captured[0].body;
+        assert!(!has_tool_addition(body));
+        assert_eq!(
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["d1", "d2"]
+        );
+        for t in body["tools"].as_array().unwrap() {
+            assert!(t.get("defer_loading").is_none());
+        }
+        assert_eq!(beta_tokens(&captured[0]), vec!["custom-beta".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn anthropic_top_level_body_unchanged() {
+        let srv = spawn_mock_server(|_, _| sse_response(ANTHROPIC_SSE)).await;
+        let provider = AnthropicProvider::new().unwrap();
+        let tools = defs(&["base_a"]);
+        let messages = vec![Arc::new(Message::user("hi"))];
+
+        let mut cfg_none = config(&srv.endpoint, ToolSupportConfig::None);
+        cfg_none
+            .headers
+            .insert("anthropic-beta".to_string(), "custom-beta".to_string());
+        let mut cfg_auto = config(&srv.endpoint, ToolSupportConfig::Auto);
+        cfg_auto
+            .headers
+            .insert("anthropic-beta".to_string(), "custom-beta".to_string());
+
+        for cfg in [&cfg_none, &cfg_auto] {
+            let stream = provider.stream(&messages, &tools, cfg).await.unwrap();
+            drain_stream(stream).await.unwrap();
+        }
+        let captured = srv.captured();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(captured[0].body, captured[1].body);
+        assert_eq!(
+            captured[0].body,
+            json!({
+                "model": "stub",
+                "max_tokens": 512,
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}],
+                "tools": [{
+                    "name": "base_a",
+                    "description": "desc base_a",
+                    "input_schema": {"type": "object", "properties": {}}
+                }],
+                "stream": true
+            })
+        );
+        assert_eq!(beta_tokens(&captured[0]), vec!["custom-beta".to_string()]);
+    }
+
+    fn growth_rounds() -> Vec<Round> {
+        let base_msgs = vec![
+            Arc::new(Message::system("base prompt")),
+            Arc::new(Message::user("first")),
+        ];
+        let base_names = ["base_a", "base_b", "search_tools"];
+
+        let msgs1 = base_msgs.clone();
+        let tools1 = defs(&base_names);
+
+        let mut msgs2 = msgs1.clone();
+        msgs2.push(Arc::new(assistant_calls(&[("c1", "search_tools")])));
+        msgs2.push(with_unlocks(tool_msg("c1", "found d1"), &["d1"]));
+        msgs2.push(Arc::new(Message::user("after first load")));
+        let tools2 = defs(&["base_a", "base_b", "d1", "search_tools"]);
+
+        let mut msgs3 = msgs2.clone();
+        msgs3.push(Arc::new(assistant_calls(&[
+            ("c2a", "search_tools"),
+            ("c2b", "base_a"),
+        ])));
+        msgs3.push(with_unlocks(tool_msg("c2a", "two"), &["d2_b", "d2_a"]));
+        msgs3.push(Arc::new(tool_msg("c2b", "plain")));
+        msgs3.push(Arc::new(Message::user("after second load")));
+        let tools3 = defs(&["base_a", "base_b", "d1", "d2_a", "d2_b", "search_tools"]);
+
+        vec![(msgs1, tools1), (msgs2, tools2), (msgs3, tools3)]
+    }
+
+    #[tokio::test]
+    async fn inline_tools_growing_prefix_and_summary_at_head() {
+        let reqs = capture_bodies(ToolSupportConfig::InlineTools, vec![], &growth_rounds()).await;
+        for req in &reqs {
+            assert_eq!(
+                beta_tokens(req),
+                vec!["inline-tools-2026-09-15".to_string()]
+            );
+            let names: Vec<&str> = req.body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                names,
+                vec![
+                    "base_a",
+                    "base_b",
+                    "search_tools",
+                    "__yomi_deferred_placeholder__"
+                ]
+            );
+        }
+        for pair in reqs.windows(2) {
+            assert_eq!(pair[0].body["tools"], pair[1].body["tools"]);
+            assert_eq!(pair[0].body["system"], pair[1].body["system"]);
+            let prev = pair[0].body["messages"].as_array().unwrap();
+            let next = pair[1].body["messages"].as_array().unwrap();
+            assert!(next.len() >= prev.len());
+            assert_eq!(&next[..prev.len()], &prev[..]);
+        }
+
+        // Compaction summary at head with _meta (System and User roles).
+        for role in [Role::System, Role::User] {
+            let summary = with_unlocks(
+                Message {
+                    role,
+                    content: vec![ContentBlock::Text {
+                        text: "summary text".to_string(),
+                    }],
+                    ..Default::default()
+                },
+                &["d1", "d2"],
+            );
+            let m1 = vec![summary.clone(), Arc::new(Message::user("after compact"))];
+            let t1 = defs(&["base_a", "d1", "d2"]);
+            let mut m2 = m1.clone();
+            m2.push(Arc::new(assistant_calls(&[("c9", "d1")])));
+            m2.push(Arc::new(tool_msg("c9", "ran d1")));
+            m2.push(Arc::new(Message::user("more")));
+            let reqs = capture_bodies(
+                ToolSupportConfig::InlineTools,
+                vec![],
+                &[(m1, t1.clone()), (m2, t1)],
+            )
+            .await;
+            assert_eq!(reqs[0].body["tools"], reqs[1].body["tools"]);
+            let prev = reqs[0].body["messages"].as_array().unwrap();
+            let next = reqs[1].body["messages"].as_array().unwrap();
+            assert_eq!(prev[0]["role"], "user");
+            assert_eq!(&next[..prev.len()], &prev[..]);
+            let all_names: Vec<&str> = prev
+                .iter()
+                .flat_map(|m| m["content"].as_array().unwrap().iter())
+                .filter(|b| b["type"] == "tool_addition")
+                .map(|b| b["tool"]["definition"]["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(all_names, vec!["d1", "d2"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_tools_400_degrades_and_caches_without_beta() {
+        let srv = spawn_mock_server(|_, body| {
+            if has_tool_addition(body) {
+                error_400("Invalid request Error")
+            } else {
+                sse_response(ANTHROPIC_SSE)
+            }
+        })
+        .await;
+        let provider = AnthropicProvider::new().unwrap();
+        let mut cfg = config(&srv.endpoint, ToolSupportConfig::InlineTools);
+        cfg.headers
+            .insert("anthropic-beta".to_string(), "user-custom-beta".to_string());
+        let messages = vec![
+            Arc::new(Message::user("hi")),
+            Arc::new(assistant_calls(&[("c1", "base_a")])),
+            with_unlocks(tool_msg("c1", "out"), &["d1"]),
+            Arc::new(Message::user("continue")),
+        ];
+        let tools = defs(&["base_a", "d1"]);
+
+        run_ok(&provider, &messages, &tools, &cfg).await;
+        assert_eq!(srv.call_count(), 2);
+        let captured = srv.captured();
+
+        // First attempt used inline tools + beta header.
+        assert!(has_tool_addition(&captured[0].body));
+        assert!(beta_tokens(&captured[0]).contains(&"inline-tools-2026-09-15".to_string()));
+        assert!(beta_tokens(&captured[0]).contains(&"user-custom-beta".to_string()));
+        assert_eq!(
+            captured[0].body["tools"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["name"],
+            "__yomi_deferred_placeholder__"
+        );
+
+        // Fallback attempt is pure TopLevel without inline-tools beta.
+        for req in [&captured[1]] {
+            assert!(!has_tool_addition(&req.body));
+            assert_eq!(
+                req.body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t["name"].as_str().unwrap())
+                    .collect::<Vec<_>>(),
+                vec!["base_a", "d1"]
+            );
+            for t in req.body["tools"].as_array().unwrap() {
+                assert!(t.get("defer_loading").is_none());
+            }
+            let tokens = beta_tokens(req);
+            assert_eq!(tokens, vec!["user-custom-beta".to_string()]);
+            assert!(!req.body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "system"));
+        }
+
+        // Second stream() uses cache: exactly 1 new HTTP request, TopLevel directly.
+        run_ok(&provider, &messages, &tools, &cfg).await;
+        assert_eq!(srv.call_count(), 3);
+        let captured = srv.captured();
+        assert!(!has_tool_addition(&captured[2].body));
+        assert_eq!(
+            beta_tokens(&captured[2]),
+            vec!["user-custom-beta".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_top_level_400_no_retry() {
+        let srv = spawn_mock_server(|_, _| error_400("Invalid request Error")).await;
+        let provider = AnthropicProvider::new().unwrap();
+        let cfg = config(&srv.endpoint, ToolSupportConfig::None);
+        let err = provider
+            .stream(&[Arc::new(Message::user("hi"))], &defs(&["base_a"]), &cfg)
+            .await
+            .err()
+            .expect("TopLevel 400 must fail");
+        assert!(matches!(err, ProviderError::Http(_)));
+        assert_eq!(srv.call_count(), 1);
+    }
+}

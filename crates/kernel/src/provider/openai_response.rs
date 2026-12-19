@@ -8,6 +8,11 @@
 //!
 //! This provider is stateless: `store: false` is always sent and the kernel
 //! provides the full conversation history on every request.
+use super::tool_mode::{
+    plan_tool_projection, resolve_tool_wire_mode, ToolProjectionFallback, ToolProjectionPlan,
+    ToolWireMode,
+};
+use super::tool_wire::{deltas_by_index, sorted_tool_names, tool_search_call_id};
 use crate::event::ContentChunk;
 use crate::provider::{
     root_cause_message, ModelConfig, ModelStream, ModelStreamItem, Provider, ProviderError,
@@ -31,6 +36,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_mins(2);
 pub struct OpenAIResponseProvider {
     client: Arc<Client>,
     name: String,
+    tool_fallback: ToolProjectionFallback,
 }
 
 impl OpenAIResponseProvider {
@@ -38,6 +44,7 @@ impl OpenAIResponseProvider {
         Ok(Self {
             client: crate::provider::http_client(),
             name: "openai-response".to_string(),
+            tool_fallback: ToolProjectionFallback::new(),
         })
     }
 
@@ -64,73 +71,121 @@ impl OpenAIResponseProvider {
     /// - Thinking blocks are dropped (Phase 1: no reasoning replay)
     fn convert_messages(messages: &[Arc<Message>]) -> Vec<InputItem> {
         let mut items = Vec::new();
-
         for m in messages {
-            let m = m.as_ref();
-            match m.role {
-                Role::System | Role::Internal => {}
-                Role::Tool => {
-                    // Tool result -> function_call_output item
-                    if let Some(ref call_id) = m.tool_call_id {
-                        if call_id.is_empty() {
-                            tracing::warn!(
-                                "Tool message with empty tool_call_id, skipping for Responses API"
-                            );
-                            continue;
-                        }
-                        // Text/image blocks map 1:1 onto input_text/input_image
-                        // parts; use the array form only when images are present.
-                        let parts = Self::convert_user_content(&m.content);
-                        let output = if parts
-                            .iter()
-                            .any(|p| matches!(p, ContentPart::InputImage { .. }))
-                        {
-                            ToolOutput::Parts(parts)
-                        } else {
-                            ToolOutput::Text(m.text_content())
-                        };
-                        items.push(InputItem::FunctionCallOutput {
-                            call_id: call_id.clone(),
-                            output,
-                        });
-                    } else {
+            Self::convert_message_items(m, &mut items);
+        }
+        items
+    }
+
+    fn convert_input_items(
+        messages: &[Arc<Message>],
+        mode: ToolWireMode,
+        plan: &ToolProjectionPlan,
+    ) -> Vec<InputItem> {
+        if mode == ToolWireMode::TopLevel {
+            return Self::convert_messages(messages);
+        }
+        let mut items = Vec::new();
+        if mode == ToolWireMode::AdditionalTools && !plan.baseline.is_empty() {
+            items.push(InputItem::AdditionalTools {
+                role: "developer".into(),
+                tools: Self::convert_tools(&plan.baseline),
+            });
+        }
+        let delta_map = deltas_by_index(plan);
+        for (i, m) in messages.iter().enumerate() {
+            Self::convert_message_items(m, &mut items);
+            let Some(bucket) = delta_map.get(&i) else {
+                continue;
+            };
+            match mode {
+                ToolWireMode::AdditionalTools => {
+                    items.push(InputItem::AdditionalTools {
+                        role: "developer".into(),
+                        tools: Self::convert_tools(bucket),
+                    });
+                }
+                ToolWireMode::ToolSearch => {
+                    let names = sorted_tool_names(bucket);
+                    let call_id = tool_search_call_id(i, &names);
+                    items.push(InputItem::ToolSearchCall {
+                        call_id: call_id.clone(),
+                        execution: "client".into(),
+                        status: "completed".into(),
+                        arguments: ToolSearchArguments {
+                            query: names.join(" "),
+                            limit: names.len(),
+                        },
+                    });
+                    items.push(InputItem::ToolSearchOutput {
+                        call_id,
+                        execution: "client".into(),
+                        status: "completed".into(),
+                        tools: Self::convert_deferred_tools(bucket),
+                    });
+                }
+                ToolWireMode::TopLevel | ToolWireMode::SystemTools | ToolWireMode::InlineTools => {}
+            }
+        }
+        items
+    }
+
+    fn convert_message_items(m: &Message, items: &mut Vec<InputItem>) {
+        match m.role {
+            Role::System | Role::Internal => {}
+            Role::Tool => {
+                if let Some(ref call_id) = m.tool_call_id {
+                    if call_id.is_empty() {
                         tracing::warn!(
-                            "Tool message without tool_call_id, skipping for Responses API"
+                            "Tool message with empty tool_call_id, skipping for Responses API"
                         );
+                        return;
                     }
+                    let parts = Self::convert_user_content(&m.content);
+                    let output = if parts
+                        .iter()
+                        .any(|p| matches!(p, ContentPart::InputImage { .. }))
+                    {
+                        ToolOutput::Parts(parts)
+                    } else {
+                        ToolOutput::Text(m.text_content())
+                    };
+                    items.push(InputItem::FunctionCallOutput {
+                        call_id: call_id.clone(),
+                        output,
+                    });
+                } else {
+                    tracing::warn!("Tool message without tool_call_id, skipping for Responses API");
                 }
-                Role::User => {
-                    let content = Self::convert_user_content(&m.content);
-                    if !content.is_empty() {
-                        items.push(InputItem::Message {
-                            role: "user".into(),
-                            content,
-                        });
-                    }
+            }
+            Role::User => {
+                let content = Self::convert_user_content(&m.content);
+                if !content.is_empty() {
+                    items.push(InputItem::Message {
+                        role: "user".into(),
+                        content,
+                    });
                 }
-                Role::Assistant => {
-                    let text = m.text_content();
-                    if !text.is_empty() {
-                        items.push(InputItem::Message {
-                            role: "assistant".into(),
-                            content: vec![ContentPart::OutputText { text }],
+            }
+            Role::Assistant => {
+                let text = m.text_content();
+                if !text.is_empty() {
+                    items.push(InputItem::Message {
+                        role: "assistant".into(),
+                        content: vec![ContentPart::OutputText { text }],
+                    });
+                }
+                if let Some(ref tool_calls) = m.tool_calls {
+                    for call in tool_calls {
+                        items.push(InputItem::FunctionCall {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            arguments: call.arguments.to_string(),
                         });
-                    }
-                    // Each tool call becomes a standalone function_call item
-                    if let Some(ref tool_calls) = m.tool_calls {
-                        for call in tool_calls {
-                            items.push(InputItem::FunctionCall {
-                                call_id: call.id.clone(),
-                                name: call.name.clone(),
-                                arguments: call.arguments.to_string(),
-                            });
-                        }
                     }
                 }
             }
         }
-
-        items
     }
 
     fn convert_user_content(blocks: &[ContentBlock]) -> Vec<ContentPart> {
@@ -159,6 +214,20 @@ impl OpenAIResponseProvider {
                 name: t.name.clone(),
                 description: t.description.clone(),
                 parameters: t.parameters.clone(),
+                defer_loading: None,
+            })
+            .collect()
+    }
+
+    fn convert_deferred_tools(tools: &[Arc<ToolDefinition>]) -> Vec<ResponsesTool> {
+        tools
+            .iter()
+            .map(|t| ResponsesTool {
+                type_: "function".to_string(),
+                name: t.name.clone(),
+                description: t.description.clone(),
+                parameters: t.parameters.clone(),
+                defer_loading: Some(true),
             })
             .collect()
     }
@@ -190,11 +259,6 @@ impl Provider for OpenAIResponseProvider {
         // Reasoning models reject `temperature` whenever an active reasoning
         // effort is sent; explicit `effort = "none"` disables reasoning.
         let reasoning_active = config.thinking.is_reasoning_active();
-        let reasoning = effort.map(|effort| ReasoningParam {
-            effort,
-            summary: reasoning_active.then_some("auto"),
-        });
-
         let temperature = if reasoning_active {
             if config.temperature.is_some() {
                 tracing::debug!(
@@ -213,20 +277,44 @@ impl Provider for OpenAIResponseProvider {
             messages,
             crate::utils::image::MAX_REQUEST_IMAGES,
         );
-        let mut request_body = ResponsesRequest {
-            model: config.model_id.clone(),
-            input: Self::convert_messages(messages),
-            instructions: Self::extract_instructions(messages),
-            tools: if tools.is_empty() {
-                None
+        let plan = plan_tool_projection(messages, tools);
+        let build_body = |mode: ToolWireMode, with_reasoning: bool| {
+            let reasoning = if with_reasoning {
+                effort.clone().map(|effort| ReasoningParam {
+                    effort,
+                    summary: reasoning_active.then_some("auto"),
+                })
             } else {
-                Some(Self::convert_tools(tools))
-            },
-            stream: true,
-            store: false,
-            max_output_tokens: config.max_tokens,
-            temperature,
-            reasoning,
+                None
+            };
+            let wire_tools = match mode {
+                ToolWireMode::AdditionalTools => None,
+                ToolWireMode::ToolSearch => {
+                    if plan.baseline.is_empty() {
+                        None
+                    } else {
+                        Some(Self::convert_tools(&plan.baseline))
+                    }
+                }
+                ToolWireMode::TopLevel | ToolWireMode::SystemTools | ToolWireMode::InlineTools => {
+                    if tools.is_empty() {
+                        None
+                    } else {
+                        Some(Self::convert_tools(tools))
+                    }
+                }
+            };
+            ResponsesRequest {
+                model: config.model_id.clone(),
+                input: Self::convert_input_items(messages, mode, &plan),
+                instructions: Self::extract_instructions(messages),
+                tools: wire_tools,
+                stream: true,
+                store: false,
+                max_output_tokens: config.max_tokens,
+                temperature,
+                reasoning,
+            }
         };
 
         let send = |body: &ResponsesRequest| {
@@ -242,7 +330,21 @@ impl Provider for OpenAIResponseProvider {
                 .fold(req, |req, (k, v)| req.header(k, v))
                 .send()
         };
+        let requested = resolve_tool_wire_mode(config);
+        let mut mode = self.tool_fallback.effective_mode(config, requested);
+        let mut request_body = build_body(mode, true);
         let mut response = send(&request_body).await?;
+        if response.status() == reqwest::StatusCode::BAD_REQUEST && mode != ToolWireMode::TopLevel {
+            let text = response.text().await.unwrap_or_default();
+            tracing::debug!(
+                "Responses tool projection rejected ({}); retrying top-level tools",
+                text.chars().take(200).collect::<String>()
+            );
+            self.tool_fallback.mark_degraded(config, mode);
+            mode = ToolWireMode::TopLevel;
+            request_body = build_body(mode, true);
+            response = send(&request_body).await?;
+        }
         if response.status() == reqwest::StatusCode::BAD_REQUEST && request_body.reasoning.is_some()
         {
             let status = response.status();
@@ -741,6 +843,28 @@ enum InputItem {
         call_id: String,
         output: ToolOutput,
     },
+    AdditionalTools {
+        role: String,
+        tools: Vec<ResponsesTool>,
+    },
+    ToolSearchCall {
+        call_id: String,
+        execution: String,
+        status: String,
+        arguments: ToolSearchArguments,
+    },
+    ToolSearchOutput {
+        call_id: String,
+        execution: String,
+        status: String,
+        tools: Vec<ResponsesTool>,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct ToolSearchArguments {
+    query: String,
+    limit: usize,
 }
 
 /// Output of a `function_call_output` item. Per `OpenAI`'s `OpenAPI` spec
@@ -779,6 +903,8 @@ struct ResponsesTool {
     name: String,
     description: String,
     parameters: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    defer_loading: Option<bool>,
 }
 
 // ==== SSE event types ====

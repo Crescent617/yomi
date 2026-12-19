@@ -1,4 +1,8 @@
 //! Implementation of the `Provider` trait for Anthropic's API
+use super::tool_mode::{
+    plan_tool_projection, resolve_tool_wire_mode, ToolProjectionFallback, ToolWireMode,
+};
+use super::tool_wire::deltas_by_index;
 use crate::event::ContentChunk;
 use crate::provider::{
     root_cause_message, ModelConfig, ModelStream, ModelStreamItem, Provider, ProviderError,
@@ -11,6 +15,7 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -20,6 +25,7 @@ const IDLE_TIMEOUT: Duration = Duration::from_mins(2);
 pub struct AnthropicProvider {
     client: Arc<Client>,
     name: String,
+    tool_fallback: ToolProjectionFallback,
 }
 
 impl AnthropicProvider {
@@ -27,78 +33,122 @@ impl AnthropicProvider {
         Ok(Self {
             client: crate::provider::http_client(),
             name: "anthropic".to_string(),
+            tool_fallback: ToolProjectionFallback::new(),
         })
     }
 
     fn convert_messages(messages: &[Arc<Message>]) -> Vec<AnthropicMessage> {
         messages
             .iter()
-            .filter_map(|m| {
-                let role = match m.role {
-                    Role::System | Role::Internal => return None, // System is handled separately
-                    Role::User | Role::Tool => "user",
-                    Role::Assistant => "assistant",
-                };
-
-                // Handle tool result messages - wrap content in tool_result blocks
-                let content = if let Some(ref tool_call_id) = m.tool_call_id {
-                    if tool_call_id.is_empty() {
-                        tracing::warn!("Tool result message has empty tool_call_id, treating as regular user message");
-                        Self::convert_content_blocks(&m.content)
-                    } else {
-                        tracing::debug!("Converting tool result message with tool_call_id: {}", tool_call_id);
-                        // tool_result content is a block array so images in the
-                        // tool result reach the model. Thinking blocks must not
-                        // leak into tool results — keep only text/image blocks.
-                        let mut blocks = Self::convert_content_blocks(&m.content);
-                        blocks.retain(|b| {
-                            matches!(
-                                b,
-                                AnthropicContent::Text { .. } | AnthropicContent::Image { .. }
-                            )
-                        });
-                        // An empty string/array content may be rejected by the
-                        // API; fall back to an explicit placeholder.
-                        if blocks.is_empty() {
-                            blocks.push(AnthropicContent::Text {
-                                text: "(no output)".to_string(),
-                            });
-                        }
-                        vec![AnthropicContent::ToolResult {
-                            tool_use_id: tool_call_id.clone(),
-                            content: blocks,
-                        }]
-                    }
-                } else {
-                    let mut content = Self::convert_content_blocks(&m.content);
-
-                    // For assistant messages, add tool_calls as tool_use blocks
-                    if m.role == Role::Assistant {
-                        if let Some(ref tool_calls) = m.tool_calls {
-                            for tool_call in tool_calls {
-                                content.push(AnthropicContent::ToolUse {
-                                    id: tool_call.id.clone(),
-                                    name: tool_call.name.clone(),
-                                    input: tool_call.arguments.clone(),
-                                });
-                            }
-                        }
-                    }
-
-                    content
-                };
-
-                // Skip if still empty after processing
-                if content.is_empty() {
-                    return None;
-                }
-
-                Some(AnthropicMessage {
-                    role: role.to_string(),
-                    content,
-                })
-            })
+            .filter_map(|m| Self::convert_message(m))
             .collect()
+    }
+
+    fn convert_messages_with_additions(
+        messages: &[Arc<Message>],
+        deltas: &HashMap<usize, &[Arc<ToolDefinition>]>,
+    ) -> Vec<AnthropicMessage> {
+        let mut out = Vec::with_capacity(messages.len());
+        let mut pending = Vec::new();
+        for (i, m) in messages.iter().enumerate() {
+            if let Some(am) = Self::convert_message(m) {
+                out.push(am);
+                out.append(&mut pending);
+            }
+            if let Some(bucket) = deltas.get(&i) {
+                let msg = Self::tool_addition_message(bucket);
+                if out.is_empty() {
+                    // 首条普通消息前不放 system
+                    pending.push(msg);
+                } else {
+                    out.push(msg);
+                }
+            }
+        }
+        out
+    }
+
+    fn tool_addition_message(tools: &[Arc<ToolDefinition>]) -> AnthropicMessage {
+        let content = Self::convert_tools(tools)
+            .into_iter()
+            .map(|definition| AnthropicContent::ToolAddition {
+                tool: serde_json::json!({
+                    "type": "tool_definition",
+                    "definition": definition,
+                }),
+            })
+            .collect();
+        AnthropicMessage {
+            role: "system".to_string(),
+            content,
+        }
+    }
+
+    fn convert_message(m: &Message) -> Option<AnthropicMessage> {
+        let role = match m.role {
+            Role::System | Role::Internal => return None, // System is handled separately
+            Role::User | Role::Tool => "user",
+            Role::Assistant => "assistant",
+        };
+
+        // Handle tool result messages - wrap content in tool_result blocks
+        let content = if let Some(ref tool_call_id) = m.tool_call_id {
+            if tool_call_id.is_empty() {
+                tracing::warn!(
+                    "Tool result message has empty tool_call_id, treating as regular user message"
+                );
+                Self::convert_content_blocks(&m.content)
+            } else {
+                tracing::debug!(
+                    "Converting tool result message with tool_call_id: {}",
+                    tool_call_id
+                );
+                // tool_result content is a block array so images in the
+                // tool result reach the model. Thinking blocks must not
+                // leak into tool results — keep only text/image blocks.
+                let mut blocks = Self::convert_content_blocks(&m.content);
+                blocks.retain(|b| {
+                    matches!(
+                        b,
+                        AnthropicContent::Text { .. } | AnthropicContent::Image { .. }
+                    )
+                });
+                if blocks.is_empty() {
+                    blocks.push(AnthropicContent::Text {
+                        text: "(no output)".to_string(),
+                    });
+                }
+                vec![AnthropicContent::ToolResult {
+                    tool_use_id: tool_call_id.clone(),
+                    content: blocks,
+                }]
+            }
+        } else {
+            let mut content = Self::convert_content_blocks(&m.content);
+
+            if m.role == Role::Assistant {
+                if let Some(ref tool_calls) = m.tool_calls {
+                    for tool_call in tool_calls {
+                        content.push(AnthropicContent::ToolUse {
+                            id: tool_call.id.clone(),
+                            name: tool_call.name.clone(),
+                            input: tool_call.arguments.clone(),
+                        });
+                    }
+                }
+            }
+
+            content
+        };
+
+        if content.is_empty() {
+            return None;
+        }
+
+        Some(AnthropicMessage {
+            role: role.to_string(),
+            content,
+        })
     }
 
     /// Parse a data URL to extract media type and base64 data
@@ -188,8 +238,44 @@ impl AnthropicProvider {
                 name: t.name.clone(),
                 description: t.description.clone(),
                 input_schema: t.parameters.clone(),
+                defer_loading: None,
             })
             .collect()
+    }
+
+    fn deferred_placeholder_tool() -> AnthropicTool {
+        AnthropicTool {
+            name: "__yomi_deferred_placeholder__".to_string(),
+            description: "Reserved placeholder. Never available. Never call this.".to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": [],
+            }),
+            defer_loading: Some(true),
+        }
+    }
+
+    fn beta_header(config: &ModelConfig, include_inline_tools: bool) -> Option<String> {
+        const INLINE_TOOLS_BETA: &str = "inline-tools-2026-09-15";
+        let mut values: Vec<&str> = Vec::new();
+        for (k, v) in &config.headers {
+            if k.eq_ignore_ascii_case("anthropic-beta") {
+                for part in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !values.contains(&part) {
+                        values.push(part);
+                    }
+                }
+            }
+        }
+        if include_inline_tools && !values.contains(&INLINE_TOOLS_BETA) {
+            values.push(INLINE_TOOLS_BETA);
+        }
+        if values.is_empty() {
+            None
+        } else {
+            Some(values.join(", "))
+        }
     }
 
     fn extract_system_message(messages: &[Arc<Message>]) -> Option<String> {
@@ -248,63 +334,97 @@ impl Provider for AnthropicProvider {
             messages,
             crate::utils::image::MAX_REQUEST_IMAGES,
         );
-        let messages = Self::convert_messages(messages);
-
-        // Debug: log converted messages to verify tool result formatting
-        tracing::debug!(
-            "Anthropic converted messages: {}",
-            serde_json::to_string_pretty(&messages).unwrap_or_default()
-        );
-
-        let mut request_body = AnthropicRequest {
-            model: config.model_id.clone(),
-            max_tokens: config.max_tokens,
-            messages,
-            system,
-            tools: if tools.is_empty() {
+        let plan = plan_tool_projection(messages, tools);
+        let body_mode = |mode: ToolWireMode| {
+            if mode == ToolWireMode::InlineTools && plan.baseline.is_empty() {
+                ToolWireMode::TopLevel
+            } else {
+                mode
+            }
+        };
+        let build_body = |mode: ToolWireMode| {
+            let mode = body_mode(mode);
+            let wire_tools = if mode == ToolWireMode::InlineTools {
+                let mut list = Self::convert_tools(&plan.baseline);
+                list.push(Self::deferred_placeholder_tool());
+                Some(list)
+            } else if tools.is_empty() {
                 None
             } else {
                 Some(Self::convert_tools(tools))
-            },
-            stream: true,
-            temperature: config.temperature,
-            thinking: None,
-            output_config: None,
+            };
+            let converted = if mode == ToolWireMode::InlineTools {
+                Self::convert_messages_with_additions(messages, &deltas_by_index(&plan))
+            } else {
+                Self::convert_messages(messages)
+            };
+            let mut request_body = AnthropicRequest {
+                model: config.model_id.clone(),
+                max_tokens: config.max_tokens,
+                messages: converted,
+                system: system.clone(),
+                tools: wire_tools,
+                stream: true,
+                temperature: config.temperature,
+                thinking: None,
+                output_config: None,
+            };
+
+            if config.thinking.enabled {
+                request_body.thinking = Some(AnthropicThinking {
+                    type_: "adaptive".to_string(),
+                    budget_tokens: config.thinking.budget_tokens,
+                });
+            }
+            if let Some(ref effort) = config.thinking.effort {
+                request_body.output_config = Some(AnthropicOutputConfig {
+                    effort: effort.clone(),
+                });
+            }
+            request_body
         };
 
-        // Enable thinking if configured
-        if config.thinking.enabled {
-            request_body.thinking = Some(AnthropicThinking {
-                type_: "adaptive".to_string(),
-                budget_tokens: config.thinking.budget_tokens,
-            });
-        }
+        let send = |body: &AnthropicRequest, inline_beta: bool| {
+            let mut req = self
+                .client
+                .post(&url)
+                .header("x-api-key", &config.api_key)
+                .header("anthropic-version", "2023-06-01")
+                .header("Content-Type", "application/json")
+                .json(body);
+            for (k, v) in &config.headers {
+                if !k.eq_ignore_ascii_case("anthropic-beta") {
+                    req = req.header(k, v);
+                }
+            }
+            if let Some(beta) = Self::beta_header(config, inline_beta) {
+                req = req.header("anthropic-beta", beta);
+            }
+            req.send()
+        };
 
-        // Set output_config effort if configured
-        if let Some(ref effort) = config.thinking.effort {
-            request_body.output_config = Some(AnthropicOutputConfig {
-                effort: effort.clone(),
-            });
-        }
-
-        let request = self
-            .client
-            .post(&url)
-            .header("x-api-key", &config.api_key)
-            .header("anthropic-version", "2023-06-01")
-            .header("Content-Type", "application/json")
-            .json(&request_body);
-
-        // Inject custom headers from config
-        let request = config
-            .headers
-            .iter()
-            .fold(request, |req, (k, v)| req.header(k, v));
-
+        let requested = resolve_tool_wire_mode(config);
+        let mut mode = body_mode(self.tool_fallback.effective_mode(config, requested));
+        let mut request_body = build_body(mode);
+        tracing::debug!(
+            "Anthropic converted messages: {}",
+            serde_json::to_string_pretty(&request_body.messages).unwrap_or_default()
+        );
         tracing::debug!("Sending request to Anthropic API at {}", url);
-        tracing::debug!("Request body: {:?}", request_body);
 
-        let response = request.send().await?;
+        let mut response = send(&request_body, mode == ToolWireMode::InlineTools).await?;
+
+        if response.status() == reqwest::StatusCode::BAD_REQUEST && mode != ToolWireMode::TopLevel {
+            let text = response.text().await.unwrap_or_default();
+            tracing::debug!(
+                "Anthropic inline tools rejected ({}); retrying top-level tools",
+                text.chars().take(200).collect::<String>()
+            );
+            self.tool_fallback.mark_degraded(config, mode);
+            mode = ToolWireMode::TopLevel;
+            request_body = build_body(mode);
+            response = send(&request_body, false).await?;
+        }
 
         if !response.status().is_success() {
             let status = response.status();
@@ -673,6 +793,9 @@ enum AnthropicContent {
     RedactedThinking {
         data: String,
     },
+    ToolAddition {
+        tool: Value,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -690,6 +813,8 @@ struct AnthropicTool {
     description: String,
     #[serde(rename = "input_schema")]
     input_schema: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    defer_loading: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
