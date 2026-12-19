@@ -284,14 +284,23 @@ pub(crate) fn build_tool_result(
         role: Role::Tool,
         content,
         tool_call_id: Some(params.call_id.clone()),
-        metadata: Some(std::collections::HashMap::from([(
-            crate::types::TOOL_ERROR_META_KEY.to_string(),
-            is_error.to_string(),
-        )])),
+        metadata: Some(tool_result_metadata(output, is_error)),
         ..Default::default()
     };
 
     (event, message)
+}
+
+fn tool_result_metadata(
+    output: &ToolOutput,
+    is_error: bool,
+) -> std::collections::HashMap<String, String> {
+    let mut map = output.metadata.clone().unwrap_or_default();
+    map.insert(
+        crate::types::TOOL_ERROR_META_KEY.to_string(),
+        is_error.to_string(),
+    );
+    map
 }
 
 /// Error text for synthesized cancelled tool results. Neutral on the

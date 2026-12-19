@@ -32,6 +32,7 @@ minijinja = { workspace = true }
 toml = { workspace = true }
 
 reqwest = { workspace = true }
+rmcp = { workspace = true, optional = true }
 eventsource-stream = { workspace = true }
 sqlx = { workspace = true }
 arc-swap = { workspace = true }
@@ -70,8 +71,9 @@ tempfile = { workspace = true }
 workspace = true
 
 [features]
-default = ["all-channels", "websearch"]
+default = ["all-channels", "websearch", "mcp"]
 all-channels = ["feishu", "telegram", "weixin"]
+mcp = ["dep:rmcp"]
 # reqwest/query: feishu.rs 的 .query()（reqwest 0.13 起为独立 feature）
 feishu = ["dep:lark-websocket-protobuf", "dep:prost", "dep:lru", "reqwest/query"]
 telegram = ["dep:teloxide-core"]

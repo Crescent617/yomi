@@ -37,6 +37,11 @@ config = "0.15"
 tracing-subscriber = "0.3"
 
 reqwest = { version = "0.13", features = ["stream", "json", "multipart", "form"] }
+rmcp = { version = "3.16.0", default-features = false, features = [
+    "client",
+    "transport-async-rw",
+    "transport-streamable-http-client-reqwest",
+] }
 eventsource-stream = "0.2"
 sqlx = { version = "0.9", features = [
     "runtime-tokio",

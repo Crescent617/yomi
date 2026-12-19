@@ -9,10 +9,12 @@ use thiserror::Error;
 pub mod anthropic;
 pub mod openai;
 pub mod openai_response;
+pub mod tool_mode;
 
 pub use anthropic::AnthropicProvider;
 pub use openai::OpenAIProvider;
 pub use openai_response::OpenAIResponseProvider;
+pub use tool_mode::{ToolSupportConfig, ToolWireMode};
 
 /// Default output budget when the model config does not specify one.
 /// Reasoning models spend part of this budget on thinking before emitting text
@@ -305,6 +307,9 @@ pub struct ModelConfig {
     pub headers: HashMap<String, String>,
     /// 该模型对应的上下文窗口大小
     pub context_window: u32,
+    /// How active tools are declared on the wire (auto/none/system_tools/etc.).
+    #[serde(default)]
+    pub tool_support: ToolSupportConfig,
 }
 
 impl Default for ModelConfig {
@@ -321,6 +326,7 @@ impl Default for ModelConfig {
             thinking: ThinkingConfig::default(),
             headers: HashMap::new(),
             context_window: 131_072, // 128k
+            tool_support: ToolSupportConfig::default(),
         }
     }
 }

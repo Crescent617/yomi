@@ -672,7 +672,11 @@ fn with_images(
 ) -> ToolOutput {
     let mut contents = vec![crate::types::ToolOutputBlock::Text { text }];
     contents.extend(images);
-    ToolOutput { contents, is_error }
+    ToolOutput {
+        contents,
+        is_error,
+        metadata: None,
+    }
 }
 
 /// 收尾公共段：读日志（有界）并提取 `yomi://image/` 图片。`None` 表示

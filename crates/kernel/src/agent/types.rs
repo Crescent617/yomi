@@ -35,6 +35,11 @@ pub struct AgentConfig {
     pub system_prompt: String,
     /// Tool blocklist (regex patterns) for disabling tools
     pub tool_blocklist: Vec<String>,
+    /// Tool names or glob patterns deferred until `tool_search` loads them
+    pub defer_tools: Vec<String>,
+    /// Register `tool_search`; plumbed by conductor from defer/MCP config
+    #[serde(skip)]
+    pub enable_tool_search: bool,
     /// Compactor configuration for context management
     pub compactor: Compactor,
     /// Maximum tool output length in bytes (default `16_000`)
@@ -81,6 +86,9 @@ pub struct AgentSpawnArgs {
     /// wire 外部扩展工具的代理（spawn 时快照；agent 生命周期内不刷新，
     /// 新注册的工具在下一次 agent respawn 时生效）。
     pub ext_tools: Vec<Arc<dyn crate::tools::Tool>>,
+    pub defer_tools: Vec<String>,
+    /// Live catalogs of external tools (e.g. MCP) that appear after spawn
+    pub dynamic_tool_sources: Vec<Arc<dyn crate::tools::ToolCatalog>>,
     /// 所属项目的自定义指令（`projects.instruction`），由 `SystemPromptBuilder` 注入。
     pub project_instruction: Option<String>,
 }
@@ -101,6 +109,8 @@ impl std::fmt::Debug for AgentSpawnArgs {
             .field("cancel_token", &self.cancel_token.is_some())
             .field("tool_flags", &self.tool_flags)
             .field("tool_blocklist", &self.tool_blocklist)
+            .field("defer_tools", &self.defer_tools)
+            .field("dynamic_tool_sources", &self.dynamic_tool_sources.len())
             .field("max_tool_output_length", &self.max_tool_output_length)
             .field("mailbox", &self.mailbox)
             .field("input_bus", &self.input_bus.is_some())
@@ -128,10 +138,12 @@ impl AgentSpawnArgs {
             cancel_token: None,
             tool_flags: crate::tools::ToolFlags::new(true),
             tool_blocklist: Vec::new(),
+            defer_tools: Vec::new(),
             max_tool_output_length: crate::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
             input_bus: None,
             mailbox: mailbox.into(),
             ext_tools: Vec::new(),
+            dynamic_tool_sources: Vec::new(),
             project_instruction: None,
         }
     }
@@ -147,6 +159,21 @@ impl AgentSpawnArgs {
     #[must_use]
     pub fn with_ext_tools(mut self, tools: Vec<Arc<dyn crate::tools::Tool>>) -> Self {
         self.ext_tools = tools;
+        self
+    }
+
+    #[must_use]
+    pub fn with_defer_tools(mut self, patterns: Vec<String>) -> Self {
+        self.defer_tools = patterns;
+        self
+    }
+
+    #[must_use]
+    pub fn with_dynamic_tool_sources(
+        mut self,
+        sources: Vec<Arc<dyn crate::tools::ToolCatalog>>,
+    ) -> Self {
+        self.dynamic_tool_sources = sources;
         self
     }
 
@@ -238,6 +265,8 @@ impl Default for AgentConfig {
             enable_subagent: true,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             tool_blocklist: Vec::new(),
+            defer_tools: Vec::new(),
+            enable_tool_search: false,
             compactor: Compactor::default(),
             max_tool_output_length: crate::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
             grep_max_files: crate::tools::grep::DEFAULT_GREP_MAX_FILES,

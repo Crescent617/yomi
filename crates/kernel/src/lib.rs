@@ -136,6 +136,7 @@ pub async fn build_agent_config(config: &Config) -> AgentConfig {
     // renders it (including `{{name}}`).
     agent.enable_cron_tool = config.features.cron_tool_enabled();
     agent.enable_attachments = config.features.attachments_enabled();
+    agent.enable_tool_search = !config.agent.defer_tools.is_empty();
     agent
 }
 
