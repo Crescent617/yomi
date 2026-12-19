@@ -1014,3 +1014,103 @@ async fn term_ignoring_process_tree_escalates_to_sigkill() {
     .await
     .expect("SIGKILL escalation test timed out");
 }
+
+#[tokio::test]
+async fn static_namespaces_are_config_only_and_stable_across_connect() {
+    use super::super::test_support::write_mcp_root;
+    use crate::tools::ToolCatalog;
+
+    let dir = tempfile::tempdir().unwrap();
+    let python_ok = require_python();
+    let script = if python_ok {
+        Some(write_mock_script(dir.path()))
+    } else {
+        None
+    };
+    let entry = |extra: Value| match &script {
+        Some(s) => mock_stdio_entry(s, extra),
+        None => {
+            let mut base = json!({"command": "/nonexistent/yomi-mcp-static-ns", "args": []});
+            if let (Some(b), Some(e)) = (base.as_object_mut(), extra.as_object()) {
+                for (k, v) in e {
+                    b.insert(k.clone(), v.clone());
+                }
+            }
+            base
+        }
+    };
+    let servers = json!({
+        "zeta_defer": entry(json!({"exposure": "deferred"})),
+        "alpha_defer": entry(json!({
+            "exposure": "deferred",
+            "description": "Alpha static summary\nsecond line ignored"
+        })),
+        "direct_srv": entry(json!({"exposure": "direct"})),
+        "hidden_srv": entry(json!({"exposure": "hidden"})),
+        "disabled_srv": entry(json!({"exposure": "deferred", "disabled": true})),
+        "bad_srv": entry(json!({"exposure": "deferred", "level": "not_a_level"}))
+    });
+    write_mcp_servers(&dir.path().join("mcp.json"), servers);
+
+    let mgr = McpManager::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+    let summarize = |list: Vec<crate::tools::ToolNamespace>| {
+        list.into_iter()
+            .map(|ns| (ns.name, ns.description))
+            .collect::<Vec<_>>()
+    };
+    let before = mgr.static_namespaces();
+    assert_eq!(before.len(), 2);
+    assert_eq!(before[0].name, "mcp__alpha_defer");
+    assert_eq!(
+        before[0].description.as_deref(),
+        Some("Alpha static summary")
+    );
+    assert_eq!(before[1].name, "mcp__zeta_defer");
+    assert_eq!(
+        before[1].description.as_deref(),
+        Some("MCP tools from server zeta_defer")
+    );
+    assert!(mgr.has_deferred_tools());
+    assert_eq!(
+        summarize(<McpManager as ToolCatalog>::static_namespaces(&mgr)),
+        summarize(before.clone())
+    );
+
+    if python_ok {
+        mgr.start();
+        assert!(mgr.wait_initial_catalog(Duration::from_secs(15)).await);
+        assert!(find_tool(&mgr, "mcp__alpha_defer__echo").is_some());
+        let dynamic_ns: Vec<_> = mgr
+            .namespaces()
+            .into_iter()
+            .filter(|ns| ns.name == "mcp__alpha_defer")
+            .map(|ns| ns.description)
+            .collect();
+        assert_eq!(
+            dynamic_ns[0].as_deref(),
+            Some("Mock server instructions"),
+            "live namespace uses initialize instructions after connect"
+        );
+        assert_eq!(
+            summarize(mgr.static_namespaces()),
+            summarize(before.clone()),
+            "static namespaces must not change after connect"
+        );
+        mgr.shutdown().await;
+        assert_eq!(summarize(mgr.static_namespaces()), summarize(before));
+    }
+
+    let off_dir = tempfile::tempdir().unwrap();
+    write_mcp_root(
+        &off_dir.path().join("mcp.json"),
+        &json!({
+            "enabled": false,
+            "mcpServers": {
+                "alpha_defer": entry(json!({"exposure": "deferred"}))
+            }
+        }),
+    );
+    let off_mgr = McpManager::new(off_dir.path().to_path_buf(), off_dir.path().to_path_buf());
+    assert!(off_mgr.static_namespaces().is_empty());
+    assert!(!off_mgr.has_deferred_tools());
+}

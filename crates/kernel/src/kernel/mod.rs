@@ -550,6 +550,22 @@ impl Kernel {
             config_store.clone(),
         );
         let agent_shared = agent_shared.with_turn_tracker(tasks.tracker());
+        // Wire the MCP catalog into `AgentShared` before it is frozen into an `Arc`,
+        // so main sessions, subagents, and `btw` all share it. `McpManager::start` only
+        // loads `mcp.json` and starts background tasks; servers connect lazily.
+        #[cfg(feature = "mcp")]
+        let (agent_shared, mcp_manager) = {
+            let data_dir = agent_shared.data_dir.clone();
+            let mgr = crate::mcp::McpManager::new(
+                data_dir.clone(),
+                crate::utils::path::session_workspace_dir(&data_dir, None),
+            );
+            mgr.start();
+            let shared = agent_shared
+                .with_tool_catalogs(vec![mgr.clone() as Arc<dyn crate::tools::ToolCatalog>]);
+            (shared, Some(mgr))
+        };
+
         let agent_shared = Arc::new(agent_shared);
         agent_shared
             .background_tasks
@@ -577,17 +593,6 @@ impl Kernel {
             Some(storage.cron_store())
         } else {
             None
-        };
-
-        #[cfg(feature = "mcp")]
-        let mcp_manager = {
-            let data_dir = agent_shared.data_dir.clone();
-            let mgr = crate::mcp::McpManager::new(
-                data_dir.clone(),
-                crate::utils::path::session_workspace_dir(&data_dir, None),
-            );
-            mgr.start();
-            Some(mgr)
         };
 
         Ok(Arc::new(Self {

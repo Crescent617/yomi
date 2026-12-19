@@ -60,3 +60,9 @@ You are {{name}}.
 
 - **ws 监听未配鉴权时，端口可达即可调全部 RPC（含 shell 执行）**，启动只告警。
 - `YOMI_EXTRA_SOCKET` 可加第二个监听（如 `ws://0.0.0.0:57231`），共用 `socket_auth_hash` 校验。
+
+## 延迟工具加载与 MCP
+
+- `agent.defer_tools`（默认 `[]`）：把指定工具或 glob（如 `"mcp__github__*"`）改为延迟暴露，不进首轮 `tools`；模型需先调 `tool_search`，下一轮才声明。`models[].tool_support`（默认 `"auto"`）控制已激活工具在请求体里的增量声明格式与 400 自动降级。
+- MCP server 配在用户级 `<data_dir>/mcp.json`（默认 `~/.yomi/mcp.json`），不随 `daemon reload` 热更，改完用 `yomi mcp reload`；查看与探测用 `yomi mcp list` / `yomi mcp test <name>`。
+- 完整说明见 `yomi doc mcp`（字段、暴露方式、超时、权限与重连边界、CLI）与仓库 `docs/MCP.md`、`docs/CONFIG.md`。

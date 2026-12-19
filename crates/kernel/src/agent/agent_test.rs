@@ -4737,3 +4737,580 @@ async fn deferred_gate_runs_before_hooks_and_permissions() {
         Some(ContentBlock::Text { .. })
     ));
 }
+
+mod defer_provider_projection_e2e {
+    use crate::agent::{Agent, AgentShared, AgentSpawnArgs};
+    use crate::comms::{EventBus, Mailbox};
+    use crate::config::ModelProvider;
+    use crate::permission::Level;
+    use crate::provider::{ModelConfig, ToolSupportConfig};
+    use crate::tools::{Tool, ToolCatalog, ToolExecCtx, ToolExposure, ToolFlags};
+    use crate::types::{
+        ContentBlock, Message, Result as TypeResult, Role, SessionId, ToolOutput,
+        TOOL_ADDITIONS_META_KEY,
+    };
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    struct EchoProbe {
+        name: &'static str,
+        desc: &'static str,
+        exposure: ToolExposure,
+        calls: Arc<AtomicUsize>,
+        reply: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for EchoProbe {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn desc(&self) -> &'static str {
+            self.desc
+        }
+        fn schema(&self) -> Value {
+            json!({"type": "object", "properties": {"text": {"type": "string"}}})
+        }
+        fn exposure(&self) -> ToolExposure {
+            self.exposure
+        }
+        fn level(&self) -> Option<Level> {
+            Some(Level::Safe)
+        }
+        async fn exec(&self, _args: Value, _ctx: ToolExecCtx<'_>) -> TypeResult<ToolOutput> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::text(self.reply))
+        }
+    }
+
+    struct StaticCatalog(Vec<Arc<dyn Tool>>);
+    impl ToolCatalog for StaticCatalog {
+        fn catalog_tools(&self) -> Vec<Arc<dyn Tool>> {
+            self.0.clone()
+        }
+        fn has_deferred_tools(&self) -> bool {
+            true
+        }
+    }
+
+    fn chat_tool_sse(calls: &[(&str, &str, &str)]) -> String {
+        let mut out = String::new();
+        for (i, (id, name, args)) in calls.iter().enumerate() {
+            let chunk = json!({
+                "id": "c1", "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": i, "id": id, "type": "function",
+                    "function": {"name": name, "arguments": args}
+                }]}, "finish_reason": null}]
+            });
+            out.push_str(&format!("data: {chunk}\n\n"));
+        }
+        let term = json!({
+            "id": "c1", "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+        });
+        out.push_str(&format!("data: {term}\n\ndata: [DONE]\n\n"));
+        out
+    }
+
+    fn chat_text_sse(text: &str) -> String {
+        let c = json!({
+            "id": "c1", "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"content": text}, "finish_reason": null}]
+        });
+        let term = json!({
+            "id": "c1", "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        });
+        format!("data: {c}\n\ndata: {term}\n\ndata: [DONE]\n\n")
+    }
+
+    fn responses_tool_sse(calls: &[(&str, &str, &str)]) -> String {
+        let mut out = String::new();
+        for (i, (id, name, args)) in calls.iter().enumerate() {
+            let ev = json!({
+                "type": "response.output_item.done",
+                "output_index": i,
+                "item": {
+                    "type": "function_call",
+                    "id": format!("fc_{id}"),
+                    "call_id": id,
+                    "name": name,
+                    "arguments": args,
+                }
+            });
+            out.push_str(&format!("data: {ev}\n\n"));
+        }
+        out.push_str(
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n",
+        );
+        out
+    }
+
+    fn responses_text_sse(text: &str) -> String {
+        let d = json!({"type": "response.output_text.delta", "output_index": 0, "delta": text});
+        format!(
+            "data: {d}\n\ndata: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r1\",\"status\":\"completed\",\"usage\":{{\"input_tokens\":10,\"output_tokens\":5}}}}}}\n\n"
+        )
+    }
+
+    async fn spawn_capture_server(
+        responses: Vec<String>,
+    ) -> (String, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
+        let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn({
+            let captured = Arc::clone(&captured);
+            async move {
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let responses = responses.clone();
+                    let captured = Arc::clone(&captured);
+                    tokio::spawn(async move {
+                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let header_end = loop {
+                            let n = sock.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        };
+                        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let content_length: usize = headers
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .and_then(|v| v.trim().parse().ok())
+                            })
+                            .unwrap_or(0);
+                        while buf.len() - header_end < content_length {
+                            let n = sock.read(&mut chunk).await.unwrap_or(0);
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        let body: Value =
+                            serde_json::from_slice(&buf[header_end..]).unwrap_or(Value::Null);
+                        let idx = {
+                            let mut guard = captured.lock().unwrap();
+                            guard.push(body);
+                            guard.len() - 1
+                        };
+                        let sse = responses[idx.min(responses.len() - 1)].clone();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                    });
+                }
+            }
+        });
+        (format!("http://{addr}/v1"), captured, task)
+    }
+
+    async fn run_flow(
+        provider_kind: ModelProvider,
+        support: ToolSupportConfig,
+        sse: Vec<String>,
+    ) -> (Vec<Value>, Vec<Arc<Message>>, usize, usize, String) {
+        let (endpoint, captured, server_task) = spawn_capture_server(sse).await;
+        let alpha_calls = Arc::new(AtomicUsize::new(0));
+        let unrelated_calls = Arc::new(AtomicUsize::new(0));
+        let dyn_tools: Vec<Arc<dyn Tool>> = vec![
+            Arc::new(EchoProbe {
+                name: "deferred_alpha",
+                desc: "alpha_unique_tool for deferred activation",
+                exposure: ToolExposure::Deferred,
+                calls: Arc::clone(&alpha_calls),
+                reply: "alpha_ok",
+            }),
+            Arc::new(EchoProbe {
+                name: "deferred_unrelated",
+                desc: "unrelated_zzz_never_match",
+                exposure: ToolExposure::Deferred,
+                calls: Arc::clone(&unrelated_calls),
+                reply: "never_ok",
+            }),
+        ];
+        let ext_tools: Vec<Arc<dyn Tool>> = vec![Arc::new(EchoProbe {
+            name: "direct_probe",
+            desc: "Direct baseline probe tool",
+            exposure: ToolExposure::Direct,
+            calls: Arc::new(AtomicUsize::new(0)),
+            reply: "direct_ok",
+        })];
+
+        let mut models = BTreeMap::new();
+        models.insert(
+            "test".to_string(),
+            ModelConfig {
+                name: "test".to_string(),
+                provider: provider_kind,
+                model_id: "stub-model".to_string(),
+                endpoint,
+                api_key: "stub-key".to_string(),
+                context_window: 128_000,
+                tool_support: support,
+                ..ModelConfig::default()
+            },
+        );
+        let event_bus = EventBus::new();
+        let mut shared = AgentShared::new(
+            Arc::new(models),
+            "test".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+        );
+        shared.event_bus = Some(event_bus.clone());
+        let shared = Arc::new(shared);
+
+        let working_dir = tempfile::tempdir().unwrap();
+        let session_id = SessionId::new();
+        let mut sub = event_bus.subscribe(session_id.clone());
+        let mailbox = Arc::new(Mailbox::new());
+        let cancel = crate::agent::CancelToken::new();
+        let args = AgentSpawnArgs {
+            defer_tools: Vec::new(),
+            dynamic_tool_sources: vec![Arc::new(StaticCatalog(dyn_tools))],
+            base_prompt: "test".to_string(),
+            skills: Vec::new(),
+            history: Vec::new(),
+            session_id: session_id.to_string(),
+            parent_session_id: None,
+            max_iterations: 8,
+            tool_loop_guard: crate::agent::LoopGuard::default(),
+            working_dir: working_dir.path().to_path_buf(),
+            cancel_token: Some(cancel.clone()),
+            tool_flags: ToolFlags::new(false),
+            tool_blocklist: Vec::new(),
+            max_tool_output_length: 16000,
+            mailbox: mailbox.clone(),
+            input_bus: None,
+            ext_tools,
+            project_instruction: None,
+        };
+        let agent = Agent::new(&shared, args).await;
+        let loop_task = tokio::spawn(agent.start_loop());
+        mailbox
+            .push(crate::agent::AgentInput::User {
+                content: vec![ContentBlock::Text {
+                    text: "load alpha and call it".to_string(),
+                }],
+                origin: None,
+            })
+            .await;
+
+        let result = tokio::time::timeout(Duration::from_secs(30), async {
+            let mut tool_msgs: Vec<Arc<Message>> = Vec::new();
+            while let Some((_, envelope)) = sub.recv().await {
+                match &envelope.event {
+                    crate::event::Event::Internal(crate::event::InternalEvent::MessageAdded {
+                        message,
+                    }) if message.role == Role::Tool => {
+                        tool_msgs.push(message.clone());
+                    }
+                    crate::event::Event::Agent(crate::event::AgentEvent::Lifecycle {
+                        state: crate::event::AgentStatus::Stopped { reason, .. },
+                    }) => {
+                        return (tool_msgs, format!("{reason:?}"));
+                    }
+                    _ => {}
+                }
+            }
+            (tool_msgs, "channel closed".to_string())
+        })
+        .await
+        .expect("timed out waiting for Stopped");
+
+        cancel.cancel();
+        loop_task.abort();
+        server_task.abort();
+        let _ = loop_task.await;
+
+        let bodies = captured.lock().unwrap().clone();
+        (
+            bodies,
+            result.0,
+            alpha_calls.load(Ordering::SeqCst),
+            unrelated_calls.load(Ordering::SeqCst),
+            result.1,
+        )
+    }
+
+    fn turn1_turn2_turn3(provider_kind: ModelProvider) -> Vec<String> {
+        let is_chat = provider_kind == ModelProvider::OpenAI;
+        let t1 = if is_chat {
+            chat_tool_sse(&[
+                (
+                    "call_search",
+                    "tool_search",
+                    "{\"query\":\"alpha_unique_tool\",\"limit\":1}",
+                ),
+                ("call_alpha_early", "deferred_alpha", "{\"text\":\"hi\"}"),
+                ("call_unrelated", "deferred_unrelated", "{\"text\":\"hi\"}"),
+            ])
+        } else {
+            responses_tool_sse(&[
+                (
+                    "call_search",
+                    "tool_search",
+                    "{\"query\":\"alpha_unique_tool\",\"limit\":1}",
+                ),
+                ("call_alpha_early", "deferred_alpha", "{\"text\":\"hi\"}"),
+                ("call_unrelated", "deferred_unrelated", "{\"text\":\"hi\"}"),
+            ])
+        };
+        let t2 = if is_chat {
+            chat_tool_sse(&[("call_alpha_ok", "deferred_alpha", "{\"text\":\"hi\"}")])
+        } else {
+            responses_tool_sse(&[("call_alpha_ok", "deferred_alpha", "{\"text\":\"hi\"}")])
+        };
+        let t3 = if is_chat {
+            chat_text_sse("done")
+        } else {
+            responses_text_sse("done")
+        };
+        vec![t1, t2, t3]
+    }
+
+    fn assert_execution_outcome(
+        alpha_calls: usize,
+        unrelated_calls: usize,
+        reason: &str,
+        tool_msgs: &[Arc<Message>],
+    ) {
+        assert!(
+            reason.contains("Completed"),
+            "expected completion: {reason}"
+        );
+        assert_eq!(
+            alpha_calls, 1,
+            "deferred_alpha runs only on turn 2 after unlock"
+        );
+        assert_eq!(
+            unrelated_calls, 0,
+            "unsearched deferred tool must never execute even though called in turn 1"
+        );
+        for id in ["call_alpha_early", "call_unrelated"] {
+            let msg = tool_msgs
+                .iter()
+                .find(|m| m.tool_call_id.as_deref() == Some(id))
+                .unwrap_or_else(|| panic!("missing tool result for {id}"));
+            assert!(msg.text_content().contains("tool_search"));
+        }
+        let search = tool_msgs
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("call_search"))
+            .expect("tool_search result persisted");
+        let meta = search.metadata.as_ref().expect("search _meta present");
+        let raw = meta
+            .get(TOOL_ADDITIONS_META_KEY)
+            .expect("tool_additions key");
+        assert!(raw.contains("deferred_alpha"), "additions: {raw}");
+        assert!(
+            !raw.contains("deferred_unrelated"),
+            "limit=1 search must not unlock unrelated tool: {raw}"
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_system_tools_keeps_top_level_stable_and_appends_single_delta() {
+        let (bodies, tool_msgs, alpha_calls, unrelated_calls, reason) = run_flow(
+            ModelProvider::OpenAI,
+            ToolSupportConfig::SystemTools,
+            turn1_turn2_turn3(ModelProvider::OpenAI),
+        )
+        .await;
+        assert_eq!(bodies.len(), 3, "expected 3 chat completions requests");
+        assert_execution_outcome(alpha_calls, unrelated_calls, &reason, &tool_msgs);
+
+        assert_eq!(
+            bodies[1]["tools"], bodies[0]["tools"],
+            "SystemTools top-level tools must stay identical after activation"
+        );
+        assert_eq!(bodies[2]["tools"], bodies[0]["tools"]);
+        let top0 = bodies[0]["tools"].as_array().unwrap();
+        let names0: Vec<&str> = top0
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert!(names0.contains(&"tool_search"));
+        assert!(names0.contains(&"direct_probe"));
+        assert!(!names0.contains(&"deferred_alpha"));
+        assert!(!names0.contains(&"deferred_unrelated"));
+
+        let turn1_ids = ["call_search", "call_alpha_early", "call_unrelated"];
+        let mut turn2_delta_idx = None;
+        for (turn_idx, body) in bodies.iter().enumerate().skip(1) {
+            let msgs = body["messages"].as_array().unwrap();
+            let deltas: Vec<(usize, &Value)> = msgs
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.get("tools").is_some())
+                .collect();
+            assert_eq!(
+                deltas.len(),
+                1,
+                "turn {turn_idx} must carry exactly one system tools delta"
+            );
+            let (delta_idx, delta) = deltas[0];
+            let keys: std::collections::BTreeSet<&str> = delta
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys, std::collections::BTreeSet::from(["role", "tools"]));
+            assert_eq!(delta["role"], "system");
+            let delta_names: Vec<&str> = delta["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str())
+                .collect();
+            assert_eq!(delta_names, vec!["deferred_alpha"]);
+
+            let turn1_last_tool_idx = msgs
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    m["role"] == "tool"
+                        && m["tool_call_id"]
+                            .as_str()
+                            .is_some_and(|id| turn1_ids.contains(&id))
+                })
+                .map(|(i, _)| i)
+                .max()
+                .expect("turn 1 tool results present");
+            assert!(
+                delta_idx > turn1_last_tool_idx,
+                "delta ({delta_idx}) must sit after turn 1 tool results ({turn1_last_tool_idx})"
+            );
+            if turn_idx == 2 {
+                let turn2_assistant_idx = msgs
+                    .iter()
+                    .position(|m| {
+                        m["tool_calls"]
+                            .as_array()
+                            .is_some_and(|calls| calls.iter().any(|c| c["id"] == "call_alpha_ok"))
+                    })
+                    .expect("turn 2 assistant tool call present in turn 3 request");
+                assert!(
+                    delta_idx < turn2_assistant_idx,
+                    "delta ({delta_idx}) must precede turn 2 assistant ({turn2_assistant_idx})"
+                );
+            }
+            if let Some(prev) = turn2_delta_idx {
+                assert_eq!(delta_idx, prev, "delta anchor must not drift in turn 3");
+            }
+            turn2_delta_idx = Some(delta_idx);
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_additional_tools_omits_top_level_and_projects_delta_input() {
+        let (bodies, tool_msgs, alpha_calls, unrelated_calls, reason) = run_flow(
+            ModelProvider::OpenAIResponse,
+            ToolSupportConfig::AdditionalTools,
+            turn1_turn2_turn3(ModelProvider::OpenAIResponse),
+        )
+        .await;
+        assert_eq!(bodies.len(), 3, "expected 3 responses requests");
+        assert_execution_outcome(alpha_calls, unrelated_calls, &reason, &tool_msgs);
+
+        for (i, body) in bodies.iter().enumerate() {
+            assert!(
+                body.get("tools").is_none(),
+                "AdditionalTools turn {i} must omit top-level tools"
+            );
+            assert_eq!(body["input"][0]["type"], "additional_tools");
+        }
+        assert_eq!(bodies[1]["input"][0], bodies[0]["input"][0]);
+        assert_eq!(bodies[2]["input"][0], bodies[0]["input"][0]);
+
+        let baseline_names: Vec<&str> = bodies[0]["input"][0]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(baseline_names.contains(&"tool_search"));
+        assert!(baseline_names.contains(&"direct_probe"));
+        assert!(!baseline_names.contains(&"deferred_alpha"));
+        assert!(!baseline_names.contains(&"deferred_unrelated"));
+
+        let turn1_ids = ["call_search", "call_alpha_early", "call_unrelated"];
+        let mut prev_delta_idx = None;
+        for (turn_idx, body) in bodies.iter().enumerate().skip(1) {
+            let input = body["input"].as_array().unwrap();
+            let tool_items: Vec<(usize, &Value)> = input
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v["type"] == "additional_tools")
+                .collect();
+            assert_eq!(tool_items.len(), 2, "baseline + exactly one delta item");
+            assert_eq!(tool_items[0].0, 0);
+            let (delta_idx, delta) = tool_items[1];
+            let delta_names: Vec<&str> = delta["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|t| t["name"].as_str())
+                .collect();
+            assert_eq!(delta_names, vec!["deferred_alpha"]);
+
+            let turn1_last_output_idx = input
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| {
+                    v["type"] == "function_call_output"
+                        && v["call_id"]
+                            .as_str()
+                            .is_some_and(|id| turn1_ids.contains(&id))
+                })
+                .map(|(i, _)| i)
+                .max()
+                .expect("turn 1 outputs present");
+            assert!(
+                delta_idx > turn1_last_output_idx,
+                "delta ({delta_idx}) must sit after turn 1 outputs ({turn1_last_output_idx})"
+            );
+            if turn_idx == 2 {
+                let turn2_call_idx = input
+                    .iter()
+                    .position(|v| v["type"] == "function_call" && v["call_id"] == "call_alpha_ok")
+                    .expect("turn 2 function_call present in turn 3 request");
+                assert!(
+                    delta_idx < turn2_call_idx,
+                    "delta ({delta_idx}) must precede turn 2 call ({turn2_call_idx})"
+                );
+            }
+            if let Some(prev) = prev_delta_idx {
+                assert_eq!(delta_idx, prev, "delta input position must not drift");
+            }
+            prev_delta_idx = Some(delta_idx);
+        }
+    }
+}

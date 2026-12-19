@@ -30,9 +30,9 @@ pub mod extension;
 pub mod hook;
 pub mod kernel;
 pub mod kv_cache;
-pub mod memory;
 #[cfg(feature = "mcp")]
 pub mod mcp;
+pub mod memory;
 pub mod notification;
 pub mod permission;
 pub mod prompt;

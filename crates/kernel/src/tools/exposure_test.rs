@@ -124,9 +124,12 @@ fn policy_declared_and_gate_agree() {
     ];
     let defs = policy.declared_definitions_for_messages(&reg, &msgs);
     let names: Vec<_> = defs.iter().map(|d| d.name.as_str()).collect();
-    assert_eq!(names, vec!["mcp__s__alpha", "mcp__s__beta"]);
+    // `mcp__s__beta` appears only in assistant `tool_calls` (e.g. a gated call from
+    // an earlier turn) without a `tool_search` `_meta` unlock: it must NOT become
+    // declared or executable, otherwise guessing a name would self-activate it.
+    assert_eq!(names, vec!["mcp__s__alpha"]);
     assert!(policy.can_execute(&reg, "mcp__s__alpha", &msgs));
-    assert!(policy.can_execute(&reg, "mcp__s__beta", &msgs));
+    assert!(!policy.can_execute(&reg, "mcp__s__beta", &msgs));
     assert!(!policy.can_execute(&reg, "read", &msgs));
     assert!(!policy.can_execute(&reg, "bash", &msgs));
     assert!(!policy.can_execute(&reg, "secret", &msgs));

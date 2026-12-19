@@ -415,10 +415,7 @@ pub trait KernelApi: Send + Sync {
     // ── MCP ──────────────────────────────────────────────────────────
     async fn mcp_list(&self) -> Result<crate::wire::mcp::McpListResult>;
     async fn mcp_test(&self, name: String) -> Result<crate::wire::mcp::McpServerTestReport>;
-    async fn mcp_reconnect(
-        &self,
-        name: Option<String>,
-    ) -> Result<crate::wire::mcp::McpListResult>;
+    async fn mcp_reconnect(&self, name: Option<String>) -> Result<crate::wire::mcp::McpListResult>;
     async fn mcp_reload(&self) -> Result<crate::wire::mcp::McpListResult>;
     /// 预览某工作目录（None = daemon 默认 workspace）新会话将获得的
     /// 完整 system prompt（与 spawn 同装配路径，调试/装扩展后验收）。

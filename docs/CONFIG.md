@@ -65,12 +65,34 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 | `sse_timeout_secs` | integer | SSE 流超时（秒） | `30` |
 | `context_window` | integer | 上下文窗口大小；会话级覆盖用 `yomi session ctx` / TUI `/ctx` / GUI ctx 仪表 / 通道 `/settings` 卡 | `131072` |
 | `headers` | object | 额外 HTTP 请求头 | `{}` |
+| `tool_support` | string | 会话中途已激活工具的增量声明格式：`"auto"` / `"none"` / `"system_tools"` / `"additional_tools"` / `"tool_search"` / `"inline_tools"`，见下方说明 | `"auto"` |
 
 | provider | 说明 |
 |---|---|
 | `openai` | Chat Completions API，兼容 Kimi 等 OpenAI 协议服务 |
 | `openai_response` | Responses API，适用 GPT-5 / o 系列推理模型 |
 | `anthropic` | Messages API |
+
+**`tool_support`（配合 `agent.defer_tools` 与 MCP `deferred` 工具使用）：**
+
+非 `"none"` 时，只有当模型成功调用 `tool_search` 激活了延迟工具后，后续请求才与首轮不同；首轮或全程未激活任何延迟工具时，`system_tools` 与 `top_level` 的 `tools` 完全一致，`additional_tools` 在无激活时也会带基线 `additional_tools` 项（`openai_response` 下顶层始终省略 `tools`）。
+
+| 取值 | 适用 provider | 请求体行为 |
+|---|---|---|
+| `"auto"`（默认） | 全部 | 按下文 auto 规则选择；无法确认的模型一律用顶层全量 `tools`（下文称 `top_level`） |
+| `"none"` | 全部 | 始终顶层全量 `tools`，不使用中途增量格式（延迟工具本身仍只在激活后进入 `tools`） |
+| `"system_tools"` | `openai` | 顶层 `tools` 恒等于初始基线（不含任何经 `_meta` 激活的工具），增量以严格只含 `{"role":"system","tools":[...]}` 的消息插入在连续 `tool` 结果之后（含图片消息 flush 顺序处理） |
+| `"additional_tools"` | `openai_response` | 顶层省略 `tools`；`input[0]` 放基线 `{"type":"additional_tools","role":"developer","tools":[...]}`，各次激活增量以同类型项放在对应 `tool_search` 结果所在连续 `function_call_output` 段之后 |
+| `"tool_search"` | `openai_response` | 顶层 `tools` 只放基线（基线为空则省略）；增量在对应位置放合成的 `tool_search_call` / `tool_search_output` 输入项（`execution="client"`、`status="completed"`，确定性 `call_id`） |
+| `"inline_tools"` | `anthropic` | 顶层 `tools` 为基线工具加一个 `__yomi_deferred_placeholder__`（`defer_loading: true`）；增量以 `tool_addition` content block 插入消息流，并发送合并后的单个 `anthropic-beta` 头（含 `inline-tools-2026-09-15`，body 不写 `betas` 字段）；基线为空时当次退回 `top_level` |
+
+- **显式取值与 provider 不匹配时安全退回 `top_level`**（例如对 `anthropic` 模型配 `"system_tools"`）。`inline_tools` 在 `config.headers` 已含 `anthropic-beta` 时会合并去重而不是覆盖。
+- **`"auto"` 规则**（只看 `provider`、endpoint host 与 `model_id`）：
+  - `openai`：endpoint host 为 Kimi/Moonshot 域（`api.kimi.com`、`*.kimi.com`、`api.moonshot.ai`、`api.moonshot.cn`）且 `model_id` 为 `kimi-k3*`（前缀）或精确 `kimi-for-coding`（不含 `kimi-for-coding-highspeed` 等其他后缀）→ `system_tools`；其余 `top_level`。
+  - `openai_response`：endpoint host 为 `api.openai.com` 且 `model_id` 属于内置 GPT-5.6/6.x 名单（`gpt-5.6-sol`/`gpt-5.6-terra`/`gpt-5.6-luna`/`gpt-6-astra`/`gpt-6-sol`/`gpt-6-luna`/`gpt-6.1-sol`/`gpt-6.1-terra`/`gpt-6.2-astra`/`gpt-6.2-sol`/`gpt-6.3-astra`）→ `additional_tools`；或 endpoint host 为 Kimi/Moonshot 域且 `model_id` 以 `kimi` 开头（忽略大小写）→ `additional_tools`；其余 `top_level`。
+  - `anthropic`：`model_id` 转小写并剥离可选前缀 `anthropic/` 或 `~anthropic/` 后，匹配以下任一正则 → `inline_tools`：`^claude-opus-(?:4[.-]8|5(?:[.-]5)?)(?:-\d{8})?$`、`^claude-(?:sonnet|haiku)-5[.-]5(?:-\d{8})?$`、`^claude-(?:fable|mythos)-5(?:[.-][12])?(?:-\d{8})?$`。此分支不限 endpoint host；不匹配时为 `top_level`。
+- **400 自动降级与缓存**：非 `top_level` 模式收到 HTTP 400 时不按错误关键字过滤，直接改用 `top_level` 重建请求体重发一次，并在该 provider 实例内按 `(endpoint, model_id, 模式)` 缓存降级结果，后续请求直接用 `top_level`。该重试与 reasoning 参数 400 重试相互独立，各自最多一次。
+- **验证边界（重要）**：HTTP 200 不等于模型遵循增量语义——实测部分模型/网关（如 DeepSeek 系列）对 `system.tools` 返回 200 但忽略其中的工具，因此 `auto` 绝不为 DeepSeek 或未知自建网关猜开 `system_tools`（确需开启须显式配 `"tool_support": "system_tools"`，例如已验证支持的自建网关）。本机网关实测：`kimi-for-coding` 的 Chat Completions `system.tools` 与 Responses `additional_tools`（顶层省略 `tools`、多轮增量）均生效且返回 200；`kimi-for-coding` 不支持 Responses `tool_search_call`/`tool_search_output` 与 `defer_loading: true`（均返回 400），所以 `auto` 对它只选已验证格式。`openai_response` 的 `additional_tools`/`tool_search` 与 Anthropic 官方 `inline_tools` 未在 OpenAI 官方与 Anthropic 官方模型上完成真机验证（部分网关对 `/responses` 仅放行官方客户端），相关格式以单元测试与 400 自动降级兜底。
 
 **Thinking（按模型配置，块为 `[models.thinking]`）：**
 
@@ -95,7 +117,8 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 | `tool_loop_break_threshold` | integer | 同一调用连续重复达到该次数即熔断结束本轮（`0` 关闭，`1` 按 `2` 处理） | `3` |
 | `enable_subagent` | boolean | 允许 spawn 子 agent | `true` |
 | `system_prompt` | string | 自定义系统提示模板（Jinja2：`{{name}}`、`{{builtin_sp}}`、`{% if is_watch_mode %}` 等，见 `yomi doc config`） | 内置 |
-| `tool_blocklist` | string[] | 工具禁用列表（正则） | `[]` |
+| `tool_blocklist` | string[] | 工具禁用列表（正则，不区分大小写；对内置、MCP、扩展与 `tool_search` 工具统一生效） | `[]` |
+| `defer_tools` | string[] | 延迟暴露的工具名或 glob 模式列表（如 `["grep", "mcp__github__*"]`，语法为 glob 非正则）：命中且非 `hidden` 的工具不在首轮声明，模型先用 `tool_search` 搜索加载后下一轮才可用；非空时自动注册 `tool_search` | `[]` |
 | `max_tool_output_length` | integer | 最大工具输出（字节），超限先落盘再保留头尾（`read`/`shell` 自管分页与日志） | `16000` |
 | `grep_max_files` | integer | `grep` 目录搜索最多读取的候选文件数（`0` 不限）；超限后停止读取后续文件、返回已搜部分结果并在末尾提示未搜完（显式指定单个文件不受限） | `50000` |
 | `grep_max_bytes` | integer | `grep` 目录搜索最多读取的候选文件累计字节数，规则同 `grep_max_files`（`0` 不限） | `536870912` |

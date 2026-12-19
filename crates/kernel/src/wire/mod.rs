@@ -758,7 +758,9 @@ pub enum ReqMethod {
     /// 列出 `mcp.json` 服务器与状态（Result: `McpListResult`）。
     McpList,
     /// 独立探测一个 MCP server（Result: `McpServerTestReport`）。
-    McpTest { name: String },
+    McpTest {
+        name: String,
+    },
     /// 重连指定 server 或全部启用 server（Result: `McpListResult`）。
     McpReconnect {
         #[serde(default)]
