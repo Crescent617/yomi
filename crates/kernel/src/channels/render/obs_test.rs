@@ -826,7 +826,7 @@ async fn error_event_updates_phase_but_never_settles() {
     let last = &patches.last().unwrap().1;
     assert_eq!(header_title(last), "⚠️ Error");
     assert!(last.contains("rate limited"), "detail in body: {last}");
-    assert!(last.contains("blue"), "must not settle: {patches:?}");
+    assert!(last.contains("act_stop"), "must not settle: {patches:?}");
 }
 
 #[tokio::test]
@@ -1761,9 +1761,9 @@ fn token_footer_formats_compact() {
 
 #[test]
 fn card_json_uses_default_width_layout() {
+    let s = ObsCardState::new(adapter_ref(&MockAdapter::new()), "chat-1", None);
     let card = card_json_elements(
-        "blue",
-        "💭 Thinking…",
+        &s,
         &[serde_json::json!({ "tag": "markdown", "text_size": "notation", "content": "⏱ 0s" })],
     );
     let v: serde_json::Value = serde_json::from_str(&card).unwrap();
@@ -3893,4 +3893,509 @@ async fn double_settle_exactly_one_wins() {
         1,
         "exactly one terminal PATCH"
     );
+}
+
+// ── Header color / subtitle / tags ──────────────────────────────────
+
+fn card_value(card_json: &str) -> serde_json::Value {
+    serde_json::from_str(card_json).unwrap()
+}
+
+async fn last_patch_card(mock: &Arc<MockAdapter>) -> String {
+    mock.patches.lock().await.last().unwrap().1.clone()
+}
+
+fn header_of(card_json: &str) -> serde_json::Value {
+    card_value(card_json)["header"].clone()
+}
+
+fn find_tag<'a>(header: &'a serde_json::Value, prefix: &str) -> Option<(&'a str, &'a str)> {
+    header["text_tag_list"].as_array()?.iter().find_map(|t| {
+        let content = t["text"]["content"].as_str()?;
+        if content.starts_with(prefix) {
+            Some((content, t["color"].as_str().unwrap_or_default()))
+        } else {
+            None
+        }
+    })
+}
+
+#[tokio::test]
+async fn header_template_tracks_stage() {
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
+    let mock = MockAdapter::new();
+    let sid = sid();
+    let adapter = adapter_ref(&mock);
+
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &running())
+        .await;
+    assert_eq!(header_of(&mock.cards.lock().await[0].1)["template"], "blue");
+
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &Event::Agent(AgentEvent::Retrying {
+                attempt: 1,
+                max_attempts: 20,
+                reason: "HTTP error 429".to_string(),
+                wait_ms: 3_000,
+            }),
+        )
+        .await;
+    let h = header_of(&last_patch_card(&mock).await);
+    assert_eq!(h["template"], "orange", "retry header orange: {h}");
+    assert!(h["text_tag_list"].is_null(), "no tags without model/usage");
+
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &Event::Agent(AgentEvent::Error {
+                phase: crate::event::ErrorPhase::Streaming,
+                error: "boom".to_string(),
+                is_recoverable: false,
+            }),
+        )
+        .await;
+    assert_eq!(header_of(&last_patch_card(&mock).await)["template"], "red");
+
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &Event::Model(ModelEvent::Fallback {
+                message_id: crate::types::MessageId::new(),
+                from: "model-a".to_string(),
+                to: "model-b".to_string(),
+            }),
+        )
+        .await;
+    assert_eq!(
+        header_of(&last_patch_card(&mock).await)["template"],
+        "turquoise"
+    );
+
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &compacting(true))
+        .await;
+    assert_eq!(
+        header_of(&last_patch_card(&mock).await)["template"],
+        "purple"
+    );
+
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &compacting(false))
+        .await;
+    assert_eq!(header_of(&last_patch_card(&mock).await)["template"], "blue");
+}
+
+#[tokio::test]
+async fn header_subtitle_and_model_tag_stay_out_of_cross_bot_text() {
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
+    let mock = MockAdapter::new();
+    let sid = sid();
+    let adapter = adapter_ref(&mock);
+
+    tracker.set_model(&sid, "kimi-for-coding".to_string());
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &running())
+        .await;
+    let h = header_of(&mock.cards.lock().await[0].1);
+    assert!(h.get("subtitle").is_none(), "no tool yet → no subtitle");
+    assert_eq!(find_tag(&h, "kimi"), Some(("kimi-for-coding", "neutral")));
+
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_start_with_args(
+                "shell",
+                r#"{"command":"cargo test -p kernel\n --lib && echo 2>&1"}"#,
+            ),
+        )
+        .await;
+    let raw = last_patch_card(&mock).await;
+    let h = header_of(&raw);
+    assert_eq!(h["title"]["content"], "🐹 Shell…");
+    assert_eq!(h["subtitle"]["tag"], "plain_text");
+    assert_eq!(
+        h["subtitle"]["content"], "cargo test -p kernel --lib && echo 2>&1",
+        "subtitle keeps plain ASCII shell chars and flattens newline"
+    );
+    assert_eq!(find_tag(&h, "kimi"), Some(("kimi-for-coding", "neutral")));
+
+    #[cfg(feature = "feishu")]
+    {
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            crate::channels::platform::feishu::FeishuAdapter::extract_card_text(&v),
+            "🐹 Shell…",
+            "cross-bot extract must see only title, never subtitle/tags/panel"
+        );
+    }
+
+    // Long summaries are capped for one-line subtitle display.
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_end("shell", 100, false),
+        )
+        .await;
+    let long_cmd = format!("echo {}", "x".repeat(200));
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_start_with_args(
+                "shell",
+                &serde_json::json!({ "command": long_cmd }).to_string(),
+            ),
+        )
+        .await;
+    let sub = header_of(&last_patch_card(&mock).await)["subtitle"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        sub.chars().count() <= 96 && sub.ends_with('…'),
+        "capped subtitle: {sub}"
+    );
+
+    // No running tool → subtitle removed.
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_end("shell", 120, false),
+        )
+        .await;
+    assert!(header_of(&last_patch_card(&mock).await)
+        .get("subtitle")
+        .is_none());
+}
+
+#[tokio::test]
+async fn header_ctx_tag_thresholds_and_unknown_window() {
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
+    let mock = MockAdapter::new();
+    let sid = sid();
+    let adapter = adapter_ref(&mock);
+
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &running())
+        .await;
+    assert!(header_of(&mock.cards.lock().await[0].1)
+        .get("text_tag_list")
+        .is_none());
+
+    for (total, want_content, want_color) in [
+        (50_000u32, "ctx 50%", "blue"),
+        (60_000, "ctx 60%", "orange"),
+        (84_000, "ctx 84%", "orange"),
+        (85_000, "ctx 85%", "red"),
+    ] {
+        tracker
+            .handle_event(
+                &adapter,
+                &sid,
+                "chat-1",
+                None,
+                &token_usage_event(total, 100_000),
+            )
+            .await;
+        let h = header_of(&last_patch_card(&mock).await);
+        assert_eq!(
+            find_tag(&h, "ctx "),
+            Some((want_content, want_color)),
+            "ctx tag at {total}: {h}"
+        );
+        assert_eq!(
+            h["text_tag_list"].as_array().unwrap().len(),
+            1,
+            "only ctx tag: {h}"
+        );
+    }
+
+    // Unknown window (0) must not render a bogus ctx percentage tag.
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &token_usage_event(10, 0))
+        .await;
+    let h = header_of(&last_patch_card(&mock).await);
+    assert!(
+        find_tag(&h, "ctx ").is_none(),
+        "no ctx tag on 0 window: {h}"
+    );
+
+    // Model and ctx tags coexist (model first, ctx second).
+    tracker.set_model(&sid, "m".to_string());
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &token_usage_event(20_000, 100_000),
+        )
+        .await;
+    let h = header_of(&last_patch_card(&mock).await);
+    let tags = h["text_tag_list"].as_array().unwrap();
+    assert_eq!(tags.len(), 2, "two tags: {h}");
+    assert_eq!(tags[0]["text"]["content"], "m");
+    assert_eq!(tags[1]["text"]["content"], "ctx 20%");
+}
+
+#[tokio::test]
+async fn agent_tool_uses_normal_tool_title_subtitle_and_trace() {
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
+    let mock = MockAdapter::new();
+    let sid = sid();
+    let adapter = adapter_ref(&mock);
+
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &running())
+        .await;
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_start_with_args(
+                "agent",
+                r#"{"description":"调研 feat_x 的实现","prompt":"详细调研……"}"#,
+            ),
+        )
+        .await;
+    let raw = last_patch_card(&mock).await;
+    let h = header_of(&raw);
+    assert_eq!(h["title"]["content"], "🐹 Agent…");
+    assert_eq!(h["template"], "blue");
+    assert_eq!(h["subtitle"]["tag"], "plain_text");
+    assert_eq!(h["subtitle"]["content"], "调研 feat_x 的实现");
+
+    // Normal trace entry only — no dedicated subagent rows appended.
+    let v = card_value(&raw);
+    let panel_mds: Vec<&str> = v["body"]["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["tag"] == "collapsible_panel")
+        .flat_map(|p| p["elements"].as_array().into_iter().flatten())
+        .filter_map(|e| e["content"].as_str())
+        .collect();
+    let joined = panel_mds.join("\n");
+    assert!(
+        joined.contains("⏳ **agent** · `调研 feat_x 的实现`"),
+        "normal trace line format: {joined}"
+    );
+    let panel_count = v["body"]["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["tag"] == "collapsible_panel")
+        .count();
+    assert_eq!(
+        panel_count, 1,
+        "exactly one live trace panel, no extra rows"
+    );
+
+    // Cross-bot extraction sees only the clean title, never subtitle or panel.
+    #[cfg(feature = "feishu")]
+    {
+        let cross = crate::channels::platform::feishu::FeishuAdapter::extract_card_text(&v);
+        assert_eq!(cross, "🐹 Agent…");
+        let item = serde_json::json!({
+            "msg_type": "interactive",
+            "body": { "content": raw },
+        });
+        let (hist, _) =
+            crate::channels::platform::feishu::FeishuAdapter::extract_history_content(&item);
+        assert_eq!(hist, "🐹 Agent…");
+    }
+}
+
+fn tool_start_args_id(tool_id: &str, name: &str, args: &str) -> Event {
+    Event::Tool(ToolEvent::Start {
+        message_id: crate::types::MessageId::new(),
+        tool_id: tool_id.to_string(),
+        tool_name: name.to_string(),
+        arguments: Some(args.to_string()),
+    })
+}
+
+#[tokio::test]
+async fn header_subtitle_concurrent_switch_unicode_and_special_chars() {
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
+    let mock = MockAdapter::new();
+    let sid = sid();
+    let adapter = adapter_ref(&mock);
+
+    tracker.set_model(&sid, "kimi-tag-模型".to_string());
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &running())
+        .await;
+
+    let cmd1 = "printf '<foo>&*' `x` 2>&1 <at id=all></at>";
+    let args1 = serde_json::json!({ "command": cmd1 }).to_string();
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_start_args_id("ta", "shell", &args1),
+        )
+        .await;
+    let h1 = header_of(&last_patch_card(&mock).await);
+    assert_eq!(h1["title"]["content"], "🐹 Shell…");
+    // plain_text keeps <, >, &, *, backticks and <at> literal (no md_safe).
+    assert_eq!(h1["subtitle"]["tag"], "plain_text");
+    assert_eq!(h1["subtitle"]["content"], cmd1);
+
+    // Concurrent second tool takes the subtitle and the concurrent title.
+    let args2 = serde_json::json!({ "command": "ls second_dir" }).to_string();
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_start_args_id("tb", "shell", &args2),
+        )
+        .await;
+    let raw2 = last_patch_card(&mock).await;
+    let h2 = header_of(&raw2);
+    assert_eq!(h2["title"]["content"], "🐹 Shell 等 2 个…");
+    assert_eq!(h2["subtitle"]["content"], "ls second_dir");
+    assert_eq!(find_tag(&h2, "kimi"), Some(("kimi-tag-模型", "neutral")));
+
+    // Cross-bot isolation via both value and string body.content entry points.
+    #[cfg(feature = "feishu")]
+    {
+        let v2 = card_value(&raw2);
+        let cross = crate::channels::platform::feishu::FeishuAdapter::extract_card_text(&v2);
+        assert_eq!(cross, "🐹 Shell 等 2 个…");
+        let item = serde_json::json!({
+            "msg_type": "interactive",
+            "body": { "content": raw2 },
+        });
+        let (hist, _) =
+            crate::channels::platform::feishu::FeishuAdapter::extract_history_content(&item);
+        assert_eq!(hist, "🐹 Shell 等 2 个…");
+        for leak in [cmd1, "ls second_dir", "kimi-tag-模型"] {
+            assert!(!hist.contains(leak), "cross-bot leaked {leak}: {hist}");
+        }
+    }
+
+    // Ending the newer tool falls back to the still-running older tool.
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_end_id("tb", "shell", 50, false),
+        )
+        .await;
+    let h_back = header_of(&last_patch_card(&mock).await);
+    assert_eq!(h_back["title"]["content"], "🐹 Shell…");
+    assert_eq!(h_back["subtitle"]["content"], cmd1);
+
+    // Multi-byte subtitle truncation: exact char budget, no broken UTF-8.
+    let cjk_cmd = "测".repeat(150);
+    let cjk_args = serde_json::json!({ "command": cjk_cmd }).to_string();
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_start_args_id("tc", "shell", &cjk_args),
+        )
+        .await;
+    let h_cjk = header_of(&last_patch_card(&mock).await);
+    let sub_cjk = h_cjk["subtitle"]["content"].as_str().unwrap();
+    assert_eq!(
+        sub_cjk.chars().count(),
+        96,
+        "95 chars + ellipsis: {sub_cjk}"
+    );
+    assert!(sub_cjk.ends_with('…'));
+
+    // Ending all tools removes the subtitle.
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_end_id("ta", "shell", 80, false),
+        )
+        .await;
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_end_id("tc", "shell", 80, false),
+        )
+        .await;
+    let h_done = header_of(&last_patch_card(&mock).await);
+    assert!(
+        h_done.get("subtitle").is_none(),
+        "subtitle omitted when idle: {h_done}"
+    );
+}
+
+#[test]
+fn header_model_tag_truncation_and_blank_omission() {
+    let mock = MockAdapter::new();
+    let mut s = ObsCardState::new(adapter_ref(&mock), "chat-1", None);
+
+    s.model = Some("模".repeat(40) + "🚀");
+    let h = header_json(&s);
+    let tags = h["text_tag_list"].as_array().unwrap();
+    assert_eq!(tags.len(), 1);
+    let model_tag = tags[0]["text"]["content"].as_str().unwrap();
+    assert_eq!(
+        model_tag.chars().count(),
+        24,
+        "23 chars + ellipsis: {model_tag}"
+    );
+    assert!(model_tag.ends_with('…'));
+    assert_eq!(tags[0]["color"], "neutral");
+
+    for blank in ["", "   ", "\n\t"] {
+        s.model = Some(blank.to_string());
+        assert!(
+            header_json(&s).get("text_tag_list").is_none(),
+            "blank model tag omitted for {blank:?}"
+        );
+    }
+
+    s.model = None;
+    s.ctx_pct = Some(60);
+    let h = header_json(&s);
+    let tags = h["text_tag_list"].as_array().unwrap();
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0]["text"]["content"], "ctx 60%");
+    assert_eq!(tags[0]["color"], "orange");
 }

@@ -1581,3 +1581,26 @@ fn image_token_inside_details_stays_in_the_panel() {
         "image lost from the panel: {card}"
     );
 }
+
+#[test]
+fn tool_arg_summary_uses_only_latest_open_entry() {
+    let mut buf = RunReplyBuffer::new();
+    assert_eq!(buf.tool_arg_summary("t1"), None);
+
+    buf.record_tool_start("t1", "shell", Some(r#"{"command":"echo old"}"#));
+    assert_eq!(buf.tool_arg_summary("t1"), Some("echo old"));
+
+    // Another tool does not shadow t1's summary.
+    buf.record_tool_start("t2", "shell", Some(r#"{"command":"echo other"}"#));
+    assert_eq!(buf.tool_arg_summary("t2"), Some("echo other"));
+    assert_eq!(buf.tool_arg_summary("t1"), Some("echo old"));
+
+    // Ended entry yields None.
+    buf.record_tool_end("t2", 5, false);
+    assert_eq!(buf.tool_arg_summary("t2"), None);
+
+    // Duplicate tool_id with an empty latest summary never falls back to
+    // the older non-empty summary of the same id.
+    buf.record_tool_start("t1", "shell", None);
+    assert_eq!(buf.tool_arg_summary("t1"), None);
+}

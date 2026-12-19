@@ -235,6 +235,23 @@ impl RunReplyBuffer {
         }));
     }
 
+    /// Non-empty arg summary of the latest matching tool entry when still
+    /// running (used for the live card's header subtitle without re-parsing
+    /// tool arguments). Never falls back to an older same-`tool_id` entry
+    /// when the latest one ended or has an empty summary.
+    pub(crate) fn tool_arg_summary(&self, tool_id: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|e| matches!(e, TraceEntry::Tool(t) if t.tool_id == tool_id))
+            .and_then(|e| match e {
+                TraceEntry::Tool(t) if !t.arg_summary.is_empty() && t.elapsed_ms.is_none() => {
+                    Some(t.arg_summary.as_str())
+                }
+                _ => None,
+            })
+    }
+
     pub(crate) fn record_tool_end(&mut self, tool_id: &str, elapsed_ms: u64, is_error: bool) {
         if is_error {
             self.failed += 1;
@@ -991,10 +1008,13 @@ fn dropped_marker(dropped: usize) -> String {
 /// Real token usage as the title's ctx segment (`35%`), shared by the
 /// live stats line and the trace title on every surface.
 pub(crate) fn ctx_footer(total_tokens: u32, context_window: u32) -> String {
-    // Percentage only: the window size varies across models, and the
-    // ratio is what fits the compact trace title.
-    let pct = (f64::from(total_tokens) * 100.0 / f64::from(context_window.max(1))).round() as u32;
-    format!("{pct}%")
+    format!("{}%", ctx_percent(total_tokens, context_window))
+}
+
+/// Whole-percent context usage shared by the footer text and header tag.
+/// Percentage only: the window size varies across models.
+pub(crate) fn ctx_percent(total_tokens: u32, context_window: u32) -> u32 {
+    (f64::from(total_tokens) * 100.0 / f64::from(context_window.max(1))).round() as u32
 }
 
 fn trace_lines(entries: &[TraceEntry], markdown: bool) -> Vec<String> {
