@@ -16,6 +16,8 @@ struct MockAdapter {
     content_msgs: Mutex<Vec<String>>,                    // sent content replies
     counter: AtomicUsize,
     fail_send_cards: std::sync::atomic::AtomicBool,
+    send_card_returns_none: std::sync::atomic::AtomicBool,
+    supports_cards: std::sync::atomic::AtomicBool,
     send_card_attempts: AtomicUsize,
     fail_patches: std::sync::atomic::AtomicBool,
     patch_attempts: AtomicUsize,
@@ -35,6 +37,8 @@ impl MockAdapter {
             content_msgs: Mutex::new(Vec::new()),
             counter: AtomicUsize::new(0),
             fail_send_cards: std::sync::atomic::AtomicBool::new(false),
+            send_card_returns_none: std::sync::atomic::AtomicBool::new(false),
+            supports_cards: std::sync::atomic::AtomicBool::new(true),
             send_card_attempts: AtomicUsize::new(0),
             fail_patches: std::sync::atomic::AtomicBool::new(false),
             patch_attempts: AtomicUsize::new(0),
@@ -52,6 +56,10 @@ impl MockAdapter {
 
 #[async_trait::async_trait]
 impl PlatformAdapter for MockAdapter {
+    fn supports_status_card(&self) -> bool {
+        self.supports_cards.load(Ordering::Relaxed)
+    }
+
     async fn await_ready(&self, _timeout: std::time::Duration) -> bool {
         true // mock：不依赖真实网络，构造即就绪
     }
@@ -87,6 +95,9 @@ impl PlatformAdapter for MockAdapter {
         self.send_card_attempts.fetch_add(1, Ordering::Relaxed);
         if self.fail_send_cards.load(Ordering::Relaxed) {
             return Err(ChannelError::Platform("mock send_card failure".into()));
+        }
+        if self.send_card_returns_none.load(Ordering::Relaxed) {
+            return Ok(None);
         }
         self.cards.lock().await.push((
             external_chat_id.to_string(),
@@ -972,6 +983,19 @@ async fn retry_stage_bypasses_throttle_and_survives_next_attempt_request() {
 
     // Second failure's attempt-count label also bypasses the throttle even
     // though the previous PATCH just went out.
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &Event::Agent(AgentEvent::Error {
+                phase: crate::event::ErrorPhase::Streaming,
+                error: "HTTP error 429 SECOND_REASON".to_string(),
+                is_recoverable: true,
+            }),
+        )
+        .await;
     tracker
         .handle_event(
             &adapter,
@@ -4398,4 +4422,308 @@ fn header_model_tag_truncation_and_blank_omission() {
     assert_eq!(tags.len(), 1);
     assert_eq!(tags[0]["text"]["content"], "ctx 60%");
     assert_eq!(tags[0]["color"], "orange");
+}
+
+// ── Release gate regression tests (S2-M1 / S2-S1) ─────────────────────
+
+fn textless_reply(with_trace: bool) -> FinalReply {
+    let mut buf = crate::channels::reply::RunReplyBuffer::new();
+    if with_trace {
+        buf.record_tool_start("t1", "shell", Some(r#"{"command":"true"}"#));
+        buf.record_tool_end("t1", 50, false);
+    }
+    let r = buf.into_reply();
+    assert!(r.text().is_none(), "fixture has no body text");
+    assert_eq!(r.has_trace(), with_trace);
+    r
+}
+
+#[tokio::test]
+async fn recoverable_error_outside_throttle_never_flashes_error_patch() {
+    // Duration::ZERO puts every event outside the throttle window, which
+    // deterministically models a slow gateway failing after the 3s window.
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
+    let mock = MockAdapter::new();
+    let sid = sid();
+
+    drive_materialized_run(&tracker, &mock, &sid).await;
+    let base = mock.patches.lock().await.len();
+
+    tracker
+        .handle_event(
+            &adapter_ref(&mock),
+            &sid,
+            "chat-1",
+            None,
+            &Event::Agent(AgentEvent::Error {
+                phase: crate::event::ErrorPhase::Streaming,
+                error: "HTTP 429 FIRST_FLASH".to_string(),
+                is_recoverable: true,
+            }),
+        )
+        .await;
+    assert_eq!(
+        mock.patches.lock().await.len(),
+        base,
+        "recoverable Error must not send a PATCH even outside throttle window"
+    );
+
+    tracker
+        .handle_event(
+            &adapter_ref(&mock),
+            &sid,
+            "chat-1",
+            None,
+            &Event::Agent(AgentEvent::Retrying {
+                attempt: 1,
+                max_attempts: 20,
+                reason: "HTTP 429 FIRST_FLASH".to_string(),
+                wait_ms: 1_000,
+            }),
+        )
+        .await;
+    {
+        let patches = mock.patches.lock().await;
+        assert_eq!(patches.len(), base + 1, "only Retrying patches");
+        assert!(header_title(&patches[base].1).starts_with("🔁 Retrying 1/20"));
+    }
+
+    for attempt in [2_u32, 3] {
+        for event in [
+            Event::Agent(AgentEvent::Error {
+                phase: crate::event::ErrorPhase::Streaming,
+                error: format!("HTTP 429 FLASH_{attempt}"),
+                is_recoverable: true,
+            }),
+            Event::Agent(AgentEvent::Retrying {
+                attempt,
+                max_attempts: 20,
+                reason: format!("HTTP 429 FLASH_{attempt}"),
+                wait_ms: 1_000,
+            }),
+        ] {
+            tracker
+                .handle_event(&adapter_ref(&mock), &sid, "chat-1", None, &event)
+                .await;
+        }
+    }
+    let patches = mock.patches.lock().await;
+    assert_eq!(patches.len(), base + 3, "one PATCH per attempt, not two");
+    for (_, json) in &patches[base..] {
+        assert!(
+            header_title(json).starts_with("🔁 Retrying"),
+            "no Error flash: {json}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn settle_textless_reply_patch_failure_delivers_fallback_card() {
+    // Cover both morphed Some (trace-only reply) and morphed None (empty reply),
+    // and watchdog Timeout (production always Some), Failed and Cancelled.
+    for with_trace in [true, false] {
+        {
+            let tracker = ObsTracker::new();
+            let mock = MockAdapter::new();
+            let sid = sid();
+            drive_materialized_run(&tracker, &mock, &sid).await;
+            mock.fail_patches.store(true, Ordering::Relaxed);
+            let outcome = tracker
+                .handle_timeout(&sid, Some(textless_reply(with_trace)))
+                .await;
+            assert!(
+                outcome.unsettled.is_none(),
+                "timeout fallback settles locally"
+            );
+            assert!(outcome.message_id.is_some());
+            let cards = mock.cards.lock().await;
+            assert_eq!(cards.len(), 2);
+            let v: serde_json::Value = serde_json::from_str(&cards[1].1).unwrap();
+            assert!(
+                v.get("header").is_none(),
+                "not a running card: {}",
+                cards[1].1
+            );
+            assert!(cards[1].1.contains("⏰"), "timeout receipt: {}", cards[1].1);
+            assert!(mock.reactions_added.lock().await.is_empty());
+        }
+        {
+            let tracker = ObsTracker::new();
+            let mock = MockAdapter::new();
+            let sid = sid();
+            drive_materialized_run(&tracker, &mock, &sid).await;
+            mock.fail_patches.store(true, Ordering::Relaxed);
+            let outcome = tracker
+                .handle_stopped(
+                    &sid,
+                    &StopReason::Failed {
+                        error: "HTTP 429 quota exhausted".to_string(),
+                    },
+                    Some(textless_reply(with_trace)),
+                )
+                .await;
+            assert!(
+                outcome.unsettled.is_none(),
+                "failed fallback settles locally"
+            );
+            assert!(outcome.message_id.is_some());
+            let cards = mock.cards.lock().await;
+            assert_eq!(cards.len(), 2);
+            assert!(cards[1].1.contains("🙀"), "failed receipt: {}", cards[1].1);
+            let v: serde_json::Value = serde_json::from_str(&cards[1].1).unwrap();
+            assert!(v.get("header").is_none(), "not running: {}", cards[1].1);
+        }
+        {
+            let tracker = ObsTracker::new();
+            let mock = MockAdapter::new();
+            let sid = sid();
+            drive_materialized_run(&tracker, &mock, &sid).await;
+            mock.fail_patches.store(true, Ordering::Relaxed);
+            let outcome = tracker
+                .handle_stopped(
+                    &sid,
+                    &StopReason::Cancelled {
+                        operation: Some("streaming".to_string()),
+                    },
+                    Some(textless_reply(with_trace)),
+                )
+                .await;
+            assert!(
+                outcome.unsettled.is_none(),
+                "cancel fallback settles locally"
+            );
+            assert!(outcome.message_id.is_some());
+            let cards = mock.cards.lock().await;
+            assert_eq!(cards.len(), 2);
+            assert!(cards[1].1.contains("⏹"), "cancel receipt: {}", cards[1].1);
+            let v: serde_json::Value = serde_json::from_str(&cards[1].1).unwrap();
+            assert!(v.get("header").is_none(), "not running: {}", cards[1].1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn settle_textless_reply_unmaterialized_card_outcomes_fall_back_cleanly() {
+    // Case A: initial send failed (send_failed=true, status_msg_id="") and both
+    // fallback send_card AND patch fail -> last-resort plain text still sent.
+    {
+        let tracker = ObsTracker::new();
+        let mock = MockAdapter::new();
+        let sid = sid();
+        mock.fail_send_cards.store(true, Ordering::Relaxed);
+        tracker
+            .handle_event(&adapter_ref(&mock), &sid, "chat-1", None, &running())
+            .await;
+        let outcome = tracker
+            .handle_stopped(
+                &sid,
+                &StopReason::Failed {
+                    error: "HTTP 500 upstream down".to_string(),
+                },
+                Some(textless_reply(true)),
+            )
+            .await;
+        assert!(
+            outcome.unsettled.is_none(),
+            "double failure settles via text"
+        );
+        assert!(outcome.message_id.is_some());
+        let texts = mock.content_msgs.lock().await;
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Failed") || t.contains("upstream down")),
+            "plain text fallback sent: {texts:?}"
+        );
+    }
+
+    // Case B: initial send returned Ok(None) (unmaterialized), fallback card
+    // also returns Ok(None) -> plain text fallback still sent (not Ok(None) drop).
+    {
+        let tracker = ObsTracker::new();
+        let mock = MockAdapter::new();
+        let sid = sid();
+        mock.send_card_returns_none.store(true, Ordering::Relaxed);
+        tracker
+            .handle_event(&adapter_ref(&mock), &sid, "chat-1", None, &running())
+            .await;
+        let outcome = tracker
+            .handle_timeout(&sid, Some(textless_reply(true)))
+            .await;
+        assert!(
+            outcome.unsettled.is_none(),
+            "Ok(None) fallback settles via text"
+        );
+        assert!(outcome.message_id.is_some());
+        let texts = mock.content_msgs.lock().await;
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Session lost") || t.contains("Timed out")),
+            "plain text timeout fallback sent: {texts:?}"
+        );
+    }
+
+    // Case C: initial card never materialized (Ok(None)), fallback send_card
+    // now succeeds -> terminal card delivered and settles cleanly.
+    {
+        let tracker = ObsTracker::new();
+        let mock = MockAdapter::new();
+        let sid = sid();
+        mock.send_card_returns_none.store(true, Ordering::Relaxed);
+        tracker
+            .handle_event(&adapter_ref(&mock), &sid, "chat-1", None, &running())
+            .await;
+        mock.send_card_returns_none.store(false, Ordering::Relaxed);
+        let outcome = tracker
+            .handle_timeout(&sid, Some(textless_reply(true)))
+            .await;
+        assert!(outcome.unsettled.is_none());
+        assert!(outcome.message_id.is_some());
+        assert_eq!(mock.cards.lock().await.len(), 1);
+        assert!(mock.content_msgs.lock().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn non_card_platform_unmaterialized_settle_never_sends_extra_plain_receipt() {
+    // Telegram/Weixin: `supports_status_card() == false` and default `send_card`
+    // returns `Ok(None)`. `deliver.rs` non-card branch flushes the reply itself
+    // and then settles with `reply = None`. Settle must not push a second plain
+    // failure receipt into the chat.
+    for fail_cards in [false, true] {
+        for reply in [None, Some(textless_reply(true))] {
+            let tracker = ObsTracker::new();
+            let mock = MockAdapter::new();
+            mock.supports_cards.store(false, Ordering::Relaxed);
+            mock.send_card_returns_none.store(true, Ordering::Relaxed);
+            mock.fail_send_cards.store(fail_cards, Ordering::Relaxed);
+            let sid = sid();
+            tracker
+                .handle_event(&adapter_ref(&mock), &sid, "chat-1", None, &running())
+                .await;
+            let outcome = tracker
+                .handle_stopped(
+                    &sid,
+                    &StopReason::Failed {
+                        error: "HTTP 500 upstream down".to_string(),
+                    },
+                    reply,
+                )
+                .await;
+            assert!(
+                outcome.message_id.is_none(),
+                "non-card settle sends no message of its own"
+            );
+            assert!(
+                mock.content_msgs.lock().await.is_empty(),
+                "non-card platform must not receive extra plain settle message: {:?}",
+                mock.content_msgs.lock().await
+            );
+            assert!(
+                mock.patches.lock().await.is_empty(),
+                "no card patches on non-card platform"
+            );
+        }
+    }
 }
