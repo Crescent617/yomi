@@ -544,6 +544,7 @@ impl Kernel {
             storage.session_store(),
             Arc::clone(&input_bus),
             notification_bus.clone(),
+            config_store.clone(),
         );
         let agent_shared = agent_shared.with_turn_tracker(tasks.tracker());
         let agent_shared = Arc::new(agent_shared);

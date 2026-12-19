@@ -2097,3 +2097,111 @@ async fn human_reopen_done_delivers_before_owner_notice() {
         TaskStatus::Open
     );
 }
+
+#[tokio::test]
+async fn task_session_auto_approve_follows_config_across_hot_reload() {
+    use crate::permission::Level;
+
+    let h = Harness::new().await;
+    let mut last_task_id = None;
+    for (level, expected) in [
+        (Level::Dangerous, "dangerous"),
+        (Level::Safe, "safe"),
+        (Level::Caution, "caution"),
+    ] {
+        h.set_config_auto_approve(level).await;
+        let task = h
+            .service
+            .create(NewTask {
+                title: format!("follow {expected}"),
+                start: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        last_task_id = Some(task.id);
+        let sid = h
+            .service
+            .show(&task.id)
+            .await
+            .unwrap()
+            .task
+            .session_id
+            .expect("首投后已绑定会话");
+        let info = h.sessions.get(&sid).await.unwrap().unwrap();
+        assert_eq!(
+            info.auto_approve_level.as_deref(),
+            Some(expected),
+            "首投新建会话应跟随当前 config.auto_approve"
+        );
+    }
+
+    // `assign --new` 走同一个 create_session，也应现读当前配置（含 safe 不抬下限）。
+    h.set_config_auto_approve(Level::Safe).await;
+    let first = h.service.show(&last_task_id.unwrap()).await.unwrap().task;
+    let moved = h
+        .service
+        .assign(&first.id, super::AssignTarget::New, Caller::default())
+        .await
+        .unwrap();
+    let new_sid = moved.session_id.expect("assign --new 后绑定新会话");
+    assert_ne!(Some(&new_sid), first.session_id.as_ref());
+    let info = h.sessions.get(&new_sid).await.unwrap().unwrap();
+    assert_eq!(info.auto_approve_level.as_deref(), Some("safe"));
+
+    // 绑定会话被回收后重建，同样跟随当时的配置。
+    h.set_config_auto_approve(Level::Dangerous).await;
+    h.sessions.delete(&new_sid).await.unwrap();
+    h.service.comment(&first.id, "重建").await.unwrap();
+    let rebuilt = h
+        .service
+        .show(&first.id)
+        .await
+        .unwrap()
+        .task
+        .session_id
+        .unwrap();
+    assert_ne!(rebuilt, new_sid);
+    let info = h.sessions.get(&rebuilt).await.unwrap().unwrap();
+    assert_eq!(info.auto_approve_level.as_deref(), Some("dangerous"));
+}
+
+#[tokio::test]
+async fn task_session_auto_approve_template_override_and_invalid_fallback() {
+    use crate::permission::Level;
+    use crate::storage::TaskTemplate;
+
+    let h = Harness::new().await;
+    h.set_config_auto_approve(Level::Dangerous).await;
+
+    for (given, expected) in [
+        (Some("safe"), "safe"),
+        (Some("caution"), "caution"),
+        (Some("not-a-level"), "dangerous"),
+        (None, "dangerous"),
+    ] {
+        let task = h
+            .service
+            .create(NewTask {
+                title: format!("template {given:?}"),
+                start: true,
+                template: Some(TaskTemplate {
+                    auto_approve_level: given.map(str::to_string),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sid = h
+            .service
+            .show(&task.id)
+            .await
+            .unwrap()
+            .task
+            .session_id
+            .unwrap();
+        let info = h.sessions.get(&sid).await.unwrap().unwrap();
+        assert_eq!(info.auto_approve_level.as_deref(), Some(expected));
+    }
+}

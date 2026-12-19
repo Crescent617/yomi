@@ -302,6 +302,8 @@ pub struct TaskService {
     pub(super) sessions: Arc<dyn SessionStore>,
     pub(super) input_bus: Arc<InputBus>,
     pub(super) notifications: Arc<NotificationBus>,
+    /// 配置快照句柄（新建会话现读 `auto_approve`）。
+    pub(super) config: crate::config::ConfigStore,
     /// 弱引用：`Conductor → AgentShared → TurnTracker` 已强持本服务，强持会成环。
     pub(super) runtime: std::sync::OnceLock<std::sync::Weak<dyn super::TaskRuntime>>,
 }
@@ -312,12 +314,14 @@ impl TaskService {
         sessions: Arc<dyn SessionStore>,
         input_bus: Arc<InputBus>,
         notifications: Arc<NotificationBus>,
+        config: crate::config::ConfigStore,
     ) -> Arc<Self> {
         Arc::new(Self {
             store,
             sessions,
             input_bus,
             notifications,
+            config,
             runtime: std::sync::OnceLock::new(),
         })
     }

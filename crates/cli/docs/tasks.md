@@ -72,10 +72,10 @@ yomi task set-owner <编号> (--session [sess_…] | --clear)
 
 字数上限（去首尾空白）：标题 60、正文 800、评论与 `--note`/`--reason` 2000；`--parent` 子任务深度上限 2。flag 见 `yomi task <子命令> --help`。
 
-- `create`：`-d` 缺省用 agent 默认工作目录；`--assignee`（别名 `--session`）缺省则首投新建会话。不加 `--start` 不投递，由人/非执行方 owner/creator 评论或 `assign` 触发投递。显式 `--owner` 发接手知会；`--json` 含 `id`、`session_id`、`owner_session_id`。
+- `create`：`-d` 缺省用 agent 默认工作目录；`--assignee`（别名 `--session`）缺省则首投新建会话（审批级别未在模板指定时跟随当前 `auto_approve` 配置）。不加 `--start` 不投递，由人/非执行方 owner/creator 评论或 `assign` 触发投递。显式 `--owner` 发接手知会；`--json` 含 `id`、`session_id`、`owner_session_id`。
 - `status open`：拉回 `open` 并 `Steer` 投复工信封。无 `--note` 时：`blocked` 有原因填「继续处理。上次阻塞原因：…」，无原因填「继续处理（上次阻塞于 <on>，未注明原因）」，皆无填「继续处理。」（同 `review`）；调用方正跑本任务轮不投也不通知，否则给有效 owner 发解封知会（收件人等于本会话时自跳过，不用回）。
 - `status done|cancelled`：撤未消费的本任务排队信封并停签发前已认领的在跑轮，仅 `review → done` 例外（只撤信封不停轮，按 `completed` 收口）；操作者当前会话跳过取消与撤队列。结案通知有效 owner（不用回）。
-- `assign`：不改状态与 owner。同值幂等（目标已是绑定会话）不改不投不撤；其余改绑并尽力撤旧会话未消费信封（撤失败仅记 warn）：`open` 且目标非操作者当前会话时投新会话，非 `open`（CLI 打 `binding updated only`）或目标为操作者当前会话时不投（后者直接开工交 `review`），后续解封投当前绑定会话。旧会话在跑轮不取消，未收口轮仍可报 `review`/`blocked`。投递失败绑定已存，重跑同值不补投，须 `open` 下人/非执行方 owner/creator 评论触发。`--new` 审批下限 `caution`。
+- `assign`：不改状态与 owner。同值幂等（目标已是绑定会话）不改不投不撤；其余改绑并尽力撤旧会话未消费信封（撤失败仅记 warn）：`open` 且目标非操作者当前会话时投新会话，非 `open`（CLI 打 `binding updated only`）或目标为操作者当前会话时不投（后者直接开工交 `review`），后续解封投当前绑定会话。旧会话在跑轮不取消，未收口轮仍可报 `review`/`blocked`。投递失败绑定已存，重跑同值不补投，须 `open` 下人/非执行方 owner/creator 评论触发。`--new` 审批级别同样缺省跟随 `auto_approve`。
 - `set-owner`：只换 owner（`--clear` 恢复跟 creator），不投执行方；给新有效 owner 发接手通知，同值幂等。
 - `update`：只改标题/正文，不投递（下次信封用新内容），记 `edit` 日志；不限角色、结案卡也可改；未给字段或值未变报 `nothing to update`。
 - 裸 `--session`：只取 `$YOMI_SESSION_ID`；无则 `list` 回退当前目录最近会话，`assign`/`set-owner` 报错。

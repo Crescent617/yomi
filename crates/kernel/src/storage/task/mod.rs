@@ -242,8 +242,8 @@ impl TaskLog {
 }
 
 /// 派发到新会话时的模板。字段与 cron 的 `CronSessionTemplate` 对齐，
-/// 多一个 `model_key`（任务常需要指定便宜/fast 模型）。审批级别同样的
-/// 规则：不信调用方给的值，按创建时配置快照重算且下限 `caution`。
+/// 多一个 `model_key`（任务常需要指定便宜/fast 模型）。
+/// 审批级别：显式合法值优先，缺省或非法回落当前 `config.auto_approve`。
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct TaskTemplate {
