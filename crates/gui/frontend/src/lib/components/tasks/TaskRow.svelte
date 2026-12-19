@@ -29,7 +29,7 @@
   type="button"
   data-testid="task-row"
   onclick={() => onselect(task.id)}
-  class="grid w-full grid-cols-[7.5rem_1fr_12rem] items-center gap-3 border-b border-l-2 border-border px-3 py-2 text-left transition-colors last:border-b-0 hover:bg-secondary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring max-md:grid-cols-[7rem_1fr] {selected
+  class="grid w-full grid-cols-[7.5rem_3.5rem_1fr_12rem] items-center gap-3 border-b border-l-2 border-border px-3 py-2 text-left transition-colors last:border-b-0 hover:bg-secondary/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring max-md:grid-cols-[7rem_3.5rem_1fr] {selected
     ? 'border-l-primary/60 bg-secondary/50'
     : 'border-l-transparent'}"
 >
@@ -45,26 +45,26 @@
       )}">{task.status}</span
     >
   </span>
-  <span class="flex min-w-0 items-start gap-2">
-    <span
-      class="min-w-10 shrink-0 text-right font-mono text-xs leading-5 tabular-nums text-muted-foreground"
-      data-testid="task-id">#{task.id}</span
+  <span
+    class="truncate font-mono text-xs leading-5 tabular-nums text-muted-foreground"
+    data-testid="task-id">#{task.id}</span
+  >
+  <span class="min-w-0">
+    <span class="block truncate text-sm" data-testid="task-title"
+      >{task.title}</span
     >
-    <span class="min-w-0 flex-1">
-      <span class="block truncate text-sm">{task.title}</span>
-      {#if task.status === "blocked" && task.blocked_reason}
-        <span
-          class="mt-0.5 flex items-center gap-1 truncate text-[11px] text-warning"
-        >
-          <ShieldQuestion class="size-3 shrink-0" />
-          <span class="truncate">{task.blocked_reason}</span>
-        </span>
-      {:else if line}
-        <span class="mt-0.5 block truncate text-[11px] text-muted-foreground"
-          >{preview(line)}</span
-        >
-      {/if}
-    </span>
+    {#if task.status === "blocked" && task.blocked_reason}
+      <span
+        class="mt-0.5 flex items-center gap-1 truncate text-[11px] text-warning"
+      >
+        <ShieldQuestion class="size-3 shrink-0" />
+        <span class="truncate">{task.blocked_reason}</span>
+      </span>
+    {:else if line}
+      <span class="mt-0.5 block truncate text-[11px] text-muted-foreground"
+        >{preview(line)}</span
+      >
+    {/if}
   </span>
   <span
     class="flex flex-col items-end gap-0.5 text-[11px] leading-tight text-muted-foreground max-md:hidden"
