@@ -474,6 +474,8 @@ pub struct AgentShared {
     /// 所以 `yomi daemon reload` 之后新建的会话立刻用上新值。构造时注入一次，
     /// 之后只被 reload 换掉——没有第二份副本可漂移。
     pub config: crate::config::ConfigStore,
+    /// Live external tool catalogs (e.g. MCP) shared across sessions and btw
+    pub tool_catalogs: Vec<Arc<dyn crate::tools::ToolCatalog>>,
     /// 任务轮次的上报口：取走任务输入时记一条 `turn_started` 并拿回它的
     /// 序号（`None` = 没有任务系统，测试/裁剪构建）。
     pub turn_tracker: Option<Arc<dyn crate::tasks::TurnTracker>>,
@@ -525,6 +527,7 @@ impl AgentShared {
     ) -> Self {
         Self {
             config,
+            tool_catalogs: Vec::new(),
             todo_storage,
             compactor,
             session_store,
@@ -585,6 +588,13 @@ impl AgentShared {
     ) -> Self {
         self.cron_store = store;
         self.cron_scheduler = scheduler;
+        self
+    }
+
+    /// Set shared live tool catalogs (called before wrapping in `Arc`).
+    #[must_use]
+    pub fn with_tool_catalogs(mut self, catalogs: Vec<Arc<dyn crate::tools::ToolCatalog>>) -> Self {
+        self.tool_catalogs = catalogs;
         self
     }
 

@@ -678,3 +678,54 @@ async fn builder_strips_project_paths_meta_comment_before_injection() {
         .await;
     assert!(prompt2.contains("正文"), "{prompt2}");
 }
+
+#[test]
+fn tool_namespaces_section_sorted_capped_and_deduped() {
+    use crate::tools::ToolNamespace;
+
+    // Absent namespaces -> no section in prompt.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let prompt_without = rt.block_on(SystemPromptBuilder::new().build());
+    assert!(!prompt_without.contains("# Deferred tool namespaces"));
+
+    let ns = vec![
+        ToolNamespace {
+            name: "mcp__zeta".to_string(),
+            description: Some("z".repeat(400)),
+        },
+        ToolNamespace {
+            name: "mcp__alpha".to_string(),
+            description: Some("  alpha   server\n description ".to_string()),
+        },
+        ToolNamespace {
+            name: "mcp__alpha".to_string(),
+            description: Some("duplicate ignored".to_string()),
+        },
+    ];
+    let prompt = rt.block_on(SystemPromptBuilder::new().with_tool_namespaces(ns).build());
+    assert!(prompt.contains("# Deferred tool namespaces"));
+    assert!(prompt.contains("- mcp__alpha: alpha server description"));
+    let alpha_pos = prompt.find("mcp__alpha:").unwrap();
+    let zeta_pos = prompt.find("mcp__zeta:").unwrap();
+    assert!(alpha_pos < zeta_pos, "sorted by namespace name");
+
+    // Build directly and check byte budget.
+    let big: Vec<ToolNamespace> = (0..80)
+        .map(|i| ToolNamespace {
+            name: format!("mcp__srv_{i:03}"),
+            description: Some("d".repeat(250)),
+        })
+        .collect();
+    let section = render_tool_namespaces_section(&big);
+    assert!(
+        section.len() <= TOOL_NAMESPACES_MAX_BYTES,
+        "section bytes {} > cap",
+        section.len()
+    );
+    // Each description line (if present without "...") capped at 250 chars.
+    for line in section.lines().filter(|l| l.starts_with("- mcp__")) {
+        if let Some((_, desc)) = line.split_once(": ") {
+            assert!(desc.chars().count() <= 250 + 3);
+        }
+    }
+}

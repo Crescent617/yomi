@@ -225,6 +225,50 @@ impl Agent {
 
         self.emit_start_events(&pending_calls, &message_ids);
 
+        // Declaration gate: tools in the registry but absent from this turn's
+        // declared set (deferred and not yet unlocked, or unlocked only by a
+        // `tool_search` in this same batch) never reach hooks, permission
+        // prompts or execution. Results still pair with every tool_call.
+        // Compute from current buffer before any result of this batch lands
+        // (`gate_declared_names` also excludes this batch's own `tool_calls`
+        // from `called`), so dynamic registrations and rewinds are reflected.
+        let gate_declared = crate::tools::tool_search::gate_declared_names(
+            &self.tool_exposure_policy,
+            &self.tool_registry,
+            self.message_buffer.messages(),
+        );
+        let mut gated_denied = Vec::new();
+        let mut hook_candidates = Vec::with_capacity(pending_calls.len());
+        for call in &pending_calls {
+            if !gate_declared.contains(&call.name) {
+                if let Some(tool) = self.tool_registry.get(&call.name) {
+                    let reason = if self.tool_exposure_policy.exposure_of(tool.as_ref())
+                        == crate::tools::ToolExposure::Deferred
+                    {
+                        format!(
+                            "Tool '{}' is deferred and not loaded yet. Call tool_search first; \
+                             loaded tools become available on the next model call and cannot be \
+                             called in the same batch as tool_search.",
+                            call.name
+                        )
+                    } else {
+                        format!(
+                            "Tool '{}' is not declared for this turn and cannot be executed.",
+                            call.name
+                        )
+                    };
+                    gated_denied.push(self.build_denied_result(
+                        &call.id,
+                        &call.name,
+                        reason,
+                        &message_ids,
+                    ));
+                    continue;
+                }
+            }
+            hook_candidates.push(call.clone());
+        }
+
         // Filesystem hooks (pre_tool_use) run before the permission prompt:
         // a hook-denied call must not bother the user with an approval
         // request. Hook denials share the denied-result channel (tool error
@@ -233,7 +277,7 @@ impl Agent {
             &self.data_dir,
             self.session_id.as_str(),
             &self.working_dir,
-            &pending_calls,
+            &hook_candidates,
             &self.create_runtime_token(),
         )
         .await;
@@ -248,6 +292,7 @@ impl Agent {
         // Permission check → approved / denied split.
         let (approved, mut denied) = self.check_permissions(&hook.approved, &message_ids).await;
         denied.extend(hook_denied);
+        denied.extend(gated_denied);
         // 呈现序归并为 call 序（hook 否决在前、权限拒绝在后是闸次序，
         // 不是 call 次序；provider 按 tool_call_id 匹配，纯 UI/transcript 序）。
         let order: std::collections::HashMap<&str, usize> = pending_calls

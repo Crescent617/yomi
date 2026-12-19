@@ -18,9 +18,11 @@ pub mod helper;
 pub mod post_message;
 pub mod read;
 pub mod reminder;
+pub mod search_rank;
 pub mod shell;
 pub mod sleep;
 pub mod subagent;
+pub mod tool_search;
 #[cfg(feature = "websearch")]
 pub mod websearch;
 pub mod write;
@@ -42,6 +44,7 @@ pub use reminder::{ReminderTool, REMINDER_TOOL_NAME};
 pub use shell::{ShellTool, ShellToolCtx, SHELL_TOOL_NAME};
 pub use sleep::{SleepTool, SLEEP_TOOL_NAME};
 pub use subagent::{SubagentTool, SUBAGENT_TOOL_NAME};
+pub use tool_search::{ToolSearchTool, TOOL_SEARCH_TOOL_NAME};
 /// 历史 todo 工具名（供 TUI 识别旧消息）。
 pub const TODO_TOOL_NAME: &str = "todo";
 #[cfg(feature = "websearch")]
@@ -207,6 +210,17 @@ pub trait ToolCatalog: Send + Sync {
     fn catalog_tools(&self) -> Vec<Arc<dyn Tool>>;
 
     fn namespaces(&self) -> Vec<ToolNamespace> {
+        Vec::new()
+    }
+
+    /// Static config-level hint for registering `tool_search` at spawn.
+    fn has_deferred_tools(&self) -> bool {
+        false
+    }
+
+    /// Config-derived namespaces safe for the cached system prompt
+    /// (must not depend on live connection state).
+    fn static_namespaces(&self) -> Vec<ToolNamespace> {
         Vec::new()
     }
 }

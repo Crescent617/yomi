@@ -1843,3 +1843,182 @@ async fn full_compact_provider_only_overflow_shrinks_each_retry_and_succeeds() {
         "each retry must shrink input substantially, saw {seen:?}"
     );
 }
+
+#[tokio::test]
+async fn full_compact_preserves_unlocked_deferred_tools_via_summary_meta() {
+    #[derive(Debug)]
+    struct SummaryStub;
+    #[async_trait]
+    impl Provider for SummaryStub {
+        async fn stream(
+            &self,
+            _messages: &[Arc<Message>],
+            _tools: &[Arc<ToolDefinition>],
+            _config: &ModelConfig,
+        ) -> Result<ModelStream, ProviderError> {
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ModelStreamItem::Chunk(crate::event::ContentChunk::Text(
+                    "summary body".into(),
+                ))),
+                Ok(ModelStreamItem::ResponseMeta {
+                    response_id: Some("r-sum".into()),
+                    finish_reason: Some(crate::types::FinishReason::Stop),
+                }),
+                Ok(ModelStreamItem::Complete),
+            ])))
+        }
+        fn name(&self) -> &'static str {
+            "summary-stub"
+        }
+    }
+
+    use crate::provider::tool_mode::plan_tool_projection;
+    use crate::tools::exposure::{unlocked_tool_names, ToolExposurePolicy};
+    use crate::tools::{Tool, ToolExecCtx, ToolExposure, ToolRegistry};
+    use crate::types::{ToolOutput, TOOL_ADDITIONS_META_KEY, TOOL_ERROR_META_KEY};
+
+    struct StubDefTool {
+        name: &'static str,
+        exposure: ToolExposure,
+    }
+    #[async_trait]
+    impl Tool for StubDefTool {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn desc(&self) -> &'static str {
+            "stub tool"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+        fn exposure(&self) -> ToolExposure {
+            self.exposure
+        }
+        async fn exec(
+            &self,
+            _args: serde_json::Value,
+            _ctx: ToolExecCtx<'_>,
+        ) -> crate::types::Result<ToolOutput> {
+            Ok(ToolOutput::text("ok"))
+        }
+    }
+
+    let mut registry = ToolRegistry::new();
+    registry.register(StubDefTool {
+        name: "read",
+        exposure: ToolExposure::Direct,
+    });
+    registry.register(StubDefTool {
+        name: "mcp__s__echo",
+        exposure: ToolExposure::Deferred,
+    });
+    let policy = ToolExposurePolicy::new(Vec::new(), Vec::new());
+
+    let mk_call_msg = |id: &str, name: &str| {
+        Arc::new(Message {
+            role: Role::Assistant,
+            tool_calls: Some(vec![crate::types::ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments: serde_json::json!({}),
+            }]),
+            ..Default::default()
+        })
+    };
+    let search_result = {
+        let mut m = Message {
+            role: Role::Tool,
+            tool_call_id: Some("c_search".into()),
+            content: vec![crate::types::ContentBlock::Text {
+                text: "Loaded 1 tool.".into(),
+            }],
+            ..Default::default()
+        };
+        m.metadata = Some(std::collections::HashMap::from([
+            (
+                TOOL_ADDITIONS_META_KEY.to_string(),
+                "[\"mcp__s__echo\"]".to_string(),
+            ),
+            (TOOL_ERROR_META_KEY.to_string(), "false".to_string()),
+        ]));
+        Arc::new(m)
+    };
+    let messages = vec![
+        Arc::new(Message::system("sys prompt")),
+        Arc::new(Message::user("start")),
+        mk_call_msg("c_search", "tool_search"),
+        search_result,
+        mk_call_msg("c_exec", "mcp__s__echo"),
+        Arc::new(Message {
+            role: Role::Tool,
+            tool_call_id: Some("c_exec".into()),
+            content: vec![crate::types::ContentBlock::Text {
+                text: "echoed".into(),
+            }],
+            ..Default::default()
+        }),
+        Arc::new(Message::user("continue")),
+    ];
+    let unlocked_before = unlocked_tool_names(messages.iter().map(|m| m.as_ref()));
+    let tools_before = policy.declared_definitions_for_messages(&registry, &messages);
+    assert_eq!(
+        tools_before
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["mcp__s__echo", "read"]
+    );
+
+    let compactor = Compactor::new(0.9, 2, 10);
+    let result = compactor
+        .full_compact(
+            &messages,
+            &tools_before,
+            Arc::new(SummaryStub),
+            &ModelConfig::default(),
+            None,
+        )
+        .await
+        .expect("full_compact succeeds");
+
+    // Summary is Role::User at head and carries the unlocked names on _meta.
+    assert_eq!(result.messages[0].role, Role::User);
+    assert!(result.messages[0]
+        .metadata
+        .as_ref()
+        .is_some_and(|m| m.contains_key(TOOL_ADDITIONS_META_KEY)));
+    // Serde roundtrip keeps _meta (JSONL persistence guarantee).
+    let encoded = serde_json::to_string(&result.messages[0]).unwrap();
+    let decoded: Message = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded.metadata, result.messages[0].metadata);
+
+    let unlocked_after = unlocked_tool_names(result.messages.iter().map(|m| m.as_ref()));
+    assert_eq!(
+        unlocked_after, unlocked_before,
+        "fold after compaction equals fold before"
+    );
+
+    let tools_after = policy.declared_definitions_for_messages(&registry, &result.messages);
+    assert_eq!(
+        tools_after
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["mcp__s__echo", "read"]
+    );
+    let plan = plan_tool_projection(&result.messages, &tools_after);
+    assert_eq!(
+        plan.baseline
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["read"]
+    );
+    assert_eq!(plan.deltas.len(), 1);
+    assert_eq!(
+        plan.deltas[0].0, 0,
+        "summary-anchored delta flushes at head position 0"
+    );
+    assert_eq!(plan.deltas[0].1[0].name, "mcp__s__echo");
+}

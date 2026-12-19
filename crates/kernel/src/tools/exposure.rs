@@ -62,23 +62,22 @@ where
     out
 }
 
-/// Build `_meta` map for a compaction summary carrying still-active unlocks.
-pub fn summary_metadata_with_unlocks(
-    existing: Option<std::collections::HashMap<String, String>>,
-    unlocked: &BTreeSet<String>,
-) -> Option<std::collections::HashMap<String, String>> {
+/// Attach still-unlocked tool names to a compaction summary's `_meta`.
+pub fn attach_unlocks_to_message(message: &mut Message, unlocked: &BTreeSet<String>) {
     if unlocked.is_empty() {
-        return existing;
+        return;
     }
-    let mut map = existing.unwrap_or_default();
     let list: Vec<String> = unlocked.iter().cloned().collect();
     if let Some(encoded) = encode_tool_additions(&list) {
-        map.insert(TOOL_ADDITIONS_META_KEY.to_string(), encoded);
+        message
+            .metadata
+            .get_or_insert_with(Default::default)
+            .insert(TOOL_ADDITIONS_META_KEY.to_string(), encoded);
     }
-    Some(map)
 }
 
 /// Policy deciding which registry tools are declared to the model this turn.
+#[derive(Clone)]
 pub struct ToolExposurePolicy {
     blocklist: Vec<String>,
     defer_patterns: Vec<String>,
@@ -107,6 +106,10 @@ impl ToolExposurePolicy {
             defer_patterns,
             defer_globs,
         }
+    }
+
+    pub fn is_blocked(&self, name: &str) -> bool {
+        !passes_blocklist(name, &self.blocklist)
     }
 
     /// Effective exposure: config `defer_tools` overrides `Tool::exposure` to
