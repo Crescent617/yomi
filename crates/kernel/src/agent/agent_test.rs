@@ -949,7 +949,7 @@ async fn interrupted_marker_closes_pending_tool_batch() {
 
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
-        defer_tools: Vec::new(),
+        defer_tools: vec!["probe_def_*".to_string()],
         dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
@@ -4142,4 +4142,598 @@ async fn max_tokens_thinking_only_partial_tool_does_not_persist_empty_assistant(
         m2.iter().all(|m| m["role"] != "assistant"),
         "no empty assistant stub sent: {m2:?}"
     );
+}
+
+/// End-to-end deferred tool flow over real `OpenAI` SSE HTTP:
+/// turn 1 batch calls `tool_search` + two deferred tools in the same batch →
+/// both deferred calls are gated (never executed, paired error results);
+/// turn 2 and turn 3 call them after activation → each executes once.
+#[tokio::test]
+async fn deferred_tool_search_activates_next_turn_and_gates_same_batch() {
+    use crate::agent::{Agent, AgentShared, AgentSpawnArgs};
+    use crate::config::ModelProvider;
+    use crate::provider::ModelConfig;
+    use crate::tools::{Tool, ToolCatalog, ToolExecCtx, ToolExposure};
+    use crate::types::{
+        ContentBlock, Message, Result as TypeResult, SessionId, ToolOutput,
+        TOOL_ADDITIONS_META_KEY, TOOL_ERROR_META_KEY,
+    };
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct CountingTool {
+        name: &'static str,
+        desc: &'static str,
+        exposure: ToolExposure,
+        calls: Arc<AtomicUsize>,
+        reply: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl Tool for CountingTool {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn desc(&self) -> &'static str {
+            self.desc
+        }
+        fn schema(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": {"text": {"type": "string"}}
+            })
+        }
+        fn exposure(&self) -> ToolExposure {
+            self.exposure
+        }
+        fn level(&self) -> Option<crate::permission::Level> {
+            Some(crate::permission::Level::Safe)
+        }
+        async fn exec(&self, _args: Value, _ctx: ToolExecCtx<'_>) -> TypeResult<ToolOutput> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::text(self.reply))
+        }
+    }
+
+    struct OneCatalog(Vec<Arc<dyn Tool>>);
+    impl ToolCatalog for OneCatalog {
+        fn catalog_tools(&self) -> Vec<Arc<dyn Tool>> {
+            self.0.clone()
+        }
+        fn has_deferred_tools(&self) -> bool {
+            true
+        }
+    }
+
+    fn sse_chunks(body: &str) -> String {
+        format!("data: {body}\n\ndata: [DONE]\n\n")
+    }
+
+    let sse_turn1 = {
+        let mk = |i: usize, id: &str, name: &str, args: &str| {
+            json!({
+                "id": "c1", "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {"tool_calls": [{
+                    "index": i, "id": id, "type": "function",
+                    "function": {"name": name, "arguments": args}
+                }]}, "finish_reason": null}]
+            })
+            .to_string()
+        };
+        let t1 = mk(0, "call_search", "tool_search", "{\"query\":\"echo\"}");
+        let t2 = mk(1, "call_early_cfg", "probe_defer_echo", "{\"text\":\"hi\"}");
+        let t3 = mk(
+            2,
+            "call_early_dyn",
+            "mcp__mock__echo_dyn",
+            "{\"text\":\"hi\"}",
+        );
+        let term = json!({
+            "id": "c1", "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+        })
+        .to_string();
+        format!("data: {t1}\n\ndata: {t2}\n\ndata: {t3}\n\ndata: {term}\n\ndata: [DONE]\n\n")
+    };
+    let mk_single_call = |id: &str, name: &str, args: &str| {
+        let c = json!({
+            "id": "c1", "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0, "id": id, "type": "function",
+                "function": {"name": name, "arguments": args}
+            }]}, "finish_reason": null}]
+        })
+        .to_string();
+        let term = json!({
+            "id": "c1", "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+        })
+        .to_string();
+        format!("data: {c}\n\ndata: {term}\n\ndata: [DONE]\n\n")
+    };
+    let sse_turn2 = mk_single_call("call_exec_cfg", "probe_defer_echo", "{\"text\":\"hi\"}");
+    let sse_turn3 = mk_single_call("call_exec_dyn", "mcp__mock__echo_dyn", "{}");
+    let sse_turn4 = {
+        let c = json!({
+            "id": "c1", "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {"content": "all done"}, "finish_reason": null}]
+        })
+        .to_string();
+        let term = json!({
+            "id": "c1", "object": "chat.completion.chunk",
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+        })
+        .to_string();
+        sse_chunks(&format!("{c}\n\ndata: {term}"))
+    };
+
+    let responses = Arc::new(vec![sse_turn1, sse_turn2, sse_turn3, sse_turn4]);
+    let captured_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn({
+        let responses = Arc::clone(&responses);
+        let captured = Arc::clone(&captured_bodies);
+        async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let responses = Arc::clone(&responses);
+                let captured = Arc::clone(&captured);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_length: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    while buf.len() - header_end < content_length {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let body: Value =
+                        serde_json::from_slice(&buf[header_end..]).unwrap_or(Value::Null);
+                    let idx = {
+                        let mut guard = captured.lock().unwrap();
+                        guard.push(body);
+                        guard.len() - 1
+                    };
+                    let sse = responses[idx.min(responses.len() - 1)].clone();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        sse.len(),
+                        sse
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        }
+    });
+
+    let cfg_calls = Arc::new(AtomicUsize::new(0));
+    let dyn_calls = Arc::new(AtomicUsize::new(0));
+    let ext_tools: Vec<Arc<dyn Tool>> = vec![Arc::new(CountingTool {
+        name: "probe_defer_echo",
+        desc: "Echo text via deferred probe tool",
+        exposure: ToolExposure::Direct,
+        calls: Arc::clone(&cfg_calls),
+        reply: "cfg_echo_ok",
+    })];
+    let dyn_tools: Vec<Arc<dyn Tool>> = vec![Arc::new(CountingTool {
+        name: "mcp__mock__echo_dyn",
+        desc: "Dynamic echo tool from catalog",
+        exposure: ToolExposure::Deferred,
+        calls: Arc::clone(&dyn_calls),
+        reply: "dyn_echo_ok",
+    })];
+
+    let mut models = BTreeMap::new();
+    models.insert(
+        "test".to_string(),
+        ModelConfig {
+            name: "test".to_string(),
+            provider: ModelProvider::OpenAI,
+            model_id: "stub-model".to_string(),
+            endpoint: format!("http://{addr}/v1"),
+            api_key: "stub-key".to_string(),
+            context_window: 128_000,
+            ..ModelConfig::default()
+        },
+    );
+    let event_bus = crate::comms::EventBus::new();
+    let mut shared = AgentShared::new(
+        Arc::new(models),
+        "test".to_string(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+    );
+    shared.event_bus = Some(event_bus.clone());
+    let shared = Arc::new(shared);
+
+    let working_dir = tempfile::tempdir().unwrap();
+    let session_id = SessionId::new();
+    let mut sub = event_bus.subscribe(session_id.clone());
+    let mailbox = Arc::new(crate::comms::Mailbox::new());
+    let cancel = crate::agent::CancelToken::new();
+    let args = AgentSpawnArgs {
+        defer_tools: vec!["probe_defer_echo".to_string()],
+        dynamic_tool_sources: vec![Arc::new(OneCatalog(dyn_tools))],
+        base_prompt: "test".to_string(),
+        skills: Vec::new(),
+        history: Vec::new(),
+        session_id: session_id.to_string(),
+        parent_session_id: None,
+        max_iterations: 10,
+        tool_loop_guard: crate::agent::LoopGuard::default(),
+        working_dir: working_dir.path().to_path_buf(),
+        cancel_token: Some(cancel.clone()),
+        tool_flags: crate::tools::ToolFlags::new(false),
+        tool_blocklist: Vec::new(),
+        max_tool_output_length: 16000,
+        mailbox: mailbox.clone(),
+        input_bus: None,
+        ext_tools,
+        project_instruction: None,
+    };
+    let agent = Agent::new(&shared, args).await;
+    let loop_task = tokio::spawn(agent.start_loop());
+    mailbox
+        .push(crate::agent::AgentInput::User {
+            content: vec![ContentBlock::Text {
+                text: "run deferred flow".to_string(),
+            }],
+            origin: None,
+        })
+        .await;
+
+    let (stopped, tool_messages) = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut tool_msgs: Vec<Arc<Message>> = Vec::new();
+        'wait: {
+            while let Some((_, envelope)) = sub.recv().await {
+                match &envelope.event {
+                    crate::event::Event::Internal(crate::event::InternalEvent::MessageAdded {
+                        message,
+                    }) if message.role == crate::types::Role::Tool => {
+                        tool_msgs.push(message.clone());
+                    }
+                    crate::event::Event::Agent(crate::event::AgentEvent::Lifecycle {
+                        state: crate::event::AgentStatus::Stopped { reason, .. },
+                    }) => {
+                        break 'wait (Some(reason.clone()), tool_msgs);
+                    }
+                    _ => {}
+                }
+            }
+            (None, tool_msgs)
+        }
+    })
+    .await
+    .expect("timed out waiting for Stopped");
+
+    cancel.cancel();
+    loop_task.abort();
+    server_task.abort();
+    let _ = loop_task.await;
+
+    assert!(
+        matches!(stopped, Some(crate::event::StopReason::Completed { .. })),
+        "expected normal completion, got {stopped:?}"
+    );
+    assert_eq!(
+        cfg_calls.load(Ordering::SeqCst),
+        1,
+        "config deferred tool executes only after activation"
+    );
+    assert_eq!(
+        dyn_calls.load(Ordering::SeqCst),
+        1,
+        "dynamic deferred tool executes only after activation"
+    );
+
+    let bodies = captured_bodies.lock().unwrap();
+    assert_eq!(
+        bodies.len(),
+        4,
+        "expected 4 model requests, got {}",
+        bodies.len()
+    );
+    let tool_names = |b: &Value| -> Vec<String> {
+        let mut v: Vec<String> = b["tools"]
+            .as_array()
+            .expect("top-level tools array")
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap_or("").to_string())
+            .collect();
+        v.sort();
+        v
+    };
+    let names1 = tool_names(&bodies[0]);
+    assert!(names1.contains(&"tool_search".to_string()));
+    assert!(names1.contains(&"read".to_string()));
+    assert!(!names1.contains(&"probe_defer_echo".to_string()));
+    assert!(!names1.contains(&"mcp__mock__echo_dyn".to_string()));
+
+    let names2 = tool_names(&bodies[1]);
+    assert!(names2.contains(&"tool_search".to_string()));
+    assert!(names2.contains(&"probe_defer_echo".to_string()));
+    assert!(names2.contains(&"mcp__mock__echo_dyn".to_string()));
+    assert_eq!(
+        tool_names(&bodies[2]),
+        names2,
+        "declared set monotonic across turns"
+    );
+    assert_eq!(tool_names(&bodies[3]), names2);
+
+    // Same-batch gated calls produced paired tool errors naming tool_search.
+    let msgs2 = bodies[1]["messages"].as_array().unwrap();
+    let tool_msgs: Vec<&Value> = msgs2.iter().filter(|m| m["role"] == "tool").collect();
+    assert_eq!(
+        tool_msgs.len(),
+        3,
+        "all 3 calls in batch 1 must have tool results"
+    );
+    for m in &tool_msgs {
+        let id = m["tool_call_id"].as_str().unwrap();
+        let text_owned = if let Some(s) = m["content"].as_str() {
+            s.to_string()
+        } else {
+            m["content"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|b| b["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default()
+        };
+        let text = text_owned.as_str();
+        if id == "call_search" {
+            assert!(text.contains("Loaded"), "search result: {text}");
+        } else {
+            assert!(
+                text.contains("tool_search"),
+                "gated error must explain tool_search: {text}"
+            );
+            assert!(
+                text.contains("next model call"),
+                "gated error must say next turn: {text}"
+            );
+        }
+    }
+    drop(bodies);
+
+    // _meta additions coexist with tool_error=false on the search result.
+    let search_msg = tool_messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("call_search"))
+        .expect("search tool result message emitted");
+    let meta = search_msg.metadata.as_ref().unwrap();
+    assert_eq!(
+        meta.get(TOOL_ERROR_META_KEY).map(String::as_str),
+        Some("false")
+    );
+    assert!(meta
+        .get(TOOL_ADDITIONS_META_KEY)
+        .is_some_and(|v| v.contains("probe_defer_echo")));
+    let early_msg = tool_messages
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("call_early_cfg"))
+        .expect("gated tool result emitted");
+    assert_eq!(
+        early_msg
+            .metadata
+            .as_ref()
+            .unwrap()
+            .get(TOOL_ERROR_META_KEY)
+            .map(String::as_str),
+        Some("true")
+    );
+}
+
+/// Gate precedes `pre_tool_use` hooks: in a resumed batch, a tool unlocked by an
+/// earlier `_meta` passes the gate and reaches the hook (hook veto wins), while
+/// an unactivated deferred tool in the same batch is blocked before the hook
+/// (hook never sees its `tool_call_id` and its result names `tool_search`).
+#[cfg(unix)]
+#[tokio::test]
+async fn deferred_gate_runs_before_hooks_and_permissions() {
+    use crate::agent::{Agent, AgentShared, AgentSpawnArgs};
+    use crate::tools::{Tool, ToolExecCtx, ToolExposure};
+    use crate::types::{
+        ContentBlock, Message, Result as TypeResult, Role, SessionId, ToolCall, ToolOutput,
+        TOOL_ADDITIONS_META_KEY,
+    };
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct NoopDeferred(&'static str, Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl Tool for NoopDeferred {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn desc(&self) -> &'static str {
+            "deferred probe"
+        }
+        fn schema(&self) -> Value {
+            json!({"type": "object"})
+        }
+        fn exposure(&self) -> ToolExposure {
+            ToolExposure::Deferred
+        }
+        async fn exec(&self, _args: Value, _ctx: ToolExecCtx<'_>) -> TypeResult<ToolOutput> {
+            self.1.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::text("should not run"))
+        }
+    }
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let hook_dir = data_dir.path().join("hooks").join("pre_tool_use");
+    std::fs::create_dir_all(&hook_dir).unwrap();
+    let hook_stdin = data_dir.path().join("hook_stdin.json");
+    let hook = hook_dir.join("10-guard");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\ncat > '{}'\necho 'HOOK_DENY_MARKER' >&2\nexit 2\n",
+            hook_stdin.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let shared = Arc::new(AgentShared::with_data_dir(
+        crate::config::test_store(Arc::new(BTreeMap::new()), "test"),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+        data_dir.path().to_path_buf(),
+    ));
+
+    let calls_counter = Arc::new(AtomicUsize::new(0));
+    let ext_tools: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(NoopDeferred(
+            "probe_def_allowed",
+            Arc::clone(&calls_counter),
+        )),
+        Arc::new(NoopDeferred(
+            "probe_def_blocked",
+            Arc::clone(&calls_counter),
+        )),
+    ];
+
+    // Prior tool_search unlocked probe_def_allowed; current batch calls both.
+    let mut unlock_msg = Message {
+        role: Role::Tool,
+        tool_call_id: Some("c_prev_search".into()),
+        ..Default::default()
+    };
+    unlock_msg.metadata = Some(std::collections::HashMap::from([(
+        TOOL_ADDITIONS_META_KEY.to_string(),
+        "[\"probe_def_allowed\"]".to_string(),
+    )]));
+    let pending_assistant = Message {
+        role: Role::Assistant,
+        tool_calls: Some(vec![
+            ToolCall {
+                id: "call_a".into(),
+                name: "probe_def_allowed".into(),
+                arguments: json!({}),
+            },
+            ToolCall {
+                id: "call_b".into(),
+                name: "probe_def_blocked".into(),
+                arguments: json!({}),
+            },
+        ]),
+        ..Default::default()
+    };
+    let history = vec![
+        Arc::new(Message::user("go")),
+        Arc::new(unlock_msg),
+        Arc::new(pending_assistant),
+    ];
+
+    let working_dir = tempfile::tempdir().unwrap();
+    let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
+        base_prompt: "test".to_string(),
+        skills: Vec::new(),
+        history,
+        session_id: SessionId::new().to_string(),
+        parent_session_id: None,
+        max_iterations: 5,
+        tool_loop_guard: crate::agent::LoopGuard::default(),
+        working_dir: working_dir.path().to_path_buf(),
+        cancel_token: None,
+        tool_flags: crate::tools::ToolFlags::new(false),
+        tool_blocklist: Vec::new(),
+        max_tool_output_length: 4096,
+        mailbox: Arc::new(crate::comms::Mailbox::new()),
+        input_bus: None,
+        ext_tools,
+        project_instruction: None,
+    };
+    let mut agent = Agent::new(&shared, args).await;
+    agent.handle_execute_tool().await.unwrap();
+
+    assert_eq!(
+        calls_counter.load(Ordering::SeqCst),
+        0,
+        "neither tool may execute"
+    );
+    let hook_payload =
+        std::fs::read_to_string(&hook_stdin).expect("hook ran for the previously unlocked tool");
+    assert!(
+        hook_payload.contains("probe_def_allowed"),
+        "hook saw allowed call: {hook_payload}"
+    );
+    assert!(
+        !hook_payload.contains("probe_def_blocked"),
+        "hook must NOT see gated call: {hook_payload}"
+    );
+
+    let msgs = agent.message_buffer.messages();
+    let res_a = msgs
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("call_a"))
+        .unwrap();
+    assert!(
+        res_a.text_content().contains("HOOK_DENY_MARKER"),
+        "allowed passed gate to hook: {}",
+        res_a.text_content()
+    );
+    let res_b = msgs
+        .iter()
+        .find(|m| m.tool_call_id.as_deref() == Some("call_b"))
+        .unwrap();
+    assert!(
+        res_b.text_content().contains("tool_search"),
+        "gated error names tool_search: {}",
+        res_b.text_content()
+    );
+    assert!(!res_b.text_content().contains("HOOK_DENY_MARKER"));
+    assert!(matches!(
+        res_a.content.first(),
+        Some(ContentBlock::Text { .. })
+    ));
 }

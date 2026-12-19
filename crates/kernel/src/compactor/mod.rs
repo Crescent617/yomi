@@ -544,7 +544,13 @@ impl Compactor {
         // Store a continuation instruction with the durable summary so the next
         // normal turn resumes the unfinished task instead of acknowledging the
         // compaction event.
-        let summary = Message::user(build_continuation_summary(&summary_text, &recovery));
+        let mut summary = Message::user(build_continuation_summary(&summary_text, &recovery));
+        // Carry unlocked deferred tool names on the summary `_meta`: original
+        // `tool_search` results outside `recent` are dropped, and folding after
+        // compaction must yield the same unlocked set as before.
+        let unlocked =
+            crate::tools::exposure::unlocked_tool_names(messages.iter().map(|m| m.as_ref()));
+        crate::tools::exposure::attach_unlocks_to_message(&mut summary, &unlocked);
         // Reconstruct: summary + recent (system_msgs NOT included)
         let mut result: Vec<Arc<Message>> =
             std::iter::once(Arc::new(summary)).chain(recent).collect();

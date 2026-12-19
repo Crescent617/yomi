@@ -120,6 +120,9 @@ pub struct Agent {
     tool_loop_guard: super::LoopGuard,
     // Tool registry - each agent has its own set of tools
     tool_registry: crate::tools::ToolRegistry,
+    tool_exposure_policy: crate::tools::exposure::ToolExposurePolicy,
+    tool_blocklist: Vec<String>,
+    dynamic_tool_sources: Vec<Arc<dyn crate::tools::ToolCatalog>>,
     // Permission checker for tool execution
     permission_checker: Option<Arc<Checker>>,
     // Working directory for tool execution
@@ -185,6 +188,41 @@ impl Agent {
             })),
         );
 
+        let mut dynamic_tool_sources: Vec<Arc<dyn crate::tools::ToolCatalog>> =
+            shared.tool_catalogs.clone();
+        for src in &args.dynamic_tool_sources {
+            if !dynamic_tool_sources.iter().any(|e| Arc::ptr_eq(e, src)) {
+                dynamic_tool_sources.push(Arc::clone(src));
+            }
+        }
+        let tool_blocklist = args.tool_blocklist.clone();
+        let defer_tools = if args.defer_tools.is_empty() {
+            shared.snapshot().agent.defer_tools.clone()
+        } else {
+            args.defer_tools.clone()
+        };
+        let enable_tool_search_cfg = shared.snapshot().agent.enable_tool_search;
+
+        let shared = shared.clone();
+        let base_registry = ToolRegistry::assemble(
+            &ToolRegistryConfig {
+                shared: &shared,
+                event_bus: &event_bus,
+                session_id: &args.session_id,
+                input_bus: args.input_bus.as_ref(),
+                tool_blocklist: tool_blocklist.clone(),
+                flags: args.tool_flags,
+            },
+            args.ext_tools.clone(),
+        );
+        let session_tools = crate::tools::tool_search::build_session_tools(
+            base_registry,
+            &tool_blocklist,
+            &defer_tools,
+            enable_tool_search_cfg,
+            dynamic_tool_sources.clone(),
+        );
+
         let system_prompt = SystemPromptBuilder::new()
             .base_prompt(&args.base_prompt)
             .with_skills(&args.skills)
@@ -192,6 +230,7 @@ impl Agent {
             .with_session_id(&args.session_id)
             .with_project_instruction(args.project_instruction.as_deref())
             .with_data_dir(&shared.data_dir)
+            .with_tool_namespaces(session_tools.namespaces)
             .build()
             .await;
 
@@ -200,19 +239,12 @@ impl Agent {
         messages.extend(args.history.into_iter().filter(|m| m.role != Role::System));
         let message_buffer = MessageBuffer::from_arc_messages(&messages);
 
-        let shared = shared.clone();
-
-        let tool_registry = ToolRegistry::assemble(
-            &ToolRegistryConfig {
-                shared: &shared,
-                event_bus: &event_bus,
-                session_id: &args.session_id,
-                input_bus: args.input_bus.as_ref(),
-                tool_blocklist: args.tool_blocklist.clone(),
-                flags: args.tool_flags,
-            },
-            args.ext_tools,
-        );
+        let crate::tools::tool_search::SessionToolSet {
+            registry: tool_registry,
+            policy: tool_exposure_policy,
+            sources: dynamic_tool_sources,
+            namespaces: _,
+        } = session_tools;
 
         let permission_checker = shared
             .permission_state
@@ -245,6 +277,9 @@ impl Agent {
             max_iterations: args.max_iterations,
             tool_loop_guard: args.tool_loop_guard,
             tool_registry,
+            tool_exposure_policy,
+            tool_blocklist,
+            dynamic_tool_sources,
             permission_checker,
             working_dir: args.working_dir,
             mailbox,
@@ -1213,6 +1248,18 @@ impl Agent {
         }
     }
 
+    pub(crate) fn sync_dynamic_tools(&mut self) {
+        for source in &self.dynamic_tool_sources {
+            self.tool_registry
+                .sync_catalog_add_only(source.catalog_tools(), &self.tool_blocklist);
+        }
+    }
+
+    pub(crate) fn current_declared_tools(&self) -> Vec<Arc<crate::types::ToolDefinition>> {
+        self.tool_exposure_policy
+            .declared_definitions_for_messages(&self.tool_registry, self.message_buffer.messages())
+    }
+
     async fn handle_streaming(&mut self) -> Result<(), AgentError> {
         // Resolve current model for this session (cached in self.current_provider / current_model_config)
         let (provider, model_config) = self.resolve_model().await?;
@@ -1226,7 +1273,7 @@ impl Agent {
         }
 
         // 2. Prepare streaming
-        let tools = self.tool_registry.definitions();
+        self.sync_dynamic_tools();
         tracing::debug!(
             "iteration {}/{}",
             self.context.iteration_count(),
@@ -1248,6 +1295,8 @@ impl Agent {
             .into_iter()
             .filter(|m| !matches!(m.role, Role::Internal))
             .collect();
+
+        let tools = self.current_declared_tools();
 
         let request_config =
             crate::provider::resolve_request_config(&provider_messages, &tools, &model_config)
@@ -1474,6 +1523,7 @@ impl Agent {
                 return Err(CompactError::Failed(error));
             }
         };
+        self.sync_dynamic_tools();
         let Some(compactor) = self.shared.compactor.as_ref() else {
             let error = "No compactor configured".to_string();
             self.emit_compaction_event(false);
@@ -1482,7 +1532,7 @@ impl Agent {
             return Err(CompactError::Failed(error));
         };
         let old_count = self.message_buffer.len();
-        let tools = self.tool_registry.definitions();
+        let tools = self.current_declared_tools();
         self.run_pre_compact_hook(trigger, compactor, &tools, &model_config)
             .await;
 
@@ -1716,10 +1766,11 @@ impl Agent {
         provider: &Arc<dyn crate::provider::Provider>,
         model_config: &crate::provider::ModelConfig,
     ) -> Result<bool, AgentError> {
+        self.sync_dynamic_tools();
         let Some(compactor) = self.shared.compactor.as_ref() else {
             return Ok(false); // No compactor configured, skip
         };
-        let tools = self.tool_registry.definitions();
+        let tools = self.current_declared_tools();
         // Pre-check so quiet turns do not flash Compacting state; auto_compact
         // re-evaluates the threshold and then honors the micro-compaction
         // config before falling back to a full summary.
