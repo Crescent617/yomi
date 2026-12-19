@@ -16,7 +16,9 @@
 //! or fallback pair), and a multi-line tail of the assistant's current text
 //! ("whisper") inside one expanded collapsible panel; a rotating placeholder
 //! fills the fresh card until the first tool, text, or phase detail arrives,
-//! and idle phase titles rotate for fun. The stats line rides the panel
+//! and idle phase titles rotate for fun. Header `subtitle` (current tool
+//! summary) and `text_tag_list` (model, context usage percent) are
+//! human-only: cross-bot text extraction reads only the title. The stats line rides the panel
 //! title and shows real usage once reported (providers only emit it at
 //! response end); a live output estimate (`out ~z`), accumulated across
 //! the whole run, stands in mid-stream.
@@ -81,6 +83,11 @@ const STATUS_TEXT_MAX_CHARS: usize = 200;
 /// error / fallback pair) shown inside the collapsible panel — never in the
 /// header, which other bots read back via `extract_card_text`.
 const STATUS_DETAIL_MAX_CHARS: usize = 120;
+/// Budget (before the `…` suffix) for the header `plain_text` subtitle
+/// showing the current tool's argument summary (human-only, one line).
+const SUBTITLE_MAX_CHARS: usize = 95;
+/// Budget (before the `…` suffix) for the model `text_tag` label.
+const MODEL_TAG_MAX_CHARS: usize = 23;
 /// Fresh-card placeholder lines (no tools or text yet): a random -ing
 /// verb, plain text (the title already carries the fun/emoji).
 const IDLE_PLACEHOLDERS: &[&str] = &[
@@ -156,6 +163,75 @@ fn phase_title(s: &ObsCardState) -> String {
     }
 }
 
+/// Header theme color by phase: running phases stay blue; informative
+/// stages get semantic colors (retry orange, error red, fallback turquoise,
+/// compact purple). Theme color is not part of `extract_card_text`.
+fn header_template(phase: &Phase) -> &'static str {
+    let Phase::Text(label) = phase else {
+        return "blue";
+    };
+    if label.starts_with("🔁 Retrying") {
+        "orange"
+    } else if label.starts_with("⚠️ Error") {
+        "red"
+    } else if label.starts_with("↪️ Fallback") {
+        "turquoise"
+    } else if label.starts_with("📦 Compacting") {
+        "purple"
+    } else {
+        "blue"
+    }
+}
+
+/// One-line `plain_text` subtitle for the most recently started running
+/// tool's argument summary. `plain_text` keeps shell characters (`2>&1`, `<`)
+/// literal without markdown escaping; never read by `extract_card_text`.
+fn header_subtitle(s: &ObsCardState) -> Option<String> {
+    let (tool_id, _) = s.running_tools.last()?;
+    let summary = s.trace.tool_arg_summary(tool_id)?;
+    Some(truncate_by_chars(summary, SUBTITLE_MAX_CHARS, "…"))
+}
+
+/// Live card header: clean stage title + stage color, plus human-only
+/// `subtitle` and `text_tag_list` metadata. `extract_card_text` reads only
+/// `title.content`, so subtitle and tags never reach other bots.
+fn header_json(s: &ObsCardState) -> serde_json::Value {
+    let mut header = json!({
+        "title": { "tag": "plain_text", "content": phase_title(s) },
+        "template": header_template(&s.phase),
+        "padding": "4px 12px 4px 12px",
+    });
+    if let Some(subtitle) = header_subtitle(s) {
+        header["subtitle"] = json!({ "tag": "plain_text", "content": subtitle });
+    }
+    let mut tags = Vec::new();
+    if let Some(model) = s.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        tags.push(json!({
+            "tag": "text_tag",
+            "text": { "tag": "plain_text", "content": truncate_by_chars(model, MODEL_TAG_MAX_CHARS, "…") },
+            "color": "neutral",
+        }));
+    }
+    if let Some(pct) = s.ctx_pct {
+        let color = if pct >= 85 {
+            "red"
+        } else if pct >= 60 {
+            "orange"
+        } else {
+            "blue"
+        };
+        tags.push(json!({
+            "tag": "text_tag",
+            "text": { "tag": "plain_text", "content": format!("ctx {pct}%") },
+            "color": color,
+        }));
+    }
+    if !tags.is_empty() {
+        header["text_tag_list"] = json!(tags);
+    }
+    header
+}
+
 /// Per-session live status card state.
 struct ObsCardState {
     status_msg_id: String,
@@ -175,8 +251,9 @@ struct ObsCardState {
     running_tools: Vec<(String, String)>,
     /// The full run trace shown live on the status card.
     trace: reply::RunReplyBuffer,
-    /// The session's model key, shown in the stats line; set by the hub
-    /// forwarder at the run's first `Running` (absent when unknown).
+    /// The session's model key, shown in the header model tag and stats
+    /// line; set by the hub forwarder at the run's first `Running` (absent
+    /// when unknown).
     model: Option<String>,
     /// Live tail of the assistant's in-progress text output ("whisper") —
     /// the one piece of not-yet-finished content on the card. Completed
@@ -195,6 +272,9 @@ struct ObsCardState {
     /// at `ModelEvent::End`; the run total grows monotonically.
     out_run_tokens: u32,
     token_footer: Option<String>,
+    /// Real context-window usage percent (`None` until a `TokenUsage` with a
+    /// known non-zero window arrives); drives the header `ctx` tag.
+    ctx_pct: Option<u32>,
     last_patch_at: Instant,
     /// Set when the materialize send failed — no more attempts this run
     /// (card APIs are best-effort; don't storm a struggling API endpoint).
@@ -237,6 +317,7 @@ impl ObsCardState {
             out_json_bytes: 0,
             out_run_tokens: 0,
             token_footer: None,
+            ctx_pct: None,
             last_patch_at: now,
             send_failed: false,
             patch_failures: 0,
@@ -280,8 +361,9 @@ impl ObsCardState {
         }
     }
 
-    /// The session's model key: shown on the live stats line and mirrored
-    /// into the trace buffer so the terminal trace title carries it too.
+    /// The session's model key: shown in the header model tag and live
+    /// stats line and mirrored into the trace buffer so the terminal trace
+    /// title carries it too.
     fn assign_model(&mut self, model: String) {
         self.trace.set_model(model.clone());
         self.model = Some(model);
@@ -473,7 +555,8 @@ impl ObsTracker {
         self.states.contains_key(session_id)
     }
 
-    /// Set the model name shown in the status card's stats line. With a
+    /// Set the model name shown in the status card's header tag and stats
+    /// line. With a
     /// live state the field updates in place (the next PATCH picks it
     /// up); before materialization the name is stashed and consumed when
     /// the first `Running` materializes the state.
@@ -759,6 +842,7 @@ impl ObsTracker {
                 );
                 self.update_running(session_id, |s| {
                     s.token_footer = Some(reply::ctx_footer(total, window));
+                    s.ctx_pct = (window > 0).then(|| reply::ctx_percent(total, window));
                     s.trace.set_ctx_footer(total, window);
                     s.trace.add_usage(&msg_id, prompt, completion);
                     // Real usage now covers this response's output: zero
@@ -1315,8 +1399,7 @@ fn render_running(s: &ObsCardState, sid: &SessionId) -> String {
             placeholder
         };
         return card_json_elements(
-            "blue",
-            &phase_title(s),
+            s,
             &[
                 json!({ "tag": "markdown", "text_size": "notation", "content": body }),
                 stop_button_row(sid),
@@ -1370,7 +1453,7 @@ fn render_running(s: &ObsCardState, sid: &SessionId) -> String {
         )]
     };
     elements.push(stop_button_row(sid));
-    card_json_elements("blue", &phase_title(s), &elements)
+    card_json_elements(s, &elements)
 }
 
 /// Bottom-right `Stop` button row on the live card: a small bordered
@@ -1509,16 +1592,12 @@ fn render_compact_terminal(s: &ObsCardState, summary: &str, is_error: bool) -> S
     .to_string()
 }
 
-fn card_json_elements(template: &str, title: &str, elements: &[serde_json::Value]) -> String {
+fn card_json_elements(s: &ObsCardState, elements: &[serde_json::Value]) -> String {
     // Default card width (600px, same as the reply card) — not the narrow
     // compact layout. Slim header/body padding, 12px notation text.
     json!({
         "schema": "2.0",
-        "header": {
-            "title": { "tag": "plain_text", "content": title },
-            "template": template,
-            "padding": "4px 12px 4px 12px",
-        },
+        "header": header_json(s),
         "body": {
             "padding": "8px 12px 8px 12px",
             "elements": elements,
