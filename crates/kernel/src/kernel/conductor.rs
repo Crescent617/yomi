@@ -1181,6 +1181,7 @@ impl Conductor {
                 &ctx.cfg.agent.defer_tools,
                 ctx.base_clone.tool_catalogs.clone(),
             );
+            let defer_active = session_tools.defer_active;
             let system_prompt = crate::prompt::SystemPromptBuilder::new()
                 .base_prompt(&ctx.base_prompt)
                 .with_skills(&ctx.skills)
@@ -1204,6 +1205,11 @@ impl Conductor {
                 .resolve_model(&sid)
                 .await
                 .map_err(|e| format!("Model resolution failed: {e}"))?;
+            let mut model_config = (*model_config).clone();
+            model_config.tool_support = crate::provider::tool_mode::session_tool_support(
+                model_config.tool_support,
+                defer_active,
+            );
             let request_config =
                 crate::provider::resolve_request_config(&messages, &tools, &model_config)
                     .map_err(|e| e.to_string())?;
