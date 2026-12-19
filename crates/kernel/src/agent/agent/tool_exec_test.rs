@@ -187,6 +187,8 @@ async fn cancel_persists_cancelled_results_for_unfinished_calls() {
     ));
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -339,6 +341,8 @@ async fn closed_out_history_does_not_re_execute_batch() {
         ));
         let working_dir = tempfile::tempdir().unwrap();
         let args = AgentSpawnArgs {
+            defer_tools: Vec::new(),
+            dynamic_tool_sources: Vec::new(),
             base_prompt: "test".to_string(),
             skills: Vec::new(),
             history,
@@ -441,6 +445,8 @@ async fn identical_call_loop_warns_then_breaks_turn() {
     ));
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -571,6 +577,8 @@ async fn fresh_results_do_not_trip_the_guard() {
     ));
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -672,6 +680,8 @@ mod dispatch {
         ));
         let working_dir = tempfile::tempdir().unwrap();
         let args = AgentSpawnArgs {
+            defer_tools: Vec::new(),
+            dynamic_tool_sources: Vec::new(),
             base_prompt: "test".to_string(),
             skills: Vec::new(),
             history: Vec::new(),

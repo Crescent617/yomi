@@ -56,6 +56,7 @@ async fn tool_result_image_stays_within_provider_cap() {
 async fn tool_result_small_image_and_remote_url_untouched() {
     let small = to_data_url("image/png", &noisy_png(16, 16));
     let output = ToolOutput {
+        metadata: None,
         contents: vec![
             ToolOutputBlock::Image {
                 url: small.clone(),
@@ -325,6 +326,7 @@ async fn spill_write_failure_falls_back_to_plain_truncation() {
 #[test]
 fn multi_block_without_spill_respects_total_budget() {
     let output = ToolOutput {
+        metadata: None,
         contents: vec![
             ToolOutputBlock::Text {
                 text: format!("FIRST{}", "a".repeat(600)),
@@ -353,6 +355,7 @@ fn multi_block_without_spill_respects_total_budget() {
 async fn multi_block_text_with_image_spills_combined_text_once() {
     let data_dir = tempfile::tempdir().unwrap();
     let output = ToolOutput {
+        metadata: None,
         contents: vec![
             ToolOutputBlock::Text {
                 text: format!("FIRST{}", "a".repeat(600)),

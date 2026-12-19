@@ -237,6 +237,8 @@ async fn repeated_token_usage_events_are_recorded_once() {
 
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -301,6 +303,8 @@ async fn handle_clear_keeps_system_prompt() {
 
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "BASE_PROMPT_MARKER".to_string(),
         skills: Vec::new(),
         history: vec![
@@ -363,6 +367,8 @@ async fn agent_new_injects_project_instruction_into_system_prompt() {
     ));
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "BASE".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -422,6 +428,8 @@ async fn apply_compacted_messages_keeps_system_prompt() {
 
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "BASE_PROMPT_MARKER".to_string(),
         skills: Vec::new(),
         history: vec![
@@ -498,6 +506,8 @@ async fn force_full_compact_emits_event_bracket_on_early_failure() {
     let working_dir = tempfile::tempdir().unwrap();
     let session_id = SessionId::new();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -598,6 +608,8 @@ async fn compaction_result_emits_compacted_outcome() {
     let working_dir = tempfile::tempdir().unwrap();
     let session_id = SessionId::new();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -683,6 +695,8 @@ async fn cancelled_agent_exits_loop() {
 
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -804,6 +818,8 @@ async fn retrying_event_carries_retry_after_wait() {
     let working_dir = tempfile::tempdir().unwrap();
     let session_id = SessionId::new();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -933,6 +949,8 @@ async fn interrupted_marker_closes_pending_tool_batch() {
 
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history,
@@ -1052,6 +1070,8 @@ async fn pre_tool_use_hook_denies_tool_call() {
 
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history,
@@ -1142,6 +1162,8 @@ mod rewind_tests {
 
         let session_id = SessionId::new().to_string();
         let args = AgentSpawnArgs {
+            defer_tools: Vec::new(),
+            dynamic_tool_sources: Vec::new(),
             base_prompt: "test".to_string(),
             skills: Vec::new(),
             history,
@@ -1447,6 +1469,8 @@ async fn empty_completion_is_not_persisted_and_fails_turn_cleanly() {
     let working_dir = tempfile::tempdir().unwrap();
     let session_id = SessionId::new();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -1555,6 +1579,8 @@ async fn stopped_event_carries_turn_origin() {
     let mut sub = event_bus.subscribe(session_id.clone());
     let mailbox = Arc::new(crate::comms::Mailbox::new());
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -1696,6 +1722,8 @@ async fn ext_tools_merge_shadow_and_blocklist() {
 
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -1761,6 +1789,8 @@ async fn interrupted_marker_user_cancel_stays_off_direct_store_write() {
 
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -1842,6 +1872,8 @@ async fn interrupted_marker_user_cancel_is_published_to_bus() {
     let working_dir = tempfile::tempdir().unwrap();
     let session_id = SessionId::new().to_string();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -1954,6 +1986,8 @@ async fn build_turn_hook_agent(session_id: &str) -> TurnHookHarness {
     shared.event_bus = Some(event_bus.clone());
     let shared = Arc::new(shared);
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -2411,6 +2445,8 @@ async fn loop_max_iterations_winds_down_visibly_without_turn_hooks() {
     let mailbox = Arc::new(crate::comms::Mailbox::new());
     let cancel = CancelToken::default();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -2566,6 +2602,8 @@ async fn retry_budget_exhaustion_fails_the_turn() {
 
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -2676,6 +2714,8 @@ async fn pre_compact_hook_fires_before_auto_compaction() {
     ));
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: vec![Arc::new(Message::user("x".repeat(60_000)))],
@@ -2835,6 +2875,8 @@ async fn pre_compact_manual_payload_threshold_gate_and_cancel() {
     ));
     let working_dir = tempfile::tempdir().unwrap();
     let spawn_args = |history| AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history,
@@ -2975,6 +3017,8 @@ async fn pre_compact_cancel_during_auto_compaction_unwinds_once() {
         ));
         let working_dir = tempfile::tempdir().unwrap();
         let args = AgentSpawnArgs {
+            defer_tools: Vec::new(),
+            dynamic_tool_sources: Vec::new(),
             base_prompt: "test".to_string(),
             skills: Vec::new(),
             history: vec![Arc::new(Message::user("x".repeat(60_000)))],
@@ -3130,6 +3174,8 @@ async fn pre_compact_cancel_during_overflow_recovery_is_not_failed() {
     ));
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: vec![Arc::new(Message::user("short request"))],
@@ -3217,6 +3263,8 @@ async fn closed_task_input_is_dropped_without_starting_turn() {
     let mailbox = Arc::new(crate::comms::Mailbox::new());
     let cancel = CancelToken::default();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -3333,6 +3381,8 @@ async fn cancel_while_turn_started_blocked_targets_claimed_origin() {
     let mailbox = Arc::new(crate::comms::Mailbox::new());
     let cancel = CancelToken::default();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -3447,6 +3497,8 @@ async fn active_turn_claimed_at_survives_seq_writeback_and_resets_for_next_turn(
         data_dir.path().to_path_buf(),
     ));
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -3651,6 +3703,8 @@ async fn max_tokens_truncated_tool_call_is_dropped_and_auto_continues() {
     ));
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: vec![Arc::new(Message::user("写入文件"))],
@@ -3853,6 +3907,8 @@ async fn anthropic_max_tokens_truncated_tool_use_auto_continues_once() {
     ));
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: vec![Arc::new(Message::user("写文件"))],
@@ -4036,6 +4092,8 @@ async fn max_tokens_thinking_only_partial_tool_does_not_persist_empty_assistant(
     ));
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        dynamic_tool_sources: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: vec![Arc::new(Message::user("想个任务"))],
