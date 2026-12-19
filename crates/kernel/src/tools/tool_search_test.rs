@@ -127,7 +127,7 @@ async fn search_uses_live_catalog_and_validates_input() {
 }
 
 #[test]
-fn gate_excludes_current_batch_tool_calls() {
+fn gate_requires_meta_unlock_not_prior_tool_calls() {
     let mut reg = ToolRegistry::new();
     reg.register(FakeMcpTool {
         name: "mcp__mock__echo_text",

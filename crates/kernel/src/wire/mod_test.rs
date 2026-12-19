@@ -307,12 +307,8 @@ fn mcp_req_methods_snake_case_round_trip() {
         assert_eq!(serde_json::from_str::<ReqMethod>(&json).unwrap(), method);
     }
 
-    let none_name: ReqMethod =
-        serde_json::from_str(r#"{"mcp_reconnect":{}}"#).unwrap();
-    assert_eq!(
-        none_name,
-        ReqMethod::McpReconnect { name: None }
-    );
+    let none_name: ReqMethod = serde_json::from_str(r#"{"mcp_reconnect":{}}"#).unwrap();
+    assert_eq!(none_name, ReqMethod::McpReconnect { name: None });
 }
 
 #[test]

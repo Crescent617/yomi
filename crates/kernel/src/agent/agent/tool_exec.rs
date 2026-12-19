@@ -229,9 +229,10 @@ impl Agent {
         // declared set (deferred and not yet unlocked, or unlocked only by a
         // `tool_search` in this same batch) never reach hooks, permission
         // prompts or execution. Results still pair with every tool_call.
-        // Compute from current buffer before any result of this batch lands
-        // (`gate_declared_names` also excludes this batch's own `tool_calls`
-        // from `called`), so dynamic registrations and rewinds are reflected.
+        // Compute from current buffer before any result of this batch lands;
+        // only persisted `_meta` unlocks count, so this batch's own `tool_calls`
+        // cannot authorize deferred calls. Dynamic registrations and rewinds
+        // are reflected because nothing is cached across turns.
         let gate_declared = crate::tools::tool_search::gate_declared_names(
             &self.tool_exposure_policy,
             &self.tool_registry,

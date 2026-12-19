@@ -856,10 +856,7 @@ impl KernelApi for RemoteKernel {
         Ok(serde_json::from_value(value)?)
     }
 
-    async fn mcp_reconnect(
-        &self,
-        name: Option<String>,
-    ) -> Result<crate::wire::mcp::McpListResult> {
+    async fn mcp_reconnect(&self, name: Option<String>) -> Result<crate::wire::mcp::McpListResult> {
         self.ensure_connected().await?;
         let value = self
             .call_raw_with_timeout(ReqMethod::McpReconnect { name }, self.reload_timeout)

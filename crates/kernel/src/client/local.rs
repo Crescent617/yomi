@@ -503,10 +503,7 @@ impl KernelApi for Kernel {
         Self::mcp_test_rpc(self, name).await
     }
 
-    async fn mcp_reconnect(
-        &self,
-        name: Option<String>,
-    ) -> Result<crate::wire::mcp::McpListResult> {
+    async fn mcp_reconnect(&self, name: Option<String>) -> Result<crate::wire::mcp::McpListResult> {
         Self::mcp_reconnect_rpc(self, name).await
     }
 

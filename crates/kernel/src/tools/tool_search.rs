@@ -66,32 +66,16 @@ pub fn build_session_tools(
     }
 }
 
-/// Fold `declared` names for gating an in-flight tool batch. Excludes the
-/// trailing pending assistant message's own `tool_calls` from `called` so a
-/// deferred tool called in that batch cannot justify its own execution.
+/// Declared names for the execution gate, folded from `_meta` unlocks only.
+/// `assistant.tool_calls` never grants access: neither a pending batch nor an
+/// earlier gated call can self-authorize a deferred tool.
 pub fn gate_declared_names(
     policy: &ToolExposurePolicy,
     registry: &ToolRegistry,
     messages: &[Arc<crate::types::Message>],
 ) -> BTreeSet<String> {
-    use crate::types::Role;
-    let mut end = messages.len();
-    for (i, m) in messages.iter().enumerate().rev() {
-        if m.role == Role::User {
-            break;
-        }
-        if m.role == Role::Assistant
-            && m.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty())
-            && !messages[i + 1..].iter().any(|n| n.role == Role::User)
-        {
-            end = i;
-            break;
-        }
-    }
-    let unlocked = super::exposure::unlocked_tool_names(messages[..end].iter().map(|m| m.as_ref()));
-    let called = super::exposure::called_tool_names(messages[..end].iter().map(|m| m.as_ref()));
     policy
-        .declared_definitions(registry, &unlocked, &called)
+        .declared_definitions_for_messages(registry, messages)
         .into_iter()
         .map(|d| d.name.clone())
         .collect()

@@ -45,23 +45,6 @@ where
     out
 }
 
-/// Fold tool names called by assistant `tool_calls` (keeps historically called
-/// deferred tools declared even after older context was trimmed).
-pub fn called_tool_names<'a, I>(messages: I) -> BTreeSet<String>
-where
-    I: IntoIterator<Item = &'a Message>,
-{
-    let mut out = BTreeSet::new();
-    for m in messages {
-        if let Some(calls) = &m.tool_calls {
-            for call in calls {
-                out.insert(call.name.clone());
-            }
-        }
-    }
-    out
-}
-
 /// Attach still-unlocked tool names to a compaction summary's `_meta`.
 pub fn attach_unlocks_to_message(message: &mut Message, unlocked: &BTreeSet<String>) {
     if unlocked.is_empty() {
@@ -126,19 +109,14 @@ impl ToolExposurePolicy {
     }
 
     /// Whether a registered tool is declared given folded session state.
-    pub fn is_declared(
-        &self,
-        tool: &dyn Tool,
-        unlocked: &BTreeSet<String>,
-        called: &BTreeSet<String>,
-    ) -> bool {
+    pub fn is_declared(&self, tool: &dyn Tool, unlocked: &BTreeSet<String>) -> bool {
         let name = tool.name();
         if !passes_blocklist(name, &self.blocklist) {
             return false;
         }
         match self.exposure_of(tool) {
             ToolExposure::Direct => true,
-            ToolExposure::Deferred => unlocked.contains(name) || called.contains(name),
+            ToolExposure::Deferred => unlocked.contains(name),
             ToolExposure::Hidden => false,
         }
     }
@@ -148,12 +126,11 @@ impl ToolExposurePolicy {
         &self,
         registry: &ToolRegistry,
         unlocked: &BTreeSet<String>,
-        called: &BTreeSet<String>,
     ) -> Vec<Arc<ToolDefinition>> {
         let mut defs: Vec<_> = registry
             .tool_snapshot()
             .into_iter()
-            .filter(|t| self.is_declared(t.as_ref(), unlocked, called))
+            .filter(|t| self.is_declared(t.as_ref(), unlocked))
             .map(|t| tool_definition(t.as_ref()))
             .collect();
         defs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -167,8 +144,7 @@ impl ToolExposurePolicy {
         messages: &[Arc<Message>],
     ) -> Vec<Arc<ToolDefinition>> {
         let unlocked = unlocked_tool_names(messages.iter().map(|m| m.as_ref()));
-        let called = called_tool_names(messages.iter().map(|m| m.as_ref()));
-        self.declared_definitions(registry, &unlocked, &called)
+        self.declared_definitions(registry, &unlocked)
     }
 
     /// Whether a tool may execute right now (same fold as `declared`).
@@ -185,8 +161,7 @@ impl ToolExposurePolicy {
             return false;
         };
         let unlocked = unlocked_tool_names(messages.iter().map(|m| m.as_ref()));
-        let called = called_tool_names(messages.iter().map(|m| m.as_ref()));
-        self.is_declared(tool.as_ref(), &unlocked, &called)
+        self.is_declared(tool.as_ref(), &unlocked)
     }
 }
 

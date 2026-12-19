@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 新增 MCP 客户端，支持 stdio 与 Streamable HTTP（`http`）两种传输，在 `<data_dir>/mcp.json`（默认 `~/.yomi/mcp.json`）的 `mcpServers` 下配置 server；OAuth、独立 resources/prompts、sampling/elicitation、tasks、legacy SSE、项目级配置与 GUI 配置面板本版暂不支持。
+- 新增 `yomi mcp list`、`yomi mcp test <name>`、`yomi mcp reconnect <name>`（或 `--all`）与 `yomi mcp reload` 命令，通过运行中的 daemon 查看状态、独立探测（失败时非零退出）、重连与热加载 `mcp.json`；`list`、`test`、`reload` 支持 `--json`，`reconnect` 不带名字时需显式加 `--all`。
+- 新增工具延迟暴露与 `tool_search` 工具：配置 `agent.defer_tools`（默认 `[]`，glob 模式）或 MCP `exposure` 设为 `"deferred"`（MCP 默认值，另可选 `"direct"` 直接进首轮工具列表、`"hidden"` 对模型隐藏）的工具不占用首轮声明，模型用 `tool_search` 搜索加载后从下一次模型请求开始可用，同轮抢跑调用会被拦截并提示先搜索。
+- MCP 工具的权限级别 `level` 默认为 `"caution"`（可选 `"safe"`、`"dangerous"`），沿用调用前后钩子、权限审批与按工具名批准、超时与取消链，stdio 子进程连同孙进程在连接关闭或 daemon 停止时整棵收尾。
+- 新增模型配置 `models[].tool_support`（默认 `"auto"`），可选 `"auto"`、`"none"`、`"system_tools"`、`"additional_tools"`、`"tool_search"`、`"inline_tools"`，让已验证支持的模型在会话中途以增量方式接收新激活的工具声明，遇 HTTP 400 自动改用顶层工具列表重发一次并记住降级。
+
 ### Changed
 
 - 飞书状态卡标题栏颜色随阶段变化，重试为橙色、报错为红色、模型切换为青绿色、上下文压缩为紫色，其余运行阶段为蓝色。

@@ -258,6 +258,30 @@ impl McpManager {
         self.namespaces_impl()
     }
 
+    /// Namespace summaries from `mcp.json` only (never `initialize` instructions or
+    /// connection state), so the system prompt does not depend on which servers
+    /// have connected yet.
+    pub fn static_namespaces(&self) -> Vec<ToolNamespace> {
+        let snapshot = self.config.read().unwrap_or_else(|e| e.into_inner());
+        if !snapshot.enabled {
+            return Vec::new();
+        }
+        let mut by_name = BTreeMap::new();
+        for cfg in snapshot.servers.values() {
+            if cfg.disabled || cfg.config_error.is_some() || cfg.exposure != ToolExposure::Deferred
+            {
+                continue;
+            }
+            by_name
+                .entry(namespace_name(&cfg.name))
+                .or_insert_with(|| ToolNamespace {
+                    name: namespace_name(&cfg.name),
+                    description: Some(namespace_desc_for(cfg, None)),
+                });
+        }
+        by_name.into_values().collect()
+    }
+
     pub fn server_summaries(&self) -> Vec<McpServerSummary> {
         let (global_enabled, servers) = {
             let snap = self.config.read().unwrap_or_else(|e| e.into_inner());
@@ -1282,6 +1306,14 @@ impl ToolCatalog for McpManager {
 
     fn namespaces(&self) -> Vec<ToolNamespace> {
         self.namespaces_impl()
+    }
+
+    fn has_deferred_tools(&self) -> bool {
+        self.has_deferred_exposure()
+    }
+
+    fn static_namespaces(&self) -> Vec<ToolNamespace> {
+        self.static_namespaces()
     }
 }
 

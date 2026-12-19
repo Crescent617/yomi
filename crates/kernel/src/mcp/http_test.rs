@@ -567,3 +567,35 @@ async fn http_unreachable_server_isolated_from_healthy_server() {
     .await
     .expect("HTTP unreachable isolation test timed out");
 }
+
+#[test]
+fn lifecycle_for_respects_configured_protocol_version() {
+    use super::super::config::read_config_file;
+    use super::{lifecycle_for, ClientLifecycleMode, ProtocolVersion};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (proto, expected_ver, is_discover) in [
+        ("2025-11-25", ProtocolVersion::V_2025_11_25, false),
+        ("2025-06-18", ProtocolVersion::V_2025_06_18, false),
+        ("2025-03-26", ProtocolVersion::V_2025_03_26, false),
+        ("2024-11-05", ProtocolVersion::V_2024_11_05, false),
+        ("2026-07-28", ProtocolVersion::V_2026_07_28, true),
+    ] {
+        write_mcp_servers(
+            &dir.path().join("mcp.json"),
+            serde_json::json!({
+                "srv": {"url": "https://example.com/mcp", "protocol": proto}
+            }),
+        );
+        let snap = read_config_file(&dir.path().join("mcp.json"), dir.path()).unwrap();
+        let cfg = &snap.servers["srv"];
+        assert_eq!(cfg.config_error, None, "protocol {proto} must be valid");
+        let (mode, ver) = lifecycle_for(cfg);
+        assert_eq!(ver, expected_ver, "protocol {proto}");
+        assert_eq!(
+            matches!(mode, ClientLifecycleMode::Initialize),
+            !is_discover,
+            "lifecycle mode mismatch for {proto}"
+        );
+    }
+}
