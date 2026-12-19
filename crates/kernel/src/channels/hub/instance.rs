@@ -163,7 +163,7 @@ impl ChannelHub {
             }
         }
 
-        let adapter = self.make_adapter(&config.platform, resume_pending)?;
+        let adapter = self.make_adapter(&name, &config.platform, resume_pending)?;
         adapter.set_raw_subscriber_count(self.raw_event_subscribers());
         let status = Arc::new(AtomicU8::new(STATUS_CONNECTING));
 

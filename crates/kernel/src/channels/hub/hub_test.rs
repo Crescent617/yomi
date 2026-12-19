@@ -13577,3 +13577,37 @@ async fn deliver_reply_task_notice_flushes_new_message_freezes_card_without_done
     assert_eq!(cards.len(), 2, "原状态卡物化 + 新消息回复卡");
     assert!(cards[1].1.contains("final answer"), "回复以新消息发出");
 }
+
+#[cfg(feature = "feishu")]
+#[tokio::test]
+async fn feishu_dedup_shared_by_channel_name_and_isolated_across_names() {
+    let (_pool, store) = create_test_pool().await;
+    let hub = ChannelHub::new(store);
+
+    // 蓝绿窗口内新旧同名实例并存，共享同一张表。
+    let blue = hub.build_feishu_adapter("bot_a", "app_a", "secret_a");
+    let green = hub.build_feishu_adapter("bot_a", "app_a", "secret_a");
+    assert!(Arc::ptr_eq(&blue.dedup, &green.dedup));
+
+    // 绿实例探活失败被丢弃后，旧实例仍在，下次重建仍与旧实例共享。
+    drop(green);
+    let retry_green = hub.build_feishu_adapter("bot_a", "app_a", "secret_a2");
+    assert!(Arc::ptr_eq(&blue.dedup, &retry_green.dedup));
+
+    // 切换成功后旧实例退出，接班实例继续持有该表供下次重建复用。
+    drop(blue);
+    let next_green = hub.build_feishu_adapter("bot_a", "app_a", "secret_a3");
+    assert!(Arc::ptr_eq(&retry_green.dedup, &next_green.dedup));
+
+    // 不同通道实例名（含不同 app_id 账号）不共享。
+    let other_bot = hub.build_feishu_adapter("bot_b", "app_b", "secret_b");
+    assert!(!Arc::ptr_eq(&retry_green.dedup, &other_bot.dedup));
+
+    // 全部实例退出后 Weak 失效，同名重启得到新表，hub 不滞留旧表。
+    let stale = Arc::downgrade(&next_green.dedup);
+    drop((retry_green, next_green));
+    assert!(stale.upgrade().is_none());
+    let restarted = hub.build_feishu_adapter("bot_a", "app_a", "secret_a");
+    assert!(stale.upgrade().is_none());
+    assert_eq!(Arc::strong_count(&restarted.dedup), 1);
+}

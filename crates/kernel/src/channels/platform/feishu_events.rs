@@ -120,7 +120,7 @@ impl FeishuAdapter {
                     }
                     MSG_TYPE_CARD => {
                         debug!(bytes = text.len(), "card callback payload");
-                        if let Err(e) = Self::forward_card_action_str(&text, incoming).await {
+                        if let Err(e) = self.forward_card_action_str(&text, incoming).await {
                             warn!(error = %e, "card action parse failed, action lost");
                         }
                     }
@@ -164,7 +164,7 @@ impl FeishuAdapter {
                 let _ = self.parse_event_json(&msg, incoming).await;
                 Ok(())
             }
-            MSG_TYPE_CARD => Self::forward_card_action(&msg, incoming).await,
+            MSG_TYPE_CARD => self.forward_card_action(&msg, incoming).await,
             "ping" | "pong" | "auth_result" => {
                 debug!(msg_type = msg["type"].as_str(), "control msg");
                 Ok(())
@@ -226,7 +226,7 @@ impl FeishuAdapter {
             // Card callbacks are normally delivered as `card` data frames,
             // but tolerate delivery as a plain event too.
             "card.action.trigger" => {
-                Self::forward_card_action(msg, incoming).await?;
+                self.forward_card_action(msg, incoming).await?;
                 return Ok(None);
             }
             _ => {
@@ -259,13 +259,11 @@ impl FeishuAdapter {
             .as_str()
             .ok_or_else(|| api_err("missing message_id", ""))?
             .to_string();
-        // Redelivery guard (lost ACK → resend): don't trigger the agent
-        // twice. Chat messages only — perm events / card actions dedup in
-        // the store. Relies on the sequential receive loop.
-        if self.seen_messages.lock().await.contains(&msg_id) {
+        // 首次见到即原子占位，并发重投只有一个实例放行。
+        let Some(reservation) = self.dedup.reserve(format!("message:{msg_id}"), None) else {
             info!(chat_id, msg_id, "duplicate event delivery, skipped");
             return Ok(None);
-        }
+        };
         let user_id = sender["sender_id"]["open_id"].as_str().unwrap_or("unknown");
         let content_str = message["content"]
             .as_str()
@@ -471,9 +469,7 @@ impl FeishuAdapter {
             return Err(ChannelError::Platform("incoming closed".to_string()));
         }
 
-        // Record only after a successful forward, so a copy that failed
-        // mid-parse never blocks a later delivery of the same message.
-        let _ = self.seen_messages.lock().await.put(msg_id.clone(), ());
+        reservation.commit();
 
         Ok(Some(msg_id))
     }
@@ -495,15 +491,15 @@ impl FeishuAdapter {
         let meta = &event["notice_meta"];
         let comment_id = event["comment_id"].as_str().unwrap_or_default();
         let reply_id = event["reply_id"].as_str().unwrap_or_default();
-        // Redelivery guard (lost ACK → resend), keyed like chat messages.
+        // 原子占位去重，失败或忽略时不保留占位。
         let dedup_key = format!("doc_comment:{comment_id}:{reply_id}");
-        if self.seen_messages.lock().await.contains(&dedup_key) {
+        let Some(reservation) = self.dedup.reserve(dedup_key, None) else {
             info!(
                 comment_id,
                 reply_id, "duplicate comment event delivery, skipped"
             );
             return Ok(None);
-        }
+        };
         let commenter = meta["from_user_id"]["open_id"].as_str().unwrap_or_default();
         let file_token = meta["file_token"].as_str().unwrap_or_default();
         let file_type = meta["file_type"].as_str().unwrap_or_default();
@@ -548,8 +544,7 @@ impl FeishuAdapter {
         {
             return Err(ChannelError::Platform("incoming closed".to_string()));
         }
-        // Record only after a successful forward (same rule as messages).
-        self.seen_messages.lock().await.put(dedup_key, ());
+        reservation.commit();
         Ok(None)
     }
 
@@ -566,9 +561,7 @@ impl FeishuAdapter {
         incoming: &mpsc::Sender<ChannelEvent>,
     ) -> Result<Option<String>, ChannelError> {
         let event = &msg["event"];
-        // Redelivery guard (lost ACK → resend), keyed like chat messages.
-        // `header.event_id` is the delivery-unique id; older shapes
-        // without it fall back to the reaction's natural key.
+        // 优先事件 id，缺失时用 reaction 自然键。
         let dedup_key = match msg["header"]["event_id"].as_str() {
             Some(event_id) if !event_id.is_empty() => format!("reaction:{event_id}"),
             _ => format!(
@@ -578,10 +571,10 @@ impl FeishuAdapter {
                 event["action_time"].as_str().unwrap_or_default()
             ),
         };
-        if self.seen_messages.lock().await.contains(&dedup_key) {
+        let Some(reservation) = self.dedup.reserve(dedup_key.clone(), None) else {
             info!(dedup_key, "duplicate reaction event delivery, skipped");
             return Ok(None);
-        }
+        };
         if event["operator_type"].as_str() != Some("user") {
             debug!(
                 operator_type = event["operator_type"].as_str().unwrap_or(""),
@@ -617,8 +610,7 @@ impl FeishuAdapter {
         {
             return Err(ChannelError::Platform("incoming closed".to_string()));
         }
-        // Record only after a successful forward (same rule as messages).
-        self.seen_messages.lock().await.put(dedup_key, ());
+        reservation.commit();
         Ok(None)
     }
 
@@ -700,25 +692,22 @@ impl FeishuAdapter {
         Ok(None)
     }
 
-    /// Parse a `card.action.trigger` callback from a protobuf `card` frame
-    /// payload (JSON string).
+    /// 解析 `card` 帧里的 `card.action.trigger` 回调（JSON 字符串）。
     pub(crate) async fn forward_card_action_str(
+        &self,
         payload: &str,
         incoming: &mpsc::Sender<ChannelEvent>,
     ) -> Result<(), ChannelError> {
         let msg: serde_json::Value =
             serde_json::from_str(payload).map_err(|e| api_err("card action JSON", e))?;
-        Self::forward_card_action(&msg, incoming).await
+        self.forward_card_action(&msg, incoming).await
     }
 
-    /// Forward a card button callback as a [`ChannelEvent::CardAction`].
-    /// The real `card.action.trigger` payload is a v2 envelope
-    /// (`{schema, header, event: {operator, action, context, token}}`) —
-    /// a bare callback body is tolerated as well. The callback's
-    /// `action` object rides along verbatim as `inputs` (the hub and
-    /// triggers read what the component type puts there); `value` is
-    /// the static button value, plus the legacy `option`/`checked` fold.
+    /// 转发卡片回调为 [`ChannelEvent::CardAction`]。
+    /// 兼容 v2 信封与裸回调体；`action` 原文进 `inputs`，`value` 保留
+    /// 静态按钮值与 legacy `option`/`checked` 折叠。
     pub(crate) async fn forward_card_action(
+        &self,
         payload: &serde_json::Value,
         incoming: &mpsc::Sender<ChannelEvent>,
     ) -> Result<(), ChannelError> {
@@ -768,6 +757,14 @@ impl FeishuAdapter {
             );
             return Ok(());
         }
+        let (dedup_key, ttl) = card_dedup_key(payload, body, &action);
+        let Some(reservation) = self.dedup.reserve(dedup_key, ttl) else {
+            info!(
+                message_id = ?action.message_id,
+                "duplicate card action delivery, skipped"
+            );
+            return Ok(());
+        };
         info!(
             operator = %action.operator_open_id,
             action = action.value["action"].as_str().unwrap_or_default(),
@@ -781,8 +778,36 @@ impl FeishuAdapter {
         {
             return Err(ChannelError::Platform("incoming closed".to_string()));
         }
+        reservation.commit();
         Ok(())
     }
+}
+
+const CARD_FALLBACK_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 卡片去重键：`event_id` 优先，缺失走短窗口。
+pub(crate) fn card_dedup_key(
+    payload: &serde_json::Value,
+    body: &serde_json::Value,
+    action: &CardAction,
+) -> (String, Option<std::time::Duration>) {
+    if let Some(event_id) = payload["header"]["event_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    {
+        return (format!("card_event:{event_id}"), None);
+    }
+    // token 是改卡凭证，非每次点击的唯一 id。
+    // 缺 event_id 时按 (消息 id, 操作者 id, action) 去重 5 秒。
+    // 局限：无 event_id 时，5 秒内相同点击只放行一次。
+    let material = serde_json::json!([
+        action.message_id.as_deref(),
+        action.operator_open_id.as_str(),
+        &body["action"],
+    ]);
+    // 哈希定长，且不在缓存键里明文保存表单值。
+    let digest = blake3::hash(material.to_string().as_bytes()).to_hex();
+    (format!("card_fallback:{digest}"), Some(CARD_FALLBACK_TTL))
 }
 
 pub(crate) fn build_ping(service_id: i32) -> Vec<u8> {
