@@ -22,6 +22,8 @@ url = "https://mcp.example.com/mcp"
 headers = { Authorization = "Bearer ${MCP_TOKEN}" }
 ```
 
+Windows 下 `command` 不经 shell，`npx` 需写成 `"npx.cmd"`（或 `command = "cmd"`、`args = ["/c", "npx", ...]`）。
+
 | 字段 | 默认值 / 取值 | 说明 |
 |---|---|---|
 | `type` | `"stdio"` 或 `"http"` | 别名 `streamable_http`/`streamable-http`；省略按 `command`/`url` 推断（`command` 优先） |
@@ -52,12 +54,12 @@ headers = { Authorization = "Bearer ${MCP_TOKEN}" }
 ## 工具暴露与 tool_search
 
 - `exposure`：`deferred` 激活后下轮声明，`direct` 直声明，`hidden` 不声明不执行。`agent.defer_tools`（默认 `[]`，glob）把命中非 `hidden` 工具改延迟（`direct` 命中也延迟）。
-- `agent.tool_blocklist`（默认 `[]`，不分大小写正则）：命中不声明不可执行。`tool_blocklist` 与 `defer_tools` 策略在会话创建时固定，热更只对新会话与新 `btw` 生效；MCP `level`/`exposure`/启停与撤回对老会话现读（老会话表只增，新增/改延迟下轮可搜，撤回/隐藏下轮停用）。
+- `agent.tool_blocklist`（默认 `[]`，不分大小写正则）：命中不声明不可执行。`tool_blocklist` 与 `defer_tools` 策略按 `Agent` 实例固定（存活期内含 `/clear` 不变），热更对老会话下次重建 `Agent`（空闲 2 分钟退出、取消或重启后再唤醒）、新会话与新 `btw` 生效；MCP `level`/`exposure`/启停与撤回对老会话现读（老会话表只增，新增/改延迟下轮可搜，撤回/隐藏下轮停用）。
 - `tool_search`（权限 `safe` 免审批，恒 `direct`）：延迟开启（`defer_tools` 非空或有生效 `deferred` server）时注册；被 `tool_blocklist` 禁时不注册、不注入命名空间段；老会话未注册但策略未禁时出现 `deferred` 工具自动补注册。
   - 参数：`query` 去空白为空报 `query must not be empty`；`limit` 默认 8（省略/`null`）、上限 50（正整数取 `min(n, 50)`），其他值报 `limit must be a positive integer`。候选为会话表中未禁 `deferred` 且 schema 属性名合规的工具（违规计 `skipped`），简介每条 ≤160 字符。
   - 选择（精确命中指全名或末个 `__` 短名与去空白 `query` 忽略大小写相等）：有未加载匹配且（最前未加载为精确命中，或无精确命中的已加载工具）时，取前 `limit` 项未加载匹配写激活记录并返回 `Loaded ...`（下轮生效，同批不可见）；否则有已加载匹配时列前 `limit` 项已加载匹配（有精确命中已加载时只列前 `limit` 项精确命中项）提示直调、不写激活记录，都无匹配返回 `No matching tools found.`。
 - 激活与持久化：只认非内部角色消息上的激活记录（`assistant` 调用记录不解锁）；全量压缩写摘要记录、微压缩保留，回退与 `/clear` 回收，JSONL 恢复。未声明调用在钩子与权限前返回错误结果（不中断回合），仅目标 `deferred`、未被 `tool_blocklist` 禁用且会话已注册 `tool_search` 时提示先搜。
-- `# Deferred tool namespaces` 静态段：延迟开启、`tool_search` 未禁且有静态命名空间时注入（只列生效 `deferred` server，简介每条 ≤250 字节、整段 ≤4096 字节）；老会话创建时固定不重写，新会话/`btw`/预览取新段。未拉目录的 server 只列简介搜不到工具。弱搜索模型可设 `exposure = "direct"`（客户端激活不依赖原生增量协议）。线上声明格式由 `models[].tool_support`（默认 `"auto"`）决定，只改投影不改声明集合，细则见 `yomi doc config`。
+- `# Deferred tool namespaces` 静态段：延迟开启、`tool_search` 未禁且有静态命名空间时注入（只列生效 `deferred` server，简介每条 ≤250 字节、整段 ≤4096 字节）；随 `Agent` 实例 system prompt 固定，老会话下次重建 `Agent` 时重写，新会话/`btw`/预览每次取新段。未拉目录的 server 只列简介搜不到工具。弱搜索模型可设 `exposure = "direct"`（客户端激活不依赖原生增量协议）。线上声明格式由 `models[].tool_support`（默认 `"auto"`）决定，只改投影不改声明集合，细则见 `yomi doc config`。
 
 ## 连接、权限与输出边界
 

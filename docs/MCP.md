@@ -94,6 +94,8 @@ description = "Example documentation search tools"
 
 `EXAMPLE_MCP_TOKEN` 由 daemon 环境提供（启动环境或 `config.toml` 的 `[env]`）。不要把真实密钥提交进仓库。
 
+Windows 注意：`command` 不经 shell 且按 `.exe` 解析，`npx` 这类 `.cmd` 包装脚本直接写 `"npx"` 会报找不到程序，需写 `command = "npx.cmd"`（或 `command = "cmd"`、`args = ["/c", "npx", ...]`）。
+
 ## 工具命名与暴露方式
 
 工具名形如 `<命名空间>__<工具段>`，以 `命名空间 + "__"` 开头。下文短哈希均为 blake3 十六进制摘要的前 8 位：server 哈希输入为原 server 名，工具哈希输入为原 server 名、一个 NUL 字节（`0x00`）与原工具名依次拼接的字节。`yomi mcp list` 的 `namespace` 与 prompt 命名空间同名。
@@ -121,15 +123,15 @@ description = "Example documentation search tools"
 - 结果文本与简介：仅第 2 种返回 `Loaded ...` 并写激活记录；第 1、3 种返回以 `Matching tools are already loaded and available to call directly:` 开头的列表，不写激活记录。列表每项为 `- <工具全名>: <简介>`，简介取该工具自身描述去首尾空白后的首行、最多 160 字符。
 - 自身描述与 schema 校验：`tool_search` 描述固定（说明搜索延迟工具、下一轮生效、同批不可调、已声明工具无需搜索），不随候选改写。输入 schema 属性名须 1–64 字节且只含 `[A-Za-z0-9_.-]`（递归查 `properties`，跳过 `const`/`enum`/`default`/`examples` 字面量），违规计 `skipped` 且不进候选；根 schema 缺 `type` 或非 `object` 归一化为 `type: object` 并补 `properties`。
 - 激活持久化与回退：只统计非内部角色消息上的激活记录。微压缩保留记录；全量压缩从清理后的模型可见历史汇总激活集写入摘要记录，使压缩后折叠结果与压缩前一致（孤立或无效工具结果的记录不因此固化）。回退到搜索之前与 `/clear` 随消息截断回收，JSONL 重载恢复（`hidden` 与 `tool_blocklist` 独立拦截），新会话不继承。
-- `tool_blocklist` 与补注册：`agent.tool_blocklist` 为不区分大小写正则（非法正则跳过并告警），与 `agent.defer_tools` 一起在会话创建时编译为会话策略快照；热更这两项只对新会话与新的 `btw` 旁问生效，已创建会话（含 `/clear` 后）沿用创建时策略。创建时 `tool_blocklist` 命中 `tool_search`（如 `"search"`）且延迟开启时，不注册、告警说明无法经它激活且不注入命名空间段——此时可把相关工具设为 `exposure = "direct"`，或调整 `tool_blocklist` 后新建会话。老会话若创建时未禁 `tool_search`、仅因初始无延迟工具未注册它，之后出现未被策略拦截的 `deferred` 工具时会在下一轮模型请求前自动补注册。
-- `# Deferred tool namespaces` 段：在延迟开启、`tool_search` 未禁且静态命名空间非空时注入（只延迟内置工具而无 `deferred` MCP server 时列表为空、不注入，靠 `tool_search` 自身描述引导）。条目按命名空间名排序去重，简介取静态 `description` 或默认简介（不混握手 `instructions` 与连接状态），未连上的生效 `deferred` server 也列出，`direct`/`hidden` 不列。老会话该段创建时固定、热更不重写（保缓存前缀）；新会话、`btw` 旁问与 `yomi rpc preview_system_prompt` 预览带最新段。`tool_search` 只搜会话表已有工具，不为静态命名空间建连；未拉过目录的 server 只在简介里出现、搜不到工具。
+- `tool_blocklist` 与补注册：`agent.tool_blocklist` 为不区分大小写正则（非法正则跳过并告警），与 `agent.defer_tools` 一起在每个 `Agent` 实例创建时编译为策略快照，该实例存活期内（含存活期内 `/clear`）不变；热更这两项只对新会话、新建 `btw` 旁问及老会话下次重建 `Agent`（空闲 2 分钟退出、取消退出或 daemon 重启后再次唤醒）生效。`btw` 旁问每次取最新配置。创建 `Agent` 实例时 `tool_blocklist` 命中 `tool_search`（如 `"search"`）且延迟开启时，不注册、告警说明无法经它激活且不注入命名空间段——此时可把相关工具设为 `exposure = "direct"`，或调整 `tool_blocklist` 后新建会话（或等老会话下次重建 `Agent` 时生效）。同一 `Agent` 实例存活期内若初始无延迟工具未注册 `tool_search`、之后出现未被策略拦截的 `deferred` 工具，会在下一轮模型请求前自动补注册。
+- `# Deferred tool namespaces` 段：在延迟开启、`tool_search` 未禁且静态命名空间非空时注入（只延迟内置工具而无 `deferred` MCP server 时列表为空、不注入，靠 `tool_search` 自身描述引导）。条目按命名空间名排序去重，简介取静态 `description` 或默认简介（不混握手 `instructions` 与连接状态），未连上的生效 `deferred` server 也列出，`direct`/`hidden` 不列。该段随 `Agent` 实例的 system prompt 固定（实例存活期内不重写以保缓存前缀）；老会话在下次重建 `Agent` 时按最新配置重写 system prompt，新会话、`btw` 旁问与 `yomi rpc preview_system_prompt` 预览每次带最新段。`tool_search` 只搜会话表已有工具，不为静态命名空间建连；未拉过目录的 server 只在简介里出现、搜不到工具。
 
 ## 延迟加载的模型兼容性与取舍
 
 延迟激活在客户端完成，与 `exposure` 是否 `deferred` 相互独立，不要求模型原生支持增量声明协议：
 
-- 线上声明格式由 `models[].tool_support`（默认 `"auto"`）决定。请求使用顶层全量 `tools` 时（`"none"`、`"auto"` 未命中白名单，或 `"system_tools"`/`"tool_search"` 当次无增量内容），激活工具作为普通函数定义进入下一轮顶层 `tools`，任何支持函数调用的模型都能用。中途连上的 `direct` 工具下一轮进入声明与基础工具集（当轮列表变化影响前缀缓存，要求缓存稳定优先 `deferred`）；已激活工具退出当前声明集（非加性收缩）时，增量模式当次首发前直接按顶层全量 `tools` 构建（不多付往返，不发增量项、占位工具或增量请求头，详见 `docs/CONFIG.md`）。
-- `"auto"` 只对已验证的 provider、域名与 `model_id` 开启增量格式（白名单见 `docs/CONFIG.md`），其余用顶层全量 `tools`。增量遇响应头 HTTP 400 自动用顶层全量 `tools` 重发一次，仅重发 2xx 记入进程内共享缓存（跨请求、会话、子代理与旁问共享，daemon 重启清空）。HTTP 200 不代表遵循增量：DeepSeek 对 `system_tools` 返回 200 但忽略增量、400 降级不触发，故 `"auto"` 不为 DeepSeek 或非 Kimi 官方域名开启 `system_tools`。
+- 线上声明格式由 `models[].tool_support`（默认 `"auto"`）决定。请求使用顶层全量 `tools` 时（`"none"`、`"auto"` 未开启延迟或未命中白名单，或 `"system_tools"`/`"tool_search"` 当次无增量内容），激活工具作为普通函数定义进入下一轮顶层 `tools`，任何支持函数调用的模型都能用。中途连上的 `direct` 工具下一轮进入声明与基础工具集（当轮列表变化影响前缀缓存，要求缓存稳定优先 `deferred`）；已激活工具退出当前声明集（非加性收缩）时，增量模式当次首发前直接按顶层全量 `tools` 构建（不多付往返，不发增量项、占位工具或增量请求头，详见 `docs/CONFIG.md`）。
+- `"auto"` 只在延迟开启时按已验证的 provider、域名与 `model_id` 白名单选择增量格式（白名单见 `docs/CONFIG.md`），未开启延迟或未命中白名单用顶层全量 `tools`，因此未配延迟工具的用户请求格式不因 `"auto"` 改变。有效模式按 `Agent` 实例创建时的延迟开启状态固定（`btw` 每次求值），避免中途切换声明位置。增量遇响应头 HTTP 400 自动用顶层全量 `tools` 重发一次，仅重发 2xx 记入进程内共享缓存（跨请求、会话、子代理与旁问共享，daemon 重启清空）。HTTP 200 不代表遵循增量：DeepSeek 对 `system_tools` 返回 200 但忽略增量、400 降级不触发，故 `"auto"` 不为 DeepSeek 或非 Kimi 官方域名开启 `system_tools`。
 - 纯文本模型不能调工具；工具调用弱、不主动搜索的模型建议把常用 server 设 `exposure = "direct"`（或缩小 `agent.defer_tools`），其余保持 `deferred`。
 
 ## 权限、钩子与工具结果

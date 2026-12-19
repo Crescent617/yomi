@@ -78,12 +78,12 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。只�
 
 下文「基础工具」指每次请求按当前已声明工具重算的、未经激活记录解锁的工具（主要是内置非延迟工具与 `exposure = "direct"` 工具，随配置与连接热更增删，不是首轮冻结列表）；经激活记录解锁的工具进入增量集合。两者按名称不重叠，合起来恰好等于当前已声明工具集。增量插入不拆开同一批工具调用与连续工具结果段，首轮不要求先调 `tool_search`。
 
-- 退回顶层 `tools` 的共性（下表空载荷退回与下述非加性收缩）：都在首次发送前完成、不增加往返，只发当前全部声明工具的普通顶层 `tools` 与常规消息，不发增量项、占位工具或自动附加的增量头（用户自配的 `anthropic-beta` 等 `headers` 仍发送）。
+- 退回顶层 `tools` 的共性（下表规定的退回条件：`system_tools`/`tool_search` 增量为空、`inline_tools` 基础工具为空、`additional_tools` 基础与增量工具皆空、非加性收缩，以及 `"auto"` 未开启延迟时）：都在首次发送前完成、不增加往返，只发当前全部声明工具的普通顶层 `tools` 与常规消息，不发增量项、占位工具或自动附加的增量头（用户自配的 `anthropic-beta` 等 `headers` 仍发送）。注意显式 `"additional_tools"` 与 `"inline_tools"` 在有基础工具但无增量时不退回顶层，保持首轮与后续轮格式一致。
 - 非加性收缩退回顶层：历史激活工具退出当前声明集（如 `tool_blocklist` 收紧后按新策略恢复含旧激活记录的会话历史，或 MCP server `exposure` 热更为 `"hidden"`、设 `disabled`、删 server、撤回工具）时，增量协议无移除表达，当次按上条发顶层全量 `tools`；已退出工具不会被重新加入。
 
 | 取值 | 适用 provider | 请求体行为 |
 |---|---|---|
-| `"auto"`（默认） | 全部 | 按下文白名单规则选择增量格式；未命中白名单用顶层全量 `tools` |
+| `"auto"`（默认） | 全部 | 仅在该会话/旁问延迟开启（`agent.defer_tools` 非空或存在生效 `deferred` MCP server）时按下文白名单规则选择增量格式；未开启延迟或未命中白名单用顶层全量 `tools` |
 | `"none"` | 全部 | 用顶层全量 `tools`，不使用中途增量格式（延迟工具仍在激活后进入 `tools`） |
 | `"system_tools"` | `openai` | 顶层 `tools` 为基础工具（为空省略）；增量以只含 `role` 与 `tools` 的 system 消息插到对应连续 `tool` 结果段之后；无增量退顶层全量 `tools` |
 | `"additional_tools"` | `openai_response` | 基础或增量非空时省略顶层 `tools`（基础非空放进 `input[0]`），皆空时用顶层全量 `tools`；增量以同类型项放在对应 `function_call_output` 段之后 |
@@ -97,8 +97,8 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。只�
   - `"tool_search"` 顶层与增量项：不声明 `{"type":"tool_search"}` 项；增量模式下顶层 `tools` 放基础工具的普通 `type:"function"` 项（不带 `defer_loading`，为空省略）。增量在 `input` 落点消息后插入 `tool_search_call` 与 `tool_search_output` 各一项（`type` 同此名，`execution="client"`、`status="completed"`，共用 `call_id`）：前者 `arguments` 含 `query`（排序工具名空格连接）与 `limit`（本批数量），后者 `tools` 为各带 `defer_loading: true` 的 `function` 定义。
   - `"tool_search"` 的 `call_id`：`yomi_tool_load_` 加 blake3 十六进制前 16 位，哈希输入为 `yomi_tool_load:<落点下标>:<逗号连接排序工具名>`（`<落点下标>` 为传入 provider 的原始消息列表的 0 起下标，不是序列化后 `input`/`messages` 数组的下标）。
   - `"inline_tools"` 报文体：占位 `__yomi_deferred_placeholder__` 带 `defer_loading: true`；增量在各落点组成 `role:"system"` 消息放入 `messages`，内容块为 `{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"...","description":"...","input_schema":{...}}}}`，整体放下一 `assistant` 紧前方（无则放末尾）。
-  - `"inline_tools"` 请求头：`inline-tools-2026-09-15` 并入 `[[models]]` `headers` 的 `anthropic-beta`（头名不分大小写，值按逗号拆分去空白去重后以 `, ` 连接成单头），body 不写 `betas`；退顶层时不自动加该值，自配的 `anthropic-beta` 值仍发送。
-- `"auto"` 白名单（只看 `provider`、endpoint host 与 `model_id`；host 比较前转小写）：
+  - `"inline_tools"` 请求头：`inline-tools-2026-09-15` 并入 `[[models]]` `headers` 的 `anthropic-beta`（头名不分大小写，值按逗号拆分去空白去重后以 `, ` 连接成单头），body 不写 `betas`；退回顶层 `tools` 时（含 `"auto"` 未开启延迟、基础工具为空、非加性收缩、provider 不符或 400 降级）不自动加该值，自配的 `anthropic-beta` 值仍发送；仅有基础工具但无增量时不退顶层。
+- `"auto"` 白名单（前提是本次会话/旁问延迟开启，且只看 `provider`、endpoint host 与 `model_id`；host 比较前转小写）：在单个 `Agent` 实例内按实例创建时的延迟开启状态固定有效模式，避免会话中途切换工具声明位置破坏前缀稳定；延迟开启状态变化在该 `Agent` 下次重建时重新求值。`btw` 旁问每次请求按其最新延迟开启状态求值：
   - `openai`：host 等于 `api.kimi.com` 或以 `.kimi.com` 结尾，或等于 `api.moonshot.ai` / `api.moonshot.cn`；且 `model_id` 转小写后以 `kimi-k3` 开头或等于 `kimi-for-coding`（`kimi-for-coding-highspeed` 不匹配）→ `"system_tools"`；其余用顶层全量 `tools`。
   - `openai_response`：host 为 `api.openai.com` 且 `model_id` 精确等于以下 11 个 ID 之一（区分大小写）：`gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-5.6-luna`、`gpt-6-astra`、`gpt-6-sol`、`gpt-6-luna`、`gpt-6.1-sol`、`gpt-6.1-terra`、`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.3-astra`；或 host 为 `api.kimi.com` 且 `model_id` 精确等于 `kimi-for-coding`（区分大小写）→ `"additional_tools"`。其余用顶层全量 `tools`。`"tool_search"` 不参与 `"auto"`，只能显式配置。
   - `anthropic`：host 为 `api.anthropic.com`，且 `model_id` 转小写并剥离一次前缀 `anthropic/` 或 `~anthropic/` 后匹配以下任一正则 → `"inline_tools"`：`^claude-opus-(?:4[.-]8|5(?:[.-]5)?)(?:-\d{8})?$`、`^claude-(?:sonnet|haiku)-5[.-]5(?:-\d{8})?$`、`^claude-(?:fable|mythos)-5(?:[.-][12])?(?:-\d{8})?$`。非官方 Anthropic 域名（第三方网关需显式配 `"inline_tools"`）或不匹配正则时用顶层全量 `tools`。
@@ -140,11 +140,11 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。只�
 ### `defer_tools` 与 `tool_search` 行为细则
 
 - 延迟来源：`agent.defer_tools` 用 glob（非正则）匹配完整工具名，把命中的非 `"hidden"` 工具改为 `deferred`（`tool_search` 自身恒 `"direct"`，`["*"]` 也不延迟它）；MCP `exposure` 默认 `"deferred"`，故 `defer_tools = []` 时仍可能有延迟工具。「延迟开启」指 `defer_tools` 非空或存在生效 `deferred` MCP server（全局 `enabled`、非 `disabled`、无 `config_error`）。
-- `tool_blocklist` 与快照：`agent.tool_blocklist`（不区分大小写正则，非法跳过告警）命中即不声明、不可执行，优先于 `exposure` 与激活记录。`tool_blocklist` 与 `defer_tools` 在会话创建时编译为策略快照，热更只对新会话与新 `btw` 旁问生效（老会话 `/clear` 后也不变）。`tool_search` 被命中时不注册并告警、不注入命名空间段；老会话仅当创建时未禁它且因初始无延迟工具未注册时，才在出现未屏蔽 `deferred` 工具后下一轮自动补注册。
+- `tool_blocklist` 与快照：`agent.tool_blocklist`（不区分大小写正则，非法跳过告警）命中即不声明、不可执行，优先于 `exposure` 与激活记录。`tool_blocklist` 与 `defer_tools` 在每个 `Agent` 实例创建时编译为策略快照，该实例存活期内（含存活期内 `/clear`）不变；热更只对新会话、新建 `btw` 旁问及老会话下次重建 `Agent`（空闲 2 分钟退出、取消退出或 daemon 重启后再次唤醒）生效。`tool_search` 被命中时不注册并告警、不注入命名空间段；`Agent` 存活期内仅当创建实例时未禁它且因初始无延迟工具未注册时，才在出现未屏蔽 `deferred` 工具后下一轮自动补注册。
 - `tool_search` 参数与候选：权限 `level` 为 `safe` 免审批，描述固定。`limit` 省略/`null` 默认 8（正整数 `n` 取 `min(n, 50)`，其他值报 `limit must be a positive integer`），`query` 去空白为空报 `query must not be empty`。候选为会话工具表中有效 `deferred`、未命中本会话 `tool_blocklist` 且输入 schema 可声明的工具。
 - `tool_search` 选择顺序：依次判定——（1）有精确命中已加载且最前未加载非精确命中（含无未加载）→ 列前 `limit` 条精确命中已加载项；（2）否则有未加载匹配 → 取前 `limit` 项写激活记录并返回 `Loaded ...`（下轮生效，同批不可见）；（3）否则有已加载匹配 → 列前 `limit` 条已加载匹配；（4）都无 → 返回 `No matching tools found.`。仅（2）写激活记录，（1）（3）提示已加载项可直调（排序、精确命中定义与 schema 细则见 `docs/MCP.md`，或运行 `yomi doc mcp`）。
 - 激活与执行同源：激活只认非内部角色消息上的激活记录（`assistant` 调用记录不解锁）。全量压缩汇总清理后可见历史写摘要记录，微压缩保留；回退与 `/clear` 随消息截断回收，JSONL 重载恢复，新会话不继承。未声明调用在钩子与权限前返回配对错误结果（不中断回合），仅当目标 `deferred`、未被 `tool_blocklist` 禁用且会话已注册 `tool_search` 时提示先搜索。
-- 老会话热更与命名空间段：会话工具表只增不换同名 schema；MCP 的 `level`/`exposure`/启停与目录存活现读，新增或改 `deferred` 下轮可搜，改 `hidden`/停用/删除/撤回下轮停声明、搜索与执行（按 `hidden`）。`# Deferred tool namespaces` 静态段在延迟开启、`tool_search` 未禁且静态命名空间非空时注入（只列生效 `deferred` MCP server 含未连上者；简介每条 ≤250 字节含 `...`，整段 ≤4096 字节），会话创建时快照，老会话不重写，新会话/`btw`/`yomi rpc preview_system_prompt` 取最新。弱搜索模型可将关键 server 设 `exposure = "direct"`。
+- 老会话热更与命名空间段：会话工具表只增不换同名 schema；MCP 的 `level`/`exposure`/启停与目录存活现读，新增或改 `deferred` 下轮可搜，改 `hidden`/停用/删除/撤回下轮停声明、搜索与执行（按 `hidden`）。`# Deferred tool namespaces` 静态段在延迟开启、`tool_search` 未禁且静态命名空间非空时注入（只列生效 `deferred` MCP server 含未连上者；简介每条 ≤250 字节含 `...`，整段 ≤4096 字节），随 `Agent` 实例的 system prompt 固定（实例存活期内不重写），老会话下次重建 `Agent` 时按最新配置重写 system prompt（含该段），`btw` 与 `yomi rpc preview_system_prompt` 每次取最新。弱搜索模型可将关键 server 设 `exposure = "direct"`。
 
 ### `[agent.compactor]` 上下文压缩
 
