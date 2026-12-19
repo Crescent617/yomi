@@ -104,7 +104,8 @@ creator 或人手里，普通执行方直接 `done` 被拒并提示走 `review`�
 ## 投递
 
 任务绑定一个会话（`tasks.session_id`）。第一次需要投递时按 `template`
-创建一个（标题 `task · <title>`，审批等级下限 `caution`），之后一直用它。
+创建一个（标题 `task · <title>`；审批级别取 `template.auto_approve_level` 的合法值，
+缺省或非法时回落当前生效的 `config.auto_approve`，不设 `caution` 下限），之后一直用它。
 绑定的会话被回收（手动删或 gc）时，下一次投递按模板另建一个并记一条改绑
 日志——任务不会因为会话没了就永久投不出去。
 

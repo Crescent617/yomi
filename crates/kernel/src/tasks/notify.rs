@@ -309,14 +309,12 @@ impl TaskService {
         template: &TaskTemplate,
     ) -> Result<SessionId> {
         let id = SessionId::new();
-        // 无人值守会话的唯一落点：审批等级不信调用方给的值，重算且下限
-        // caution（safe 阈值下 caution 级工具调用永远等不到批准，会卡死）。
+        // 同 create_session：模板合法值优先，缺省取 config.auto_approve
         let auto_approve_level = template
             .auto_approve_level
             .as_deref()
             .and_then(|s| s.parse::<Level>().ok())
-            .unwrap_or(Level::Caution)
-            .max(Level::Caution)
+            .unwrap_or_else(|| self.config.get().auto_approve)
             .as_str()
             .to_string();
         self.sessions
