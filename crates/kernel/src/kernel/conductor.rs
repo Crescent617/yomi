@@ -1115,6 +1115,11 @@ impl Conductor {
             data_dir: &self.data_dir,
         })
         .await;
+        let defer_plan = crate::tools::tool_search::plan_session_defer(
+            &cfg.agent.tool_blocklist,
+            &cfg.agent.defer_tools,
+            &self.agent_shared.tool_catalogs,
+        );
         Ok(crate::prompt::SystemPromptBuilder::new()
             .base_prompt(&composed)
             .with_skills(&skills)
@@ -1122,6 +1127,7 @@ impl Conductor {
             .with_session_id(effective_sid.unwrap_or("preview"))
             .with_project_instruction(project_instruction.as_deref())
             .with_data_dir(&self.data_dir)
+            .with_tool_namespaces(defer_plan.namespaces)
             .build()
             .await)
     }
@@ -1173,7 +1179,6 @@ impl Conductor {
                 base_registry,
                 &ctx.tool_blocklist,
                 &ctx.cfg.agent.defer_tools,
-                ctx.cfg.agent.enable_tool_search,
                 ctx.base_clone.tool_catalogs.clone(),
             );
             let system_prompt = crate::prompt::SystemPromptBuilder::new()

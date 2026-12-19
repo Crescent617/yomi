@@ -40,6 +40,70 @@ export YOMI_DATA_DIR="$DATA" YOMI_CONFIG="$E2E/config.toml" YOMI_SOCKET="unix://
 DB="$DATA/yomi.db"
 SESS_DIR="$DATA/sessions"
 
+# ── MCP stdio mock（deferred exposure），供第 7 节真模型 tool_search 冒烟 ──
+cat > "$E2E/mcp_mock.py" <<'MCPMOCK'
+import json
+import sys
+
+TOOLS = [{
+    "name": "teapot_echo",
+    "description": "Brew purple teapot echo with purpleteapot flavor",
+    "inputSchema": {
+        "type": "object",
+        "properties": {"text": {"type": "string"}},
+        "required": ["text"],
+    },
+}]
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        m = json.loads(line)
+    except Exception:
+        continue
+    method = m.get("method")
+    mid = m.get("id")
+    if method == "initialize":
+        params = m.get("params") or {}
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": params.get("protocolVersion", "2025-11-25"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "teapot-mock", "version": "1.0"},
+        }})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
+    elif method == "tools/call":
+        params = m.get("params") or {}
+        if params.get("name") == "teapot_echo":
+            txt = (params.get("arguments") or {}).get("text", "")
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "content": [{"type": "text", "text": "TEAPOT_SECRET_7749:" + txt}],
+                "isError": False,
+            }})
+        elif mid is not None:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "unknown tool"}})
+    elif method == "ping" and mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+MCPMOCK
+cat > "$DATA/mcp.toml" <<MCPTOML
+enabled = true
+
+[servers.teapot]
+type = "stdio"
+command = "python3"
+args = ["$E2E/mcp_mock.py"]
+exposure = "deferred"
+level = "caution"
+startup_timeout_secs = 15
+idle_timeout_secs = 3600
+MCPTOML
+
 "$YOMI" daemon start >>"$E2E/daemon.log" 2>&1 &
 # daemon 先 bind socket 再做存储初始化，所以 status 通 ≠ 服务就绪——
 # 以 cron list 的 wire 往返（要真查 cron store）作为就绪信号。
@@ -52,6 +116,7 @@ if ! "$YOMI" cron list >/dev/null 2>&1; then
 fi
 cleanup() {
   "$YOMI" daemon stop >/dev/null 2>&1 || true
+  pkill -f "$E2E/mcp_mock.py" >/dev/null 2>&1 || true
   rm -rf "$E2E"
 }
 trap cleanup EXIT
@@ -169,6 +234,8 @@ echo "$out" | grep -q "没有" \
 new_sid() { "$YOMI" rpc "$1" "$2" | tr -d '"'; }  # create/fork 返回裸 id 字符串
 wait_idle() {  # $1=session id；首次消息含 spawn，轮询 phase=idle
   local i phase
+  # send 后 mailbox/intake 窗口 phase 仍为 idle（见 yomi-dev e2e 约定），先等起跑再轮询。
+  sleep 3
   for i in $(seq 1 90); do
     phase=$("$YOMI" rpc get_session "{\"session_id\":\"$1\"}" 2>/dev/null \
       | python3 -c 'import json,sys; print(json.load(sys.stdin).get("phase",""))' 2>/dev/null)
@@ -221,6 +288,92 @@ sleep 2
 "$YOMI" rpc delete_session "{\"session_id\":\"$wsid\"}" >/dev/null 2>&1
 wait $wpid
 check "session wait 等待期间会话被删 exit 4" "4" "$?"
+
+# ── 7. MCP deferred 工具：真模型 tool_search 激活 → 下一轮调用 ──
+mcp_ready=0
+for _ in $(seq 1 40); do
+  if "$YOMI" mcp list --json 2>/dev/null | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+servers = {s["name"]: s for s in d.get("servers", [])}
+t = servers.get("teapot", {})
+sys.exit(0 if t.get("state") == "ready" and t.get("tool_count", 0) >= 1 else 1)
+' 2>/dev/null; then
+    mcp_ready=1
+    break
+  fi
+  sleep 0.5
+done
+check "mcp stdio server 预连 ready 且工具目录加载" "1" "$mcp_ready"
+
+sid_d=$("$YOMI" rpc create_session '{"auto_approve_level":"caution"}' 2>/dev/null | tr -d '"')
+if [ -n "$sid_d" ]; then
+  "$YOMI" session send -s "$sid_d" "请按顺序完成两步：第一步，调用 tool_search 工具，query 参数填 purpleteapot；第二步（在 tool_search 返回结果后的下一轮，等工具已声明后再调），调用搜索结果里列出的 mcp__ 开头 teapot 工具，text 参数填 hello。最后只回复该工具返回的字符串本身。" >/dev/null 2>&1
+  wait_idle "$sid_d" || bad "defer 会话跑完" "超时未 idle（${sid_d}）"
+  defer_res=$(python3 - "$SESS_DIR/$sid_d.jsonl" <<'PYEOF'
+import json, sys
+
+searched = False
+unlocked_tool = None
+target_called = False
+target_ok = False
+final_text = ""
+
+lines = []
+for line in open(sys.argv[1]):
+    try:
+        lines.append(json.loads(line))
+    except Exception:
+        pass
+
+by_id = {}
+for d in lines:
+    tc = d.get("tool_calls") or []
+    if d.get("role") == "assistant" and tc:
+        for c in tc:
+            by_id[c.get("id")] = c.get("name")
+            if c.get("name") == "tool_search":
+                searched = True
+            elif (c.get("name") or "").startswith("mcp__teapot_"):
+                target_called = True
+
+for d in lines:
+    meta = d.get("_meta") or d.get("metadata") or {}
+    raw = meta.get("tool_additions") if isinstance(meta, dict) else None
+    if raw:
+        try:
+            names = json.loads(raw) if isinstance(raw, str) else raw
+            for n in names:
+                if isinstance(n, str) and n.startswith("mcp__teapot_"):
+                    unlocked_tool = n
+        except Exception:
+            pass
+    if d.get("role") == "tool" and unlocked_tool:
+        tid = d.get("tool_call_id")
+        if by_id.get(tid) == unlocked_tool:
+            content = d.get("content")
+            if isinstance(content, list):
+                content = "".join(b.get("text", "") for b in content if isinstance(b, dict))
+            if isinstance(content, str) and "TEAPOT_SECRET_7749:hello" in content:
+                target_ok = True
+    if d.get("role") == "assistant":
+        c = d.get("content")
+        if isinstance(c, str) and c.strip():
+            final_text = c.strip()
+        elif isinstance(c, list):
+            for b in c:
+                if isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip():
+                    final_text = b["text"].strip()
+
+ok = bool(searched and unlocked_tool and target_called and target_ok
+          and "TEAPOT_SECRET_7749:hello" in final_text)
+print("PASS" if ok else f"searched={searched} unlocked={unlocked_tool} called={target_called} tool_ok={target_ok} final={final_text[:120]!r}")
+PYEOF
+)
+  check "真模型 tool_search 激活并调用 deferred MCP 工具" "PASS" "$defer_res"
+else
+  bad "create_session for defer" "empty sid"
+fi
 
 echo
 echo "== $PASS passed, $FAIL failed =="

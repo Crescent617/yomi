@@ -23,6 +23,21 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 
+const MCP_TEST_TIMEOUT: Duration = Duration::from_mins(2);
+const MCP_LIFECYCLE_CLIENT_TIMEOUT: Duration = Duration::from_mins(5);
+
+#[cfg(feature = "mcp")]
+const _: () = assert!(
+    MCP_TEST_TIMEOUT.as_secs() > crate::mcp::MCP_TEST_SERVER_WORST_SECS,
+    "MCP test client timeout must exceed server worst-case budget"
+);
+#[cfg(feature = "mcp")]
+const _: () = assert!(
+    MCP_LIFECYCLE_CLIENT_TIMEOUT.as_secs() > crate::mcp::MCP_RECONNECT_SERVER_WORST_SECS
+        && MCP_LIFECYCLE_CLIENT_TIMEOUT.as_secs() > crate::mcp::MCP_RELOAD_SERVER_WORST_SECS,
+    "MCP lifecycle client timeout must exceed server reconnect/reload worst-case budgets"
+);
+
 #[async_trait]
 impl KernelApi for RemoteKernel {
     async fn stop(&self) {
@@ -848,7 +863,6 @@ impl KernelApi for RemoteKernel {
     }
 
     async fn mcp_test(&self, name: String) -> Result<crate::wire::mcp::McpServerTestReport> {
-        const MCP_TEST_TIMEOUT: Duration = Duration::from_mins(2);
         self.ensure_connected().await?;
         let value = self
             .call_raw_with_timeout(ReqMethod::McpTest { name }, MCP_TEST_TIMEOUT)
@@ -859,7 +873,10 @@ impl KernelApi for RemoteKernel {
     async fn mcp_reconnect(&self, name: Option<String>) -> Result<crate::wire::mcp::McpListResult> {
         self.ensure_connected().await?;
         let value = self
-            .call_raw_with_timeout(ReqMethod::McpReconnect { name }, self.reload_timeout)
+            .call_raw_with_timeout(
+                ReqMethod::McpReconnect { name },
+                MCP_LIFECYCLE_CLIENT_TIMEOUT,
+            )
             .await?;
         Ok(serde_json::from_value(value)?)
     }
@@ -867,7 +884,7 @@ impl KernelApi for RemoteKernel {
     async fn mcp_reload(&self) -> Result<crate::wire::mcp::McpListResult> {
         self.ensure_connected().await?;
         let value = self
-            .call_raw_with_timeout(ReqMethod::McpReload, self.reload_timeout)
+            .call_raw_with_timeout(ReqMethod::McpReload, MCP_LIFECYCLE_CLIENT_TIMEOUT)
             .await?;
         Ok(serde_json::from_value(value)?)
     }

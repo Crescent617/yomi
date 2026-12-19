@@ -382,3 +382,171 @@ fn error_detail_accepts_coexisting_code_and_type_and_numeric_code() {
     ));
     assert!(is_transient_api_code(Some("api_timeout_error")));
 }
+
+#[tokio::test]
+async fn create_provider_for_model_shares_tool_fallback_cache_across_instances() {
+    use crate::config::ModelProvider;
+    use crate::provider::test_support::{drain_stream, error_400, spawn_mock_server};
+    use crate::provider::tool_mode::ToolSupportConfig;
+    use crate::types::TOOL_ADDITIONS_META_KEY;
+    use serde_json::{json, Value};
+
+    const CHAT_SSE: &str = concat!(
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    const RESP_SSE: &str = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"ok\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}\n\n",
+    );
+    const ANT_SSE: &str = concat!(
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+
+    fn def(name: &str) -> Arc<ToolDefinition> {
+        Arc::new(ToolDefinition {
+            name: name.to_string(),
+            description: format!("desc {name}"),
+            parameters: json!({"type": "object"}),
+            estimated_tokens: 0,
+        })
+    }
+
+    let mut asst = Message::assistant("calling");
+    asst.tool_calls = Some(vec![crate::types::ToolCall {
+        id: "c1".into(),
+        name: "base_a".into(),
+        arguments: json!({}),
+    }]);
+    let mut tr = Message::tool_result(crate::types::MessageId::default(), "c1", "out");
+    tr.metadata = Some(std::collections::HashMap::from([(
+        TOOL_ADDITIONS_META_KEY.to_string(),
+        "[\"d1\"]".to_string(),
+    )]));
+    let messages = vec![Arc::new(Message::user("hi")), Arc::new(asst), Arc::new(tr)];
+    let tools = vec![def("base_a"), def("d1")];
+
+    for (provider_kind, support, sse) in [
+        (
+            ModelProvider::OpenAI,
+            ToolSupportConfig::SystemTools,
+            CHAT_SSE,
+        ),
+        (
+            ModelProvider::OpenAIResponse,
+            ToolSupportConfig::AdditionalTools,
+            RESP_SSE,
+        ),
+        (
+            ModelProvider::Anthropic,
+            ToolSupportConfig::InlineTools,
+            ANT_SSE,
+        ),
+    ] {
+        let srv = spawn_mock_server(move |_, body: &Value| {
+            let incremental = match provider_kind {
+                ModelProvider::OpenAI => body["messages"]
+                    .as_array()
+                    .is_some_and(|m| m.iter().any(|x| x.get("tools").is_some())),
+                ModelProvider::OpenAIResponse => body["input"].as_array().is_some_and(|items| {
+                    items.iter().any(|i| {
+                        matches!(
+                            i["type"].as_str(),
+                            Some("additional_tools" | "tool_search_call" | "tool_search_output")
+                        )
+                    })
+                }),
+                ModelProvider::Anthropic => body["messages"].as_array().is_some_and(|m| {
+                    m.iter().any(|x| {
+                        x["content"]
+                            .as_array()
+                            .is_some_and(|c| c.iter().any(|b| b["type"] == "tool_addition"))
+                    })
+                }),
+            };
+            if incremental {
+                error_400("incremental rejected")
+            } else {
+                ("200 OK", "text/event-stream", sse.to_string())
+            }
+        })
+        .await;
+
+        let cfg = ModelConfig {
+            provider: provider_kind,
+            model_id: "stub-shared-factory".to_string(),
+            endpoint: srv.endpoint.clone(),
+            api_key: "test-key".to_string(),
+            max_tokens: Some(128),
+            tool_support: support,
+            ..ModelConfig::default()
+        };
+
+        let p1 = crate::create_provider_for_model(&cfg).unwrap();
+        let s1 = p1.stream(&messages, &tools, &cfg).await.unwrap();
+        drain_stream(s1).await.unwrap();
+        assert_eq!(
+            srv.call_count(),
+            2,
+            "{provider_kind:?}: 400 then TopLevel 200"
+        );
+
+        // Brand-new provider instance from factory must reuse shared degrade cache.
+        let p2 = crate::create_provider_for_model(&cfg).unwrap();
+        let s2 = p2.stream(&messages, &tools, &cfg).await.unwrap();
+        drain_stream(s2).await.unwrap();
+        assert_eq!(
+            srv.call_count(),
+            3,
+            "{provider_kind:?}: second instance makes only 1 TopLevel request"
+        );
+
+        let captured = srv.captured();
+        let last = &captured[2].body;
+        let top_names: Vec<&str> = last["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                if provider_kind == ModelProvider::OpenAI {
+                    t["function"]["name"].as_str().unwrap()
+                } else {
+                    t["name"].as_str().unwrap()
+                }
+            })
+            .collect();
+        assert_eq!(top_names, vec!["base_a", "d1"]);
+        let has_incr = match provider_kind {
+            ModelProvider::OpenAI => last["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|x| x.get("tools").is_some()),
+            ModelProvider::OpenAIResponse => last["input"].as_array().unwrap().iter().any(|i| {
+                matches!(
+                    i["type"].as_str(),
+                    Some("additional_tools" | "tool_search_call" | "tool_search_output")
+                )
+            }),
+            ModelProvider::Anthropic => last["messages"].as_array().unwrap().iter().any(|x| {
+                x["content"]
+                    .as_array()
+                    .is_some_and(|c| c.iter().any(|b| b["type"] == "tool_addition"))
+            }),
+        };
+        assert!(
+            !has_incr,
+            "{provider_kind:?}: second request must be pure TopLevel"
+        );
+        if provider_kind == ModelProvider::Anthropic {
+            let beta: Vec<&str> = captured[2]
+                .header_values("anthropic-beta")
+                .into_iter()
+                .collect();
+            assert!(!beta.iter().any(|v| v.contains("inline-tools")), "{beta:?}");
+        }
+    }
+}

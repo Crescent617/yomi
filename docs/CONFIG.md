@@ -36,8 +36,8 @@ KIMI_AGENT_API_KEY = "sk-..."
 
 ## 修改后如何生效
 
-改完配置文件，`yomi daemon reload` 让运行中的 daemon 重读并应用，不必重启。
-字段只有两类：
+改完配置文件，`yomi daemon reload` 让运行中的 daemon 重读并应用 `config.toml`（并同时热重载 `<data_dir>/mcp.toml`，见 `docs/MCP.md` 或运行 `yomi doc mcp`），不必重启。两份配置按锁顺序读取校验后原子提交：任一失败两份运行配置都保持旧值，`last_error` 只记在内存里（`yomi daemon config` 可查），不改写文件。
+`config.toml` 字段只有两类：
 
 | 分类 | 字段 | reload 行为 |
 | --- | --- | --- |
@@ -45,7 +45,7 @@ KIMI_AGENT_API_KEY = "sk-..."
 | 资源类 | `data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、`skill_folders`、`skill_scan_depth`、`max_checkpoints` | 拒绝并点名，改完 `yomi daemon restart`。这些在进程启动时已构建（数据库句柄、日志订阅、监听器、进程环境、技能扫描器、检查点存储），换不掉 |
 
 命中资源类字段时整份都不落——要么全部生效，要么全部不动。daemon 不改写你的文件：
-reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
+reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。只改 `mcp.toml` 也可单独用 `yomi mcp reload` 热重载。
 
 ---
 
@@ -65,7 +65,6 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 | `sse_timeout_secs` | integer | SSE 流超时（秒） | `30` |
 | `context_window` | integer | 上下文窗口大小；会话级覆盖用 `yomi session ctx` / TUI `/ctx` / GUI ctx 仪表 / 通道 `/settings` 卡 | `131072` |
 | `headers` | object | 额外 HTTP 请求头 | `{}` |
-| `tool_support` | string | 会话中途已激活工具的增量声明格式：`"auto"` / `"none"` / `"system_tools"` / `"additional_tools"` / `"tool_search"` / `"inline_tools"`，见下方说明 | `"auto"` |
 
 | provider | 说明 |
 |---|---|
@@ -73,28 +72,43 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 | `openai_response` | Responses API，适用 GPT-5 / o 系列推理模型 |
 | `anthropic` | Messages API |
 
-**`tool_support`（配合 `agent.defer_tools` 与 MCP `deferred` 工具使用）：**
+### `tool_support` 增量声明格式
 
-非 `"none"` 时，只有当模型成功调用 `tool_search` 激活了延迟工具后，后续请求才与首轮不同；首轮或全程未激活任何延迟工具时，`system_tools` 与 `top_level` 的 `tools` 完全一致，`additional_tools` 在无激活时也会带基线 `additional_tools` 项（`openai_response` 下顶层始终省略 `tools`）。
+`models[].tool_support`（string，默认 `"auto"`，可选 `"none"`、`"system_tools"`、`"additional_tools"`、`"tool_search"`、`"inline_tools"`）配合 `agent.defer_tools` 与模型上下文协议（Model Context Protocol，MCP）的 `deferred` 工具使用。它只决定当前已声明工具集在请求体里的投影格式，不改变哪些工具被声明（声明集合仍由 `exposure`、`defer_tools`、激活记录与 `tool_blocklist` 决定）。
+
+下文「基础工具」指每次请求按当前已声明工具重算的、未经激活记录解锁的工具（主要是内置非延迟工具与 `exposure = "direct"` 工具，随配置与连接热更增删，不是首轮冻结列表）；经激活记录解锁的工具进入增量集合。两者按名称不重叠，合起来恰好等于当前已声明工具集。增量插入不拆开同一批工具调用与连续工具结果段，首轮不要求先调 `tool_search`。
+
+- 退回顶层 `tools` 的共性（下表空载荷退回与下述非加性收缩）：都在首次发送前完成、不增加往返，只发当前全部声明工具的普通顶层 `tools` 与常规消息，不发增量项、占位工具或自动附加的增量头（用户自配的 `anthropic-beta` 等 `headers` 仍发送）。
+- 非加性收缩退回顶层：历史激活工具退出当前声明集（如 `tool_blocklist` 收紧后按新策略恢复含旧激活记录的会话历史，或 MCP server `exposure` 热更为 `"hidden"`、设 `disabled`、删 server、撤回工具）时，增量协议无移除表达，当次按上条发顶层全量 `tools`；已退出工具不会被重新加入。
 
 | 取值 | 适用 provider | 请求体行为 |
 |---|---|---|
-| `"auto"`（默认） | 全部 | 按下文 auto 规则选择；无法确认的模型一律用顶层全量 `tools`（下文称 `top_level`） |
-| `"none"` | 全部 | 始终顶层全量 `tools`，不使用中途增量格式（延迟工具本身仍只在激活后进入 `tools`） |
-| `"system_tools"` | `openai` | 顶层 `tools` 恒等于初始基线（不含任何经 `_meta` 激活的工具），增量以严格只含 `{"role":"system","tools":[...]}` 的消息插入在连续 `tool` 结果之后（含图片消息 flush 顺序处理） |
-| `"additional_tools"` | `openai_response` | 顶层省略 `tools`；`input[0]` 放基线 `{"type":"additional_tools","role":"developer","tools":[...]}`，各次激活增量以同类型项放在对应 `tool_search` 结果所在连续 `function_call_output` 段之后 |
-| `"tool_search"` | `openai_response` | 顶层 `tools` 只放基线（基线为空则省略）；增量在对应位置放合成的 `tool_search_call` / `tool_search_output` 输入项（`execution="client"`、`status="completed"`，确定性 `call_id`） |
-| `"inline_tools"` | `anthropic` | 顶层 `tools` 为基线工具加一个 `__yomi_deferred_placeholder__`（`defer_loading: true`）；增量以 `tool_addition` content block 插入消息流，并发送合并后的单个 `anthropic-beta` 头（含 `inline-tools-2026-09-15`，body 不写 `betas` 字段）；基线为空时当次退回 `top_level` |
+| `"auto"`（默认） | 全部 | 按下文白名单规则选择增量格式；未命中白名单用顶层全量 `tools` |
+| `"none"` | 全部 | 用顶层全量 `tools`，不使用中途增量格式（延迟工具仍在激活后进入 `tools`） |
+| `"system_tools"` | `openai` | 顶层 `tools` 为基础工具（为空省略）；增量以只含 `role` 与 `tools` 的 system 消息插到对应连续 `tool` 结果段之后；无增量退顶层全量 `tools` |
+| `"additional_tools"` | `openai_response` | 基础或增量非空时省略顶层 `tools`（基础非空放进 `input[0]`），皆空时用顶层全量 `tools`；增量以同类型项放在对应 `function_call_output` 段之后 |
+| `"tool_search"` | `openai_response` | 顶层 `tools` 只放基础工具（为空省略）；增量在 `input` 中以合成的 `tool_search_call` / `tool_search_output` 对放在对应位置；无增量退顶层全量 `tools` |
+| `"inline_tools"` | `anthropic` | 顶层 `tools` 为基础工具加占位工具 `__yomi_deferred_placeholder__`；增量以 `tool_addition` 块放在下一条 `assistant` 紧前方并带 `anthropic-beta` 头；基础为空退顶层全量 `tools` |
 
-- **显式取值与 provider 不匹配时安全退回 `top_level`**（例如对 `anthropic` 模型配 `"system_tools"`）。`inline_tools` 在 `config.headers` 已含 `anthropic-beta` 时会合并去重而不是覆盖。
-- **`"auto"` 规则**（只看 `provider`、endpoint host 与 `model_id`）：
-  - `openai`：endpoint host 为 Kimi/Moonshot 域（`api.kimi.com`、`*.kimi.com`、`api.moonshot.ai`、`api.moonshot.cn`）且 `model_id` 为 `kimi-k3*`（前缀）或精确 `kimi-for-coding`（不含 `kimi-for-coding-highspeed` 等其他后缀）→ `system_tools`；其余 `top_level`。
-  - `openai_response`：endpoint host 为 `api.openai.com` 且 `model_id` 属于内置 GPT-5.6/6.x 名单（`gpt-5.6-sol`/`gpt-5.6-terra`/`gpt-5.6-luna`/`gpt-6-astra`/`gpt-6-sol`/`gpt-6-luna`/`gpt-6.1-sol`/`gpt-6.1-terra`/`gpt-6.2-astra`/`gpt-6.2-sol`/`gpt-6.3-astra`）→ `additional_tools`；或 endpoint host 为 Kimi/Moonshot 域且 `model_id` 以 `kimi` 开头（忽略大小写）→ `additional_tools`；其余 `top_level`。
-  - `anthropic`：`model_id` 转小写并剥离可选前缀 `anthropic/` 或 `~anthropic/` 后，匹配以下任一正则 → `inline_tools`：`^claude-opus-(?:4[.-]8|5(?:[.-]5)?)(?:-\d{8})?$`、`^claude-(?:sonnet|haiku)-5[.-]5(?:-\d{8})?$`、`^claude-(?:fable|mythos)-5(?:[.-][12])?(?:-\d{8})?$`。此分支不限 endpoint host；不匹配时为 `top_level`。
-- **400 自动降级与缓存**：非 `top_level` 模式收到 HTTP 400 时不按错误关键字过滤，直接改用 `top_level` 重建请求体重发一次，并在该 provider 实例内按 `(endpoint, model_id, 模式)` 缓存降级结果，后续请求直接用 `top_level`。该重试与 reasoning 参数 400 重试相互独立，各自最多一次。
-- **验证边界（重要）**：HTTP 200 不等于模型遵循增量语义——实测部分模型/网关（如 DeepSeek 系列）对 `system.tools` 返回 200 但忽略其中的工具，因此 `auto` 绝不为 DeepSeek 或未知自建网关猜开 `system_tools`（确需开启须显式配 `"tool_support": "system_tools"`，例如已验证支持的自建网关）。本机网关实测：`kimi-for-coding` 的 Chat Completions `system.tools` 与 Responses `additional_tools`（顶层省略 `tools`、多轮增量）均生效且返回 200；`kimi-for-coding` 不支持 Responses `tool_search_call`/`tool_search_output` 与 `defer_loading: true`（均返回 400），所以 `auto` 对它只选已验证格式。`openai_response` 的 `additional_tools`/`tool_search` 与 Anthropic 官方 `inline_tools` 未在 OpenAI 官方与 Anthropic 官方模型上完成真机验证（部分网关对 `/responses` 仅放行官方客户端），相关格式以单元测试与 400 自动降级兜底。
+- provider 匹配：显式取值须配 `provider` 为上表「适用 provider」所列值，不匹配时退回顶层全量 `tools`。
+- 各格式报文要点：
+  - `"system_tools"`：增量 system 消息只含 `role: "system"` 与 `tools` 两字段；放在对应连续 `tool` 结果段后，前有工具图片结果先并入随后的 user 图片消息（位于该增量消息前）。
+  - `"additional_tools"`：基础工具非空放 `input[0]` 的 `{"type":"additional_tools","role":"developer","tools":[...]}` 项，增量同类型项放对应 `function_call_output` 段后（`role` 恒 `"developer"`）；非首个 `additional_tools` 项前插说明先前工具仍可用、重复声明以最新定义替换的文本消息（带推理参数且推理激活时 `role` 为 `"developer"`，否则 `"system"`）。
+  - `"tool_search"` 顶层与增量项：不声明 `{"type":"tool_search"}` 项；增量模式下顶层 `tools` 放基础工具的普通 `type:"function"` 项（不带 `defer_loading`，为空省略）。增量在 `input` 落点消息后插入 `tool_search_call` 与 `tool_search_output` 各一项（`type` 同此名，`execution="client"`、`status="completed"`，共用 `call_id`）：前者 `arguments` 含 `query`（排序工具名空格连接）与 `limit`（本批数量），后者 `tools` 为各带 `defer_loading: true` 的 `function` 定义。
+  - `"tool_search"` 的 `call_id`：`yomi_tool_load_` 加 blake3 十六进制前 16 位，哈希输入为 `yomi_tool_load:<落点下标>:<逗号连接排序工具名>`（`<落点下标>` 为传入 provider 的原始消息列表的 0 起下标，不是序列化后 `input`/`messages` 数组的下标）。
+  - `"inline_tools"` 报文体：占位 `__yomi_deferred_placeholder__` 带 `defer_loading: true`；增量在各落点组成 `role:"system"` 消息放入 `messages`，内容块为 `{"type":"tool_addition","tool":{"type":"tool_definition","definition":{"name":"...","description":"...","input_schema":{...}}}}`，整体放下一 `assistant` 紧前方（无则放末尾）。
+  - `"inline_tools"` 请求头：`inline-tools-2026-09-15` 并入 `[[models]]` `headers` 的 `anthropic-beta`（头名不分大小写，值按逗号拆分去空白去重后以 `, ` 连接成单头），body 不写 `betas`；退顶层时不自动加该值，自配的 `anthropic-beta` 值仍发送。
+- `"auto"` 白名单（只看 `provider`、endpoint host 与 `model_id`；host 比较前转小写）：
+  - `openai`：host 等于 `api.kimi.com` 或以 `.kimi.com` 结尾，或等于 `api.moonshot.ai` / `api.moonshot.cn`；且 `model_id` 转小写后以 `kimi-k3` 开头或等于 `kimi-for-coding`（`kimi-for-coding-highspeed` 不匹配）→ `"system_tools"`；其余用顶层全量 `tools`。
+  - `openai_response`：host 为 `api.openai.com` 且 `model_id` 精确等于以下 11 个 ID 之一（区分大小写）：`gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-5.6-luna`、`gpt-6-astra`、`gpt-6-sol`、`gpt-6-luna`、`gpt-6.1-sol`、`gpt-6.1-terra`、`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6.3-astra`；或 host 为 `api.kimi.com` 且 `model_id` 精确等于 `kimi-for-coding`（区分大小写）→ `"additional_tools"`。其余用顶层全量 `tools`。`"tool_search"` 不参与 `"auto"`，只能显式配置。
+  - `anthropic`：host 为 `api.anthropic.com`，且 `model_id` 转小写并剥离一次前缀 `anthropic/` 或 `~anthropic/` 后匹配以下任一正则 → `"inline_tools"`：`^claude-opus-(?:4[.-]8|5(?:[.-]5)?)(?:-\d{8})?$`、`^claude-(?:sonnet|haiku)-5[.-]5(?:-\d{8})?$`、`^claude-(?:fable|mythos)-5(?:[.-][12])?(?:-\d{8})?$`。非官方 Anthropic 域名（第三方网关需显式配 `"inline_tools"`）或不匹配正则时用顶层全量 `tools`。
+- HTTP 400 回退与缓存：非顶层全量模式收到响应头 HTTP 400 时（不按错误文本过滤），改用顶层全量 `tools` 重建请求体重发一次。仅当重发返回 2xx 时，才按 `(endpoint, model_id, 模式)` 记入进程内共享缓存（跨每次请求新建的 provider 实例、跨会话/子代理/`btw` 生效，进程重启后清空），后续请求直接发顶层全量 `tools`。重发仍返回非 2xx 或网络错误时不记入缓存；工具回退与 reasoning 参数 400 重试各自每次请求最多一次。HTTP 200 之后 SSE 流内出现的错误事件不触发该回退。
+- 验证边界（HTTP 200 不等于遵循增量）：`deepseek-v4.1-flash-1017` 对照验证中，默认 `"auto"`（走顶层全量 `tools`）下模型能正常调用 `tool_search` 并在下一轮调用激活的 MCP 工具；显式设 `"system_tools"` 时网关返回 200、`tool_search` 返回 `Loaded ...`，但模型连续 3 次搜索都自述函数列表未更新，而 HTTP 200 不触发 400 回退。因此 `"auto"` 不为 DeepSeek 或非 Kimi 官方域名网关选择 `"system_tools"`，自建网关须验证后再显式开启。
+- 已验证范围与客户端机制：`kimi-for-coding`（`api.kimi.com`）Chat Completions 的 `system.tools` 通过真模型链路验证，Responses `additional_tools` 探针返回 200 生效，而 `tool_search_call`/`tool_search_output` 与 `defer_loading: true` 返回 400（故 `"auto"` 不选 `"tool_search"`）；OpenAI 官方 Responses 增量与 Anthropic 官方 `inline_tools` 未经官方模型真机验证，以线格式单元测试与 400 回退兜底。延迟加载是客户端机制：模型走顶层全量 `tools` 时，解锁工具也会加进下一轮 `tools`，只要模型支持函数调用即可使用延迟工具。
 
-**Thinking（按模型配置，块为 `[models.thinking]`）：**
+### `[models.thinking]` 思考参数
+
+按模型配置的 `[models.thinking]` 块字段如下。
 
 | 字段 | 说明 | 适用 |
 |---|---|---|
@@ -118,12 +132,23 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 | `enable_subagent` | boolean | 允许 spawn 子 agent | `true` |
 | `system_prompt` | string | 自定义系统提示模板（Jinja2：`{{name}}`、`{{builtin_sp}}`、`{% if is_watch_mode %}` 等，见 `yomi doc config`） | 内置 |
 | `tool_blocklist` | string[] | 工具禁用列表（正则，不区分大小写；对内置、MCP、扩展与 `tool_search` 工具统一生效） | `[]` |
-| `defer_tools` | string[] | 延迟暴露的工具名或 glob 模式列表（如 `["grep", "mcp__github__*"]`，语法为 glob 非正则）：命中且非 `hidden` 的工具不在首轮声明，模型先用 `tool_search` 搜索加载后下一轮才可用；非空时自动注册 `tool_search` | `[]` |
+| `defer_tools` | string[] | 延迟暴露的工具名或 glob 通配符模式列表（语法为 glob 非正则），如 `["grep", "mcp__github__*"]`；命中且非 `"hidden"` 的工具需经 `tool_search` 激活后下一轮才可用，有延迟候选时注册 `tool_search`（细则见下） | `[]` |
 | `max_tool_output_length` | integer | 最大工具输出（字节），超限先落盘再保留头尾（`read`/`shell` 自管分页与日志） | `16000` |
 | `grep_max_files` | integer | `grep` 目录搜索最多读取的候选文件数（`0` 不限）；超限后停止读取后续文件、返回已搜部分结果并在末尾提示未搜完（显式指定单个文件不受限） | `50000` |
 | `grep_max_bytes` | integer | `grep` 目录搜索最多读取的候选文件累计字节数，规则同 `grep_max_files`（`0` 不限） | `536870912` |
 
-**`[agent.compactor]` — 上下文压缩（新起的 run 用新值，进行中的 run 不变）：**
+### `defer_tools` 与 `tool_search` 行为细则
+
+- 延迟来源：`agent.defer_tools` 用 glob（非正则）匹配完整工具名，把命中的非 `"hidden"` 工具改为 `deferred`（`tool_search` 自身恒 `"direct"`，`["*"]` 也不延迟它）；MCP `exposure` 默认 `"deferred"`，故 `defer_tools = []` 时仍可能有延迟工具。「延迟开启」指 `defer_tools` 非空或存在生效 `deferred` MCP server（全局 `enabled`、非 `disabled`、无 `config_error`）。
+- `tool_blocklist` 与快照：`agent.tool_blocklist`（不区分大小写正则，非法跳过告警）命中即不声明、不可执行，优先于 `exposure` 与激活记录。`tool_blocklist` 与 `defer_tools` 在会话创建时编译为策略快照，热更只对新会话与新 `btw` 旁问生效（老会话 `/clear` 后也不变）。`tool_search` 被命中时不注册并告警、不注入命名空间段；老会话仅当创建时未禁它且因初始无延迟工具未注册时，才在出现未屏蔽 `deferred` 工具后下一轮自动补注册。
+- `tool_search` 参数与候选：权限 `level` 为 `safe` 免审批，描述固定。`limit` 省略/`null` 默认 8（正整数 `n` 取 `min(n, 50)`，其他值报 `limit must be a positive integer`），`query` 去空白为空报 `query must not be empty`。候选为会话工具表中有效 `deferred`、未命中本会话 `tool_blocklist` 且输入 schema 可声明的工具。
+- `tool_search` 选择顺序：依次判定——（1）有精确命中已加载且最前未加载非精确命中（含无未加载）→ 列前 `limit` 条精确命中已加载项；（2）否则有未加载匹配 → 取前 `limit` 项写激活记录并返回 `Loaded ...`（下轮生效，同批不可见）；（3）否则有已加载匹配 → 列前 `limit` 条已加载匹配；（4）都无 → 返回 `No matching tools found.`。仅（2）写激活记录，（1）（3）提示已加载项可直调（排序、精确命中定义与 schema 细则见 `docs/MCP.md`，或运行 `yomi doc mcp`）。
+- 激活与执行同源：激活只认非内部角色消息上的激活记录（`assistant` 调用记录不解锁）。全量压缩汇总清理后可见历史写摘要记录，微压缩保留；回退与 `/clear` 随消息截断回收，JSONL 重载恢复，新会话不继承。未声明调用在钩子与权限前返回配对错误结果（不中断回合），仅当目标 `deferred`、未被 `tool_blocklist` 禁用且会话已注册 `tool_search` 时提示先搜索。
+- 老会话热更与命名空间段：会话工具表只增不换同名 schema；MCP 的 `level`/`exposure`/启停与目录存活现读，新增或改 `deferred` 下轮可搜，改 `hidden`/停用/删除/撤回下轮停声明、搜索与执行（按 `hidden`）。`# Deferred tool namespaces` 静态段在延迟开启、`tool_search` 未禁且静态命名空间非空时注入（只列生效 `deferred` MCP server 含未连上者；简介每条 ≤250 字节含 `...`，整段 ≤4096 字节），会话创建时快照，老会话不重写，新会话/`btw`/`yomi rpc preview_system_prompt` 取最新。弱搜索模型可将关键 server 设 `exposure = "direct"`。
+
+### `[agent.compactor]` 上下文压缩
+
+新起的 run 使用新值，进行中的 run 不变。
 
 | 字段 | 类型 | 说明 | 默认值 |
 |---|---|---|---|
@@ -138,8 +163,8 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。
 
 | 字段 | 类型 | 说明 | 默认值 |
 |---|---|---|---|
-| `auto_approve` | string | `safe` / `caution` / `dangerous` | `"safe"` |
-| `data_dir` | string | 数据目录（支持 `~`） | `"~/.yomi"` |
+| `auto_approve` | string | 自动审批阈值（`safe`/`caution`/`dangerous`）：工具 `level` 不超阈值或不超已记住批准级别时免审批；无头 `yomi run` 对进入权限询问的调用立即应答，仅生效值为 `"dangerous"`（含 `--yolo`、`--auto-approve dangerous`）时批准，否则拒绝 | `"safe"` |
+| `data_dir` | string | 数据目录（支持 `~`；`YOMI_DATA_DIR` 环境变量优先于本项） | `"~/.yomi"` |
 | `log_dir` | string | 日志目录 | `<data_dir>/logs` |
 | `skill_folders` | string[] | 技能目录，按优先级从低到高排列：同名 skill 由靠后的目录胜出 | `~/.agents/skills`、`<data_dir>/skills` |
 | `skill_scan_depth` | integer | 技能目录扫描深度（相对各 skill 根目录向下的目录层数）：`1` 只索引 `<根>/<技能>/SKILL.md`，`2` 同时索引 `<根>/<分组>/<技能>/SKILL.md`（名为 `分组:技能`），以此类推；`0` 会被钳制为 `1` 并告警；改后需重启 daemon | `1` |
@@ -238,7 +263,7 @@ cron 主动投递）；没有卡片与表情回应，运行进度只用「正在
 | `enabled` | 是否启用 | 必填 |
 | `platform` | 平台配置：`telegram` 需 `token`；`feishu` 需 `app_id` + `app_secret`；`weixin` 需 `bot_token`（可选 `base_url` / `account_id`） | 必填 |
 | `allowed_chats` / `allowed_users` | 允许名单；名单外 @ 机器人收到 🙏 婉拒，无回复 | `[]` |
-| `blocked_chats` / `blocked_users` | 屏蔽名单；完全静默 | `[]` |
+| `blocked_chats` / `blocked_users` | 屏蔽名单；静默忽略 | `[]` |
 | `chat_users` | 按群追加允许名单（`chat_id → 用户列表`，`"*"` = 该群对所有人开放）：名单内用户仅在这些群（含群内 thread）可用，其余群与私聊仍按全局名单判定；屏蔽名单优先 | `{}` |
 | `require_mention` | 群聊需 @ 触发（斜杠命令任何模式下都要 @，不受此开关影响） | `true` |
 | `reply_in_thread` | 群聊回复锚定触发消息的 thread（飞书话题 / Telegram 引用） | `false` |
@@ -249,7 +274,7 @@ cron 主动投递）；没有卡片与表情回应，运行进度只用「正在
 | `admin_users` | 管理员 `open_id` 列表（`/restart`、`/permits` 等命令与审批按钮鉴权） | `[]` |
 | `approval_chat_id` | 飞书云文档权限申请的通知群；未配置则私聊 `admin_users` | — |
 | `disabled_events` | 运行时停用的平台事件（飞书支持 `reaction` / `doc_comment` / `welcome`） | `[]` |
-| `wake_on_reaction` | 普通会话空闲时收到表情是否 steer 起新轮并公开回复（运行中始终 steer；watch 会话始终攒批镜像，不受此项影响） | `false` |
+| `wake_on_reaction` | 普通会话空闲时收到表情是否 steer 起新轮并公开回复（运行中一律 steer；watch 会话一律攒批镜像，不受此项影响） | `false` |
 
 运行期命令：`/thread <文本>` 一次性开话题回复；`/threads on|off|reset` 按群覆盖 `reply_in_thread`（admin）。
 

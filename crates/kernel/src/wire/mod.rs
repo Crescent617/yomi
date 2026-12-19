@@ -755,7 +755,7 @@ pub enum ReqMethod {
     },
 
     // ── MCP ──────────────────────────────────────────────────────────
-    /// 列出 `mcp.json` 服务器与状态（Result: `McpListResult`）。
+    /// 列出 `mcp.toml` 服务器与状态（Result: `McpListResult`）。
     McpList,
     /// 独立探测一个 MCP server（Result: `McpServerTestReport`）。
     McpTest {
@@ -766,7 +766,7 @@ pub enum ReqMethod {
         #[serde(default)]
         name: Option<String>,
     },
-    /// 重读 `mcp.json` 并增量热加载（Result: `McpListResult`）。
+    /// 重读 `mcp.toml` 并增量热加载（Result: `McpListResult`）。
     McpReload,
 
     // ── Model ────────────────────────────────────────────────────────

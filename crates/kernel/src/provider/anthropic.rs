@@ -1,6 +1,7 @@
 //! Implementation of the `Provider` trait for Anthropic's API
 use super::tool_mode::{
-    plan_tool_projection, resolve_tool_wire_mode, ToolProjectionFallback, ToolWireMode,
+    plan_tool_projection, resolve_tool_wire_mode, ToolProjectionFallback, ToolProjectionPlan,
+    ToolWireMode,
 };
 use super::tool_wire::deltas_by_index;
 use crate::event::ContentChunk;
@@ -22,6 +23,14 @@ use tokio::time::timeout;
 
 const IDLE_TIMEOUT: Duration = Duration::from_mins(2);
 
+fn body_mode(mode: ToolWireMode, plan: &ToolProjectionPlan) -> ToolWireMode {
+    if plan.force_top_level || (mode == ToolWireMode::InlineTools && plan.baseline.is_empty()) {
+        ToolWireMode::TopLevel
+    } else {
+        mode
+    }
+}
+
 pub struct AnthropicProvider {
     client: Arc<Client>,
     name: String,
@@ -35,6 +44,12 @@ impl AnthropicProvider {
             name: "anthropic".to_string(),
             tool_fallback: ToolProjectionFallback::new(),
         })
+    }
+
+    #[must_use]
+    pub fn with_tool_fallback(mut self, fb: ToolProjectionFallback) -> Self {
+        self.tool_fallback = fb;
+        self
     }
 
     fn convert_messages(messages: &[Arc<Message>]) -> Vec<AnthropicMessage> {
@@ -51,20 +66,18 @@ impl AnthropicProvider {
         let mut out = Vec::with_capacity(messages.len());
         let mut pending = Vec::new();
         for (i, m) in messages.iter().enumerate() {
-            if let Some(am) = Self::convert_message(m) {
-                out.push(am);
-                out.append(&mut pending);
-            }
+            // Flush buffered system additions only before assistant or at end (pi #11091).
             if let Some(bucket) = deltas.get(&i) {
-                let msg = Self::tool_addition_message(bucket);
-                if out.is_empty() {
-                    // 首条普通消息前不放 system
-                    pending.push(msg);
-                } else {
-                    out.push(msg);
+                pending.push(Self::tool_addition_message(bucket));
+            }
+            if let Some(am) = Self::convert_message(m) {
+                if am.role == "assistant" {
+                    out.append(&mut pending);
                 }
+                out.push(am);
             }
         }
+        out.append(&mut pending);
         out
     }
 
@@ -243,6 +256,7 @@ impl AnthropicProvider {
             .collect()
     }
 
+    // Scaffold for cache prefix only: defer_loading: true hides it from the model.
     fn deferred_placeholder_tool() -> AnthropicTool {
         AnthropicTool {
             name: "__yomi_deferred_placeholder__".to_string(),
@@ -334,29 +348,35 @@ impl Provider for AnthropicProvider {
             messages,
             crate::utils::image::MAX_REQUEST_IMAGES,
         );
-        let plan = plan_tool_projection(messages, tools);
-        let body_mode = |mode: ToolWireMode| {
-            if mode == ToolWireMode::InlineTools && plan.baseline.is_empty() {
-                ToolWireMode::TopLevel
-            } else {
-                mode
-            }
+        let requested = resolve_tool_wire_mode(config);
+        let effective = self.tool_fallback.effective_mode(config, requested);
+        let plan_holder = if effective == ToolWireMode::TopLevel {
+            None
+        } else {
+            Some(plan_tool_projection(messages, tools))
+        };
+        let mut mode = match &plan_holder {
+            Some(plan) => body_mode(effective, plan),
+            None => ToolWireMode::TopLevel,
         };
         let build_body = |mode: ToolWireMode| {
-            let mode = body_mode(mode);
-            let wire_tools = if mode == ToolWireMode::InlineTools {
-                let mut list = Self::convert_tools(&plan.baseline);
-                list.push(Self::deferred_placeholder_tool());
-                Some(list)
-            } else if tools.is_empty() {
-                None
-            } else {
-                Some(Self::convert_tools(tools))
-            };
-            let converted = if mode == ToolWireMode::InlineTools {
-                Self::convert_messages_with_additions(messages, &deltas_by_index(&plan))
-            } else {
-                Self::convert_messages(messages)
+            let (wire_tools, converted) = match (mode, plan_holder.as_ref()) {
+                (ToolWireMode::InlineTools, Some(plan)) => {
+                    let mut list = Self::convert_tools(&plan.baseline);
+                    list.push(Self::deferred_placeholder_tool());
+                    (
+                        Some(list),
+                        Self::convert_messages_with_additions(messages, &deltas_by_index(plan)),
+                    )
+                }
+                _ => (
+                    if tools.is_empty() {
+                        None
+                    } else {
+                        Some(Self::convert_tools(tools))
+                    },
+                    Self::convert_messages(messages),
+                ),
             };
             let mut request_body = AnthropicRequest {
                 model: config.model_id.clone(),
@@ -403,8 +423,6 @@ impl Provider for AnthropicProvider {
             req.send()
         };
 
-        let requested = resolve_tool_wire_mode(config);
-        let mut mode = body_mode(self.tool_fallback.effective_mode(config, requested));
         let mut request_body = build_body(mode);
         tracing::debug!(
             "Anthropic converted messages: {}",
@@ -415,15 +433,18 @@ impl Provider for AnthropicProvider {
         let mut response = send(&request_body, mode == ToolWireMode::InlineTools).await?;
 
         if response.status() == reqwest::StatusCode::BAD_REQUEST && mode != ToolWireMode::TopLevel {
+            let failed_mode = mode;
             let text = response.text().await.unwrap_or_default();
             tracing::debug!(
                 "Anthropic inline tools rejected ({}); retrying top-level tools",
                 text.chars().take(200).collect::<String>()
             );
-            self.tool_fallback.mark_degraded(config, mode);
             mode = ToolWireMode::TopLevel;
             request_body = build_body(mode);
             response = send(&request_body, false).await?;
+            if response.status().is_success() {
+                self.tool_fallback.mark_degraded(config, failed_mode);
+            }
         }
 
         if !response.status().is_success() {

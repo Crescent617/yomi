@@ -285,6 +285,7 @@ async fn test_websearch_tool_live() {
         turn: None,
         turn_origin: None,
         max_tool_output_length: 40_000,
+        tool_search_context: None,
     };
 
     let output = tool.exec(args, ctx).await;

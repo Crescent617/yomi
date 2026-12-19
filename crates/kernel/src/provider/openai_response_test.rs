@@ -1078,10 +1078,10 @@ async fn responses_reasoning_retry_and_temperature_gating() {
 mod tool_projection {
     use super::*;
     use crate::config::ModelProvider;
-    use crate::provider::tool_mode::ToolSupportConfig;
-    use crate::provider::tool_wire::test_support::{
+    use crate::provider::test_support::{
         drain_stream, error_400, spawn_mock_server, sse_response, streamed_text,
     };
+    use crate::provider::tool_mode::ToolSupportConfig;
     use crate::types::TOOL_ADDITIONS_META_KEY;
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1228,7 +1228,7 @@ mod tool_projection {
             })
         );
 
-        // Order: baseline, user before, 2 calls, 2 outputs, delta, user after.
+        // Order: baseline, user before, 2 calls, 2 outputs, notice, delta, user after.
         assert_eq!(input[1]["role"], "user");
         assert_eq!(input[2]["type"], "function_call");
         assert_eq!(input[3]["type"], "function_call");
@@ -1239,14 +1239,25 @@ mod tool_projection {
         assert_eq!(
             input[6],
             json!({
+                "type": "message",
+                "role": "system",
+                "content": [{
+                    "type": "input_text",
+                    "text": crate::provider::openai_response::INCREMENTAL_TOOLS_NOTICE
+                }]
+            })
+        );
+        assert_eq!(
+            input[7],
+            json!({
                 "type": "additional_tools",
                 "role": "developer",
                 "tools": [flat_tool("late_a"), flat_tool("late_b")]
             })
         );
-        assert_eq!(input[7]["role"], "user");
-        assert_eq!(input[7]["content"][0]["text"], "after");
-        assert_eq!(input.len(), 8);
+        assert_eq!(input[8]["role"], "user");
+        assert_eq!(input[8]["content"][0]["text"], "after");
+        assert_eq!(input.len(), 9);
 
         let mut all_names: Vec<&str> = Vec::new();
         for item in input {
@@ -1282,14 +1293,19 @@ mod tool_projection {
         let tools = defs(&["base_a", "d_sys"]);
         let bodies = capture_bodies(ToolSupportConfig::AdditionalTools, &[(messages, tools)]).await;
         let input = bodies[0]["input"].as_array().unwrap();
-        // index 0 system goes to instructions; u0 at original index 0,
-        // summary at original index 1 emits no item but anchors delta 1.
-        assert_eq!(input.len(), 4);
+        // u0 at original index 0; summary at original index 1 converts to no item
+        // (its text goes to top-level instructions) and anchors delta 1.
+        assert_eq!(input.len(), 5);
         assert_eq!(input[0]["type"], "additional_tools");
         assert_eq!(input[1]["content"][0]["text"], "u0");
-        assert_eq!(input[2]["type"], "additional_tools");
-        assert_eq!(input[2]["tools"][0]["name"], "d_sys");
-        assert_eq!(input[3]["content"][0]["text"], "u1");
+        assert_eq!(input[2]["type"], "message");
+        assert_eq!(
+            input[2]["content"][0]["text"],
+            crate::provider::openai_response::INCREMENTAL_TOOLS_NOTICE
+        );
+        assert_eq!(input[3]["type"], "additional_tools");
+        assert_eq!(input[3]["tools"][0]["name"], "d_sys");
+        assert_eq!(input[4]["content"][0]["text"], "u1");
     }
 
     #[tokio::test]
@@ -1494,6 +1510,104 @@ mod tool_projection {
     }
 
     #[tokio::test]
+    async fn additional_tools_empty_payload_is_top_level_without_retry_or_degrade() {
+        use crate::provider::tool_mode::{ToolProjectionFallback, ToolWireMode};
+
+        let messages = vec![system_msg("sys"), user_msg("hi")];
+        let srv = spawn_mock_server(|_, _| sse_response(RESPONSES_SSE)).await;
+        let fb = ToolProjectionFallback::new();
+        let p_add = OpenAIResponseProvider::new()
+            .unwrap()
+            .with_tool_fallback(fb.clone());
+        let cfg_add = config(&srv.endpoint, ToolSupportConfig::AdditionalTools);
+        let stream = p_add.stream(&messages, &[], &cfg_add).await.unwrap();
+        drain_stream(stream).await.unwrap();
+
+        let p_top = OpenAIResponseProvider::new().unwrap();
+        let cfg_top = config(&srv.endpoint, ToolSupportConfig::None);
+        let stream = p_top.stream(&messages, &[], &cfg_top).await.unwrap();
+        drain_stream(stream).await.unwrap();
+
+        assert_eq!(srv.call_count(), 2);
+        let captured = srv.captured();
+        assert_eq!(captured[0].body, captured[1].body);
+        assert_eq!(
+            serde_json::to_vec(&captured[0].body).unwrap(),
+            serde_json::to_vec(&captured[1].body).unwrap()
+        );
+        assert!(captured[0].body.get("tools").is_none());
+        assert!(!has_projection_input(&captured[0].body));
+        assert_eq!(
+            fb.effective_mode(&cfg_add, ToolWireMode::AdditionalTools),
+            ToolWireMode::AdditionalTools
+        );
+
+        // Even when the server answers 400, an already-TopLevel body must not retry or degrade.
+        let srv_400 = spawn_mock_server(|_, _| error_400("Invalid request Error")).await;
+        let fb_400 = ToolProjectionFallback::new();
+        let p_400 = OpenAIResponseProvider::new()
+            .unwrap()
+            .with_tool_fallback(fb_400.clone());
+        let cfg_400 = config(&srv_400.endpoint, ToolSupportConfig::AdditionalTools);
+        assert!(
+            p_400.stream(&messages, &[], &cfg_400).await.is_err(),
+            "400 TopLevel body must return Err"
+        );
+        assert_eq!(srv_400.call_count(), 1);
+        assert_eq!(
+            fb_400.effective_mode(&cfg_400, ToolWireMode::AdditionalTools),
+            ToolWireMode::AdditionalTools
+        );
+    }
+
+    #[tokio::test]
+    async fn additional_tools_nonempty_baseline_empty_deltas_keeps_additional_tools() {
+        use crate::provider::tool_mode::{ToolProjectionFallback, ToolWireMode};
+
+        let srv = spawn_mock_server(|_, body| {
+            if has_projection_input(body) {
+                error_400("Invalid request Error")
+            } else {
+                sse_response(RESPONSES_SSE)
+            }
+        })
+        .await;
+        let fb = ToolProjectionFallback::new();
+        let provider = OpenAIResponseProvider::new()
+            .unwrap()
+            .with_tool_fallback(fb.clone());
+        let messages = vec![user_msg("hi")];
+        let tools = defs(&["base_a"]);
+        let cfg = config(&srv.endpoint, ToolSupportConfig::AdditionalTools);
+
+        let stream = provider.stream(&messages, &tools, &cfg).await.unwrap();
+        let items = drain_stream(stream).await.unwrap();
+        assert_eq!(streamed_text(&items), "ok");
+        assert_eq!(srv.call_count(), 2);
+        let captured = srv.captured();
+        assert!(captured[0].body.get("tools").is_none());
+        assert_eq!(captured[0].body["input"][0]["type"], "additional_tools");
+        assert_eq!(captured[0].body["input"][0]["tools"][0]["name"], "base_a");
+        assert!(!has_projection_input(&captured[1].body));
+        assert_eq!(top_level_tool_names(&captured[1].body), vec!["base_a"]);
+        assert_eq!(
+            fb.effective_mode(&cfg, ToolWireMode::AdditionalTools),
+            ToolWireMode::TopLevel
+        );
+
+        let p2 = OpenAIResponseProvider::new()
+            .unwrap()
+            .with_tool_fallback(fb);
+        let stream = p2.stream(&messages, &tools, &cfg).await.unwrap();
+        drain_stream(stream).await.unwrap();
+        assert_eq!(
+            srv.call_count(),
+            3,
+            "second request uses cached TopLevel degrade"
+        );
+    }
+
+    #[tokio::test]
     async fn additional_tools_400_degrades_and_caches() {
         let srv = spawn_mock_server(|_, body| {
             if has_projection_input(body) {
@@ -1619,13 +1733,33 @@ mod tool_projection {
         assert!(!has_projection_input(&captured[2].body));
         assert!(captured[2].body.get("reasoning").is_none());
 
-        // Next stream call uses cached TopLevel directly (1 new request).
+        // Causal rule: request 2 (TopLevel+reasoning) failed with 400 because of
+        // `reasoning`, not tools — tool degradation must NOT be cached. Locking
+        // into TopLevel here would wrongly penalize tools for a reasoning error.
+        // Next stream call tries AdditionalTools again: request 4 gets generic
+        // projection 400 -> request 5 (TopLevel+reasoning) now returns 200
+        // (reasoning rejected only once), which confirms tools caused request 4's
+        // 400 and caches TopLevel degradation.
         let stream = provider.stream(&messages, &tools, &cfg).await.unwrap();
         let items = drain_stream(stream).await.unwrap();
         assert_eq!(streamed_text(&items), "ok");
-        assert_eq!(srv.call_count(), 4);
+        assert_eq!(srv.call_count(), 5);
         let captured = srv.captured();
-        assert!(!has_projection_input(&captured[3].body));
+        assert!(
+            has_projection_input(&captured[3].body),
+            "next request may try incremental again when tool degrade was not cached"
+        );
+        assert!(captured[3].body.get("reasoning").is_some());
+        assert!(!has_projection_input(&captured[4].body));
+        assert!(captured[4].body.get("reasoning").is_some());
+
+        // Now degradation IS cached: third stream call goes TopLevel directly (1 request).
+        let stream = provider.stream(&messages, &tools, &cfg).await.unwrap();
+        let items = drain_stream(stream).await.unwrap();
+        assert_eq!(streamed_text(&items), "ok");
+        assert_eq!(srv.call_count(), 6);
+        let captured = srv.captured();
+        assert!(!has_projection_input(&captured[5].body));
     }
 
     #[tokio::test]
@@ -1640,5 +1774,260 @@ mod tool_projection {
             .expect("TopLevel 400 must fail");
         assert!(matches!(err, ProviderError::Http(_)));
         assert_eq!(srv.call_count(), 1);
+    }
+
+    const NOTICE: &str = crate::provider::openai_response::INCREMENTAL_TOOLS_NOTICE;
+
+    fn notice_count(input: &[Value]) -> usize {
+        input
+            .iter()
+            .filter(|i| {
+                i["type"] == "message"
+                    && i["content"]
+                        .as_array()
+                        .is_some_and(|c| c.iter().any(|p| p["text"] == NOTICE))
+            })
+            .count()
+    }
+
+    fn multi_delta_messages() -> Vec<Arc<Message>> {
+        vec![
+            system_msg("sys instructions"),
+            user_msg("u0"),
+            Arc::new(assistant_calls(&[("c1", "base_a")])),
+            with_unlocks(tool_msg("c1", "out1"), &["d1"]),
+            user_msg("u1"),
+            Arc::new(assistant_calls(&[("c2", "base_a")])),
+            with_unlocks(tool_msg("c2", "out2"), &["d2"]),
+        ]
+    }
+
+    #[tokio::test]
+    async fn additional_tools_notice_placement_and_instruction_role() {
+        let messages = multi_delta_messages();
+        let tools = defs(&["base_a", "d1", "d2"]);
+
+        // Non-reasoning: instructionRole = system; additional_tools role stays developer (pi).
+        let bodies = capture_bodies(
+            ToolSupportConfig::AdditionalTools,
+            &[(messages.clone(), tools.clone())],
+        )
+        .await;
+        let body = &bodies[0];
+        assert_eq!(body["instructions"], "sys instructions");
+        let input = body["input"].as_array().unwrap();
+        let at_positions: Vec<usize> = input
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v["type"] == "additional_tools")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(at_positions.len(), 3, "baseline + 2 deltas: {input:?}");
+        assert_eq!(at_positions[0], 0);
+        assert_eq!(
+            notice_count(input),
+            2,
+            "notice only before non-first additional_tools"
+        );
+        for &p in &at_positions[1..] {
+            assert_eq!(input[p - 1]["type"], "message");
+            assert_eq!(input[p - 1]["role"], "system");
+            assert_eq!(input[p - 1]["content"][0]["text"], NOTICE);
+            assert_eq!(input[p]["role"], "developer");
+        }
+        assert_eq!(input[at_positions[0]]["role"], "developer");
+
+        // Reasoning active: notice role = developer.
+        let srv = spawn_mock_server(|_, _| sse_response(RESPONSES_SSE)).await;
+        let provider = OpenAIResponseProvider::new().unwrap();
+        let mut cfg = config(&srv.endpoint, ToolSupportConfig::AdditionalTools);
+        cfg.thinking.effort = Some("medium".to_string());
+        let stream = provider.stream(&messages, &tools, &cfg).await.unwrap();
+        drain_stream(stream).await.unwrap();
+        let captured = srv.captured();
+        let r_input = captured[0].body["input"].as_array().unwrap();
+        assert_eq!(notice_count(r_input), 2);
+        for item in r_input {
+            if item["content"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|p| p["text"] == NOTICE))
+            {
+                assert_eq!(item["role"], "developer", "{item}");
+            }
+            if item["type"] == "additional_tools" {
+                assert_eq!(item["role"], "developer", "{item}");
+            }
+        }
+
+        // Multi-turn prefix stability with notices (two anchors + appended turn).
+        let mut m_next = messages.clone();
+        m_next.push(user_msg("u2"));
+        m_next.push(Arc::new(assistant_calls(&[("c3", "d1")])));
+        m_next.push(with_unlocks(tool_msg("c3", "out3"), &["d3"]));
+        m_next.push(user_msg("u3"));
+        let t_next = defs(&["base_a", "d1", "d2", "d3"]);
+        let grow = capture_bodies(
+            ToolSupportConfig::AdditionalTools,
+            &[(messages, tools), (m_next, t_next)],
+        )
+        .await;
+        assert_prefix_growth(
+            grow[0]["input"].as_array().unwrap(),
+            grow[1]["input"].as_array().unwrap(),
+        );
+    }
+
+    #[tokio::test]
+    async fn additional_tools_first_item_without_baseline_has_no_notice() {
+        // pi omits notice when declaredAdditionalTools is still false (no baseline additional_tools).
+        let messages = vec![
+            user_msg("hi"),
+            Arc::new(assistant_calls(&[("c1", "d1")])),
+            with_unlocks(tool_msg("c1", "loaded"), &["d1"]),
+        ];
+        let tools = defs(&["d1"]); // baseline empty (all tools unlocked via _meta)
+        let bodies = capture_bodies(ToolSupportConfig::AdditionalTools, &[(messages, tools)]).await;
+        let input = bodies[0]["input"].as_array().unwrap();
+        assert_eq!(
+            notice_count(input),
+            0,
+            "no notice before very first additional_tools: {input:?}"
+        );
+        assert_eq!(
+            input
+                .iter()
+                .filter(|i| i["type"] == "additional_tools")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn tool_search_deltas_empty_uses_top_level_directly() {
+        let srv = spawn_mock_server(|_, _| sse_response(RESPONSES_SSE)).await;
+        let provider = OpenAIResponseProvider::new().unwrap();
+        let messages = vec![
+            user_msg("hi"),
+            Arc::new(assistant_calls(&[("c1", "base_a")])),
+            Arc::new(tool_msg("c1", "out")),
+        ];
+        let tools = defs(&["base_a", "d1"]);
+
+        for support in [ToolSupportConfig::ToolSearch, ToolSupportConfig::None] {
+            let stream = provider
+                .stream(&messages, &tools, &config(&srv.endpoint, support))
+                .await
+                .unwrap();
+            drain_stream(stream).await.unwrap();
+        }
+        assert_eq!(srv.call_count(), 2);
+        let captured = srv.captured();
+        assert_eq!(captured[0].body, captured[1].body);
+        assert!(!has_projection_input(&captured[0].body));
+        assert_eq!(
+            top_level_tool_names(&captured[0].body),
+            vec!["base_a", "d1"]
+        );
+
+        // Plain TopLevel-equivalent body 400 -> 1 attempt per call, no synthetic items, no degrade cache.
+        let srv400 = spawn_mock_server(|_, _| error_400("Invalid request Error")).await;
+        let cfg = config(&srv400.endpoint, ToolSupportConfig::ToolSearch);
+        for _ in 0..2 {
+            let err = provider
+                .stream(&messages, &tools, &cfg)
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(err, ProviderError::Http(_)));
+        }
+        assert_eq!(srv400.call_count(), 2);
+        for req in srv400.captured() {
+            assert!(!has_projection_input(&req.body));
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_shrink_guard_uses_top_level_for_additional_and_search() {
+        let messages = vec![
+            user_msg("hi"),
+            Arc::new(assistant_calls(&[("c1", "d1")])),
+            with_unlocks(tool_msg("c1", "out"), &["d1"]),
+            user_msg("continue"),
+        ];
+        let tools = defs(&["base_a"]);
+        for support in [
+            ToolSupportConfig::AdditionalTools,
+            ToolSupportConfig::ToolSearch,
+        ] {
+            let bodies = capture_bodies(support, &[(messages.clone(), tools.clone())]).await;
+            let top = capture_bodies(
+                ToolSupportConfig::None,
+                &[(messages.clone(), tools.clone())],
+            )
+            .await;
+            assert_eq!(
+                bodies[0], top[0],
+                "{support:?} must emit pure TopLevel body"
+            );
+            assert!(!has_projection_input(&bodies[0]));
+            assert_eq!(top_level_tool_names(&bodies[0]), vec!["base_a"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn additional_tools_400_top_level_also_400_not_cached() {
+        let srv = spawn_mock_server(|_, _| error_400("Invalid request Error")).await;
+        let provider = OpenAIResponseProvider::new().unwrap();
+        let cfg = config(&srv.endpoint, ToolSupportConfig::AdditionalTools);
+        let messages = vec![
+            user_msg("hi"),
+            Arc::new(assistant_calls(&[("c1", "base_a")])),
+            with_unlocks(tool_msg("c1", "out"), &["d1"]),
+        ];
+        let tools = defs(&["base_a", "d1"]);
+
+        for round in 0..2 {
+            let err = provider
+                .stream(&messages, &tools, &cfg)
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(err, ProviderError::Http(_)));
+            assert_eq!(srv.call_count(), 2 * (round + 1));
+            let captured = srv.captured();
+            assert!(has_projection_input(&captured[2 * round].body));
+            assert!(!has_projection_input(&captured[2 * round + 1].body));
+        }
+    }
+
+    #[tokio::test]
+    async fn additional_tools_500_does_not_mark_degraded() {
+        let srv = spawn_mock_server(|_, _| {
+            (
+                "500 Internal Server Error",
+                "application/json",
+                json!({"error": {"message": "boom"}}).to_string(),
+            )
+        })
+        .await;
+        let provider = OpenAIResponseProvider::new().unwrap();
+        let cfg = config(&srv.endpoint, ToolSupportConfig::AdditionalTools);
+        let messages = vec![
+            user_msg("hi"),
+            Arc::new(assistant_calls(&[("c1", "base_a")])),
+            with_unlocks(tool_msg("c1", "out"), &["d1"]),
+        ];
+        let tools = defs(&["base_a", "d1"]);
+
+        for round in 0..2 {
+            let err = provider
+                .stream(&messages, &tools, &cfg)
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(err, ProviderError::Http(_)));
+            assert_eq!(srv.call_count(), round + 1);
+            assert!(has_projection_input(&srv.captured()[round].body));
+        }
     }
 }

@@ -9,6 +9,8 @@ use thiserror::Error;
 pub mod anthropic;
 pub mod openai;
 pub mod openai_response;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod tool_mode;
 pub mod tool_wire;
 

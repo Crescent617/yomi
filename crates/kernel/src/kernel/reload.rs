@@ -26,8 +26,18 @@ pub const RELOAD_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs
 /// reload RPC 的客户端预算：最坏 = 等锁 + apply + 回滚两次收敛，再留余量。
 /// 客户端比服务端短会让 client 先报失败、daemon 还在锁里落定，所以两者的
 /// 关系用编译期断言钉住。
-pub const RELOAD_CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(3);
+pub const RELOAD_CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(6);
 
+#[cfg(feature = "mcp")]
+const _: () = assert!(
+    RELOAD_CLIENT_TIMEOUT.as_secs()
+        > RELOAD_LOCK_WAIT.as_secs()
+            + 2 * RELOAD_RECONCILE_TIMEOUT.as_secs()
+            + crate::mcp::MCP_RELOAD_SERVER_WORST_SECS,
+    "client budget must exceed lock wait + channel apply/rollback + MCP reload worst budget"
+);
+
+#[cfg(not(feature = "mcp"))]
 const _: () = assert!(
     RELOAD_CLIENT_TIMEOUT.as_secs()
         > RELOAD_LOCK_WAIT.as_secs() + 2 * RELOAD_RECONCILE_TIMEOUT.as_secs(),
@@ -42,9 +52,10 @@ fn refuse(store: &config::ConfigStore, message: String) -> KernelError {
 }
 
 impl Kernel {
-    /// 从磁盘重读配置并应用（不整机重启）。
+    /// 从磁盘重读配置并应用（不整机重启）；`mcp` feature 下同时重读并热更 `mcp.toml`。
     ///
-    /// 返回 `{ changed, applied }`：`applied` 是这次真正生效的段。
+    /// 返回 `{ changed, applied }`：`applied` 是这次真正生效的段（MCP 配置变化时含 `"mcp"`）。
+    /// `config.toml` 与 `mcp.toml` 任一解析/校验失败则两者都不改（记 `last_error` 并报错）。
     pub async fn reload_config(&self) -> Result<serde_json::Value> {
         let store = self.config_store.clone();
         let _guard = tokio::time::timeout(RELOAD_LOCK_WAIT, store.reload_lock())
@@ -76,16 +87,17 @@ impl Kernel {
                 ))
             }
         };
-        let file = config::parse_effective_config(&content)
-            .inspect_err(|e| store.note_error(e.to_string()))?;
+        let file = config::parse_effective_config(&content).map_err(|e| {
+            let msg = match &e {
+                KernelError::Config(m) => m.clone(),
+                other => other.to_string(),
+            };
+            refuse(&store, msg)
+        })?;
 
         let current = store.get();
         let diff = config::diff(&current.file, &file);
-        if diff.is_empty() {
-            // 盘与内存已经一致：上次失败的痕迹到此为止。
-            store.clear_error();
-            return Ok(serde_json::json!({ "changed": false }));
-        }
+        let config_changed = !diff.is_empty();
         if !diff.restart_only.is_empty() {
             return Err(refuse(
                 &store,
@@ -107,16 +119,45 @@ impl Kernel {
             ));
         }
 
+        // MCP 在改内存前先拿 reload 锁并锁内读盘解析：任一失败都发生在两侧换配置之前。
+        // 与当前快照无差异时 guard 在块尾立即释放，不长持 MCP 锁跨 channel reconcile。
+        #[cfg(feature = "mcp")]
+        let mcp_pending = {
+            let guard = self
+                .mcp_manager
+                .begin_reload()
+                .await
+                .map_err(|e| refuse(&store, e))?;
+            let snap = guard.read_disk().map_err(|e| refuse(&store, e))?;
+            if guard.matches_current(&snap) {
+                None
+            } else {
+                Some((guard, snap))
+            }
+        };
+        #[cfg(feature = "mcp")]
+        let mcp_changed = mcp_pending.is_some();
+        #[cfg(not(feature = "mcp"))]
+        let mcp_changed = false;
+
+        if !config_changed && !mcp_changed {
+            // 盘与内存已经一致：上次失败的痕迹到此为止。
+            store.clear_error();
+            return Ok(serde_json::json!({ "changed": false }));
+        }
+
         // 值类：重新派生（system_prompt 渲染、feature 拍平、模型表校验都在这里）。
         let snapshot = config::derive(&file).await;
 
         if reconcile_channels {
-            let hub = self
-                .channel_manager
-                .clone()
-                .ok_or_else(|| KernelError::config("channel manager unavailable for reload"))?;
+            let hub = self.channel_manager.clone().ok_or_else(|| {
+                refuse(&store, "channel manager unavailable for reload".to_string())
+            })?;
             let weak = self.self_weak.get().cloned().ok_or_else(|| {
-                KernelError::config("config reload unavailable: kernel self-reference not set")
+                refuse(
+                    &store,
+                    "config reload unavailable: kernel self-reference not set".to_string(),
+                )
             })?;
             if let Err(e) =
                 reconcile(&hub, &self.intake, &snapshot.file.channels, weak.clone()).await
@@ -138,10 +179,25 @@ impl Kernel {
             }
         }
 
-        store.commit(snapshot);
+        // 两把 reload 锁与校验均已就绪，以下替换不再因配置错误失败。
+        if config_changed {
+            store.commit(snapshot);
+        }
+        #[cfg(feature = "mcp")]
+        if let Some((g, snap)) = mcp_pending {
+            g.apply(snap).await;
+        }
+        if !config_changed {
+            store.clear_error();
+        }
+
+        let mut applied = diff.hot;
+        if mcp_changed {
+            applied.push("mcp");
+        }
         Ok(serde_json::json!({
             "changed": true,
-            "applied": diff.hot,
+            "applied": applied,
         }))
     }
 
@@ -174,3 +230,7 @@ async fn reconcile(
         ))),
     }
 }
+
+#[cfg(all(test, feature = "mcp", unix))]
+#[path = "reload_mcp_test.rs"]
+mod reload_mcp_test;

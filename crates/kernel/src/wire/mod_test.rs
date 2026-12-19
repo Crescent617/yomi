@@ -321,7 +321,7 @@ fn mcp_dto_round_trip_uses_snake_case() {
 
     let list = McpListResult {
         enabled: true,
-        path: "/tmp/mcp.json".to_string(),
+        path: "/tmp/mcp.toml".to_string(),
         servers: vec![McpServerSummary {
             name: "fs".to_string(),
             namespace: "mcp__fs".to_string(),
@@ -335,12 +335,10 @@ fn mcp_dto_round_trip_uses_snake_case() {
             transport: "stdio".to_string(),
         }],
         config_error: None,
-        has_deferred: true,
     };
     let json = serde_json::to_string(&list).unwrap();
     assert!(json.contains("\"tool_count\":2"));
     assert!(json.contains("\"skipped_tool_count\":1"));
-    assert!(json.contains("\"has_deferred\":true"));
     assert!(json.contains("\"state\":\"connecting\""));
     assert_eq!(serde_json::from_str::<McpListResult>(&json).unwrap(), list);
 

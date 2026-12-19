@@ -2739,7 +2739,7 @@ async fn subagent_cancelling_parent_bound_task_stops_parent_turn_not_subagent() 
 
 #[tokio::test]
 async fn blocked_and_review_pause_queue_gate_and_log_skipped_input_note() {
-    let mut h = Harness::new().await;
+    let h = Harness::new().await;
     let task = h.new_task("暂停门禁").await;
     let session = h.seed_session().await;
     let tracker = h.service.tracker();

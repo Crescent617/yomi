@@ -1,82 +1,88 @@
-# MCP 与延迟工具加载
+# MCP 服务器配置
 
-相关：`yomi doc config`（`[agent]`、`[[models]]` 与 `auto_approve`）、`yomi doc hooks`（`pre_tool_use` 等钩子）。详细协议与实现说明见仓库 `docs/MCP.md`。
+模型上下文协议（Model Context Protocol，MCP）客户端由 `kernel` crate 的 Cargo feature `mcp` 门控（默认开；`cli` crate 无同名 feature），只接外部 server 的工具（tools）。`config.toml` 配置见 `yomi doc config`，钩子见 `yomi doc hooks`。
 
-## 配置文件与热加载
+## 配置文件与字段
 
-MCP 配置只读用户级 `<data_dir>/mcp.json`（默认 `~/.yomi/mcp.json`），兼容 `mcpServers` 结构，不读项目级文件。文件不自动监听，改完用 `yomi mcp reload` 热加载（走 daemon RPC，daemon 未运行时报错且不自动拉起）。整份 JSON 解析失败保留旧配置并在输出里给出 `config_error`；单个 server 字段非法只停用该 server。
+只读用户级 `<data_dir>/mcp.toml`（`<data_dir>` 取 `YOMI_DATA_DIR` > `config.toml` 的 `data_dir` > `~/.yomi`）。支持注释、忽略未知键，不读项目配置，不监听文件变化。顶层 `enabled` 默认 `true`；server 写在 `[servers.<name>]`（别名 `mcp_servers`、`mcpServers`）。
 
-- `exposure` 默认 `deferred`（延迟暴露），`level` 默认 `caution`（权限级别，不因 `readOnlyHint` 降为 `safe`）。
-- `type` 支持 `stdio` 与 `http`（Streamable HTTP）；`stdio` 用 `command`/`args`/`env`/`cwd`，`http` 用 `url`/`headers`。
-- `command`、`args`、`env` 值、`url`、`headers` 值支持 `${VAR}` 环境变量展开；引用不存在的变量会让该 server 报 `config_error`。
-- 协议版本 `protocol` 默认 `2025-11-25`；支持 `2025-11-25`、`2025-06-18`、`2025-03-26`、`2024-11-05`（`initialize` 握手）与 `2026-07-28`（`Discover`）。
+```toml
+# <data_dir>/mcp.toml
+enabled = true
 
-## stdio 与 HTTP 配置示例
+[servers.files]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "."]
+env = { LOG_LEVEL = "info" }
+exposure = "deferred"
 
-```json
-{
-  "enabled": true,
-  "mcpServers": {
-    "files": {
-      "type": "stdio",
-      "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/dir"],
-      "exposure": "deferred",
-      "level": "caution"
-    },
-    "remote_docs": {
-      "type": "http",
-      "url": "https://mcp.example.com/mcp",
-      "headers": {"Authorization": "Bearer ${EXAMPLE_MCP_TOKEN}"},
-      "exposure": "deferred",
-      "description": "Example documentation search"
-    }
-  }
-}
+[servers.remote]
+type = "http"
+url = "https://mcp.example.com/mcp"
+headers = { Authorization = "Bearer ${MCP_TOKEN}" }
 ```
 
-超时字段：`startup_timeout_secs`（默认 30）、`call_timeout_secs`（默认 60，收到进度通知重置）、`total_timeout_secs`（默认 `max(call_timeout_secs×4, 300)`）、`idle_timeout_secs`（默认 600，`0` 关闭空闲回收）。`disabled: true` 保留配置但停用连接与暴露；顶层 `enabled: false` 关闭全部 MCP。
+| 字段 | 默认值 / 取值 | 说明 |
+|---|---|---|
+| `type` | `"stdio"` 或 `"http"` | 别名 `streamable_http`/`streamable-http`；省略按 `command`/`url` 推断（`command` 优先） |
+| `command`/`args`/`env` | stdio 必填 / `[]` / `{}` | `command` 不经 shell；`env` 可用内联表、点号键或 `[servers.<name>.env]` |
+| `url`/`headers` | http 必填 / `{}` | `url` 须 `http(s)://` 开头；`headers` 值按敏感信息处理 |
+| `cwd` | 未设（按目录分池） | 相对 `<data_dir>/workspace` 解析并规范化，失败记 `config_error`；配后共用该池 |
+| `exposure` | `"deferred"` | 区分大小写：`"deferred"`/`"direct"`/`"hidden"`（见「工具暴露与 tool_search」） |
+| `level`/`disabled` | `"caution"` / `false` | `level` 不分大小写取 `"safe"`/`"caution"`/`"dangerous"`，不因 `readOnlyHint` 降级 |
+| `startup_timeout_secs` | `30`（1..=120） | 握手与首次拉目录共享秒数（`mcp test` 钳 1..=45） |
+| `call_timeout_secs` | `60`（≥1） | `tools/call` 无进展超时、进度通知重置；拉目录单页取其 1..=30 秒值 |
+| `total_timeout_secs`/`idle_timeout_secs` | `max(4×call,300)`/`600` | 调用总上限（≥1）/仅 stdio 空闲回收秒数（`0` 关；HTTP 不按空闲回收） |
+| `protocol`/`description` | `"2025-11-25"`/自动 | `protocol` 另可选 `"2024-11-05"`、`"2025-03-26"`、`"2025-06-18"`、`"2026-07-28"`；简介取首个非空行 |
 
-## 暴露方式与激活规则
+- 字段非法（含 `${}` 或 `${VAR}` 缺失，缺失展开为空串）记该台 `config_error`；`description` 默认 `MCP tools from server <server 名>`。
+- `cwd` 未配时按目录分池：会话用会话目录，预连/reload/`reconnect`/`test` 用 `<data_dir>/workspace`；运行期目录非目录报错不启动、不换目录。`idle_timeout_secs` 只回收空闲 stdio。
+- `${VAR}` 作用于 `command`/`args`/`env` 值/`url`/`headers` 值（不含 `cwd`/`description`），取 daemon 环境（`config.toml` 的 `[env]` 须重启注入）。
+- 命名 `<命名空间>__<工具段>`：各段非 `[A-Za-z0-9_-]` 字符换 `_`，短哈希为 blake3 十六进制前 8 位（server 哈希输入为原 server 名，工具哈希输入为原 server 名、NUL 字节 `0x00` 与原工具名依次拼接）。清洗段与原名一致、非空、不含 `__` 且 ≤32 字节时命名空间为 `mcp__<清洗段>`，否则 `mcp__<清洗段前 32 字节>_<server 哈希>`（清洗段为空时取 `_`）；工具段满足「与原名一致、非空、不含 `__`」且拼入后总长 ≤64 字节时不加哈希，否则截断加 `_<工具哈希>`（总长 ≤64 字节，清洗工具段为空时取 `_`）。
+- 脱敏：脱敏集含 ≥4 字节的 `env`/`headers` 值、首个空白后与首个 `=` 后去空白子段（子段也须 ≥4 字节）、≥4 字节的 `${VAR}` 展开值与 URL query 解码值，以及 ≥1 字节的 URL 密码。文本命中按字节长度从长到短换 `***`（`Bearer <token>` 形式换 `Bearer ***`）；低于上述各自阈值的值不做精确替换，但 `Bearer` 形式替换与 URL 清理仍生效。只处理错误文本、`isError` 文本块与 stderr（先脱敏再截末 2048 字符），正常业务文本不脱敏；URL 本身剥除密码/query/片段，调试输出不含 `args`/`env`/`headers` 值与 `url`/`command` 原值。
 
-- `deferred`（默认）：不在首轮 `tools` 里。模型调用 `tool_search`（参数 `query`、可选 `limit` 默认 8，本地 BM25 匹配名称与描述）后，激活名单写入该工具结果的元数据，从下一次模型请求开始进入声明列表。
-- 同一轮里和 `tool_search` 并排调用未激活工具会被执行闸拦截（在钩子与权限检查之前），返回提示下一轮再调的工具错误；猜名越权调用不会在后续轮次自动解锁。
-- `direct`：server 目录连上后直接进顶层 `tools`。若会话开始时 server 还没连上，首轮 `tools` 不含它，连上后的下一轮才同步进来（顶层列表可能随之增长）。
-- `hidden`：既不声明也不能被 `tool_search` 激活或执行。
-- 激活记录随会话消息持久化：跨轮单调保留，`full_compact` 写进摘要元数据继续保留；`/clear` 与回退到搜索之前会清除对应激活。会话内工具表只增不换，server 撤回的工具调用时报不可用。
-- 含严格 provider 不接受的属性名（非 `[a-zA-Z0-9_.-]` 或超 64 字符）的 schema 会被跳过（`skipped` 计数），不会被声明也不会被搜出。
+## 热更规则
 
-## 权限、输出与连接行为
+- 热更 diff：未变 server 保留连接（stdio 含 PID）与代际；变更/新增关旧预连新（批 ≤90 秒、并发默认 4，单台失败记 `state`/`error`，变更 server 旧目录保留到下次成功拉取供懒连）；删除/停用/配置非法（`config_error`）server 与全局关闭的 server 关连清目录。`list`/`test`/`reconnect` 只读内存，改磁盘须先热更。
+- `yomi daemon reload` 原子热更两份：先拿 `config.toml` 锁（≤30 秒，超时不写 `last_error`）锁内读校验，再拿 MCP 锁（≤30 秒）锁内读 `mcp.toml`；无差异即放锁，有差异持锁协调后提交。
+  - 整份级失败：两份内存快照与旧连接不变，非零退出、stdout 空（协调失败回滚旧配置，再失败提示重启）；裸原因记内存 `last_error`（`yomi daemon config` 查看，不写文件）。单台 `config_error` 不阻塞整体。
+  - 成功输出：无变化 `Config unchanged; nothing to reload`；有变化 `Config reloaded`/`MCP config reloaded (mcp.toml)` 与 `applied: ...`。
+- `yomi mcp reload` 只拿 MCP 锁（≤30 秒）：等锁超时 RPC 错误（非零、stdout 空）不改内存；整文件读取/TOML 失败保留旧配置与连接、写全局 `config_error`，先打印列表再非零退出（下次成功热更清除）；无全局错退出 0。
 
-- MCP 工具名形如 `mcp__<server>__<tool>`（特殊字符替换为 `_`，过长或含特殊字符时带哈希后缀）。走与内置工具相同的 `pre_tool_use` 钩子、权限审批、按工具名记住批准、`tool_blocklist`（正则，大小写不敏感）、`agent.max_tool_output_length` 超限落盘与取消链。
-- 结果映射：文本、图片块、嵌入资源与 resource link 进上下文，`isError` 映射为工具错误，`structuredContent` 只在没有文本块时兜底。MCP 工具不自行分页，超限由统一层落盘。
-- HTTP 连接按 server 跨会话共享；stdio 按 `(server, cwd)` 建池（未设 `cwd` 时按会话工作目录分池）。`tools/call` 发出后绝不自动重试（含 HTTP 404 会话过期），只在发起前断线时重连一次。支持 `notifications/tools/list_changed` 防抖刷新目录。
-- `stdio` 子进程环境先清空再按白名单加 `env` 重建；所有 stdio 连接在独立进程树中运行，关闭、回收、reload 或 daemon 停止时整棵树 SIGTERM → 宽限后 SIGKILL（取消宽限 1s、常规 3s）收尾。stderr 尾部与错误文本中的 `env`/`headers` 值及 Bearer token 会脱敏为 `***`。
+## 工具暴露与 tool_search
+
+- `exposure`：`deferred` 激活后下轮声明，`direct` 直声明，`hidden` 不声明不执行。`agent.defer_tools`（默认 `[]`，glob）把命中非 `hidden` 工具改延迟（`direct` 命中也延迟）。
+- `agent.tool_blocklist`（默认 `[]`，不分大小写正则）：命中不声明不可执行。`tool_blocklist` 与 `defer_tools` 策略在会话创建时固定，热更只对新会话与新 `btw` 生效；MCP `level`/`exposure`/启停与撤回对老会话现读（老会话表只增，新增/改延迟下轮可搜，撤回/隐藏下轮停用）。
+- `tool_search`（权限 `safe` 免审批，恒 `direct`）：延迟开启（`defer_tools` 非空或有生效 `deferred` server）时注册；被 `tool_blocklist` 禁时不注册、不注入命名空间段；老会话未注册但策略未禁时出现 `deferred` 工具自动补注册。
+  - 参数：`query` 去空白为空报 `query must not be empty`；`limit` 默认 8（省略/`null`）、上限 50（正整数取 `min(n, 50)`），其他值报 `limit must be a positive integer`。候选为会话表中未禁 `deferred` 且 schema 属性名合规的工具（违规计 `skipped`），简介每条 ≤160 字符。
+  - 选择（精确命中指全名或末个 `__` 短名与去空白 `query` 忽略大小写相等）：有未加载匹配且（最前未加载为精确命中，或无精确命中的已加载工具）时，取前 `limit` 项未加载匹配写激活记录并返回 `Loaded ...`（下轮生效，同批不可见）；否则有已加载匹配时列前 `limit` 项已加载匹配（有精确命中已加载时只列前 `limit` 项精确命中项）提示直调、不写激活记录，都无匹配返回 `No matching tools found.`。
+- 激活与持久化：只认非内部角色消息上的激活记录（`assistant` 调用记录不解锁）；全量压缩写摘要记录、微压缩保留，回退与 `/clear` 回收，JSONL 恢复。未声明调用在钩子与权限前返回错误结果（不中断回合），仅目标 `deferred`、未被 `tool_blocklist` 禁用且会话已注册 `tool_search` 时提示先搜。
+- `# Deferred tool namespaces` 静态段：延迟开启、`tool_search` 未禁且有静态命名空间时注入（只列生效 `deferred` server，简介每条 ≤250 字节、整段 ≤4096 字节）；老会话创建时固定不重写，新会话/`btw`/预览取新段。未拉目录的 server 只列简介搜不到工具。弱搜索模型可设 `exposure = "direct"`（客户端激活不依赖原生增量协议）。线上声明格式由 `models[].tool_support`（默认 `"auto"`）决定，只改投影不改声明集合，细则见 `yomi doc config`。
+
+## 连接、权限与输出边界
+
+- 池与目录：HTTP 按 server 共享，stdio 按 `(server, 规范化 cwd)` 分池；曾拉目录的 server 在无活连接或重连/预连失败时保留旧目录可懒连，从未拉到的须先 `reconnect`。`list_changed` 防抖刷新并合并存活目录（失败留旧目录）；撤回工具报不可用。
+- 重发与取消：`tools/call` 交传输层后超时/断线/404 不重发（交传输层前失败未取消最多重连 1 次）；404/会话过期当次报错关旧连、下次新握手；等待中取消发 `notifications/cancelled`，主动取消不重连。
+- 权限审批：声明检查在 `pre_tool_use` 钩子与权限前（见 `yomi doc hooks`），支持按名记住批准；工具 `level` 不超 `auto_approve` 阈值（默认 `"safe"`）免审批，MCP 默认 `caution` 故需审批。无头 `yomi run` 对进入权限询问的调用仅 `auto_approve="dangerous"`（`--yolo`、`--auto-approve dangerous` 或 `config.toml` 的 `auto_approve = "dangerous"`）批准，否则拒绝；放行 `caution` 用 `--auto-approve caution`。
+- 子进程环境与收尾：只留白名单环境与 `env`，独立进程组在关闭/停机时按 SIGTERM 宽限后 SIGKILL 整树收尾。
+- 输出：非空文本与文本资源保留，`isError` 为工具错误，无正文补 `structuredContent` JSON 或 `(no output)`；超 `agent.max_tool_output_length`（默认 16000 字节）落盘。图片须 png/jpeg/gif/webp MIME 与嗅探一致、≤10 MiB、像素解码通过（单结果 ≤10 张合格图），不合格转文字。
 
 ## CLI 命令
 
-| 命令 | 作用 |
-|---|---|
-| `yomi mcp list [--json]` | 查看各 server 连接状态、工具数、`skipped` 与错误 |
-| `yomi mcp test <name> [--json]` | 独立临时连接探测（不动连接池）；`ok=false` 非零退出，附 stderr 尾部 |
-| `yomi mcp reconnect <name>` 或 `--all` | 重连指定或全部启用 server，打印最新列表 |
-| `yomi mcp reload [--json]` | 重读 `mcp.json` 并按 diff 热加载（未变 server 保留 PID），打印最新列表 |
+`yomi mcp` 经 RPC 连运行中的 daemon。除表内「先打印再非零」外，一切失败（含 RPC 错误）stdout 空、stderr 给原因、非零退出（`--json` 同）。`state`：`connecting`/`ready`/`error`/`disabled`/`closed`（原因看 `error`；`disabled` 与 `config_error` 并存时 `state` 为 `disabled`）。
 
-## 延迟工具线协议配置
+| 命令 | 作用 | 退出码（另：RPC 错误一律非零、stdout 空） |
+|---|---|---|
+| `yomi mcp list [--json]` | 路径、`enabled`、全局与各台错误、状态、命名空间、工具数、`skipped` 等 | 0（含全局或单台 `config_error`） |
+| `yomi mcp test <name> [--json]` | 临时连接探测后关闭（可测停用台；`config_error` 不建连给 `ok=false`） | `ok=false` 先打印报告再非零；其余非零 |
+| `yomi mcp reconnect <name>` | 按内存配置重连并打印文本列表（无 `--json`） | 成功 0；空白名（含 `" "`）、不存在、停用、`config_error`、连接/等锁/批超时非零 |
+| `yomi mcp reconnect --all` | 有界并发尽力重连启用且无 `config_error` 的 server（与名字互斥） | 等锁超时/RPC 错误非零；拿到锁后单台失败/批超时记 `state`/`error` 退出 0 |
+| `yomi mcp reload [--json]` | 重读 `mcp.toml` 热更并打印列表 | 无全局 `config_error` 为 0；有全局错先打印再非零 |
 
-`[models]`（数组元素 `[[models]]`）的 `tool_support` 控制已激活工具如何写进请求体，默认 `"auto"`：
+- JSON 与预算：`list --json` 顶层 `enabled`/`path`/`servers`/`config_error`（单台错在 `error`）；`test --json` 含 `ok`/`tools`/`error`/`stderr_tail` 等。客户端超时大于服务端最坏耗时（test 120 秒对约 108、reload/reconnect 300 秒对约 143/210、`daemon reload` 360 秒对约 293）；超时后后台可能仍在收尾，重试前先 `mcp list`。`reconnect` 不带名也不加 `--all` 参数报错非零；无 `mcp` feature 编译时返回 `mcp feature disabled` 错误。
 
-- `auto`：按 provider、endpoint host 与模型 ID 选已验证格式；无法确认的一律退回顶层全量 `tools`（`top_level`）。auto 规则见 `yomi doc config` 或 `docs/CONFIG.md`。
-- `none`：始终顶层全量 `tools`。
-- `system_tools`（Chat Completions）：顶层 `tools` 保持基线不变，增量以只含 `role`/`tools` 的 `system` 消息追加在连续 tool 结果之后（适用于验证过该语义的 Kimi 模型）。
-- `additional_tools`（Responses）：顶层省略 `tools`，基线与各次增量都用 `input` 里的 `additional_tools` 项声明（不要与顶层同名工具混发，部分网关会报重复工具名）。
-- `tool_search`（Responses）：顶层只放基线，增量以合成的 `tool_search_call`/`tool_search_output` 项投影。
-- `inline_tools`（Anthropic Messages）：顶层 `tools` 放基线工具并追加一个 `__yomi_deferred_placeholder__`（`defer_loading: true`），增量用 `tool_addition` 内容块，并在合并后的单个 `anthropic-beta` 头中发送 `inline-tools-2026-09-15`（body 不写 `betas` 字段）；仅基线非空时启用，基线为空当次退回顶层 `tools`。
+## 本版未实现的范围
 
-`auto` 细则：`openai` 仅对 Kimi/Moonshot 域（`api.kimi.com`、`*.kimi.com`、`api.moonshot.ai`、`api.moonshot.cn`）且 `model_id` 为 `kimi-k3*` 或精确 `kimi-for-coding`（不含 `-highspeed`）开 `system_tools`；`openai_response` 对 `api.openai.com` 上的内置 GPT-5.6/6.x 名单模型（`gpt-5.6-sol`/`terra`/`luna`、`gpt-6-astra`/`sol`/`luna`、`gpt-6.1-sol`/`terra`/`luna` 的其余两个、`gpt-6.2-astra`/`sol`、`gpt-6.3-astra`）或 Kimi/Moonshot 域 `kimi*` 模型开 `additional_tools`；`anthropic` 对 `model_id`（转小写、剥离 `anthropic/` 或 `~anthropic/` 前缀）匹配 `^claude-opus-(?:4[.-]8|5(?:[.-]5)?)(?:-\d{8})?$`、`^claude-(?:sonnet|haiku)-5[.-]5(?:-\d{8})?$`、`^claude-(?:fable|mythos)-5(?:[.-][12])?(?:-\d{8})?$` 的开 `inline_tools`（不限 endpoint host）；其余一律顶层 `tools`。显式配置与 provider 类型不匹配时也退回顶层 `tools`。
-
-非 `top_level` 模式收到 HTTP 400 时自动改用 `top_level` 重发一次，并在该 provider 实例内记住降级（按 endpoint、模型与模式缓存），不重试第二次增量格式。HTTP 200 不代表模型一定遵循增量语义（部分网关或模型会忽略 `system.tools`），`auto` 不会仅凭接口兼容就为未知模型开启增量。
-
-## 未实现项
-
-OAuth（HTTP 认证目前只能配静态 `headers`）、独立 `resources`/`prompts` 原语、`sampling`/`elicitation`、MCP `tasks`、legacy SSE、项目级 `mcp.json`、GUI MCP 面板均后置未做。
+- OAuth 授权（HTTP 认证配静态 `headers` 或 `${VAR}`）、独立 `resources`/`prompts` 接口（工具内嵌 resource 仍映射）。
+- `sampling`、`elicitation`、MCP `tasks`（server 返回这些类型结果时报不支持错误）。
+- 旧版 HTTP+SSE 传输（服务器发送事件（Server-Sent Events，SSE）仅作 Streamable HTTP 响应流格式使用）、项目级 MCP 配置与 GUI 面板。

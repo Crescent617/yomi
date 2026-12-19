@@ -1,5 +1,5 @@
-use super::render_list_text;
 use super::render_test_text;
+use super::{ensure_reload_ok, render_list_text};
 use crate::Args;
 use clap::Parser;
 use kernel::permission::Level;
@@ -11,7 +11,7 @@ use kernel::wire::mcp::{
 fn sample_list() -> McpListResult {
     McpListResult {
         enabled: true,
-        path: "/tmp/example/mcp.json".to_string(),
+        path: "/tmp/example/mcp.toml".to_string(),
         servers: vec![
             McpServerSummary {
                 name: "fs".to_string(),
@@ -39,7 +39,6 @@ fn sample_list() -> McpListResult {
             },
         ],
         config_error: Some("previous parse warning".to_string()),
-        has_deferred: true,
     }
 }
 
@@ -47,14 +46,13 @@ fn sample_list() -> McpListResult {
 fn list_render_handles_empty_and_populated_states() {
     let empty = McpListResult {
         enabled: true,
-        path: "/tmp/example/mcp.json".to_string(),
+        path: "/tmp/example/mcp.toml".to_string(),
         servers: Vec::new(),
         config_error: None,
-        has_deferred: false,
     };
     let text = render_list_text(&empty);
     assert!(text.contains("No MCP servers configured"));
-    assert!(text.contains("/tmp/example/mcp.json"));
+    assert!(text.contains("/tmp/example/mcp.toml"));
 
     let full = sample_list();
     let text = render_list_text(&full);
@@ -109,4 +107,35 @@ fn mcp_cli_arg_parsing_enforces_reconnect_target() {
     assert!(parse(&["yomi", "mcp", "reconnect", "fs", "--all"]).is_err());
     assert!(parse(&["yomi", "mcp", "reconnect", "--all"]).is_ok());
     assert!(parse(&["yomi", "mcp", "reconnect", "fs"]).is_ok());
+
+    // Clap 接受 " " 作为位置参数（形状合法），语义空白校验由 manager 单点拒绝。
+    let parsed = parse(&["yomi", "mcp", "reconnect", " "]).unwrap();
+    match parsed.command {
+        Some(crate::Commands::Mcp(mcp)) => match mcp.command {
+            super::McpCommands::Reconnect { name, all } => {
+                assert!(!all);
+                assert_eq!(name.as_deref(), Some(" "));
+            }
+            _ => panic!("expected reconnect subcommand"),
+        },
+        _ => panic!("expected mcp command"),
+    }
+}
+
+#[test]
+fn reload_gate_errors_on_config_error_while_json_stays_clean() {
+    let bad = sample_list();
+    let rendered = render_list_text(&bad);
+    assert!(rendered.contains("Config error: previous parse warning"));
+    assert!(ensure_reload_ok(&bad).is_err());
+
+    let clean = McpListResult {
+        config_error: None,
+        ..bad
+    };
+    assert!(ensure_reload_ok(&clean).is_ok());
+    let json = serde_json::to_string(&clean).unwrap();
+    let back: McpListResult = serde_json::from_str(&json).unwrap();
+    assert!(back.config_error.is_none());
+    assert_eq!(back.path, "/tmp/example/mcp.toml");
 }

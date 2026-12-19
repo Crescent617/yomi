@@ -785,10 +785,10 @@ fn test_convert_tool_result_http_image_dropped_text_kept() {
 mod tool_projection {
     use super::*;
     use crate::config::ModelProvider;
-    use crate::provider::tool_mode::ToolSupportConfig;
-    use crate::provider::tool_wire::test_support::{
+    use crate::provider::test_support::{
         drain_stream, error_400, spawn_mock_server, sse_response, streamed_text, CapturedRequest,
     };
+    use crate::provider::tool_mode::ToolSupportConfig;
     use crate::types::{ContentBlock, TOOL_ADDITIONS_META_KEY};
     use serde_json::{json, Value};
 
@@ -980,16 +980,18 @@ mod tool_projection {
         let roles: Vec<&str> = wire.iter().map(|m| m["role"].as_str().unwrap()).collect();
         assert_eq!(
             roles,
-            vec!["user", "assistant", "user", "user", "system", "user"]
+            vec!["user", "assistant", "user", "user", "user", "system"]
         );
-        // tool_result blocks immediately follow assistant tool_use with no system between.
+        // tool_result blocks immediately follow assistant tool_use with no system between;
+        // buffered system addition flushes at end, after trailing user steer.
         assert_eq!(wire[1]["content"][0]["type"], "tool_use");
         assert_eq!(wire[2]["content"][0]["type"], "tool_result");
         assert_eq!(wire[2]["content"][0]["tool_use_id"], "c1");
         assert_eq!(wire[3]["content"][0]["tool_use_id"], "c2");
+        assert_eq!(wire[4]["content"][0]["text"], "next");
 
         assert_eq!(
-            wire[4],
+            wire[5],
             json!({
                 "role": "system",
                 "content": [
@@ -1045,18 +1047,21 @@ mod tool_projection {
         let captured =
             capture_bodies(ToolSupportConfig::InlineTools, vec![], &[(messages, tools)]).await;
         let wire = captured[0].body["messages"].as_array().unwrap();
-        // system at index 3 is skipped and also skipped by flush boundary check,
-        // so both tool results flush before the delta at index 4.
+        // Delta flushes at index 4 into pending; tool results stay consecutive
+        // and buffered system addition lands at end (after user steer).
         assert_eq!(
             wire.iter()
                 .map(|m| m["role"].as_str().unwrap())
                 .collect::<Vec<_>>(),
-            vec!["user", "assistant", "user", "user", "system", "user"]
+            vec!["user", "assistant", "user", "user", "user", "system"]
         );
         assert_eq!(wire[2]["content"][0]["type"], "tool_result");
+        assert_eq!(wire[2]["content"][0]["tool_use_id"], "c1");
         assert_eq!(wire[3]["content"][0]["type"], "tool_result");
-        assert_eq!(wire[4]["content"][0]["type"], "tool_addition");
-        assert_eq!(wire[4]["content"][0]["tool"]["definition"]["name"], "d1");
+        assert_eq!(wire[3]["content"][0]["tool_use_id"], "c2");
+        assert_eq!(wire[4]["content"][0]["text"], "after");
+        assert_eq!(wire[5]["content"][0]["type"], "tool_addition");
+        assert_eq!(wire[5]["content"][0]["tool"]["definition"]["name"], "d1");
     }
 
     #[tokio::test]
@@ -1318,5 +1323,306 @@ mod tool_projection {
             .expect("TopLevel 400 must fail");
         assert!(matches!(err, ProviderError::Http(_)));
         assert_eq!(srv.call_count(), 1);
+    }
+
+    fn assert_no_user_system_user_and_system_placement(wire: &[Value]) {
+        for w in wire.windows(3) {
+            let roles: Vec<&str> = w.iter().map(|m| m["role"].as_str().unwrap()).collect();
+            assert_ne!(
+                roles,
+                ["user", "system", "user"],
+                "user->system->user in {wire:?}"
+            );
+        }
+        for (i, m) in wire.iter().enumerate() {
+            if m["role"] == "system" {
+                let at_end = i + 1 == wire.len();
+                let before_assistant = !at_end && wire[i + 1]["role"].as_str() == Some("assistant");
+                assert!(
+                    at_end || before_assistant,
+                    "system must precede assistant or sit at end: {wire:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_tools_parallel_batch_never_splits_tool_use_and_results() {
+        let asst = assistant_calls(&[("t1", "base_a"), ("t2", "base_b")]);
+        let base = vec![
+            Arc::new(asst),
+            Arc::new(tool_msg("t1", "r1")),
+            Arc::new(tool_msg("t2", "r2")),
+        ];
+        let bucket = vec![def("d1")];
+        // Both manual anchor placements (first vs last tool result index).
+        for idx in [1usize, 2usize] {
+            let mut deltas: std::collections::HashMap<usize, &[Arc<ToolDefinition>]> =
+                std::collections::HashMap::new();
+            deltas.insert(idx, bucket.as_slice());
+            let wire: Vec<Value> =
+                AnthropicProvider::convert_messages_with_additions(&base, &deltas)
+                    .into_iter()
+                    .map(|m| serde_json::to_value(m).unwrap())
+                    .collect();
+            let roles: Vec<&str> = wire.iter().map(|m| m["role"].as_str().unwrap()).collect();
+            assert_eq!(
+                roles,
+                vec!["assistant", "user", "user", "system"],
+                "{wire:?}"
+            );
+            assert_eq!(wire[1]["content"][0]["tool_use_id"], "t1");
+            assert_eq!(wire[2]["content"][0]["tool_use_id"], "t2");
+            assert_eq!(wire[3]["content"][0]["type"], "tool_addition");
+            assert_no_user_system_user_and_system_placement(&wire);
+        }
+
+        // End-to-end via plan_tool_projection + stream with _meta on first tool of parallel pair.
+        let messages = vec![
+            Arc::new(assistant_calls(&[("t1", "base_a"), ("t2", "base_b")])),
+            with_unlocks(tool_msg("t1", "r1"), &["d1"]),
+            Arc::new(tool_msg("t2", "r2")),
+        ];
+        let tools = defs(&["base_a", "base_b", "d1"]);
+        let captured =
+            capture_bodies(ToolSupportConfig::InlineTools, vec![], &[(messages, tools)]).await;
+        let wire = captured[0].body["messages"].as_array().unwrap();
+        let roles: Vec<&str> = wire.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(
+            roles,
+            vec!["assistant", "user", "user", "system"],
+            "{wire:?}"
+        );
+        assert_eq!(wire[1]["content"][0]["tool_use_id"], "t1");
+        assert_eq!(wire[2]["content"][0]["tool_use_id"], "t2");
+        assert_no_user_system_user_and_system_placement(wire);
+    }
+
+    #[tokio::test]
+    async fn inline_tools_s2_summary_meta_and_none_conversions() {
+        // [System("sum", _meta=["d1"]), Assistant(tool_calls=[c1]), Tool(c1)]
+        let summary = with_unlocks(
+            Message {
+                role: Role::System,
+                content: vec![ContentBlock::Text {
+                    text: "sum".to_string(),
+                }],
+                ..Default::default()
+            },
+            &["d1"],
+        );
+        let m = vec![
+            summary,
+            Arc::new(assistant_calls(&[("c1", "d1")])),
+            Arc::new(tool_msg("c1", "ran")),
+        ];
+        let tools = defs(&["base_a", "d1"]);
+        let captured = capture_bodies(
+            ToolSupportConfig::InlineTools,
+            vec![],
+            &[(m, tools.clone())],
+        )
+        .await;
+        let body = &captured[0].body;
+        assert_eq!(body["system"], "sum");
+        let wire = body["messages"].as_array().unwrap();
+        let roles: Vec<&str> = wire.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        assert_eq!(roles, vec!["system", "assistant", "user"], "{wire:?}");
+        assert_eq!(wire[0]["content"][0]["type"], "tool_addition");
+        assert_eq!(wire[1]["content"][0]["type"], "tool_use");
+        assert_eq!(wire[2]["content"][0]["type"], "tool_result");
+
+        // [System("sum", _meta=["d1"]), User("")] — User("") converts to None; pending not dropped.
+        let summary2 = with_unlocks(
+            Message {
+                role: Role::System,
+                content: vec![ContentBlock::Text {
+                    text: "sum".to_string(),
+                }],
+                ..Default::default()
+            },
+            &["d1"],
+        );
+        let m2 = vec![summary2, Arc::new(Message::user(""))];
+        let captured2 =
+            capture_bodies(ToolSupportConfig::InlineTools, vec![], &[(m2, tools)]).await;
+        let wire2 = captured2[0].body["messages"].as_array().unwrap();
+        assert_eq!(wire2.len(), 1, "{wire2:?}");
+        assert_eq!(wire2[0]["role"], "system");
+        assert_eq!(wire2[0]["content"][0]["type"], "tool_addition");
+        assert_eq!(wire2[0]["content"][0]["tool"]["definition"]["name"], "d1");
+    }
+
+    #[tokio::test]
+    async fn inline_tools_s3_prefix_stability_and_role_rules() {
+        // Case 1: Role::User compaction summary with _meta + recent[0] User, then more _meta on tail.
+        let mut summary = Message::user("compact summary");
+        summary.metadata = Some(std::collections::HashMap::from([(
+            TOOL_ADDITIONS_META_KEY.to_string(),
+            "[\"d1\"]".to_string(),
+        )]));
+        let m1 = vec![
+            Arc::new(summary.clone()),
+            Arc::new(Message::user("recent user")),
+        ];
+        let t1 = defs(&["base_a", "d1"]);
+        let mut m2 = m1.clone();
+        m2.push(Arc::new(assistant_calls(&[("c1", "d1")])));
+        m2.push(with_unlocks(tool_msg("c1", "out"), &["d2"]));
+        m2.push(Arc::new(Message::user("steer")));
+        let t2 = defs(&["base_a", "d1", "d2"]);
+
+        // Case 2: tool_search result with _meta followed by user steer, then more on tail.
+        let n1 = vec![
+            Arc::new(Message::user("go")),
+            Arc::new(assistant_calls(&[("s1", "tool_search")])),
+            with_unlocks(tool_msg("s1", "loaded"), &["d1"]),
+            Arc::new(Message::user("steer right after search")),
+        ];
+        let mut n2 = n1.clone();
+        n2.push(Arc::new(assistant_calls(&[("s2", "tool_search")])));
+        n2.push(with_unlocks(tool_msg("s2", "loaded2"), &["d2"]));
+        n2.push(Arc::new(Message::user("another steer")));
+
+        let all = vec![
+            (m1, t1.clone()),
+            (m2, t2.clone()),
+            (n1.clone(), t1),
+            (n2.clone(), t2.clone()),
+            // Also with a mid-transcript System message that converts to None while pending non-empty.
+            (
+                {
+                    let mut v = n1.clone();
+                    v.insert(3, Arc::new(Message::system("mid sys")));
+                    v
+                },
+                defs(&["base_a", "d1"]),
+            ),
+        ];
+        let reqs = capture_bodies(ToolSupportConfig::InlineTools, vec![], &all).await;
+        for (prev_req, next_req) in [(&reqs[0], &reqs[1]), (&reqs[2], &reqs[3])] {
+            let prev = prev_req.body["messages"].as_array().unwrap();
+            let next = next_req.body["messages"].as_array().unwrap();
+            assert_eq!(
+                &next[..prev.len()],
+                &prev[..],
+                "prefix changed: {prev:?} vs {next:?}"
+            );
+            assert_no_user_system_user_and_system_placement(prev);
+            assert_no_user_system_user_and_system_placement(next);
+        }
+        // Case 3 internal consistency (roles and placement).
+        let w3 = reqs[4].body["messages"].as_array().unwrap();
+        assert_no_user_system_user_and_system_placement(w3);
+
+        // Prefix stability with Internal messages interleaved (provider filters Internal).
+        let mut with_internal = n1.clone();
+        with_internal.insert(
+            3,
+            Arc::new(Message {
+                role: Role::Internal,
+                ..Default::default()
+            }),
+        );
+        let filtered: Vec<Arc<Message>> = with_internal
+            .iter()
+            .filter(|m| m.role != Role::Internal)
+            .cloned()
+            .collect();
+        assert_eq!(filtered.len(), n1.len());
+    }
+
+    #[tokio::test]
+    async fn inline_tools_shrink_guard_uses_top_level_without_beta() {
+        let messages = vec![
+            Arc::new(assistant_calls(&[("c1", "d1")])),
+            with_unlocks(tool_msg("c1", "out"), &["d1"]),
+            Arc::new(Message::user("continue")),
+        ];
+        let tools = defs(&["base_a"]);
+        let inline = capture_bodies(
+            ToolSupportConfig::InlineTools,
+            vec![("anthropic-beta", "custom-beta")],
+            &[(messages.clone(), tools.clone())],
+        )
+        .await;
+        let top = capture_bodies(
+            ToolSupportConfig::None,
+            vec![("anthropic-beta", "custom-beta")],
+            &[(messages, tools)],
+        )
+        .await;
+        assert_eq!(inline.len(), 1);
+        assert_eq!(inline[0].body, top[0].body);
+        assert!(!has_tool_addition(&inline[0].body));
+        assert_eq!(beta_tokens(&inline[0]), vec!["custom-beta".to_string()]);
+        assert_eq!(
+            inline[0].body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["base_a"]
+        );
+    }
+
+    #[tokio::test]
+    async fn inline_tools_400_top_level_also_400_not_cached() {
+        let srv = spawn_mock_server(|_, _| error_400("Invalid request Error")).await;
+        let provider = AnthropicProvider::new().unwrap();
+        let cfg = config(&srv.endpoint, ToolSupportConfig::InlineTools);
+        let messages = vec![
+            Arc::new(Message::user("hi")),
+            Arc::new(assistant_calls(&[("c1", "base_a")])),
+            with_unlocks(tool_msg("c1", "out"), &["d1"]),
+        ];
+        let tools = defs(&["base_a", "d1"]);
+
+        for round in 0..2 {
+            let err = provider
+                .stream(&messages, &tools, &cfg)
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(err, ProviderError::Http(_)));
+            assert_eq!(srv.call_count(), 2 * (round + 1));
+            let captured = srv.captured();
+            assert!(has_tool_addition(&captured[2 * round].body));
+            assert!(!has_tool_addition(&captured[2 * round + 1].body));
+            assert!(!beta_tokens(&captured[2 * round + 1])
+                .contains(&"inline-tools-2026-09-15".to_string()));
+        }
+    }
+
+    #[tokio::test]
+    async fn inline_tools_500_does_not_mark_degraded() {
+        let srv = spawn_mock_server(|_, _| {
+            (
+                "500 Internal Server Error",
+                "application/json",
+                json!({"error": {"type": "api_error", "message": "boom"}}).to_string(),
+            )
+        })
+        .await;
+        let provider = AnthropicProvider::new().unwrap();
+        let cfg = config(&srv.endpoint, ToolSupportConfig::InlineTools);
+        let messages = vec![
+            Arc::new(Message::user("hi")),
+            Arc::new(assistant_calls(&[("c1", "base_a")])),
+            with_unlocks(tool_msg("c1", "out"), &["d1"]),
+        ];
+        let tools = defs(&["base_a", "d1"]);
+
+        for round in 0..2 {
+            let err = provider
+                .stream(&messages, &tools, &cfg)
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(err, ProviderError::Http(_)));
+            assert_eq!(srv.call_count(), round + 1);
+            assert!(has_tool_addition(&srv.captured()[round].body));
+        }
     }
 }

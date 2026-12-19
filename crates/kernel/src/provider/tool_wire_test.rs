@@ -17,6 +17,7 @@ fn deltas_by_index_maps_flush_positions() {
     let plan = ToolProjectionPlan {
         baseline: vec![tool("base")],
         deltas: vec![(2, vec![d1.clone()]), (5, vec![d2.clone()])],
+        force_top_level: false,
     };
     let map = deltas_by_index(&plan);
     assert_eq!(map.len(), 2);
@@ -25,6 +26,7 @@ fn deltas_by_index_maps_flush_positions() {
     assert!(deltas_by_index(&ToolProjectionPlan {
         baseline: vec![],
         deltas: vec![],
+        force_top_level: false,
     })
     .is_empty());
 }

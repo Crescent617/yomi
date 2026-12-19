@@ -8,9 +8,7 @@ mod tool;
 #[cfg(test)]
 pub(crate) mod test_support;
 
-pub use crate::wire::mcp::{
-    McpListResult, McpServerState, McpServerSummary, McpServerTestReport, McpToolInfo,
+pub(crate) use manager::McpManager;
+pub(crate) use manager::{
+    MCP_RECONNECT_SERVER_WORST_SECS, MCP_RELOAD_SERVER_WORST_SECS, MCP_TEST_SERVER_WORST_SECS,
 };
-pub use config::{McpServerConfig, McpTransportKind};
-pub use manager::{McpManager, McpManagerConfig};
-pub use tool::{mcp_tool_name, McpTool};

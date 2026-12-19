@@ -1,12 +1,16 @@
-//! `mcp.json` 读取、`${VAR}` 展开与单 server 校验。
+//! `mcp.toml` 读取、`${VAR}` 展开与单 server 校验。
 
-use crate::permission::Level;
-use crate::tools::ToolExposure;
-use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::LazyLock;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::permission::Level;
+use crate::tools::ToolExposure;
 
 const DEFAULT_PROTOCOL: &str = "2025-11-25";
 
@@ -52,6 +56,8 @@ pub struct McpServerConfig {
     pub protocol: String,
     pub description: Option<String>,
     pub config_error: Option<String>,
+    /// `${VAR}` 展开出的敏感值（不落 Debug/serde）。
+    expanded_secrets: Vec<String>,
 }
 
 #[allow(clippy::missing_fields_in_debug)] // 刻意省略敏感字段
@@ -60,7 +66,7 @@ impl std::fmt::Debug for McpServerConfig {
         f.debug_struct("McpServerConfig")
             .field("name", &self.name)
             .field("transport", &self.transport)
-            .field("command", &self.command)
+            .field("has_command", &self.command.is_some())
             .field("args_len", &self.args.len())
             .field("env_keys", &self.env.keys().collect::<Vec<_>>())
             .field("cwd", &self.cwd)
@@ -81,15 +87,34 @@ impl std::fmt::Debug for McpServerConfig {
 
 impl McpServerConfig {
     pub(crate) fn secrets(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for value in self.env.values().chain(self.headers.values()) {
-            if value.len() >= 4 {
-                out.push(value.clone());
+        let mut out: Vec<String> = Vec::new();
+        let mut push = |s: &str, min_len: usize| {
+            if s.len() >= min_len {
+                out.push(s.to_string());
             }
-            if let Some((scheme, token)) = value.split_once(' ') {
-                if scheme.eq_ignore_ascii_case("bearer") && token.len() >= 4 {
-                    out.push(token.to_string());
-                }
+        };
+        for value in self.env.values().chain(self.headers.values()) {
+            push(value, 4);
+            if let Some((_, token)) = value.split_once(char::is_whitespace) {
+                push(token.trim(), 4);
+            }
+            if let Some((_, rhs)) = value.split_once('=') {
+                push(rhs.trim(), 4);
+            }
+        }
+        for value in &self.expanded_secrets {
+            push(value, 4);
+        }
+        if let Some(url) = self
+            .url
+            .as_deref()
+            .and_then(|u| reqwest::Url::parse(u).ok())
+        {
+            if let Some(password) = url.password() {
+                push(password, 1);
+            }
+            for (_, value) in url.query_pairs() {
+                push(value.as_ref(), 4);
             }
         }
         out.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
@@ -106,10 +131,21 @@ impl McpServerConfig {
         };
         for key in UNIX_ENV_WHITELIST.iter().chain(extra.iter()) {
             if let Some(val) = std::env::var_os(key) {
+                // Windows 环境键大小写不敏感，统一大写保证配置恒覆盖白名单。
+                let key = if cfg!(windows) {
+                    key.to_ascii_uppercase()
+                } else {
+                    (*key).to_string()
+                };
                 map.insert(OsString::from(key), val);
             }
         }
         for (key, val) in &self.env {
+            let key = if cfg!(windows) {
+                key.to_ascii_uppercase()
+            } else {
+                key.clone()
+            };
             map.insert(OsString::from(key), OsString::from(val));
         }
         map
@@ -120,6 +156,10 @@ impl McpServerConfig {
             .clone()
             .unwrap_or_else(|| default_cwd.to_path_buf())
     }
+}
+
+pub(crate) fn is_active_cfg(global_enabled: bool, cfg: &McpServerConfig) -> bool {
+    global_enabled && !cfg.disabled && cfg.config_error.is_none()
 }
 
 const UNIX_ENV_WHITELIST: &[&str] = &[
@@ -163,8 +203,13 @@ const WINDOWS_ENV_WHITELIST: &[&str] = &[
 struct RawMcpFile {
     #[serde(default = "default_true")]
     enabled: bool,
-    #[serde(rename = "mcpServers", alias = "mcp_servers", default)]
-    servers: BTreeMap<String, RawServerConfig>,
+    #[serde(
+        rename = "servers",
+        alias = "mcp_servers",
+        alias = "mcpServers",
+        default
+    )]
+    servers: BTreeMap<String, toml::Value>,
 }
 
 fn default_true() -> bool {
@@ -207,7 +252,7 @@ struct RawServerConfig {
     description: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConfigSnapshot {
     pub enabled: bool,
     pub servers: BTreeMap<String, McpServerConfig>,
@@ -230,18 +275,33 @@ pub(crate) fn read_config_file(path: &Path, default_cwd: &Path) -> Result<Config
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(ConfigSnapshot {
                 enabled: true,
-                ..ConfigSnapshot::default()
+                servers: BTreeMap::new(),
+                config_error: None,
             });
         }
         Err(e) => {
             return Err(format!("failed to read {}: {e}", path.display()));
         }
     };
-    let raw: RawMcpFile = serde_json::from_str(&text)
-        .map_err(|e| format!("invalid MCP config {}: {e}", path.display()))?;
+    let raw: RawMcpFile = toml::from_str(&text).map_err(|e| {
+        redact_secrets(
+            &format!(
+                "invalid MCP config {}: {}",
+                path.display(),
+                sanitize_toml_error(&text, &e)
+            ),
+            &[],
+        )
+    })?;
     let mut servers = BTreeMap::new();
-    for (name, raw_server) in raw.servers {
-        let cfg = resolve_server(&name, raw_server, default_cwd);
+    for (name, tv) in raw.servers {
+        let cfg = match serde_json::to_value(&tv) {
+            Ok(val) => match serde_json::from_value::<RawServerConfig>(val.clone()) {
+                Ok(raw_server) => resolve_server(&name, raw_server, default_cwd),
+                Err(e) => placeholder_server_config(&name, &val, &e),
+            },
+            Err(e) => placeholder_server_config(&name, &Value::Null, &e),
+        };
         servers.insert(name, cfg);
     }
     Ok(ConfigSnapshot {
@@ -251,9 +311,66 @@ pub(crate) fn read_config_file(path: &Path, default_cwd: &Path) -> Result<Config
     })
 }
 
+/// 单 server 字段 JSON/TOML 类型错误时的不可连接占位配置。
+fn placeholder_server_config(name: &str, val: &Value, err: &serde_json::Error) -> McpServerConfig {
+    let transport = match val.get("type").and_then(Value::as_str) {
+        Some("http" | "streamable_http" | "streamable-http") => McpTransportKind::Http,
+        _ => McpTransportKind::Stdio,
+    };
+    let exposure = match val.get("exposure").and_then(Value::as_str) {
+        Some("direct") => ToolExposure::Direct,
+        Some("hidden") => ToolExposure::Hidden,
+        _ => ToolExposure::Deferred,
+    };
+    let level = val
+        .get("level")
+        .and_then(Value::as_str)
+        .and_then(|s| Level::from_str(s).ok())
+        .unwrap_or(Level::Caution);
+    let protocol = val
+        .get("protocol")
+        .and_then(Value::as_str)
+        .filter(|p| {
+            matches!(
+                *p,
+                "2025-11-25" | "2025-06-18" | "2025-03-26" | "2024-11-05" | "2026-07-28"
+            )
+        })
+        .unwrap_or(DEFAULT_PROTOCOL)
+        .to_string();
+    McpServerConfig {
+        name: name.to_string(),
+        transport,
+        command: None,
+        args: Vec::new(),
+        env: BTreeMap::new(),
+        cwd: None,
+        url: None,
+        headers: BTreeMap::new(),
+        exposure,
+        level,
+        disabled: val
+            .get("disabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        startup_timeout_secs: 30,
+        call_timeout_secs: 60,
+        total_timeout_secs: 300,
+        idle_timeout_secs: 600,
+        protocol,
+        description: None,
+        config_error: Some(redact_secrets(&sanitize_json_error(err), &[])),
+        expanded_secrets: Vec::new(),
+    }
+}
+
 fn resolve_server(name: &str, raw: RawServerConfig, default_cwd: &Path) -> McpServerConfig {
     let mut errors = Vec::new();
+    if name.trim().is_empty() {
+        errors.push("server name must not be blank".to_string());
+    }
     let mut issues = ExpandIssues::default();
+    let mut expanded = BTreeSet::new();
 
     let transport = match raw.kind.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         None => {
@@ -278,20 +395,22 @@ fn resolve_server(name: &str, raw: RawServerConfig, default_cwd: &Path) -> McpSe
         }
     };
 
-    let command = raw.command.map(|v| expand_vars(&v, &mut issues));
+    let command = raw
+        .command
+        .map(|v| expand_vars(&v, &mut issues, &mut expanded));
     let args = raw
         .args
         .iter()
-        .map(|v| expand_vars(v, &mut issues))
+        .map(|v| expand_vars(v, &mut issues, &mut expanded))
         .collect::<Vec<_>>();
-    let url = raw.url.map(|v| expand_vars(&v, &mut issues));
+    let url = raw.url.map(|v| expand_vars(&v, &mut issues, &mut expanded));
     let mut env = BTreeMap::new();
     for (k, v) in &raw.env {
-        env.insert(k.clone(), expand_vars(v, &mut issues));
+        env.insert(k.clone(), expand_vars(v, &mut issues, &mut expanded));
     }
     let mut headers = BTreeMap::new();
     for (k, v) in &raw.headers {
-        headers.insert(k.clone(), expand_vars(v, &mut issues));
+        headers.insert(k.clone(), expand_vars(v, &mut issues, &mut expanded));
     }
 
     match transport {
@@ -359,7 +478,7 @@ fn resolve_server(name: &str, raw: RawServerConfig, default_cwd: &Path) -> McpSe
         errors.push(format!("unsupported protocol '{protocol}'"));
     }
 
-    let startup_timeout_secs = raw.startup_timeout_secs.unwrap_or(30).max(1);
+    let startup_timeout_secs = raw.startup_timeout_secs.unwrap_or(30).clamp(1, 120);
     let call_timeout_secs = raw.call_timeout_secs.unwrap_or(60).max(1);
     let total_timeout_secs = raw
         .total_timeout_secs
@@ -389,6 +508,7 @@ fn resolve_server(name: &str, raw: RawServerConfig, default_cwd: &Path) -> McpSe
         } else {
             Some(errors.join("; "))
         },
+        expanded_secrets: expanded.into_iter().collect(),
     }
 }
 
@@ -398,7 +518,7 @@ struct ExpandIssues {
     bad_placeholder: bool,
 }
 
-fn expand_vars(input: &str, issues: &mut ExpandIssues) -> String {
+fn expand_vars(input: &str, issues: &mut ExpandIssues, expanded: &mut BTreeSet<String>) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(start) = rest.find("${") {
@@ -413,7 +533,12 @@ fn expand_vars(input: &str, issues: &mut ExpandIssues) -> String {
             issues.bad_placeholder = true;
         } else {
             match std::env::var(name) {
-                Ok(value) => out.push_str(&value),
+                Ok(value) => {
+                    if value.len() >= 4 {
+                        expanded.insert(value.clone());
+                    }
+                    out.push_str(&value);
+                }
                 Err(_) => {
                     issues.missing.insert(name.to_string());
                 }
@@ -425,14 +550,130 @@ fn expand_vars(input: &str, issues: &mut ExpandIssues) -> String {
     out
 }
 
+static BEARER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"(?i)Bearer\s+[A-Za-z0-9._~+/=-]+").expect("static bearer regex")
+});
+static URL_RE: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r#"https?://[^\s)"'<>]+"#).expect("static url regex"));
+
 pub(crate) fn redact_secrets(text: &str, secrets: &[String]) -> String {
+    let mut sorted: Vec<&str> = secrets
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    sorted.dedup();
+
     let mut out = text.to_string();
-    for secret in secrets {
-        if !secret.is_empty() {
-            out = out.replace(secret.as_str(), "***");
+    for secret in sorted {
+        out = out.replace(secret, "***");
+    }
+    out = BEARER_RE.replace_all(&out, "Bearer ***").into_owned();
+    redact_urls(&out)
+}
+
+fn redact_urls(text: &str) -> String {
+    URL_RE
+        .replace_all(text, |caps: &regex::Captures<'_>| {
+            let token = &caps[0];
+            match reqwest::Url::parse(token) {
+                Ok(mut url) => {
+                    let _ = url.set_password(None);
+                    url.set_query(None);
+                    url.set_fragment(None);
+                    url.to_string()
+                }
+                Err(_) => {
+                    let cut = token.find(['?', '#']).unwrap_or(token.len());
+                    token[..cut].to_string()
+                }
+            }
+        })
+        .into_owned()
+}
+
+/// 替换 `"..."`/`'...'`/反引号片段内容，处理反斜杠转义防止 `\"` 后残余泄漏。
+fn redact_quoted_literals(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        if c == '"' || c == '\'' || c == '`' {
+            let quote = c;
+            out.push(quote);
+            let mut escaped = false;
+            let mut closed = false;
+            for inner in chars.by_ref() {
+                if escaped {
+                    escaped = false;
+                    continue;
+                }
+                if inner == '\\' {
+                    escaped = true;
+                    continue;
+                }
+                if inner == quote {
+                    closed = true;
+                    break;
+                }
+            }
+            out.push_str("***");
+            out.push(quote);
+            if !closed {
+                break;
+            }
+        } else {
+            out.push(c);
         }
     }
     out
+}
+
+fn sanitize_error_message(msg: &str) -> String {
+    let raw = msg.split_once(" at line ").map_or(msg, |(head, _)| head);
+    let cleaned = if let Some((before, expected)) = raw.split_once(", expected") {
+        format!("{}, expected{}", redact_quoted_literals(before), expected)
+    } else {
+        redact_quoted_literals(raw)
+    };
+    cleaned.replace(['\r', '\n'], " ")
+}
+
+pub(crate) fn sanitize_json_error(e: &serde_json::Error) -> String {
+    format!(
+        "{} at line {} column {}",
+        sanitize_error_message(&e.to_string()),
+        e.line(),
+        e.column()
+    )
+}
+
+/// toml 错误 Display 带源码行片段，只用 message 与 span 位置。
+pub(crate) fn sanitize_toml_error(text: &str, e: &toml::de::Error) -> String {
+    let (line, column) = e.span().map_or((1, 1), |span| {
+        let mut idx = span.start.min(text.len());
+        while idx > 0 && !text.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        let prefix = &text[..idx];
+        let line = prefix.bytes().filter(|b| *b == b'\n').count() + 1;
+        let column = prefix.rsplit_once('\n').map_or_else(
+            || prefix.chars().count() + 1,
+            |(_, tail)| tail.chars().count() + 1,
+        );
+        (line, column)
+    });
+    format!(
+        "{} at line {} column {}",
+        sanitize_error_message(e.message()),
+        line,
+        column
+    )
+}
+
+pub(crate) fn short_hash8(input: &str) -> String {
+    let hex = blake3::hash(input.as_bytes()).to_hex().to_string();
+    hex[..8].to_string()
 }
 
 pub(crate) fn sanitize_segment(raw: &str) -> String {
@@ -447,8 +688,25 @@ pub(crate) fn sanitize_segment(raw: &str) -> String {
         .collect()
 }
 
+pub(crate) const MAX_NS_SEG_LEN: usize = 32;
+
+/// 命名空间前缀（不含尾随 `__`），`namespace_name` 与 `mcp_tool_name` 共用同一来源。
+pub(crate) fn server_ns_prefix(server_name: &str) -> String {
+    let seg = sanitize_segment(server_name);
+    if !seg.is_empty() && seg == server_name && !seg.contains("__") && seg.len() <= MAX_NS_SEG_LEN {
+        format!("mcp__{seg}")
+    } else {
+        let base = if seg.is_empty() {
+            "_".to_string()
+        } else {
+            seg.chars().take(MAX_NS_SEG_LEN).collect()
+        };
+        format!("mcp__{base}_{}", short_hash8(server_name))
+    }
+}
+
 pub(crate) fn namespace_name(server_name: &str) -> String {
-    format!("mcp__{}", sanitize_segment(server_name))
+    server_ns_prefix(server_name)
 }
 
 pub(crate) fn summary_text(text: &str, max_chars: usize) -> String {

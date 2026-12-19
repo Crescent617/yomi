@@ -129,7 +129,7 @@ pub struct Kernel {
     /// 由 `build_kernel` 在 Arc 建成后填充。
     self_weak: std::sync::OnceLock<std::sync::Weak<Kernel>>,
     #[cfg(feature = "mcp")]
-    pub(crate) mcp_manager: Option<Arc<crate::mcp::McpManager>>,
+    pub(crate) mcp_manager: Arc<crate::mcp::McpManager>,
 }
 
 const SESSION_JSONL_CHUNK_BYTES: u64 = 256 * 1024;
@@ -551,19 +551,20 @@ impl Kernel {
         );
         let agent_shared = agent_shared.with_turn_tracker(tasks.tracker());
         // Wire the MCP catalog into `AgentShared` before it is frozen into an `Arc`,
-        // so main sessions, subagents, and `btw` all share it. `McpManager::start` only
-        // loads `mcp.json` and starts background tasks; servers connect lazily.
+        // so main sessions, subagents, and `btw` all share it. `with_config` loads
+        // `mcp.toml`; `Kernel::start` -> `McpManager::start` spawns initial preconnect
+        // and background maintenance tasks; servers also connect lazily.
         #[cfg(feature = "mcp")]
         let (agent_shared, mcp_manager) = {
             let data_dir = agent_shared.data_dir.clone();
-            let mgr = crate::mcp::McpManager::new(
+            let mgr = crate::mcp::McpManager::new_with_parent(
                 data_dir.clone(),
                 crate::utils::path::session_workspace_dir(&data_dir, None),
+                shutdown.child_token(),
             );
-            mgr.start();
             let shared = agent_shared
                 .with_tool_catalogs(vec![mgr.clone() as Arc<dyn crate::tools::ToolCatalog>]);
-            (shared, Some(mgr))
+            (shared, mgr)
         };
 
         let agent_shared = Arc::new(agent_shared);
@@ -626,9 +627,7 @@ impl Kernel {
 
     pub fn start(&self) {
         #[cfg(feature = "mcp")]
-        if let Some(mgr) = &self.mcp_manager {
-            mgr.start();
-        }
+        self.mcp_manager.start();
         let conductor = self.conductor.clone();
         let token = self.shutdown.clone();
         tokio::spawn(async move { conductor.run(token).await });
@@ -739,6 +738,8 @@ impl Kernel {
     pub fn close_tokens(&self) {
         self.intake.cancel();
         self.shutdown.cancel();
+        #[cfg(feature = "mcp")]
+        self.mcp_manager.initiate_shutdown();
     }
 
     /// Gracefully stop the kernel and all background tasks（outside-in
@@ -777,9 +778,7 @@ impl Kernel {
         terminate_shell_tasks(background_shells).await;
         // run 排空后关闭 MCP 连接
         #[cfg(feature = "mcp")]
-        if let Some(mgr) = &self.mcp_manager {
-            mgr.shutdown().await;
-        }
+        self.mcp_manager.shutdown().await;
         // ④ 拆除。
         self.shutdown.cancel();
         // 等 conductor 兜底臂静止再关 bus（二轮评审 Should-fix）：只被

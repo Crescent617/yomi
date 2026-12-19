@@ -12,16 +12,58 @@ use std::sync::Arc;
 
 pub const TOOL_SEARCH_TOOL_NAME: &str = "tool_search";
 pub const DEFAULT_TOOL_SEARCH_LIMIT: usize = 8;
+const MAX_TOOL_SEARCH_LIMIT: usize = 50;
+const FIRST_LINE_MAX_CHARS: usize = 160;
 
 /// Fixed description (never lists tools or namespaces, so it never drifts).
-pub const TOOL_SEARCH_DESCRIPTION: &str = "# Tool discovery\n\nSearches over deferred tool metadata with BM25 and exposes matching tools for the next model call.\n\nSome of the tools, such as tools of MCP servers, may not have been provided to you upfront, and you should use this tool (`tool_search`) to search for the required tools. For MCP tool discovery, always use `tool_search`.";
+pub const TOOL_SEARCH_DESCRIPTION: &str = "Search deferred tools (including deferred MCP tools) by keyword and load matching ones for the next model request. Loaded tools cannot be called in the same batch. Tools already declared upfront do not need searching.";
 
 /// Assembled per-session tool registry, exposure policy and static namespace index.
 pub struct SessionToolSet {
     pub registry: ToolRegistry,
     pub policy: ToolExposurePolicy,
-    pub sources: Vec<Arc<dyn ToolCatalog>>,
     pub namespaces: Vec<ToolNamespace>,
+}
+
+/// Pure session defer plan shared by `build_session_tools` and prompt preview.
+pub struct SessionDeferPlan {
+    pub defer_active: bool,
+    pub register_tool_search: bool,
+    pub namespaces: Vec<ToolNamespace>,
+}
+
+pub fn plan_session_defer(
+    tool_blocklist: &[String],
+    defer_tools: &[String],
+    sources: &[Arc<dyn ToolCatalog>],
+) -> SessionDeferPlan {
+    let defer_active = !defer_tools.is_empty() || sources.iter().any(|s| s.has_deferred_tools());
+    let policy = ToolExposurePolicy::new(tool_blocklist.to_vec(), defer_tools.to_vec());
+    let register_tool_search = defer_active && !policy.is_blocked(TOOL_SEARCH_TOOL_NAME);
+    let namespaces = if register_tool_search {
+        let mut ns_map: BTreeMap<String, ToolNamespace> = BTreeMap::new();
+        for source in sources {
+            for ns in source.static_namespaces() {
+                ns_map.entry(ns.name.clone()).or_insert(ns);
+            }
+        }
+        ns_map.into_values().collect()
+    } else {
+        Vec::new()
+    };
+    SessionDeferPlan {
+        defer_active,
+        register_tool_search,
+        namespaces,
+    }
+}
+
+/// Per-batch context passed to `tool_search` so it searches the live execution
+/// registry and already-unlocked set.
+#[derive(Clone)]
+pub struct ToolSearchContext {
+    pub registry: ToolRegistry,
+    pub unlocked: BTreeSet<String>,
 }
 
 /// Single assembly path shared by `Agent` and `btw` so their `tool_search`
@@ -30,74 +72,91 @@ pub fn build_session_tools(
     mut registry: ToolRegistry,
     tool_blocklist: &[String],
     defer_tools: &[String],
-    enable_tool_search_cfg: bool,
     extra_sources: Vec<Arc<dyn ToolCatalog>>,
 ) -> SessionToolSet {
-    for source in &extra_sources {
-        registry.sync_catalog_add_only(source.catalog_tools(), tool_blocklist);
-    }
-
     let policy = ToolExposurePolicy::new(tool_blocklist.to_vec(), defer_tools.to_vec());
-    let defer_active = enable_tool_search_cfg
-        || !defer_tools.is_empty()
-        || extra_sources.iter().any(|s| s.has_deferred_tools());
-    if defer_active && super::passes_blocklist(TOOL_SEARCH_TOOL_NAME, tool_blocklist) {
-        let static_candidates = registry.tool_snapshot();
-        registry.register(ToolSearchTool::new(
-            policy.clone(),
-            static_candidates,
-            extra_sources.clone(),
-        ));
+    for source in &extra_sources {
+        registry.sync_catalog_add_only(source.catalog_tools(), |name| policy.is_blocked(name));
     }
 
-    let mut ns_map: BTreeMap<String, ToolNamespace> = BTreeMap::new();
-    for source in &extra_sources {
-        for ns in source.static_namespaces() {
-            ns_map.entry(ns.name.clone()).or_insert(ns);
-        }
+    let plan = plan_session_defer(tool_blocklist, defer_tools, &extra_sources);
+    let ts_allowed = !policy.is_blocked(TOOL_SEARCH_TOOL_NAME);
+    if plan.register_tool_search {
+        registry.register(ToolSearchTool::new(policy.clone()));
+    } else if plan.defer_active && !ts_allowed {
+        tracing::warn!(
+            "tool_search is blocked by tool_blocklist; deferred tools cannot be activated via tool_search"
+        );
     }
-    let namespaces = ns_map.into_values().collect();
 
     SessionToolSet {
         registry,
         policy,
-        sources: extra_sources,
-        namespaces,
+        namespaces: plan.namespaces,
     }
 }
 
-/// Declared names for the execution gate, folded from `_meta` unlocks only.
-/// `assistant.tool_calls` never grants access: neither a pending batch nor an
-/// earlier gated call can self-authorize a deferred tool.
+/// Declared names for test assertions from persisted `_meta` unlocks only.
+#[cfg(test)]
 pub fn gate_declared_names(
     policy: &ToolExposurePolicy,
     registry: &ToolRegistry,
     messages: &[Arc<crate::types::Message>],
 ) -> BTreeSet<String> {
-    policy
-        .declared_definitions_for_messages(registry, messages)
-        .into_iter()
-        .map(|d| d.name.clone())
-        .collect()
+    policy.declared_names_for_messages(registry, messages)
 }
 
 pub struct ToolSearchTool {
     policy: ToolExposurePolicy,
-    static_candidates: Vec<Arc<dyn Tool>>,
-    sources: Vec<Arc<dyn ToolCatalog>>,
 }
 
 impl ToolSearchTool {
-    pub fn new(
-        policy: ToolExposurePolicy,
-        static_candidates: Vec<Arc<dyn Tool>>,
-        sources: Vec<Arc<dyn ToolCatalog>>,
-    ) -> Self {
-        Self {
-            policy,
-            static_candidates,
-            sources,
-        }
+    pub fn new(policy: ToolExposurePolicy) -> Self {
+        Self { policy }
+    }
+
+    fn summary_line(tool: &dyn Tool) -> String {
+        tool.desc()
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(FIRST_LINE_MAX_CHARS)
+            .collect()
+    }
+
+    fn summary_lines(registry: &ToolRegistry, names: &[String]) -> Vec<String> {
+        names
+            .iter()
+            .filter_map(|name| {
+                registry
+                    .get(name)
+                    .map(|tool| format!("- {name}: {}", Self::summary_line(tool.as_ref())))
+            })
+            .collect()
+    }
+
+    fn already_loaded_output(
+        registry: &ToolRegistry,
+        names: &[String],
+        limit: usize,
+    ) -> ToolOutput {
+        let lines = Self::summary_lines(registry, &names[..names.len().min(limit)]);
+        ToolOutput::text(format!(
+            "Matching tools are already loaded and available to call directly:\n{}",
+            lines.join("\n")
+        ))
+    }
+
+    fn is_exact_name_match(name: &str, query: &str) -> bool {
+        let q = query.trim();
+        !q.is_empty()
+            && (name.eq_ignore_ascii_case(q)
+                || name
+                    .rsplit_once("__")
+                    .is_some_and(|(_, seg)| seg.eq_ignore_ascii_case(q)))
     }
 }
 
@@ -122,7 +181,8 @@ impl Tool for ToolSearchTool {
                 "limit": {
                     "type": "integer",
                     "minimum": 1,
-                    "description": format!("Maximum number of tools to return. Defaults to {DEFAULT_TOOL_SEARCH_LIMIT}.")
+                    "maximum": MAX_TOOL_SEARCH_LIMIT,
+                    "description": format!("Maximum number of tools to return. Defaults to {DEFAULT_TOOL_SEARCH_LIMIT}, capped at {MAX_TOOL_SEARCH_LIMIT}.")
                 }
             },
             "required": ["query"]
@@ -137,7 +197,7 @@ impl Tool for ToolSearchTool {
         ToolExposure::Direct
     }
 
-    async fn exec(&self, args: Value, _ctx: ToolExecCtx<'_>) -> Result<ToolOutput> {
+    async fn exec(&self, args: Value, ctx: ToolExecCtx<'_>) -> Result<ToolOutput> {
         let query = args.get("query").and_then(Value::as_str).unwrap_or("");
         if query.trim().is_empty() {
             return Ok(ToolOutput::error("query must not be empty"));
@@ -145,26 +205,19 @@ impl Tool for ToolSearchTool {
         let limit = match args.get("limit").filter(|v| !v.is_null()) {
             None => DEFAULT_TOOL_SEARCH_LIMIT,
             Some(v) => match v.as_u64().filter(|&n| n > 0) {
-                Some(n) => usize::try_from(n).unwrap_or(DEFAULT_TOOL_SEARCH_LIMIT),
+                Some(n) => usize::try_from(n)
+                    .unwrap_or(usize::MAX)
+                    .min(MAX_TOOL_SEARCH_LIMIT),
                 None => return Ok(ToolOutput::error("limit must be a positive integer")),
             },
         };
 
-        // Static registry tools win name collisions, matching ToolRegistry.
-        let mut pool: BTreeMap<String, Arc<dyn Tool>> = BTreeMap::new();
-        for tool in &self.static_candidates {
-            pool.entry(tool.name().to_string())
-                .or_insert_with(|| Arc::clone(tool));
-        }
-        for source in &self.sources {
-            for tool in source.catalog_tools() {
-                pool.entry(tool.name().to_string()).or_insert(tool);
-            }
-        }
+        let Some(ts_ctx) = ctx.tool_search_context.as_ref() else {
+            return Ok(ToolOutput::error("tool_search execution context missing"));
+        };
 
-        let mut candidates: Vec<Arc<dyn Tool>> = Vec::new();
-        let mut documents = Vec::new();
-        for tool in pool.into_values() {
+        let mut all_docs = Vec::new();
+        for tool in ts_ctx.registry.tool_snapshot() {
             if self.policy.exposure_of(tool.as_ref()) != ToolExposure::Deferred
                 || self.policy.is_blocked(tool.name())
             {
@@ -177,43 +230,64 @@ impl Tool for ToolSearchTool {
             let namespace_text = tool
                 .namespace()
                 .map(|ns| format!("{} {}", ns.name, ns.description.unwrap_or_default()));
-            documents.push(SearchDocument {
+            all_docs.push(SearchDocument {
                 name: tool.name().to_string(),
                 text: tool_search_text(tool.desc(), &schema),
                 namespace_text,
             });
-            candidates.push(tool);
         }
-
-        let matched_names = rank_documents(query, &documents, limit);
-        if matched_names.is_empty() {
+        if all_docs.is_empty() {
             return Ok(ToolOutput::text("No matching tools found."));
         }
 
-        let by_name: BTreeMap<&str, &Arc<dyn Tool>> =
-            candidates.iter().map(|t| (t.name(), t)).collect();
-        let mut names: Vec<String> = Vec::with_capacity(matched_names.len());
-        let mut lines = Vec::with_capacity(matched_names.len());
-        for name in matched_names {
-            if let Some(tool) = by_name.get(name.as_str()) {
-                let first_line = tool.desc().trim().lines().next().unwrap_or("").trim();
-                lines.push(format!("- {name}: {first_line}"));
-                names.push(name);
-            }
+        let ranked = rank_documents(query, &all_docs, all_docs.len());
+        let (loaded, unloaded): (Vec<String>, Vec<String>) = ranked
+            .into_iter()
+            .partition(|name| ts_ctx.unlocked.contains(name));
+
+        let exact_loaded: Vec<String> = loaded
+            .iter()
+            .filter(|name| Self::is_exact_name_match(name, query))
+            .cloned()
+            .collect();
+        if !exact_loaded.is_empty()
+            && !unloaded
+                .first()
+                .is_some_and(|name| Self::is_exact_name_match(name, query))
+        {
+            return Ok(Self::already_loaded_output(
+                &ts_ctx.registry,
+                &exact_loaded,
+                limit,
+            ));
         }
 
-        let plural = if names.len() == 1 { "" } else { "s" };
-        let text = format!(
-            "Loaded {} tool{}. They are available from your next call:\n{}",
-            names.len(),
-            plural,
-            lines.join("\n")
-        );
-        let mut out = ToolOutput::text(text);
-        if let Some(encoded) = encode_tool_additions(&names) {
-            out = out.with_meta(TOOL_ADDITIONS_META_KEY, encoded);
+        if !unloaded.is_empty() {
+            let names: Vec<String> = unloaded.into_iter().take(limit).collect();
+            let lines = Self::summary_lines(&ts_ctx.registry, &names);
+            let plural = if names.len() == 1 { "" } else { "s" };
+            let text = format!(
+                "Loaded {} tool{}. They are available from your next call:\n{}",
+                names.len(),
+                plural,
+                lines.join("\n")
+            );
+            let mut out = ToolOutput::text(text);
+            if let Some(encoded) = encode_tool_additions(&names) {
+                out = out.with_meta(TOOL_ADDITIONS_META_KEY, encoded);
+            }
+            return Ok(out);
         }
-        Ok(out)
+
+        if !loaded.is_empty() {
+            return Ok(Self::already_loaded_output(
+                &ts_ctx.registry,
+                &loaded,
+                limit,
+            ));
+        }
+
+        Ok(ToolOutput::text("No matching tools found."))
     }
 }
 

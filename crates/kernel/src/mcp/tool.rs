@@ -7,50 +7,35 @@ use base64::Engine as _;
 use rmcp::model::{ContentBlock, ResourceContents, ServerResult, Tool as RmcpTool};
 use serde_json::Value;
 
-use super::config::{namespace_name, sanitize_segment, McpServerConfig};
+use super::config::{
+    namespace_name, sanitize_segment, server_ns_prefix, short_hash8, McpServerConfig,
+};
 use super::manager::McpManager;
 use crate::permission::Level;
 use crate::tools::{Tool, ToolExecCtx, ToolExposure, ToolNamespace};
 use crate::types::{Result, ToolOutput, ToolOutputBlock};
 
-pub const MAX_TOOL_NAME_LEN: usize = 64;
+pub(crate) const MAX_TOOL_NAME_LEN: usize = 64;
 
-/// 生成稳定的 yomi MCP 工具名（≤64 字节，字符集 `[A-Za-z0-9_-]`）。
-pub fn mcp_tool_name(server_name: &str, raw_tool_name: &str) -> String {
-    let s_san = sanitize_segment(server_name);
-    let t_san = sanitize_segment(raw_tool_name);
-    if s_san == server_name && t_san == raw_tool_name {
-        let clean = format!("mcp__{s_san}__{t_san}");
-        if clean.len() <= MAX_TOOL_NAME_LEN {
-            return clean;
-        }
+/// 生成稳定的 yomi MCP 工具名（≤64 字节，字符集 `[A-Za-z0-9_-]`，前缀恒为 `{namespace}__`）。
+pub(crate) fn mcp_tool_name(server_name: &str, raw_tool_name: &str) -> String {
+    let ns = server_ns_prefix(server_name);
+    let t = sanitize_segment(raw_tool_name);
+    let clean_t = !t.is_empty() && t == raw_tool_name && !t.contains("__");
+    let prefix_len = ns.len() + 2;
+    if clean_t && prefix_len + t.len() <= MAX_TOOL_NAME_LEN {
+        return format!("{ns}__{t}");
     }
-
-    let hash_hex = blake3::hash(format!("{server_name}\0{raw_tool_name}").as_bytes())
-        .to_hex()
-        .to_string();
-    let hash8 = &hash_hex[..8];
-    let s = if s_san.is_empty() {
+    let hash8 = short_hash8(&format!("{server_name}\0{raw_tool_name}"));
+    // "_hash8" 后缀 9 字节；ns ≤ 46 字节使 budget ≥ 16，t_budget ≥ 7。
+    let budget = MAX_TOOL_NAME_LEN.saturating_sub(prefix_len);
+    let t_budget = budget.saturating_sub(9).max(1);
+    let t_base = if t.is_empty() {
         "_"
     } else {
-        s_san.as_str()
+        &t[..t.len().min(t_budget)]
     };
-    let t = if t_san.is_empty() {
-        "_"
-    } else {
-        t_san.as_str()
-    };
-
-    // 固定开销 16 字节，名字段预算 48，各至少 1。
-    let budget = MAX_TOOL_NAME_LEN - 16;
-    let mut s_len = s.len().min(budget / 2);
-    let mut t_len = t.len().min(budget - s_len);
-    let rem_t = budget - s_len - t_len;
-    t_len += rem_t.min(t.len() - t_len);
-    let rem_s = budget - s_len - t_len;
-    s_len += rem_s.min(s.len() - s_len);
-
-    format!("mcp__{}__{}_{}", &s[..s_len], &t[..t_len], hash8)
+    format!("{ns}__{t_base}_{hash8}")
 }
 
 pub struct McpTool {
@@ -60,7 +45,6 @@ pub struct McpTool {
     yomi_name: String,
     description: String,
     schema: Value,
-    exposure: ToolExposure,
     level: Level,
     namespace: ToolNamespace,
 }
@@ -72,8 +56,8 @@ impl std::fmt::Debug for McpTool {
             .field("yomi_name", &self.yomi_name)
             .field("server_name", &self.server_name)
             .field("raw_tool_name", &self.raw_tool_name)
-            .field("exposure", &self.exposure)
-            .field("level", &self.level)
+            .field("exposure", &self.exposure())
+            .field("level", &self.level())
             .finish()
     }
 }
@@ -85,30 +69,11 @@ impl McpTool {
         raw: &RmcpTool,
         namespace_desc: &str,
     ) -> Arc<Self> {
-        Self::build(
-            manager,
-            &cfg.name,
-            &raw.name,
-            raw.description.as_deref(),
-            &Value::Object(raw.input_schema.as_ref().clone()),
-            cfg.exposure,
-            cfg.level,
-            namespace_desc,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build(
-        manager: Weak<McpManager>,
-        server_name: &str,
-        raw_tool_name: &str,
-        description: Option<&str>,
-        raw_schema: &Value,
-        exposure: ToolExposure,
-        level: Level,
-        namespace_desc: &str,
-    ) -> Arc<Self> {
-        let description = description
+        let server_name = cfg.name.as_str();
+        let raw_tool_name = raw.name.as_ref();
+        let description = raw
+            .description
+            .as_deref()
             .map(str::trim)
             .filter(|d| !d.is_empty())
             .map_or_else(
@@ -121,9 +86,8 @@ impl McpTool {
             raw_tool_name: raw_tool_name.to_string(),
             yomi_name: mcp_tool_name(server_name, raw_tool_name),
             description,
-            schema: normalize_mcp_schema(raw_schema),
-            exposure,
-            level,
+            schema: normalize_mcp_schema(&Value::Object(raw.input_schema.as_ref().clone())),
+            level: cfg.level,
             namespace: ToolNamespace {
                 name: namespace_name(server_name),
                 description: Some(namespace_desc.to_string()),
@@ -131,28 +95,18 @@ impl McpTool {
         })
     }
 
-    pub fn server_name(&self) -> &str {
-        &self.server_name
-    }
-
-    pub fn raw_tool_name(&self) -> &str {
-        &self.raw_tool_name
-    }
-
-    pub fn is_declarable_schema(&self) -> bool {
+    pub(crate) fn is_declarable_schema(&self) -> bool {
         crate::tools::exposure::is_input_schema_declarable(&self.schema)
     }
 }
 
 pub(crate) fn normalize_mcp_schema(raw: &Value) -> Value {
-    let mut normalized = crate::tools::exposure::normalize_input_schema(raw);
-    if let Some(map) = normalized.as_object_mut() {
-        map.insert("type".to_string(), Value::String("object".to_string()));
-        if !map.get("properties").is_some_and(Value::is_object) {
-            map.insert("properties".to_string(), Value::Object(Default::default()));
-        }
+    let mut map = raw.as_object().cloned().unwrap_or_default();
+    map.insert("type".to_string(), Value::String("object".to_string()));
+    if !map.get("properties").is_some_and(Value::is_object) {
+        map.insert("properties".to_string(), Value::Object(Default::default()));
     }
-    normalized
+    Value::Object(map)
 }
 
 #[async_trait::async_trait]
@@ -170,11 +124,18 @@ impl Tool for McpTool {
     }
 
     fn level(&self) -> Option<Level> {
-        Some(self.level)
+        self.manager
+            .upgrade()
+            .and_then(|mgr| mgr.level_for_server(&self.server_name))
+            .or(Some(self.level))
     }
 
     fn exposure(&self) -> ToolExposure {
-        self.exposure
+        self.manager
+            .upgrade()
+            .filter(|mgr| mgr.has_catalog_tool(&self.server_name, &self.yomi_name))
+            .and_then(|mgr| mgr.exposure_for_server(&self.server_name))
+            .unwrap_or(ToolExposure::Hidden)
     }
 
     fn namespace(&self) -> Option<ToolNamespace> {
@@ -201,7 +162,64 @@ impl Tool for McpTool {
     }
 }
 
-pub(crate) fn map_call_tool_result(result: ServerResult) -> ToolOutput {
+const MAX_TOOL_IMAGE_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+fn approx_decoded_len(b64: &str) -> usize {
+    let pad = if b64.ends_with("==") {
+        2
+    } else {
+        usize::from(b64.ends_with('='))
+    };
+    b64.len().saturating_sub(pad) * 3 / 4
+}
+
+fn image_text(text: String) -> ToolOutputBlock {
+    ToolOutputBlock::Text { text }
+}
+
+async fn map_validated_image(
+    b64: &str,
+    declared_mime: &str,
+    image_count: &mut usize,
+) -> ToolOutputBlock {
+    // 先查数量上限再解码，避免超限图片白费解码开销。
+    if *image_count >= crate::utils::image_marker::MAX_IMAGES_PER_RESULT {
+        return image_text(format!(
+            "[Image omitted: per-result image limit of {} reached]",
+            crate::utils::image_marker::MAX_IMAGES_PER_RESULT
+        ));
+    }
+    let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+        return image_text(format!(
+            "[Image unavailable: {declared_mime}, invalid base64]"
+        ));
+    };
+    if u64::try_from(bytes.len()).map_or(true, |len| len > crate::utils::image::MAX_IMAGE_SIZE) {
+        return image_text(format!(
+            "[Image unavailable: {declared_mime}, image too large]"
+        ));
+    }
+    let sniffed = crate::utils::image::detect_mime_type(&bytes);
+    if !MAX_TOOL_IMAGE_MIMES.contains(&declared_mime) || sniffed != Some(declared_mime) {
+        return image_text(format!(
+            "[Image unavailable: {declared_mime}, unsupported image format]"
+        ));
+    }
+    match crate::utils::image::bytes_to_data_url_async(bytes).await {
+        Ok(url) => {
+            *image_count += 1;
+            ToolOutputBlock::Image {
+                url,
+                mime_type: sniffed.map(str::to_string),
+            }
+        }
+        Err(_) => image_text(format!(
+            "[Image unavailable: {declared_mime}, invalid or corrupted image data]"
+        )),
+    }
+}
+
+pub(crate) async fn map_call_tool_result(result: ServerResult) -> ToolOutput {
     let ServerResult::CallToolResult(res) = result else {
         return ToolOutput::error(
             "MCP server returned an unsupported result type (tasks/elicitation/sampling are not supported)",
@@ -210,29 +228,57 @@ pub(crate) fn map_call_tool_result(result: ServerResult) -> ToolOutput {
 
     let is_error = res.is_error.unwrap_or(false);
     let mut contents = Vec::new();
+    let mut image_count = 0usize;
+    // 只把真实文本正文算作 text，占位说明不抑制 structuredContent 兜底。
+    let mut has_real_text = false;
     for block in res.content {
         match block {
             ContentBlock::Text(t) if !t.text.is_empty() => {
+                has_real_text = true;
                 contents.push(ToolOutputBlock::Text { text: t.text });
             }
             ContentBlock::Image(img) => {
-                contents.push(ToolOutputBlock::Image {
-                    url: format!("data:{};base64,{}", img.mime_type, img.data),
-                    mime_type: Some(img.mime_type),
-                });
+                contents
+                    .push(map_validated_image(&img.data, &img.mime_type, &mut image_count).await);
             }
             ContentBlock::Audio(audio) => {
                 contents.push(ToolOutputBlock::Text {
                     text: format!(
-                        "[audio omitted: {}, {} base64 bytes]",
+                        "[audio omitted: {}, {} bytes]",
                         audio.mime_type,
-                        audio.data.len()
+                        approx_decoded_len(&audio.data)
                     ),
                 });
             }
-            ContentBlock::Resource(embedded) => {
-                push_resource(&mut contents, &embedded.resource);
-            }
+            ContentBlock::Resource(embedded) => match &embedded.resource {
+                ResourceContents::TextResourceContents { uri, text, .. } => {
+                    if !text.is_empty() {
+                        has_real_text = true;
+                    }
+                    contents.push(ToolOutputBlock::Text {
+                        text: format!("[resource: {uri}]\n{text}"),
+                    });
+                }
+                ResourceContents::BlobResourceContents {
+                    uri,
+                    mime_type,
+                    blob,
+                    ..
+                } => {
+                    if let Some(mime) = mime_type.as_deref().filter(|m| m.starts_with("image/")) {
+                        contents.push(map_validated_image(blob, mime, &mut image_count).await);
+                    } else {
+                        let mime = mime_type.as_deref().unwrap_or("application/octet-stream");
+                        contents.push(ToolOutputBlock::Text {
+                            text: format!(
+                                "[binary resource: {uri} ({mime}), {} bytes]",
+                                approx_decoded_len(blob)
+                            ),
+                        });
+                    }
+                }
+                _ => {}
+            },
             ContentBlock::ResourceLink(link) => {
                 let suffix = link
                     .description
@@ -248,9 +294,7 @@ pub(crate) fn map_call_tool_result(result: ServerResult) -> ToolOutput {
         }
     }
 
-    let has_text = contents.iter().any(ToolOutputBlock::is_text);
-    // 无文本块时才用 structuredContent 兜底，省 token。
-    if !has_text {
+    if !has_real_text {
         if let Some(value) = &res.structured_content {
             if let Ok(text) = serde_json::to_string(value) {
                 contents.push(ToolOutputBlock::Text { text });
@@ -270,40 +314,8 @@ pub(crate) fn map_call_tool_result(result: ServerResult) -> ToolOutput {
     }
 }
 
-fn push_resource(contents: &mut Vec<ToolOutputBlock>, resource: &ResourceContents) {
-    match resource {
-        ResourceContents::TextResourceContents { uri, text, .. } => {
-            contents.push(ToolOutputBlock::Text {
-                text: format!("[resource: {uri}]\n{text}"),
-            });
-        }
-        ResourceContents::BlobResourceContents {
-            uri,
-            mime_type,
-            blob,
-            ..
-        } => {
-            if let Some(mime) = mime_type.as_deref().filter(|m| m.starts_with("image/")) {
-                contents.push(ToolOutputBlock::Image {
-                    url: format!("data:{mime};base64,{blob}"),
-                    mime_type: Some(mime.to_string()),
-                });
-            } else {
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(blob.as_bytes())
-                    .map_or(blob.len(), |b| b.len());
-                let mime = mime_type.as_deref().unwrap_or("application/octet-stream");
-                contents.push(ToolOutputBlock::Text {
-                    text: format!("[binary resource: {uri} ({mime}), {bytes} bytes]"),
-                });
-            }
-        }
-        _ => {}
-    }
-}
-
 pub(crate) fn redact_tool_output(output: &mut ToolOutput, secrets: &[String]) {
-    if !output.is_error || secrets.is_empty() {
+    if !output.is_error {
         return;
     }
     for block in &mut output.contents {
