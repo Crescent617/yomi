@@ -843,6 +843,38 @@ impl KernelApi for RemoteKernel {
         self.call_json(ReqMethod::ExtensionRemove { name }).await
     }
 
+    async fn mcp_list(&self) -> Result<crate::wire::mcp::McpListResult> {
+        self.call_json(ReqMethod::McpList).await
+    }
+
+    async fn mcp_test(&self, name: String) -> Result<crate::wire::mcp::McpServerTestReport> {
+        const MCP_TEST_TIMEOUT: Duration = Duration::from_mins(2);
+        self.ensure_connected().await?;
+        let value = self
+            .call_raw_with_timeout(ReqMethod::McpTest { name }, MCP_TEST_TIMEOUT)
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    async fn mcp_reconnect(
+        &self,
+        name: Option<String>,
+    ) -> Result<crate::wire::mcp::McpListResult> {
+        self.ensure_connected().await?;
+        let value = self
+            .call_raw_with_timeout(ReqMethod::McpReconnect { name }, self.reload_timeout)
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
+    async fn mcp_reload(&self) -> Result<crate::wire::mcp::McpListResult> {
+        self.ensure_connected().await?;
+        let value = self
+            .call_raw_with_timeout(ReqMethod::McpReload, self.reload_timeout)
+            .await?;
+        Ok(serde_json::from_value(value)?)
+    }
+
     async fn preview_system_prompt(
         &self,
         working_dir: Option<String>,

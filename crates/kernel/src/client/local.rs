@@ -495,6 +495,25 @@ impl KernelApi for Kernel {
         Self::extension_remove(self, name).await
     }
 
+    async fn mcp_list(&self) -> Result<crate::wire::mcp::McpListResult> {
+        Self::mcp_list_rpc(self).await
+    }
+
+    async fn mcp_test(&self, name: String) -> Result<crate::wire::mcp::McpServerTestReport> {
+        Self::mcp_test_rpc(self, name).await
+    }
+
+    async fn mcp_reconnect(
+        &self,
+        name: Option<String>,
+    ) -> Result<crate::wire::mcp::McpListResult> {
+        Self::mcp_reconnect_rpc(self, name).await
+    }
+
+    async fn mcp_reload(&self) -> Result<crate::wire::mcp::McpListResult> {
+        Self::mcp_reload_rpc(self).await
+    }
+
     async fn preview_system_prompt(
         &self,
         working_dir: Option<String>,

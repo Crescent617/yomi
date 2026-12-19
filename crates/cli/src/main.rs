@@ -55,6 +55,8 @@ enum Commands {
     Task(TaskArgs),
     /// Install, list and remove extension packages (see `yomi doc ext-pkg`)
     Extension(ExtensionArgs),
+    /// Manage MCP servers (list, test, reconnect, reload)
+    Mcp(commands::mcp::McpArgs),
     /// Drive platform channels (open a thread with a fresh session)
     Channel(commands::channel::ChannelArgs),
     /// Health-check the daemon, channels, cron, storage and config
@@ -645,6 +647,7 @@ async fn main() -> Result<()> {
         Some(Commands::Cron(args)) => run_cron(args).await,
         Some(Commands::Task(args)) => run_task(args).await,
         Some(Commands::Extension(args)) => run_extension(args).await,
+        Some(Commands::Mcp(args)) => commands::mcp::run(args).await,
         Some(Commands::Channel(args)) => commands::channel::run(args).await,
         Some(Commands::Doctor(global)) => commands::doctor::run(&global).await,
         Some(Commands::Doc(args)) => {

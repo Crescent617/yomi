@@ -1,3 +1,5 @@
+pub mod mcp;
+
 use crate::event::Command;
 pub use crate::notification::Notification;
 use crate::permission::Level;
@@ -751,6 +753,19 @@ pub enum ReqMethod {
         #[serde(default)]
         chat_id: Option<String>,
     },
+
+    // ── MCP ──────────────────────────────────────────────────────────
+    /// 列出 `mcp.json` 服务器与状态（Result: `McpListResult`）。
+    McpList,
+    /// 独立探测一个 MCP server（Result: `McpServerTestReport`）。
+    McpTest { name: String },
+    /// 重连指定 server 或全部启用 server（Result: `McpListResult`）。
+    McpReconnect {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// 重读 `mcp.json` 并增量热加载（Result: `McpListResult`）。
+    McpReload,
 
     // ── Model ────────────────────────────────────────────────────────
     ListModels,
