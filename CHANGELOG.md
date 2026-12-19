@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.24] - 2026-12-19
+
 ### Added
 
 - 新增模型上下文协议（Model Context Protocol，MCP）客户端，支持标准输入输出（stdio）与流式 HTTP（Streamable HTTP）两种传输，`type` 取 `"stdio"` 或 `"http"`（省略时按 `command`/`url` 推断）。
