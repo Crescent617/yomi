@@ -8,6 +8,11 @@
 //!
 //! This provider is stateless: `store: false` is always sent and the kernel
 //! provides the full conversation history on every request.
+use super::tool_mode::{
+    plan_tool_projection, resolve_tool_wire_mode, ToolProjectionFallback, ToolProjectionPlan,
+    ToolWireMode,
+};
+use super::tool_wire::{deltas_by_index, sorted_tool_names, tool_search_call_id};
 use crate::event::ContentChunk;
 use crate::provider::{
     root_cause_message, ModelConfig, ModelStream, ModelStreamItem, Provider, ProviderError,
@@ -28,9 +33,26 @@ use tokio::time::timeout;
 // 2-minute idle timeout to detect stalled connections
 const IDLE_TIMEOUT: Duration = Duration::from_mins(2);
 
+fn body_mode(mode: ToolWireMode, plan: &ToolProjectionPlan) -> ToolWireMode {
+    let empty_additional =
+        mode == ToolWireMode::AdditionalTools && plan.baseline.is_empty() && plan.deltas.is_empty();
+    if plan.force_top_level
+        || empty_additional
+        || (mode == ToolWireMode::ToolSearch && plan.deltas.is_empty())
+    {
+        ToolWireMode::TopLevel
+    } else {
+        mode
+    }
+}
+
+/// pi `renderIncrementalToolsNotice` (yomi never removes tools, so unavailable set is empty).
+const INCREMENTAL_TOOLS_NOTICE: &str = "This is an incremental tools update. Previously declared tools remain available unless explicitly marked unavailable. A tool declared again here is available again, and its latest definition replaces the earlier one.";
+
 pub struct OpenAIResponseProvider {
     client: Arc<Client>,
     name: String,
+    tool_fallback: ToolProjectionFallback,
 }
 
 impl OpenAIResponseProvider {
@@ -38,7 +60,14 @@ impl OpenAIResponseProvider {
         Ok(Self {
             client: crate::provider::http_client(),
             name: "openai-response".to_string(),
+            tool_fallback: ToolProjectionFallback::new(),
         })
+    }
+
+    #[must_use]
+    pub fn with_tool_fallback(mut self, fb: ToolProjectionFallback) -> Self {
+        self.tool_fallback = fb;
+        self
     }
 
     /// Extract and concatenate all system messages into the top-level `instructions` field.
@@ -64,73 +93,133 @@ impl OpenAIResponseProvider {
     /// - Thinking blocks are dropped (Phase 1: no reasoning replay)
     fn convert_messages(messages: &[Arc<Message>]) -> Vec<InputItem> {
         let mut items = Vec::new();
-
         for m in messages {
-            let m = m.as_ref();
-            match m.role {
-                Role::System | Role::Internal => {}
-                Role::Tool => {
-                    // Tool result -> function_call_output item
-                    if let Some(ref call_id) = m.tool_call_id {
-                        if call_id.is_empty() {
-                            tracing::warn!(
-                                "Tool message with empty tool_call_id, skipping for Responses API"
-                            );
-                            continue;
-                        }
-                        // Text/image blocks map 1:1 onto input_text/input_image
-                        // parts; use the array form only when images are present.
-                        let parts = Self::convert_user_content(&m.content);
-                        let output = if parts
-                            .iter()
-                            .any(|p| matches!(p, ContentPart::InputImage { .. }))
-                        {
-                            ToolOutput::Parts(parts)
-                        } else {
-                            ToolOutput::Text(m.text_content())
-                        };
-                        items.push(InputItem::FunctionCallOutput {
-                            call_id: call_id.clone(),
-                            output,
+            Self::convert_message_items(m, &mut items);
+        }
+        items
+    }
+
+    fn convert_input_items(
+        messages: &[Arc<Message>],
+        mode: ToolWireMode,
+        plan: &ToolProjectionPlan,
+        instruction_role: &str,
+    ) -> Vec<InputItem> {
+        if mode == ToolWireMode::TopLevel {
+            return Self::convert_messages(messages);
+        }
+        let mut items = Vec::new();
+        let mut declared_additional_tools = false;
+        if mode == ToolWireMode::AdditionalTools && !plan.baseline.is_empty() {
+            items.push(InputItem::AdditionalTools {
+                role: "developer".into(),
+                tools: Self::convert_tools(&plan.baseline),
+            });
+            declared_additional_tools = true;
+        }
+        let delta_map = deltas_by_index(plan);
+        for (i, m) in messages.iter().enumerate() {
+            Self::convert_message_items(m, &mut items);
+            let Some(bucket) = delta_map.get(&i) else {
+                continue;
+            };
+            match mode {
+                ToolWireMode::AdditionalTools => {
+                    if declared_additional_tools {
+                        items.push(InputItem::Message {
+                            role: instruction_role.to_string(),
+                            content: vec![ContentPart::InputText {
+                                text: INCREMENTAL_TOOLS_NOTICE.to_string(),
+                            }],
                         });
-                    } else {
+                    }
+                    declared_additional_tools = true;
+                    items.push(InputItem::AdditionalTools {
+                        role: "developer".into(),
+                        tools: Self::convert_tools(bucket),
+                    });
+                }
+                ToolWireMode::ToolSearch => {
+                    let names = sorted_tool_names(bucket);
+                    let call_id = tool_search_call_id(i, &names);
+                    items.push(InputItem::ToolSearchCall {
+                        call_id: call_id.clone(),
+                        execution: "client".into(),
+                        status: "completed".into(),
+                        arguments: ToolSearchArguments {
+                            query: names.join(" "),
+                            limit: names.len(),
+                        },
+                    });
+                    items.push(InputItem::ToolSearchOutput {
+                        call_id,
+                        execution: "client".into(),
+                        status: "completed".into(),
+                        tools: Self::convert_deferred_tools(bucket),
+                    });
+                }
+                ToolWireMode::TopLevel | ToolWireMode::SystemTools | ToolWireMode::InlineTools => {}
+            }
+        }
+        items
+    }
+
+    fn convert_message_items(m: &Message, items: &mut Vec<InputItem>) {
+        match m.role {
+            Role::System | Role::Internal => {}
+            Role::Tool => {
+                if let Some(ref call_id) = m.tool_call_id {
+                    if call_id.is_empty() {
                         tracing::warn!(
-                            "Tool message without tool_call_id, skipping for Responses API"
+                            "Tool message with empty tool_call_id, skipping for Responses API"
                         );
+                        return;
                     }
+                    let parts = Self::convert_user_content(&m.content);
+                    let output = if parts
+                        .iter()
+                        .any(|p| matches!(p, ContentPart::InputImage { .. }))
+                    {
+                        ToolOutput::Parts(parts)
+                    } else {
+                        ToolOutput::Text(m.text_content())
+                    };
+                    items.push(InputItem::FunctionCallOutput {
+                        call_id: call_id.clone(),
+                        output,
+                    });
+                } else {
+                    tracing::warn!("Tool message without tool_call_id, skipping for Responses API");
                 }
-                Role::User => {
-                    let content = Self::convert_user_content(&m.content);
-                    if !content.is_empty() {
-                        items.push(InputItem::Message {
-                            role: "user".into(),
-                            content,
-                        });
-                    }
+            }
+            Role::User => {
+                let content = Self::convert_user_content(&m.content);
+                if !content.is_empty() {
+                    items.push(InputItem::Message {
+                        role: "user".into(),
+                        content,
+                    });
                 }
-                Role::Assistant => {
-                    let text = m.text_content();
-                    if !text.is_empty() {
-                        items.push(InputItem::Message {
-                            role: "assistant".into(),
-                            content: vec![ContentPart::OutputText { text }],
+            }
+            Role::Assistant => {
+                let text = m.text_content();
+                if !text.is_empty() {
+                    items.push(InputItem::Message {
+                        role: "assistant".into(),
+                        content: vec![ContentPart::OutputText { text }],
+                    });
+                }
+                if let Some(ref tool_calls) = m.tool_calls {
+                    for call in tool_calls {
+                        items.push(InputItem::FunctionCall {
+                            call_id: call.id.clone(),
+                            name: call.name.clone(),
+                            arguments: call.arguments.to_string(),
                         });
-                    }
-                    // Each tool call becomes a standalone function_call item
-                    if let Some(ref tool_calls) = m.tool_calls {
-                        for call in tool_calls {
-                            items.push(InputItem::FunctionCall {
-                                call_id: call.id.clone(),
-                                name: call.name.clone(),
-                                arguments: call.arguments.to_string(),
-                            });
-                        }
                     }
                 }
             }
         }
-
-        items
     }
 
     fn convert_user_content(blocks: &[ContentBlock]) -> Vec<ContentPart> {
@@ -159,6 +248,20 @@ impl OpenAIResponseProvider {
                 name: t.name.clone(),
                 description: t.description.clone(),
                 parameters: t.parameters.clone(),
+                defer_loading: None,
+            })
+            .collect()
+    }
+
+    fn convert_deferred_tools(tools: &[Arc<ToolDefinition>]) -> Vec<ResponsesTool> {
+        tools
+            .iter()
+            .map(|t| ResponsesTool {
+                type_: "function".to_string(),
+                name: t.name.clone(),
+                description: t.description.clone(),
+                parameters: t.parameters.clone(),
+                defer_loading: Some(true),
             })
             .collect()
     }
@@ -190,11 +293,6 @@ impl Provider for OpenAIResponseProvider {
         // Reasoning models reject `temperature` whenever an active reasoning
         // effort is sent; explicit `effort = "none"` disables reasoning.
         let reasoning_active = config.thinking.is_reasoning_active();
-        let reasoning = effort.map(|effort| ReasoningParam {
-            effort,
-            summary: reasoning_active.then_some("auto"),
-        });
-
         let temperature = if reasoning_active {
             if config.temperature.is_some() {
                 tracing::debug!(
@@ -213,20 +311,66 @@ impl Provider for OpenAIResponseProvider {
             messages,
             crate::utils::image::MAX_REQUEST_IMAGES,
         );
-        let mut request_body = ResponsesRequest {
-            model: config.model_id.clone(),
-            input: Self::convert_messages(messages),
-            instructions: Self::extract_instructions(messages),
-            tools: if tools.is_empty() {
-                None
+        let requested = resolve_tool_wire_mode(config);
+        let effective = self.tool_fallback.effective_mode(config, requested);
+        let plan_holder = if effective == ToolWireMode::TopLevel {
+            None
+        } else {
+            Some(plan_tool_projection(messages, tools))
+        };
+        let mut mode = match &plan_holder {
+            Some(plan) => body_mode(effective, plan),
+            None => ToolWireMode::TopLevel,
+        };
+        let build_body = |mode: ToolWireMode, with_reasoning: bool| {
+            let reasoning = if with_reasoning {
+                effort.clone().map(|effort| ReasoningParam {
+                    effort,
+                    summary: reasoning_active.then_some("auto"),
+                })
             } else {
-                Some(Self::convert_tools(tools))
-            },
-            stream: true,
-            store: false,
-            max_output_tokens: config.max_tokens,
-            temperature,
-            reasoning,
+                None
+            };
+            let wire_tools = match mode {
+                ToolWireMode::AdditionalTools => None,
+                ToolWireMode::ToolSearch => match plan_holder.as_ref() {
+                    Some(plan) if !plan.baseline.is_empty() => {
+                        Some(Self::convert_tools(&plan.baseline))
+                    }
+                    _ => None,
+                },
+                ToolWireMode::TopLevel | ToolWireMode::SystemTools | ToolWireMode::InlineTools => {
+                    if tools.is_empty() {
+                        None
+                    } else {
+                        Some(Self::convert_tools(tools))
+                    }
+                }
+            };
+            let input = match plan_holder.as_ref() {
+                Some(plan) if mode != ToolWireMode::TopLevel => Self::convert_input_items(
+                    messages,
+                    mode,
+                    plan,
+                    if with_reasoning && reasoning_active {
+                        "developer"
+                    } else {
+                        "system"
+                    },
+                ),
+                _ => Self::convert_messages(messages),
+            };
+            ResponsesRequest {
+                model: config.model_id.clone(),
+                input,
+                instructions: Self::extract_instructions(messages),
+                tools: wire_tools,
+                stream: true,
+                store: false,
+                max_output_tokens: config.max_tokens,
+                temperature,
+                reasoning,
+            }
         };
 
         let send = |body: &ResponsesRequest| {
@@ -242,7 +386,22 @@ impl Provider for OpenAIResponseProvider {
                 .fold(req, |req, (k, v)| req.header(k, v))
                 .send()
         };
+        let mut request_body = build_body(mode, true);
         let mut response = send(&request_body).await?;
+        if response.status() == reqwest::StatusCode::BAD_REQUEST && mode != ToolWireMode::TopLevel {
+            let failed_mode = mode;
+            let text = response.text().await.unwrap_or_default();
+            tracing::debug!(
+                "Responses tool projection rejected ({}); retrying top-level tools",
+                text.chars().take(200).collect::<String>()
+            );
+            mode = ToolWireMode::TopLevel;
+            request_body = build_body(mode, true);
+            response = send(&request_body).await?;
+            if response.status().is_success() {
+                self.tool_fallback.mark_degraded(config, failed_mode);
+            }
+        }
         if response.status() == reqwest::StatusCode::BAD_REQUEST && request_body.reasoning.is_some()
         {
             let status = response.status();
@@ -741,6 +900,28 @@ enum InputItem {
         call_id: String,
         output: ToolOutput,
     },
+    AdditionalTools {
+        role: String,
+        tools: Vec<ResponsesTool>,
+    },
+    ToolSearchCall {
+        call_id: String,
+        execution: String,
+        status: String,
+        arguments: ToolSearchArguments,
+    },
+    ToolSearchOutput {
+        call_id: String,
+        execution: String,
+        status: String,
+        tools: Vec<ResponsesTool>,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct ToolSearchArguments {
+    query: String,
+    limit: usize,
 }
 
 /// Output of a `function_call_output` item. Per `OpenAI`'s `OpenAPI` spec
@@ -779,6 +960,8 @@ struct ResponsesTool {
     name: String,
     description: String,
     parameters: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    defer_loading: Option<bool>,
 }
 
 // ==== SSE event types ====

@@ -16,6 +16,8 @@ struct MockAdapter {
     content_msgs: Mutex<Vec<String>>,                    // sent content replies
     counter: AtomicUsize,
     fail_send_cards: std::sync::atomic::AtomicBool,
+    send_card_returns_none: std::sync::atomic::AtomicBool,
+    supports_cards: std::sync::atomic::AtomicBool,
     send_card_attempts: AtomicUsize,
     fail_patches: std::sync::atomic::AtomicBool,
     patch_attempts: AtomicUsize,
@@ -35,6 +37,8 @@ impl MockAdapter {
             content_msgs: Mutex::new(Vec::new()),
             counter: AtomicUsize::new(0),
             fail_send_cards: std::sync::atomic::AtomicBool::new(false),
+            send_card_returns_none: std::sync::atomic::AtomicBool::new(false),
+            supports_cards: std::sync::atomic::AtomicBool::new(true),
             send_card_attempts: AtomicUsize::new(0),
             fail_patches: std::sync::atomic::AtomicBool::new(false),
             patch_attempts: AtomicUsize::new(0),
@@ -52,6 +56,10 @@ impl MockAdapter {
 
 #[async_trait::async_trait]
 impl PlatformAdapter for MockAdapter {
+    fn supports_status_card(&self) -> bool {
+        self.supports_cards.load(Ordering::Relaxed)
+    }
+
     async fn await_ready(&self, _timeout: std::time::Duration) -> bool {
         true // mock：不依赖真实网络，构造即就绪
     }
@@ -87,6 +95,9 @@ impl PlatformAdapter for MockAdapter {
         self.send_card_attempts.fetch_add(1, Ordering::Relaxed);
         if self.fail_send_cards.load(Ordering::Relaxed) {
             return Err(ChannelError::Platform("mock send_card failure".into()));
+        }
+        if self.send_card_returns_none.load(Ordering::Relaxed) {
+            return Ok(None);
         }
         self.cards.lock().await.push((
             external_chat_id.to_string(),
@@ -826,7 +837,7 @@ async fn error_event_updates_phase_but_never_settles() {
     let last = &patches.last().unwrap().1;
     assert_eq!(header_title(last), "⚠️ Error");
     assert!(last.contains("rate limited"), "detail in body: {last}");
-    assert!(last.contains("blue"), "must not settle: {patches:?}");
+    assert!(last.contains("act_stop"), "must not settle: {patches:?}");
 }
 
 #[tokio::test]
@@ -972,6 +983,19 @@ async fn retry_stage_bypasses_throttle_and_survives_next_attempt_request() {
 
     // Second failure's attempt-count label also bypasses the throttle even
     // though the previous PATCH just went out.
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &Event::Agent(AgentEvent::Error {
+                phase: crate::event::ErrorPhase::Streaming,
+                error: "HTTP error 429 SECOND_REASON".to_string(),
+                is_recoverable: true,
+            }),
+        )
+        .await;
     tracker
         .handle_event(
             &adapter,
@@ -1761,9 +1785,9 @@ fn token_footer_formats_compact() {
 
 #[test]
 fn card_json_uses_default_width_layout() {
+    let s = ObsCardState::new(adapter_ref(&MockAdapter::new()), "chat-1", None);
     let card = card_json_elements(
-        "blue",
-        "💭 Thinking…",
+        &s,
         &[serde_json::json!({ "tag": "markdown", "text_size": "notation", "content": "⏱ 0s" })],
     );
     let v: serde_json::Value = serde_json::from_str(&card).unwrap();
@@ -3893,4 +3917,813 @@ async fn double_settle_exactly_one_wins() {
         1,
         "exactly one terminal PATCH"
     );
+}
+
+// ── Header color / subtitle / tags ──────────────────────────────────
+
+fn card_value(card_json: &str) -> serde_json::Value {
+    serde_json::from_str(card_json).unwrap()
+}
+
+async fn last_patch_card(mock: &Arc<MockAdapter>) -> String {
+    mock.patches.lock().await.last().unwrap().1.clone()
+}
+
+fn header_of(card_json: &str) -> serde_json::Value {
+    card_value(card_json)["header"].clone()
+}
+
+fn find_tag<'a>(header: &'a serde_json::Value, prefix: &str) -> Option<(&'a str, &'a str)> {
+    header["text_tag_list"].as_array()?.iter().find_map(|t| {
+        let content = t["text"]["content"].as_str()?;
+        if content.starts_with(prefix) {
+            Some((content, t["color"].as_str().unwrap_or_default()))
+        } else {
+            None
+        }
+    })
+}
+
+#[tokio::test]
+async fn header_template_tracks_stage() {
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
+    let mock = MockAdapter::new();
+    let sid = sid();
+    let adapter = adapter_ref(&mock);
+
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &running())
+        .await;
+    assert_eq!(header_of(&mock.cards.lock().await[0].1)["template"], "blue");
+
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &Event::Agent(AgentEvent::Retrying {
+                attempt: 1,
+                max_attempts: 20,
+                reason: "HTTP error 429".to_string(),
+                wait_ms: 3_000,
+            }),
+        )
+        .await;
+    let h = header_of(&last_patch_card(&mock).await);
+    assert_eq!(h["template"], "orange", "retry header orange: {h}");
+    assert!(h["text_tag_list"].is_null(), "no tags without model/usage");
+
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &Event::Agent(AgentEvent::Error {
+                phase: crate::event::ErrorPhase::Streaming,
+                error: "boom".to_string(),
+                is_recoverable: false,
+            }),
+        )
+        .await;
+    assert_eq!(header_of(&last_patch_card(&mock).await)["template"], "red");
+
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &Event::Model(ModelEvent::Fallback {
+                message_id: crate::types::MessageId::new(),
+                from: "model-a".to_string(),
+                to: "model-b".to_string(),
+            }),
+        )
+        .await;
+    assert_eq!(
+        header_of(&last_patch_card(&mock).await)["template"],
+        "turquoise"
+    );
+
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &compacting(true))
+        .await;
+    assert_eq!(
+        header_of(&last_patch_card(&mock).await)["template"],
+        "purple"
+    );
+
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &compacting(false))
+        .await;
+    assert_eq!(header_of(&last_patch_card(&mock).await)["template"], "blue");
+}
+
+#[tokio::test]
+async fn header_subtitle_and_model_tag_stay_out_of_cross_bot_text() {
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
+    let mock = MockAdapter::new();
+    let sid = sid();
+    let adapter = adapter_ref(&mock);
+
+    tracker.set_model(&sid, "kimi-for-coding".to_string());
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &running())
+        .await;
+    let h = header_of(&mock.cards.lock().await[0].1);
+    assert!(h.get("subtitle").is_none(), "no tool yet → no subtitle");
+    assert_eq!(find_tag(&h, "kimi"), Some(("kimi-for-coding", "neutral")));
+
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_start_with_args(
+                "shell",
+                r#"{"command":"cargo test -p kernel\n --lib && echo 2>&1"}"#,
+            ),
+        )
+        .await;
+    let raw = last_patch_card(&mock).await;
+    let h = header_of(&raw);
+    assert_eq!(h["title"]["content"], "🐹 Shell…");
+    assert_eq!(h["subtitle"]["tag"], "plain_text");
+    assert_eq!(
+        h["subtitle"]["content"], "cargo test -p kernel --lib && echo 2>&1",
+        "subtitle keeps plain ASCII shell chars and flattens newline"
+    );
+    assert_eq!(find_tag(&h, "kimi"), Some(("kimi-for-coding", "neutral")));
+
+    #[cfg(feature = "feishu")]
+    {
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            crate::channels::platform::feishu::FeishuAdapter::extract_card_text(&v),
+            "🐹 Shell…",
+            "cross-bot extract must see only title, never subtitle/tags/panel"
+        );
+    }
+
+    // Long summaries are capped for one-line subtitle display.
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_end("shell", 100, false),
+        )
+        .await;
+    let long_cmd = format!("echo {}", "x".repeat(200));
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_start_with_args(
+                "shell",
+                &serde_json::json!({ "command": long_cmd }).to_string(),
+            ),
+        )
+        .await;
+    let sub = header_of(&last_patch_card(&mock).await)["subtitle"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        sub.chars().count() <= 96 && sub.ends_with('…'),
+        "capped subtitle: {sub}"
+    );
+
+    // No running tool → subtitle removed.
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_end("shell", 120, false),
+        )
+        .await;
+    assert!(header_of(&last_patch_card(&mock).await)
+        .get("subtitle")
+        .is_none());
+}
+
+#[tokio::test]
+async fn header_ctx_tag_thresholds_and_unknown_window() {
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
+    let mock = MockAdapter::new();
+    let sid = sid();
+    let adapter = adapter_ref(&mock);
+
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &running())
+        .await;
+    assert!(header_of(&mock.cards.lock().await[0].1)
+        .get("text_tag_list")
+        .is_none());
+
+    for (total, want_content, want_color) in [
+        (50_000u32, "ctx 50%", "blue"),
+        (60_000, "ctx 60%", "orange"),
+        (84_000, "ctx 84%", "orange"),
+        (85_000, "ctx 85%", "red"),
+    ] {
+        tracker
+            .handle_event(
+                &adapter,
+                &sid,
+                "chat-1",
+                None,
+                &token_usage_event(total, 100_000),
+            )
+            .await;
+        let h = header_of(&last_patch_card(&mock).await);
+        assert_eq!(
+            find_tag(&h, "ctx "),
+            Some((want_content, want_color)),
+            "ctx tag at {total}: {h}"
+        );
+        assert_eq!(
+            h["text_tag_list"].as_array().unwrap().len(),
+            1,
+            "only ctx tag: {h}"
+        );
+    }
+
+    // Unknown window (0) must not render a bogus ctx percentage tag.
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &token_usage_event(10, 0))
+        .await;
+    let h = header_of(&last_patch_card(&mock).await);
+    assert!(
+        find_tag(&h, "ctx ").is_none(),
+        "no ctx tag on 0 window: {h}"
+    );
+
+    // Model and ctx tags coexist (model first, ctx second).
+    tracker.set_model(&sid, "m".to_string());
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &token_usage_event(20_000, 100_000),
+        )
+        .await;
+    let h = header_of(&last_patch_card(&mock).await);
+    let tags = h["text_tag_list"].as_array().unwrap();
+    assert_eq!(tags.len(), 2, "two tags: {h}");
+    assert_eq!(tags[0]["text"]["content"], "m");
+    assert_eq!(tags[1]["text"]["content"], "ctx 20%");
+}
+
+#[tokio::test]
+async fn agent_tool_uses_normal_tool_title_subtitle_and_trace() {
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
+    let mock = MockAdapter::new();
+    let sid = sid();
+    let adapter = adapter_ref(&mock);
+
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &running())
+        .await;
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_start_with_args(
+                "agent",
+                r#"{"description":"调研 feat_x 的实现","prompt":"详细调研……"}"#,
+            ),
+        )
+        .await;
+    let raw = last_patch_card(&mock).await;
+    let h = header_of(&raw);
+    assert_eq!(h["title"]["content"], "🐹 Agent…");
+    assert_eq!(h["template"], "blue");
+    assert_eq!(h["subtitle"]["tag"], "plain_text");
+    assert_eq!(h["subtitle"]["content"], "调研 feat_x 的实现");
+
+    // Normal trace entry only — no dedicated subagent rows appended.
+    let v = card_value(&raw);
+    let panel_mds: Vec<&str> = v["body"]["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["tag"] == "collapsible_panel")
+        .flat_map(|p| p["elements"].as_array().into_iter().flatten())
+        .filter_map(|e| e["content"].as_str())
+        .collect();
+    let joined = panel_mds.join("\n");
+    assert!(
+        joined.contains("⏳ **agent** · `调研 feat_x 的实现`"),
+        "normal trace line format: {joined}"
+    );
+    let panel_count = v["body"]["elements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["tag"] == "collapsible_panel")
+        .count();
+    assert_eq!(
+        panel_count, 1,
+        "exactly one live trace panel, no extra rows"
+    );
+
+    // Cross-bot extraction sees only the clean title, never subtitle or panel.
+    #[cfg(feature = "feishu")]
+    {
+        let cross = crate::channels::platform::feishu::FeishuAdapter::extract_card_text(&v);
+        assert_eq!(cross, "🐹 Agent…");
+        let item = serde_json::json!({
+            "msg_type": "interactive",
+            "body": { "content": raw },
+        });
+        let (hist, _) =
+            crate::channels::platform::feishu::FeishuAdapter::extract_history_content(&item);
+        assert_eq!(hist, "🐹 Agent…");
+    }
+}
+
+fn tool_start_args_id(tool_id: &str, name: &str, args: &str) -> Event {
+    Event::Tool(ToolEvent::Start {
+        message_id: crate::types::MessageId::new(),
+        tool_id: tool_id.to_string(),
+        tool_name: name.to_string(),
+        arguments: Some(args.to_string()),
+    })
+}
+
+#[tokio::test]
+async fn header_subtitle_concurrent_switch_unicode_and_special_chars() {
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
+    let mock = MockAdapter::new();
+    let sid = sid();
+    let adapter = adapter_ref(&mock);
+
+    tracker.set_model(&sid, "kimi-tag-模型".to_string());
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &running())
+        .await;
+
+    let cmd1 = "printf '<foo>&*' `x` 2>&1 <at id=all></at>";
+    let args1 = serde_json::json!({ "command": cmd1 }).to_string();
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_start_args_id("ta", "shell", &args1),
+        )
+        .await;
+    let h1 = header_of(&last_patch_card(&mock).await);
+    assert_eq!(h1["title"]["content"], "🐹 Shell…");
+    // plain_text keeps <, >, &, *, backticks and <at> literal (no md_safe).
+    assert_eq!(h1["subtitle"]["tag"], "plain_text");
+    assert_eq!(h1["subtitle"]["content"], cmd1);
+
+    // Concurrent second tool takes the subtitle and the concurrent title.
+    let args2 = serde_json::json!({ "command": "ls second_dir" }).to_string();
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_start_args_id("tb", "shell", &args2),
+        )
+        .await;
+    let raw2 = last_patch_card(&mock).await;
+    let h2 = header_of(&raw2);
+    assert_eq!(h2["title"]["content"], "🐹 Shell 等 2 个…");
+    assert_eq!(h2["subtitle"]["content"], "ls second_dir");
+    assert_eq!(find_tag(&h2, "kimi"), Some(("kimi-tag-模型", "neutral")));
+
+    // Cross-bot isolation via both value and string body.content entry points.
+    #[cfg(feature = "feishu")]
+    {
+        let v2 = card_value(&raw2);
+        let cross = crate::channels::platform::feishu::FeishuAdapter::extract_card_text(&v2);
+        assert_eq!(cross, "🐹 Shell 等 2 个…");
+        let item = serde_json::json!({
+            "msg_type": "interactive",
+            "body": { "content": raw2 },
+        });
+        let (hist, _) =
+            crate::channels::platform::feishu::FeishuAdapter::extract_history_content(&item);
+        assert_eq!(hist, "🐹 Shell 等 2 个…");
+        for leak in [cmd1, "ls second_dir", "kimi-tag-模型"] {
+            assert!(!hist.contains(leak), "cross-bot leaked {leak}: {hist}");
+        }
+    }
+
+    // Ending the newer tool falls back to the still-running older tool.
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_end_id("tb", "shell", 50, false),
+        )
+        .await;
+    let h_back = header_of(&last_patch_card(&mock).await);
+    assert_eq!(h_back["title"]["content"], "🐹 Shell…");
+    assert_eq!(h_back["subtitle"]["content"], cmd1);
+
+    // Multi-byte subtitle truncation: exact char budget, no broken UTF-8.
+    let cjk_cmd = "测".repeat(150);
+    let cjk_args = serde_json::json!({ "command": cjk_cmd }).to_string();
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_start_args_id("tc", "shell", &cjk_args),
+        )
+        .await;
+    let h_cjk = header_of(&last_patch_card(&mock).await);
+    let sub_cjk = h_cjk["subtitle"]["content"].as_str().unwrap();
+    assert_eq!(
+        sub_cjk.chars().count(),
+        96,
+        "95 chars + ellipsis: {sub_cjk}"
+    );
+    assert!(sub_cjk.ends_with('…'));
+
+    // Ending all tools removes the subtitle.
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_end_id("ta", "shell", 80, false),
+        )
+        .await;
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_end_id("tc", "shell", 80, false),
+        )
+        .await;
+    let h_done = header_of(&last_patch_card(&mock).await);
+    assert!(
+        h_done.get("subtitle").is_none(),
+        "subtitle omitted when idle: {h_done}"
+    );
+}
+
+#[test]
+fn header_model_tag_truncation_and_blank_omission() {
+    let mock = MockAdapter::new();
+    let mut s = ObsCardState::new(adapter_ref(&mock), "chat-1", None);
+
+    s.model = Some("模".repeat(40) + "🚀");
+    let h = header_json(&s);
+    let tags = h["text_tag_list"].as_array().unwrap();
+    assert_eq!(tags.len(), 1);
+    let model_tag = tags[0]["text"]["content"].as_str().unwrap();
+    assert_eq!(
+        model_tag.chars().count(),
+        24,
+        "23 chars + ellipsis: {model_tag}"
+    );
+    assert!(model_tag.ends_with('…'));
+    assert_eq!(tags[0]["color"], "neutral");
+
+    for blank in ["", "   ", "\n\t"] {
+        s.model = Some(blank.to_string());
+        assert!(
+            header_json(&s).get("text_tag_list").is_none(),
+            "blank model tag omitted for {blank:?}"
+        );
+    }
+
+    s.model = None;
+    s.ctx_pct = Some(60);
+    let h = header_json(&s);
+    let tags = h["text_tag_list"].as_array().unwrap();
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0]["text"]["content"], "ctx 60%");
+    assert_eq!(tags[0]["color"], "orange");
+}
+
+// ── Release gate regression tests (S2-M1 / S2-S1) ─────────────────────
+
+fn textless_reply(with_trace: bool) -> FinalReply {
+    let mut buf = crate::channels::reply::RunReplyBuffer::new();
+    if with_trace {
+        buf.record_tool_start("t1", "shell", Some(r#"{"command":"true"}"#));
+        buf.record_tool_end("t1", 50, false);
+    }
+    let r = buf.into_reply();
+    assert!(r.text().is_none(), "fixture has no body text");
+    assert_eq!(r.has_trace(), with_trace);
+    r
+}
+
+#[tokio::test]
+async fn recoverable_error_outside_throttle_never_flashes_error_patch() {
+    // Duration::ZERO puts every event outside the throttle window, which
+    // deterministically models a slow gateway failing after the 3s window.
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
+    let mock = MockAdapter::new();
+    let sid = sid();
+
+    drive_materialized_run(&tracker, &mock, &sid).await;
+    let base = mock.patches.lock().await.len();
+
+    tracker
+        .handle_event(
+            &adapter_ref(&mock),
+            &sid,
+            "chat-1",
+            None,
+            &Event::Agent(AgentEvent::Error {
+                phase: crate::event::ErrorPhase::Streaming,
+                error: "HTTP 429 FIRST_FLASH".to_string(),
+                is_recoverable: true,
+            }),
+        )
+        .await;
+    assert_eq!(
+        mock.patches.lock().await.len(),
+        base,
+        "recoverable Error must not send a PATCH even outside throttle window"
+    );
+
+    tracker
+        .handle_event(
+            &adapter_ref(&mock),
+            &sid,
+            "chat-1",
+            None,
+            &Event::Agent(AgentEvent::Retrying {
+                attempt: 1,
+                max_attempts: 20,
+                reason: "HTTP 429 FIRST_FLASH".to_string(),
+                wait_ms: 1_000,
+            }),
+        )
+        .await;
+    {
+        let patches = mock.patches.lock().await;
+        assert_eq!(patches.len(), base + 1, "only Retrying patches");
+        assert!(header_title(&patches[base].1).starts_with("🔁 Retrying 1/20"));
+    }
+
+    for attempt in [2_u32, 3] {
+        for event in [
+            Event::Agent(AgentEvent::Error {
+                phase: crate::event::ErrorPhase::Streaming,
+                error: format!("HTTP 429 FLASH_{attempt}"),
+                is_recoverable: true,
+            }),
+            Event::Agent(AgentEvent::Retrying {
+                attempt,
+                max_attempts: 20,
+                reason: format!("HTTP 429 FLASH_{attempt}"),
+                wait_ms: 1_000,
+            }),
+        ] {
+            tracker
+                .handle_event(&adapter_ref(&mock), &sid, "chat-1", None, &event)
+                .await;
+        }
+    }
+    let patches = mock.patches.lock().await;
+    assert_eq!(patches.len(), base + 3, "one PATCH per attempt, not two");
+    for (_, json) in &patches[base..] {
+        assert!(
+            header_title(json).starts_with("🔁 Retrying"),
+            "no Error flash: {json}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn settle_textless_reply_patch_failure_delivers_fallback_card() {
+    // Cover both morphed Some (trace-only reply) and morphed None (empty reply),
+    // and watchdog Timeout (production always Some), Failed and Cancelled.
+    for with_trace in [true, false] {
+        {
+            let tracker = ObsTracker::new();
+            let mock = MockAdapter::new();
+            let sid = sid();
+            drive_materialized_run(&tracker, &mock, &sid).await;
+            mock.fail_patches.store(true, Ordering::Relaxed);
+            let outcome = tracker
+                .handle_timeout(&sid, Some(textless_reply(with_trace)))
+                .await;
+            assert!(
+                outcome.unsettled.is_none(),
+                "timeout fallback settles locally"
+            );
+            assert!(outcome.message_id.is_some());
+            let cards = mock.cards.lock().await;
+            assert_eq!(cards.len(), 2);
+            let v: serde_json::Value = serde_json::from_str(&cards[1].1).unwrap();
+            assert!(
+                v.get("header").is_none(),
+                "not a running card: {}",
+                cards[1].1
+            );
+            assert!(cards[1].1.contains("⏰"), "timeout receipt: {}", cards[1].1);
+            assert!(mock.reactions_added.lock().await.is_empty());
+        }
+        {
+            let tracker = ObsTracker::new();
+            let mock = MockAdapter::new();
+            let sid = sid();
+            drive_materialized_run(&tracker, &mock, &sid).await;
+            mock.fail_patches.store(true, Ordering::Relaxed);
+            let outcome = tracker
+                .handle_stopped(
+                    &sid,
+                    &StopReason::Failed {
+                        error: "HTTP 429 quota exhausted".to_string(),
+                    },
+                    Some(textless_reply(with_trace)),
+                )
+                .await;
+            assert!(
+                outcome.unsettled.is_none(),
+                "failed fallback settles locally"
+            );
+            assert!(outcome.message_id.is_some());
+            let cards = mock.cards.lock().await;
+            assert_eq!(cards.len(), 2);
+            assert!(cards[1].1.contains("🙀"), "failed receipt: {}", cards[1].1);
+            let v: serde_json::Value = serde_json::from_str(&cards[1].1).unwrap();
+            assert!(v.get("header").is_none(), "not running: {}", cards[1].1);
+        }
+        {
+            let tracker = ObsTracker::new();
+            let mock = MockAdapter::new();
+            let sid = sid();
+            drive_materialized_run(&tracker, &mock, &sid).await;
+            mock.fail_patches.store(true, Ordering::Relaxed);
+            let outcome = tracker
+                .handle_stopped(
+                    &sid,
+                    &StopReason::Cancelled {
+                        operation: Some("streaming".to_string()),
+                    },
+                    Some(textless_reply(with_trace)),
+                )
+                .await;
+            assert!(
+                outcome.unsettled.is_none(),
+                "cancel fallback settles locally"
+            );
+            assert!(outcome.message_id.is_some());
+            let cards = mock.cards.lock().await;
+            assert_eq!(cards.len(), 2);
+            assert!(cards[1].1.contains("⏹"), "cancel receipt: {}", cards[1].1);
+            let v: serde_json::Value = serde_json::from_str(&cards[1].1).unwrap();
+            assert!(v.get("header").is_none(), "not running: {}", cards[1].1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn settle_textless_reply_unmaterialized_card_outcomes_fall_back_cleanly() {
+    // Case A: initial send failed (send_failed=true, status_msg_id="") and both
+    // fallback send_card AND patch fail -> last-resort plain text still sent.
+    {
+        let tracker = ObsTracker::new();
+        let mock = MockAdapter::new();
+        let sid = sid();
+        mock.fail_send_cards.store(true, Ordering::Relaxed);
+        tracker
+            .handle_event(&adapter_ref(&mock), &sid, "chat-1", None, &running())
+            .await;
+        let outcome = tracker
+            .handle_stopped(
+                &sid,
+                &StopReason::Failed {
+                    error: "HTTP 500 upstream down".to_string(),
+                },
+                Some(textless_reply(true)),
+            )
+            .await;
+        assert!(
+            outcome.unsettled.is_none(),
+            "double failure settles via text"
+        );
+        assert!(outcome.message_id.is_some());
+        let texts = mock.content_msgs.lock().await;
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Failed") || t.contains("upstream down")),
+            "plain text fallback sent: {texts:?}"
+        );
+    }
+
+    // Case B: initial send returned Ok(None) (unmaterialized), fallback card
+    // also returns Ok(None) -> plain text fallback still sent (not Ok(None) drop).
+    {
+        let tracker = ObsTracker::new();
+        let mock = MockAdapter::new();
+        let sid = sid();
+        mock.send_card_returns_none.store(true, Ordering::Relaxed);
+        tracker
+            .handle_event(&adapter_ref(&mock), &sid, "chat-1", None, &running())
+            .await;
+        let outcome = tracker
+            .handle_timeout(&sid, Some(textless_reply(true)))
+            .await;
+        assert!(
+            outcome.unsettled.is_none(),
+            "Ok(None) fallback settles via text"
+        );
+        assert!(outcome.message_id.is_some());
+        let texts = mock.content_msgs.lock().await;
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Session lost") || t.contains("Timed out")),
+            "plain text timeout fallback sent: {texts:?}"
+        );
+    }
+
+    // Case C: initial card never materialized (Ok(None)), fallback send_card
+    // now succeeds -> terminal card delivered and settles cleanly.
+    {
+        let tracker = ObsTracker::new();
+        let mock = MockAdapter::new();
+        let sid = sid();
+        mock.send_card_returns_none.store(true, Ordering::Relaxed);
+        tracker
+            .handle_event(&adapter_ref(&mock), &sid, "chat-1", None, &running())
+            .await;
+        mock.send_card_returns_none.store(false, Ordering::Relaxed);
+        let outcome = tracker
+            .handle_timeout(&sid, Some(textless_reply(true)))
+            .await;
+        assert!(outcome.unsettled.is_none());
+        assert!(outcome.message_id.is_some());
+        assert_eq!(mock.cards.lock().await.len(), 1);
+        assert!(mock.content_msgs.lock().await.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn non_card_platform_unmaterialized_settle_never_sends_extra_plain_receipt() {
+    // Telegram/Weixin: `supports_status_card() == false` and default `send_card`
+    // returns `Ok(None)`. `deliver.rs` non-card branch flushes the reply itself
+    // and then settles with `reply = None`. Settle must not push a second plain
+    // failure receipt into the chat.
+    for fail_cards in [false, true] {
+        for reply in [None, Some(textless_reply(true))] {
+            let tracker = ObsTracker::new();
+            let mock = MockAdapter::new();
+            mock.supports_cards.store(false, Ordering::Relaxed);
+            mock.send_card_returns_none.store(true, Ordering::Relaxed);
+            mock.fail_send_cards.store(fail_cards, Ordering::Relaxed);
+            let sid = sid();
+            tracker
+                .handle_event(&adapter_ref(&mock), &sid, "chat-1", None, &running())
+                .await;
+            let outcome = tracker
+                .handle_stopped(
+                    &sid,
+                    &StopReason::Failed {
+                        error: "HTTP 500 upstream down".to_string(),
+                    },
+                    reply,
+                )
+                .await;
+            assert!(
+                outcome.message_id.is_none(),
+                "non-card settle sends no message of its own"
+            );
+            assert!(
+                mock.content_msgs.lock().await.is_empty(),
+                "non-card platform must not receive extra plain settle message: {:?}",
+                mock.content_msgs.lock().await
+            );
+            assert!(
+                mock.patches.lock().await.is_empty(),
+                "no card patches on non-card platform"
+            );
+        }
+    }
 }

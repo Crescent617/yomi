@@ -11,6 +11,13 @@
           "description": "Default model name for new sessions (points to a model in Config.models)",
           "type": "string"
         },
+        "defer_tools": {
+          "description": "Tool names or glob patterns deferred until `tool_search` loads them",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "enable_subagent": {
           "description": "Allow the agent to spawn sub-agents",
           "type": "boolean"
@@ -352,6 +359,10 @@
         },
         "thinking": {
           "$ref": "#/$defs/ThinkingConfig"
+        },
+        "tool_support": {
+          "$ref": "#/$defs/ToolSupportConfig",
+          "description": "How active tools are declared on the wire (auto/none/system_tools/etc.)."
         }
       },
       "type": "object"
@@ -484,6 +495,41 @@
         }
       },
       "type": "object"
+    },
+    "ToolSupportConfig": {
+      "description": "User-configurable `models[].tool_support` value.",
+      "oneOf": [
+        {
+          "const": "auto",
+          "description": "Pick a verified wire format by provider, endpoint and model id.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "Always send the full active tool list in top-level `tools`.",
+          "type": "string"
+        },
+        {
+          "const": "system_tools",
+          "description": "Chat Completions: emit `{\"role\":\"system\",\"tools\":[...]}` additions (Kimi).",
+          "type": "string"
+        },
+        {
+          "const": "additional_tools",
+          "description": "Responses: declare every active tool via `additional_tools` input items.",
+          "type": "string"
+        },
+        {
+          "const": "tool_search",
+          "description": "Responses: synthetic `tool_search_call`/`tool_search_output` deltas.",
+          "type": "string"
+        },
+        {
+          "const": "inline_tools",
+          "description": "Anthropic: inline `tool_addition` blocks plus `inline-tools` beta header.",
+          "type": "string"
+        }
+      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",

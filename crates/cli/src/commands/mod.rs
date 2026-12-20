@@ -8,6 +8,7 @@ pub mod doctor;
 pub mod events;
 pub mod extension;
 pub mod gc;
+pub mod mcp;
 pub mod rpc;
 pub mod run;
 pub mod session;

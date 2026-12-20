@@ -16,7 +16,9 @@
 //! or fallback pair), and a multi-line tail of the assistant's current text
 //! ("whisper") inside one expanded collapsible panel; a rotating placeholder
 //! fills the fresh card until the first tool, text, or phase detail arrives,
-//! and idle phase titles rotate for fun. The stats line rides the panel
+//! and idle phase titles rotate for fun. Header `subtitle` (current tool
+//! summary) and `text_tag_list` (model, context usage percent) are
+//! human-only: cross-bot text extraction reads only the title. The stats line rides the panel
 //! title and shows real usage once reported (providers only emit it at
 //! response end); a live output estimate (`out ~z`), accumulated across
 //! the whole run, stands in mid-stream.
@@ -81,6 +83,11 @@ const STATUS_TEXT_MAX_CHARS: usize = 200;
 /// error / fallback pair) shown inside the collapsible panel — never in the
 /// header, which other bots read back via `extract_card_text`.
 const STATUS_DETAIL_MAX_CHARS: usize = 120;
+/// Budget (before the `…` suffix) for the header `plain_text` subtitle
+/// showing the current tool's argument summary (human-only, one line).
+const SUBTITLE_MAX_CHARS: usize = 95;
+/// Budget (before the `…` suffix) for the model `text_tag` label.
+const MODEL_TAG_MAX_CHARS: usize = 23;
 /// Fresh-card placeholder lines (no tools or text yet): a random -ing
 /// verb, plain text (the title already carries the fun/emoji).
 const IDLE_PLACEHOLDERS: &[&str] = &[
@@ -156,6 +163,75 @@ fn phase_title(s: &ObsCardState) -> String {
     }
 }
 
+/// Header theme color by phase: running phases stay blue; informative
+/// stages get semantic colors (retry orange, error red, fallback turquoise,
+/// compact purple). Theme color is not part of `extract_card_text`.
+fn header_template(phase: &Phase) -> &'static str {
+    let Phase::Text(label) = phase else {
+        return "blue";
+    };
+    if label.starts_with("🔁 Retrying") {
+        "orange"
+    } else if label.starts_with("⚠️ Error") {
+        "red"
+    } else if label.starts_with("↪️ Fallback") {
+        "turquoise"
+    } else if label.starts_with("📦 Compacting") {
+        "purple"
+    } else {
+        "blue"
+    }
+}
+
+/// One-line `plain_text` subtitle for the most recently started running
+/// tool's argument summary. `plain_text` keeps shell characters (`2>&1`, `<`)
+/// literal without markdown escaping; never read by `extract_card_text`.
+fn header_subtitle(s: &ObsCardState) -> Option<String> {
+    let (tool_id, _) = s.running_tools.last()?;
+    let summary = s.trace.tool_arg_summary(tool_id)?;
+    Some(truncate_by_chars(summary, SUBTITLE_MAX_CHARS, "…"))
+}
+
+/// Live card header: clean stage title + stage color, plus human-only
+/// `subtitle` and `text_tag_list` metadata. `extract_card_text` reads only
+/// `title.content`, so subtitle and tags never reach other bots.
+fn header_json(s: &ObsCardState) -> serde_json::Value {
+    let mut header = json!({
+        "title": { "tag": "plain_text", "content": phase_title(s) },
+        "template": header_template(&s.phase),
+        "padding": "4px 12px 4px 12px",
+    });
+    if let Some(subtitle) = header_subtitle(s) {
+        header["subtitle"] = json!({ "tag": "plain_text", "content": subtitle });
+    }
+    let mut tags = Vec::new();
+    if let Some(model) = s.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        tags.push(json!({
+            "tag": "text_tag",
+            "text": { "tag": "plain_text", "content": truncate_by_chars(model, MODEL_TAG_MAX_CHARS, "…") },
+            "color": "neutral",
+        }));
+    }
+    if let Some(pct) = s.ctx_pct {
+        let color = if pct >= 85 {
+            "red"
+        } else if pct >= 60 {
+            "orange"
+        } else {
+            "blue"
+        };
+        tags.push(json!({
+            "tag": "text_tag",
+            "text": { "tag": "plain_text", "content": format!("ctx {pct}%") },
+            "color": color,
+        }));
+    }
+    if !tags.is_empty() {
+        header["text_tag_list"] = json!(tags);
+    }
+    header
+}
+
 /// Per-session live status card state.
 struct ObsCardState {
     status_msg_id: String,
@@ -175,8 +251,9 @@ struct ObsCardState {
     running_tools: Vec<(String, String)>,
     /// The full run trace shown live on the status card.
     trace: reply::RunReplyBuffer,
-    /// The session's model key, shown in the stats line; set by the hub
-    /// forwarder at the run's first `Running` (absent when unknown).
+    /// The session's model key, shown in the header model tag and stats
+    /// line; set by the hub forwarder at the run's first `Running` (absent
+    /// when unknown).
     model: Option<String>,
     /// Live tail of the assistant's in-progress text output ("whisper") —
     /// the one piece of not-yet-finished content on the card. Completed
@@ -195,6 +272,9 @@ struct ObsCardState {
     /// at `ModelEvent::End`; the run total grows monotonically.
     out_run_tokens: u32,
     token_footer: Option<String>,
+    /// Real context-window usage percent (`None` until a `TokenUsage` with a
+    /// known non-zero window arrives); drives the header `ctx` tag.
+    ctx_pct: Option<u32>,
     last_patch_at: Instant,
     /// Set when the materialize send failed — no more attempts this run
     /// (card APIs are best-effort; don't storm a struggling API endpoint).
@@ -237,6 +317,7 @@ impl ObsCardState {
             out_json_bytes: 0,
             out_run_tokens: 0,
             token_footer: None,
+            ctx_pct: None,
             last_patch_at: now,
             send_failed: false,
             patch_failures: 0,
@@ -280,8 +361,9 @@ impl ObsCardState {
         }
     }
 
-    /// The session's model key: shown on the live stats line and mirrored
-    /// into the trace buffer so the terminal trace title carries it too.
+    /// The session's model key: shown in the header model tag and live
+    /// stats line and mirrored into the trace buffer so the terminal trace
+    /// title carries it too.
     fn assign_model(&mut self, model: String) {
         self.trace.set_model(model.clone());
         self.model = Some(model);
@@ -473,7 +555,8 @@ impl ObsTracker {
         self.states.contains_key(session_id)
     }
 
-    /// Set the model name shown in the status card's stats line. With a
+    /// Set the model name shown in the status card's header tag and stats
+    /// line. With a
     /// live state the field updates in place (the next PATCH picks it
     /// up); before materialization the name is stashed and consumed when
     /// the first `Running` materializes the state.
@@ -616,15 +699,13 @@ impl ObsTracker {
                 is_recoverable,
                 ..
             }) => {
+                if *is_recoverable {
+                    // Followed immediately by `Retrying` with the same reason;
+                    // never PATCH an intermediate "⚠️ Error" stage.
+                    return;
+                }
                 let detail = truncate_by_chars(error, STATUS_DETAIL_MAX_CHARS, "…");
-                // Never settles — a mid-retry error may still recover (see design §3).
-                // A recoverable error is always immediately followed by
-                // `Retrying` (agent.rs emits them back-to-back): updating only
-                // state here avoids flashing "⚠️ Error" for one PATCH RTT and
-                // doubling PATCH traffic during a 429 burst; `Retrying` then
-                // PATCHes its more informative label immediately.
-                let stage_bypass = !is_recoverable;
-                self.update_running_with(session_id, stage_bypass, |s| {
+                self.update_running(session_id, |s| {
                     s.set_phase(Phase::Text("⚠️ Error".to_string()), Some(detail));
                 })
                 .await;
@@ -759,6 +840,7 @@ impl ObsTracker {
                 );
                 self.update_running(session_id, |s| {
                     s.token_footer = Some(reply::ctx_footer(total, window));
+                    s.ctx_pct = (window > 0).then(|| reply::ctx_percent(total, window));
                     s.trace.set_ctx_footer(total, window);
                     s.trace.add_usage(&msg_id, prompt, completion);
                     // Real usage now covers this response's output: zero
@@ -900,15 +982,6 @@ impl ObsTracker {
     /// (or when the informative stage label changed). Before the card is
     /// materialized this is memory-only.
     async fn update_running(&self, session_id: &SessionId, mutate: impl FnOnce(&mut ObsCardState)) {
-        self.update_running_with(session_id, true, mutate).await;
-    }
-
-    async fn update_running_with(
-        &self,
-        session_id: &SessionId,
-        stage_bypass: bool,
-        mutate: impl FnOnce(&mut ObsCardState),
-    ) {
         // 所有落在本卡上的 PATCH 都经 patch_lock 串行（M2）：与心跳、
         // 与 settle 的终态 PATCH 互斥——锁内渲染锁内发，本路径永远是
         // 最新内容，也绝不会盖过已结算的终态卡（settle 摘除状态后本
@@ -930,17 +1003,15 @@ impl ObsTracker {
             mutate(s);
             // Stage-label changes (entering retry, attempt count increment,
             // non-recoverable error/compact/fallback label) bypass the
-            // throttle when `stage_bypass`: backoff windows can be shorter
-            // than `patch_interval`, so throttling them away lets the card
-            // never show the stage at all. Bounded by the agent's retry
-            // budget/backoff (each attempt sleeps).
+            // throttle: backoff windows can be shorter than `patch_interval`,
+            // so throttling them away lets the card never show the stage at
+            // all. Bounded by retry budget/backoff (each attempt sleeps).
             let stage_changed = match &s.phase {
                 Phase::Text(label) => prev_stage.as_ref() != Some(label),
                 _ => false,
             };
-            let bypass = stage_bypass && stage_changed;
             if s.status_msg_id.is_empty()
-                || (!bypass && s.last_patch_at.elapsed() < self.patch_interval)
+                || (!stage_changed && s.last_patch_at.elapsed() < self.patch_interval)
             {
                 None
             } else {
@@ -1090,44 +1161,57 @@ impl ObsTracker {
             None => (render_terminal(&state, settle, true), false),
         };
 
+        // Caller `flush_reply` returns early unless `reply.text()` is Some.
+        let caller_can_flush = reply.as_ref().and_then(|r| r.text()).is_some();
+
         if state.status_msg_id.is_empty() {
             if is_reply || matches!(settle, Settle::Failed(_)) {
-                return match state
+                let supports_cards = state.adapter.supports_status_card();
+                match state
                     .adapter
                     .send_card(&state.chat_id, &card, state.reply_msg_id.as_deref())
                     .await
                 {
-                    Ok(msg_id) => SettleOutcome::settled(msg_id),
-                    // The rich send failed (API error, card rejected) — the
-                    // caller can still deliver the reply as a plain message.
-                    Err(e) => {
-                        warn!(error = %e, "obs settle card send failed");
-                        SettleOutcome::unsettled(reply)
+                    Ok(Some(msg_id)) => return SettleOutcome::settled(Some(msg_id)),
+                    Ok(None) => {
+                        // 非卡平台（Telegram/微信）默认 `send_card` 恒 `Ok(None)`，
+                        // 且调用方非卡分支已先投递正文并以 `reply = None` 结算；
+                        // 维持基线 `settled(None)`，避免每次失败多发一条纯文本。
+                        if !supports_cards {
+                            return SettleOutcome::settled(None);
+                        }
                     }
-                };
+                    Err(e) => warn!(error = %e, "obs settle card send failed"),
+                }
+                if supports_cards && !caller_can_flush {
+                    drop(_guard);
+                    return self.send_plain_settle_fallback(&state, settle).await;
+                }
+                return SettleOutcome::unsettled(reply);
             }
             return SettleOutcome::settled(None);
         }
         let outcome = match state.adapter.update_card(&state.status_msg_id, &card).await {
             Err(e) => {
                 warn!(error = %e, "obs settle card patch failed");
-                // 有回复时交回调用方走 flush_reply 新消息兜底（带完整正文/
-                // 图片/trace 渲染——此处曾 settled(None) 吞回复：live 卡永停
-                // "运行中"且回复整篇丢失，终审 #5 实锤的既有洞）。
-                // 无回复（崩溃/超时冻结卡）时调用方无回复可发，这里直接补发
-                // 已渲染的终态收据卡，避免旧卡永停"运行中"且无终态投递。
-                // 补发的是新消息（自身通知），不再贴 settle reaction。
-                if reply.is_none() {
+                // 调用方能刷正文时交回 flush_reply 兜底；无正文可刷时本地补发
+                // 终态卡，再失败退纯文本，避免旧卡永停运行中且回执丢失。
+                if !caller_can_flush {
                     drop(_guard);
+                    // `card` 可能是只含 trace 面板的 morphed 卡（正文为空时
+                    // `render_card` 仍产出），不带终态回执行；本地兜底必须发
+                    // `render_terminal` 让旧卡被一张明确终态的回执卡替代。
+                    let receipt = render_terminal(&state, settle, true);
                     return match state
                         .adapter
-                        .send_card(&state.chat_id, &card, state.reply_msg_id.as_deref())
+                        .send_card(&state.chat_id, &receipt, state.reply_msg_id.as_deref())
                         .await
                     {
-                        Ok(msg_id) => SettleOutcome::settled(msg_id),
+                        Ok(Some(msg_id)) => SettleOutcome::settled(Some(msg_id)),
+                        Ok(None) => self.send_plain_settle_fallback(&state, settle).await,
                         Err(send_err) => {
                             warn!(error = %send_err, "obs settle fallback card send failed");
-                            SettleOutcome::unsettled(None)
+                            self.send_plain_settle_fallback(&state, settle).await
                         }
                     };
                 }
@@ -1145,6 +1229,36 @@ impl ObsTracker {
             self.send_settle_reaction(session_id, &state, settle).await;
         }
         outcome
+    }
+
+    /// Last-resort plain text receipt when rich cards cannot be sent and the
+    /// caller has no body text to flush. Caller must drop the patch guard first.
+    async fn send_plain_settle_fallback(
+        &self,
+        state: &ObsCardState,
+        settle: &Settle,
+    ) -> SettleOutcome {
+        let (emoji, verb) = settle_emoji_verb(settle);
+        let mut lines = vec![format!("{emoji} {verb} — {}", stats_line(state))];
+        if let Settle::Failed(error) = settle {
+            lines.push(error_line(error));
+        }
+        let text = lines.join("\n");
+        match state
+            .adapter
+            .send_message(
+                &state.chat_id,
+                vec![crate::types::ContentBlock::Text { text }],
+                state.reply_msg_id.as_deref(),
+            )
+            .await
+        {
+            Ok(msg_id) => SettleOutcome::settled(msg_id),
+            Err(e) => {
+                warn!(error = %e, "obs settle plain text fallback failed");
+                SettleOutcome::unsettled(None)
+            }
+        }
     }
 
     /// Freeze the status card in place as a terminal receipt and clear
@@ -1315,8 +1429,7 @@ fn render_running(s: &ObsCardState, sid: &SessionId) -> String {
             placeholder
         };
         return card_json_elements(
-            "blue",
-            &phase_title(s),
+            s,
             &[
                 json!({ "tag": "markdown", "text_size": "notation", "content": body }),
                 stop_button_row(sid),
@@ -1370,7 +1483,7 @@ fn render_running(s: &ObsCardState, sid: &SessionId) -> String {
         )]
     };
     elements.push(stop_button_row(sid));
-    card_json_elements("blue", &phase_title(s), &elements)
+    card_json_elements(s, &elements)
 }
 
 /// Bottom-right `Stop` button row on the live card: a small bordered
@@ -1444,15 +1557,19 @@ fn whisper_snippet(whisper: &str) -> String {
     }
 }
 
-fn render_terminal(s: &ObsCardState, settle: &Settle, keep_trace: bool) -> String {
-    let (emoji, verb) = match settle {
+fn settle_emoji_verb(settle: &Settle) -> (&'static str, String) {
+    match settle {
         Settle::Completed => ("✅", "Done".to_string()),
         Settle::Failed(_) => ("🙀", "Failed".to_string()),
         Settle::Cancelled => ("⏹", "Stopped".to_string()),
         Settle::Shutdown => ("🔌", "Stopped · daemon shutdown".to_string()),
         Settle::MaxIterations(reached) => ("🙀", format!("Max iterations ({reached})")),
         Settle::Timeout => ("⏰", "Timed out".to_string()),
-    };
+    }
+}
+
+fn render_terminal(s: &ObsCardState, settle: &Settle, keep_trace: bool) -> String {
+    let (emoji, verb) = settle_emoji_verb(settle);
     // One quiet line, no header/template: the reply message below carries
     // the content; this card is only the run's receipt.
     let mut lines = vec![format!("{emoji} **{verb}** — {}", stats_line(s))];
@@ -1509,16 +1626,12 @@ fn render_compact_terminal(s: &ObsCardState, summary: &str, is_error: bool) -> S
     .to_string()
 }
 
-fn card_json_elements(template: &str, title: &str, elements: &[serde_json::Value]) -> String {
+fn card_json_elements(s: &ObsCardState, elements: &[serde_json::Value]) -> String {
     // Default card width (600px, same as the reply card) — not the narrow
     // compact layout. Slim header/body padding, 12px notation text.
     json!({
         "schema": "2.0",
-        "header": {
-            "title": { "tag": "plain_text", "content": title },
-            "template": template,
-            "padding": "4px 12px 4px 12px",
-        },
+        "header": header_json(s),
         "body": {
             "padding": "8px 12px 8px 12px",
             "elements": elements,

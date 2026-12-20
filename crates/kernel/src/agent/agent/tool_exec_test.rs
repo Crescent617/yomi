@@ -27,6 +27,7 @@ async fn preassigned_message_id_is_preserved_by_tool_result() {
         turn: None,
         turn_origin: None,
         max_tool_output_length: 1024,
+        tool_search_context: None,
     })
     .await;
 
@@ -101,6 +102,7 @@ async fn run_single_tool_spills_oversized_output_under_data_dir() {
         turn: None,
         turn_origin: None,
         max_tool_output_length: 1024,
+        tool_search_context: None,
     })
     .await;
 
@@ -187,6 +189,7 @@ async fn cancel_persists_cancelled_results_for_unfinished_calls() {
     ));
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -339,6 +342,7 @@ async fn closed_out_history_does_not_re_execute_batch() {
         ));
         let working_dir = tempfile::tempdir().unwrap();
         let args = AgentSpawnArgs {
+            defer_tools: Vec::new(),
             base_prompt: "test".to_string(),
             skills: Vec::new(),
             history,
@@ -441,6 +445,7 @@ async fn identical_call_loop_warns_then_breaks_turn() {
     ));
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -571,6 +576,7 @@ async fn fresh_results_do_not_trip_the_guard() {
     ));
     let working_dir = tempfile::tempdir().unwrap();
     let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
         base_prompt: "test".to_string(),
         skills: Vec::new(),
         history: Vec::new(),
@@ -672,6 +678,7 @@ mod dispatch {
         ));
         let working_dir = tempfile::tempdir().unwrap();
         let args = AgentSpawnArgs {
+            defer_tools: Vec::new(),
             base_prompt: "test".to_string(),
             skills: Vec::new(),
             history: Vec::new(),
@@ -1354,7 +1361,7 @@ async fn turn_origin_reaches_tool_exec_ctx() {
         arguments: json!({}),
     };
     let message_ids = assign_message_ids(std::slice::from_ref(&call));
-    let params = agent.params_for(&call, &message_ids, &CancellationToken::new());
+    let params = agent.params_for(&call, &message_ids, &CancellationToken::new(), &None);
     assert_eq!(params.turn_origin, Some(origin.clone()));
     drop(agent);
 
@@ -1372,6 +1379,7 @@ async fn turn_origin_reaches_tool_exec_ctx() {
         turn: None,
         turn_origin: Some(origin.clone()),
         max_tool_output_length: 4096,
+        tool_search_context: None,
     })
     .await;
 
@@ -1382,4 +1390,150 @@ async fn turn_origin_reaches_tool_exec_ctx() {
         .filter_map(|b| b.as_text())
         .collect::<String>();
     assert!(text.contains("TaskNotice") && text.contains("42"), "{text}");
+}
+
+struct GateDeferredTool(&'static str);
+
+#[async_trait::async_trait]
+impl crate::tools::Tool for GateDeferredTool {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn desc(&self) -> &'static str {
+        "deferred gate probe"
+    }
+    fn schema(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+    fn exposure(&self) -> crate::tools::ToolExposure {
+        crate::tools::ToolExposure::Deferred
+    }
+    async fn exec(
+        &self,
+        _args: serde_json::Value,
+        _ctx: crate::tools::ToolExecCtx<'_>,
+    ) -> crate::types::Result<crate::types::ToolOutput> {
+        Ok(crate::types::ToolOutput::text("ran"))
+    }
+}
+
+struct GateHiddenTool;
+
+#[async_trait::async_trait]
+impl crate::tools::Tool for GateHiddenTool {
+    fn name(&self) -> &'static str {
+        "hidden_probe"
+    }
+    fn desc(&self) -> &'static str {
+        "hidden probe"
+    }
+    fn schema(&self) -> serde_json::Value {
+        json!({"type": "object"})
+    }
+    fn exposure(&self) -> crate::tools::ToolExposure {
+        crate::tools::ToolExposure::Hidden
+    }
+    async fn exec(
+        &self,
+        _args: serde_json::Value,
+        _ctx: crate::tools::ToolExecCtx<'_>,
+    ) -> crate::types::Result<crate::types::ToolOutput> {
+        Ok(crate::types::ToolOutput::text("must not run"))
+    }
+}
+
+#[tokio::test]
+async fn declaration_gate_reason_matches_blocklist_and_tool_search_availability() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let mut agent = dispatch::spawn_agent_with_data_dir(data_dir.path().to_path_buf()).await;
+    agent.tool_exposure_policy = crate::tools::exposure::ToolExposurePolicy::new(
+        vec!["^blocked_def$".to_string(), "^tool_search$".to_string()],
+        Vec::new(),
+    );
+    agent
+        .tool_registry
+        .register(GateDeferredTool("blocked_def"));
+    agent.tool_registry.register(GateDeferredTool("plain_def"));
+    agent.tool_registry.register(GateHiddenTool);
+    assert!(!agent.tool_registry.has("tool_search"));
+
+    let result_text = |agent: &crate::agent::Agent, call_id: &str| -> String {
+        agent
+            .message_buffer
+            .messages()
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some(call_id))
+            .unwrap_or_else(|| panic!("missing tool result for {call_id}"))
+            .text_content()
+    };
+
+    // 1 & 2: blocked Deferred tool and unblocked Deferred tool without tool_search available.
+    // 4: unregistered tool must pass through the gate to the Unknown tool path.
+    agent
+        .execute_tools(vec![
+            ToolCall {
+                id: "g1".into(),
+                name: "blocked_def".into(),
+                arguments: json!({}),
+            },
+            ToolCall {
+                id: "g2".into(),
+                name: "plain_def".into(),
+                arguments: json!({}),
+            },
+            ToolCall {
+                id: "g3".into(),
+                name: "unregistered_tool".into(),
+                arguments: json!({}),
+            },
+            ToolCall {
+                id: "g6".into(),
+                name: "hidden_probe".into(),
+                arguments: json!({}),
+            },
+        ])
+        .await
+        .unwrap();
+
+    let r1 = result_text(&agent, "g1");
+    assert!(r1.contains("not declared for this turn"), "{r1}");
+    assert!(!r1.contains("Call tool_search first"), "{r1}");
+    let r2 = result_text(&agent, "g2");
+    assert!(r2.contains("not declared for this turn"), "{r2}");
+    assert!(!r2.contains("Call tool_search first"), "{r2}");
+    let r3 = result_text(&agent, "g3");
+    assert!(r3.contains("Unknown tool: unregistered_tool"), "{r3}");
+    let r6 = result_text(&agent, "g6");
+    assert!(r6.contains("not declared for this turn"), "{r6}");
+    assert!(!r6.contains("Call tool_search first"), "{r6}");
+    assert!(!r6.contains("must not run"), "{r6}");
+
+    // 3: once tool_search is present, unblocked Deferred gets search guidance,
+    // while blocklisted Deferred still gets the plain not-declared reason.
+    agent
+        .tool_registry
+        .register(crate::tools::tool_search::ToolSearchTool::new(
+            agent.tool_exposure_policy.clone(),
+        ));
+    agent
+        .execute_tools(vec![
+            ToolCall {
+                id: "g4".into(),
+                name: "plain_def".into(),
+                arguments: json!({}),
+            },
+            ToolCall {
+                id: "g5".into(),
+                name: "blocked_def".into(),
+                arguments: json!({}),
+            },
+        ])
+        .await
+        .unwrap();
+
+    let r4 = result_text(&agent, "g4");
+    assert!(r4.contains("Call tool_search first"), "{r4}");
+    let r5 = result_text(&agent, "g5");
+    assert!(r5.contains("not declared for this turn"), "{r5}");
+    assert!(!r5.contains("Call tool_search first"), "{r5}");
 }

@@ -278,3 +278,91 @@ fn channel_event_frame_round_trips_with_type_tag() {
     assert_eq!(value["event"]["type"], "bot_added_to_chat");
     assert_eq!(serde_json::from_str::<WireMsg>(&json).unwrap(), msg);
 }
+
+#[test]
+fn mcp_req_methods_snake_case_round_trip() {
+    use super::{WIRE_MIN_COMPATIBLE_VERSION, WIRE_PROTOCOL_VERSION};
+    assert_eq!(WIRE_PROTOCOL_VERSION, 36);
+    assert_eq!(WIRE_MIN_COMPATIBLE_VERSION, 36);
+
+    let cases = [
+        (ReqMethod::McpList, "\"mcp_list\""),
+        (
+            ReqMethod::McpTest {
+                name: "fs".to_string(),
+            },
+            r#"{"mcp_test":{"name":"fs"}}"#,
+        ),
+        (
+            ReqMethod::McpReconnect {
+                name: Some("fs".to_string()),
+            },
+            r#"{"mcp_reconnect":{"name":"fs"}}"#,
+        ),
+        (ReqMethod::McpReload, "\"mcp_reload\""),
+    ];
+    for (method, expected_json) in cases {
+        let json = serde_json::to_string(&method).unwrap();
+        assert_eq!(json, expected_json);
+        assert_eq!(serde_json::from_str::<ReqMethod>(&json).unwrap(), method);
+    }
+
+    let none_name: ReqMethod = serde_json::from_str(r#"{"mcp_reconnect":{}}"#).unwrap();
+    assert_eq!(none_name, ReqMethod::McpReconnect { name: None });
+}
+
+#[test]
+fn mcp_dto_round_trip_uses_snake_case() {
+    use super::mcp::{
+        McpListResult, McpServerState, McpServerSummary, McpServerTestReport, McpToolInfo,
+    };
+    use crate::permission::Level;
+    use crate::tools::ToolExposure;
+
+    let list = McpListResult {
+        enabled: true,
+        path: "/tmp/mcp.toml".to_string(),
+        servers: vec![McpServerSummary {
+            name: "fs".to_string(),
+            namespace: "mcp__fs".to_string(),
+            description: "files".to_string(),
+            exposure: ToolExposure::Deferred,
+            level: Level::Caution,
+            state: McpServerState::Connecting,
+            tool_count: 2,
+            skipped_tool_count: 1,
+            error: None,
+            transport: "stdio".to_string(),
+        }],
+        config_error: None,
+    };
+    let json = serde_json::to_string(&list).unwrap();
+    assert!(json.contains("\"tool_count\":2"));
+    assert!(json.contains("\"skipped_tool_count\":1"));
+    assert!(json.contains("\"state\":\"connecting\""));
+    assert_eq!(serde_json::from_str::<McpListResult>(&json).unwrap(), list);
+
+    let report = McpServerTestReport {
+        ok: true,
+        server_name: "fs".to_string(),
+        server_info: Some("mock 1.0".to_string()),
+        protocol_version: Some("2025-11-25".to_string()),
+        latency_ms: 12,
+        tool_count: 1,
+        tools: vec![McpToolInfo {
+            name: "echo".to_string(),
+            tool_name: "mcp__fs__echo".to_string(),
+            description: "echo text".to_string(),
+        }],
+        skipped_tools: vec!["$bad".to_string()],
+        error: None,
+        stderr_tail: None,
+    };
+    let encoded = serde_json::to_string(&report).unwrap();
+    assert!(encoded.contains("\"server_info\":\"mock 1.0\""));
+    assert!(encoded.contains("\"latency_ms\":12"));
+    assert_eq!(
+        serde_json::from_str::<McpServerTestReport>(&encoded).unwrap(),
+        report
+    );
+}

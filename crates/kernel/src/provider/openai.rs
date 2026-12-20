@@ -1,3 +1,8 @@
+use super::tool_mode::{
+    plan_tool_projection, resolve_tool_wire_mode, ToolProjectionFallback, ToolProjectionPlan,
+    ToolWireMode,
+};
+use super::tool_wire::deltas_by_index;
 use crate::event::ContentChunk;
 use crate::provider::{
     root_cause_message, ModelConfig, ModelStream, ModelStreamItem, Provider, ProviderError,
@@ -20,9 +25,18 @@ use tokio::time::timeout;
 // 2-minute idle timeout to detect stalled connections
 const IDLE_TIMEOUT: Duration = Duration::from_mins(2);
 
+fn body_mode(mode: ToolWireMode, plan: &ToolProjectionPlan) -> ToolWireMode {
+    if plan.force_top_level || (mode == ToolWireMode::SystemTools && plan.deltas.is_empty()) {
+        ToolWireMode::TopLevel
+    } else {
+        mode
+    }
+}
+
 pub struct OpenAIProvider {
     client: Arc<Client>,
     name: String,
+    tool_fallback: ToolProjectionFallback,
 }
 
 impl OpenAIProvider {
@@ -30,39 +44,38 @@ impl OpenAIProvider {
         Ok(Self {
             client: crate::provider::http_client(),
             name: "openai".to_string(),
+            tool_fallback: ToolProjectionFallback::new(),
+        })
+    }
+
+    #[must_use]
+    pub fn with_tool_fallback(mut self, fb: ToolProjectionFallback) -> Self {
+        self.tool_fallback = fb;
+        self
+    }
+
+    // 工具图片缓冲后合并为一条 user 消息
+    fn take_pending_images(pending: &mut Vec<OpenAIContentBlock>) -> Option<OpenAIMessage> {
+        if pending.is_empty() {
+            return None;
+        }
+        let mut blocks = Vec::with_capacity(pending.len() + 1);
+        blocks.push(OpenAIContentBlock {
+            type_: "text".into(),
+            text: Some("[Images from preceding tool results]".into()),
+            image_url: None,
+        });
+        blocks.append(pending);
+        Some(OpenAIMessage {
+            role: "user".into(),
+            content: OpenAIContent::Blocks(blocks),
+            reasoning_content: None,
+            tool_calls: None,
+            tool_call_id: None,
         })
     }
 
     fn convert_messages(messages: &[Arc<Message>]) -> Vec<OpenAIMessage> {
-        // Chat Completions rejects image blocks in `tool` role messages
-        // ("Image URLs are only allowed for messages with role 'user'").
-        // Images from tool results are buffered and flushed as a single
-        // trailing `user` message once the contiguous run of tool messages
-        // ends, so tool messages still immediately follow the assistant
-        // tool_calls message as the API requires.
-        fn flush_pending_images(
-            out: &mut Vec<OpenAIMessage>,
-            pending: &mut Vec<OpenAIContentBlock>,
-        ) {
-            if pending.is_empty() {
-                return;
-            }
-            let mut blocks = Vec::with_capacity(pending.len() + 1);
-            blocks.push(OpenAIContentBlock {
-                type_: "text".into(),
-                text: Some("[Images from preceding tool results]".into()),
-                image_url: None,
-            });
-            blocks.append(pending);
-            out.push(OpenAIMessage {
-                role: "user".into(),
-                content: OpenAIContent::Blocks(blocks),
-                reasoning_content: None,
-                tool_calls: None,
-                tool_call_id: None,
-            });
-        }
-
         let mut out = Vec::with_capacity(messages.len());
         let mut pending_images: Vec<OpenAIContentBlock> = Vec::new();
 
@@ -71,107 +84,153 @@ impl OpenAIProvider {
             .map(|m| m.as_ref())
             .filter(|m| !matches!(m.role, Role::Internal))
         {
-            // A non-tool message ends the contiguous tool run: flush any
-            // buffered tool-result images before it.
             if m.role != Role::Tool {
-                flush_pending_images(&mut out, &mut pending_images);
-            }
-
-            let mut blocks: Vec<OpenAIContentBlock> = Vec::new();
-            let pending_before = pending_images.len();
-            for c in &m.content {
-                match c {
-                    crate::types::ContentBlock::Text { text } if !text.is_empty() => {
-                        blocks.push(OpenAIContentBlock {
-                            type_: "text".into(),
-                            text: Some(text.clone()),
-                            image_url: None,
-                        });
-                    }
-                    crate::types::ContentBlock::ImageUrl { image_url } => {
-                        let block = OpenAIContentBlock {
-                            type_: "image_url".into(),
-                            text: None,
-                            image_url: Some(OpenAIImageUrl {
-                                url: image_url.url.clone(),
-                                detail: image_url.detail.clone(),
-                            }),
-                        };
-                        if m.role == Role::Tool {
-                            pending_images.push(block);
-                        } else {
-                            blocks.push(block);
-                        }
-                    }
-                    _ => {}
+                if let Some(img_msg) = Self::take_pending_images(&mut pending_images) {
+                    out.push(img_msg);
                 }
             }
+            out.push(Self::convert_one_message(m, &mut pending_images));
+        }
 
-            // A tool message whose text was emptied by image extraction still
-            // needs content; point the model at the follow-up message.
-            if m.role == Role::Tool && blocks.is_empty() && pending_images.len() > pending_before {
-                blocks.push(OpenAIContentBlock {
-                    type_: "text".into(),
-                    text: Some("[image(s) attached in the following user message]".into()),
-                    image_url: None,
-                });
+        if let Some(img_msg) = Self::take_pending_images(&mut pending_images) {
+            out.push(img_msg);
+        }
+        out
+    }
+
+    fn convert_messages_with_deltas(
+        messages: &[Arc<Message>],
+        deltas: &HashMap<usize, &[Arc<ToolDefinition>]>,
+    ) -> Vec<OpenAIWireMessage> {
+        let mut out = Vec::with_capacity(messages.len());
+        let mut pending_images: Vec<OpenAIContentBlock> = Vec::new();
+
+        let push_delta = |out: &mut Vec<OpenAIWireMessage>,
+                          pending_images: &mut Vec<OpenAIContentBlock>,
+                          bucket: &[Arc<ToolDefinition>]| {
+            // 先 flush 图片保持前缀稳定
+            if let Some(img_msg) = Self::take_pending_images(pending_images) {
+                out.push(OpenAIWireMessage::Message(img_msg));
             }
-            // A genuinely empty tool message sends an empty content array,
-            // which strict endpoints may reject — mirror the Anthropic
-            // provider's explicit placeholder.
-            if m.role == Role::Tool && blocks.is_empty() {
-                blocks.push(OpenAIContentBlock {
-                    type_: "text".into(),
-                    text: Some("(no output)".into()),
-                    image_url: None,
-                });
-            }
-
-            let reasoning_content = m
-                .content
-                .iter()
-                .find_map(|c| match c {
-                    crate::types::ContentBlock::Thinking { thinking, .. } => Some(thinking.clone()),
-                    _ => None,
-                })
-                .unwrap_or_default();
-
-            let role = match m.role {
-                Role::System => "system",
-                Role::User => "user",
-                Role::Assistant => "assistant",
-                Role::Tool => "tool",
-                Role::Internal => unreachable!("Internal messages should be filtered out"),
-            };
-
-            let tool_calls = m.tool_calls.as_ref().map(|calls| {
-                calls
-                    .iter()
-                    .map(|c| OpenAIToolCall {
-                        index: None,
-                        id: Some(c.id.clone()),
-                        type_: Some("function".into()),
-                        function: OpenAIFunction {
-                            name: Some(c.name.clone()),
-                            arguments: Some(c.arguments.to_string()),
-                        },
-                    })
-                    .collect()
+            out.push(OpenAIWireMessage::SystemTools {
+                role: "system",
+                tools: Self::convert_tools(bucket),
             });
+        };
+        for (i, m) in messages.iter().enumerate() {
+            if matches!(m.role, Role::Internal) {
+                continue;
+            }
+            if m.role != Role::Tool {
+                if let Some(img_msg) = Self::take_pending_images(&mut pending_images) {
+                    out.push(OpenAIWireMessage::Message(img_msg));
+                }
+            }
+            out.push(OpenAIWireMessage::Message(Self::convert_one_message(
+                m,
+                &mut pending_images,
+            )));
+            if let Some(bucket) = deltas.get(&i) {
+                push_delta(&mut out, &mut pending_images, bucket);
+            }
+        }
 
-            out.push(OpenAIMessage {
-                role: role.into(),
-                content: OpenAIContent::Blocks(blocks),
-                reasoning_content: Some(reasoning_content),
-                tool_calls,
-                tool_call_id: m.tool_call_id.clone(),
+        if let Some(img_msg) = Self::take_pending_images(&mut pending_images) {
+            out.push(OpenAIWireMessage::Message(img_msg));
+        }
+        out
+    }
+
+    fn convert_one_message(
+        m: &Message,
+        pending_images: &mut Vec<OpenAIContentBlock>,
+    ) -> OpenAIMessage {
+        let mut blocks: Vec<OpenAIContentBlock> = Vec::new();
+        let pending_before = pending_images.len();
+        for c in &m.content {
+            match c {
+                crate::types::ContentBlock::Text { text } if !text.is_empty() => {
+                    blocks.push(OpenAIContentBlock {
+                        type_: "text".into(),
+                        text: Some(text.clone()),
+                        image_url: None,
+                    });
+                }
+                crate::types::ContentBlock::ImageUrl { image_url } => {
+                    let block = OpenAIContentBlock {
+                        type_: "image_url".into(),
+                        text: None,
+                        image_url: Some(OpenAIImageUrl {
+                            url: image_url.url.clone(),
+                            detail: image_url.detail.clone(),
+                        }),
+                    };
+                    if m.role == Role::Tool {
+                        pending_images.push(block);
+                    } else {
+                        blocks.push(block);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // A tool message whose text was emptied by image extraction still
+        // needs content; point the model at the follow-up message.
+        if m.role == Role::Tool && blocks.is_empty() && pending_images.len() > pending_before {
+            blocks.push(OpenAIContentBlock {
+                type_: "text".into(),
+                text: Some("[image(s) attached in the following user message]".into()),
+                image_url: None,
+            });
+        }
+        if m.role == Role::Tool && blocks.is_empty() {
+            blocks.push(OpenAIContentBlock {
+                type_: "text".into(),
+                text: Some("(no output)".into()),
+                image_url: None,
             });
         }
 
-        // Tool run at the very end of the history: flush remaining images.
-        flush_pending_images(&mut out, &mut pending_images);
+        let reasoning_content = m
+            .content
+            .iter()
+            .find_map(|c| match c {
+                crate::types::ContentBlock::Thinking { thinking, .. } => Some(thinking.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
 
-        out
+        let role = match m.role {
+            Role::System => "system",
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+            Role::Internal => unreachable!("Internal messages should be filtered out"),
+        };
+
+        let tool_calls = m.tool_calls.as_ref().map(|calls| {
+            calls
+                .iter()
+                .map(|c| OpenAIToolCall {
+                    index: None,
+                    id: Some(c.id.clone()),
+                    type_: Some("function".into()),
+                    function: OpenAIFunction {
+                        name: Some(c.name.clone()),
+                        arguments: Some(c.arguments.to_string()),
+                    },
+                })
+                .collect()
+        });
+
+        OpenAIMessage {
+            role: role.into(),
+            content: OpenAIContent::Blocks(blocks),
+            reasoning_content: Some(reasoning_content),
+            tool_calls,
+            tool_call_id: m.tool_call_id.clone(),
+        }
     }
 
     fn convert_tools(tools: &[Arc<ToolDefinition>]) -> Vec<OpenAITool> {
@@ -224,34 +283,53 @@ impl Provider for OpenAIProvider {
             messages,
             crate::utils::image::MAX_REQUEST_IMAGES,
         );
-        let mut request_body = OpenAIRequest {
-            model: config.model_id.clone(),
-            messages: Self::convert_messages(messages),
-            tools: if tools.is_empty() {
-                None
-            } else {
-                Some(Self::convert_tools(tools))
-            },
-            stream: true,
-            stream_options: Some(StreamOptions {
-                include_usage: true,
-            }),
-            max_tokens: config.max_tokens,
-            temperature: config.temperature,
-            reasoning_effort: config.thinking.reasoning_effort(),
-            has_image,
+        let requested = resolve_tool_wire_mode(config);
+        let effective = self.tool_fallback.effective_mode(config, requested);
+        let plan_holder = if effective == ToolWireMode::TopLevel {
+            None
+        } else {
+            Some(plan_tool_projection(messages, tools))
         };
-
-        // Debug: log request body for vision requests
-        if request_body.has_image {
-            let body_json = serde_json::to_string_pretty(&request_body).unwrap_or_default();
-            // Truncate base64 data for readability
-            let truncated = body_json.replace(|c: char| c.is_ascii() && c.is_control(), "");
-            tracing::debug!(
-                "OpenAI request with image: {}",
-                truncated.chars().take(500).collect::<String>()
-            );
-        }
+        let mut mode = match &plan_holder {
+            Some(plan) => body_mode(effective, plan),
+            None => ToolWireMode::TopLevel,
+        };
+        let build_body = |mode: ToolWireMode, reasoning_effort: Option<String>| {
+            let (wire_messages, wire_tools) = match (mode, plan_holder.as_ref()) {
+                (ToolWireMode::SystemTools, Some(plan)) => (
+                    Self::convert_messages_with_deltas(messages, &deltas_by_index(plan)),
+                    if plan.baseline.is_empty() {
+                        None
+                    } else {
+                        Some(Self::convert_tools(&plan.baseline))
+                    },
+                ),
+                _ => (
+                    Self::convert_messages(messages)
+                        .into_iter()
+                        .map(OpenAIWireMessage::Message)
+                        .collect(),
+                    if tools.is_empty() {
+                        None
+                    } else {
+                        Some(Self::convert_tools(tools))
+                    },
+                ),
+            };
+            OpenAIRequest {
+                model: config.model_id.clone(),
+                messages: wire_messages,
+                tools: wire_tools,
+                stream: true,
+                stream_options: Some(StreamOptions {
+                    include_usage: true,
+                }),
+                max_tokens: config.max_tokens,
+                temperature: config.temperature,
+                reasoning_effort,
+                has_image,
+            }
+        };
 
         let send = |body: &OpenAIRequest| {
             let req = self
@@ -266,7 +344,32 @@ impl Provider for OpenAIProvider {
                 .fold(req, |req, (k, v)| req.header(k, v))
                 .send()
         };
+
+        let mut request_body = build_body(mode, config.thinking.reasoning_effort());
+        if request_body.has_image {
+            let body_json = serde_json::to_string_pretty(&request_body).unwrap_or_default();
+            let truncated = body_json.replace(|c: char| c.is_ascii() && c.is_control(), "");
+            tracing::debug!(
+                "OpenAI request with image: {}",
+                truncated.chars().take(500).collect::<String>()
+            );
+        }
+
         let mut response = send(&request_body).await?;
+        if response.status() == reqwest::StatusCode::BAD_REQUEST && mode != ToolWireMode::TopLevel {
+            let failed_mode = mode;
+            let text = response.text().await.unwrap_or_default();
+            tracing::debug!(
+                "OpenAI tool projection rejected ({}); retrying top-level tools",
+                text.chars().take(200).collect::<String>()
+            );
+            mode = ToolWireMode::TopLevel;
+            request_body = build_body(mode, request_body.reasoning_effort.clone());
+            response = send(&request_body).await?;
+            if response.status().is_success() {
+                self.tool_fallback.mark_degraded(config, failed_mode);
+            }
+        }
         if response.status() == reqwest::StatusCode::BAD_REQUEST
             && request_body.reasoning_effort.is_some()
         {
@@ -604,7 +707,7 @@ impl MsgChunkAssembler {
 #[derive(Debug, Serialize)]
 struct OpenAIRequest {
     model: String,
-    messages: Vec<OpenAIMessage>,
+    messages: Vec<OpenAIWireMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tools: Option<Vec<OpenAITool>>,
     stream: bool,
@@ -651,6 +754,16 @@ struct OpenAIImageUrl {
     url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum OpenAIWireMessage {
+    Message(OpenAIMessage),
+    SystemTools {
+        role: &'static str,
+        tools: Vec<OpenAITool>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

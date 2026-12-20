@@ -28,6 +28,10 @@ pub const TOOL_CANCELLED_META_KEY: &str = "tool_cancelled";
 /// consumers check failure structurally instead of sniffing `"Error: "`.
 pub const TOOL_ERROR_META_KEY: &str = "tool_error";
 
+/// Metadata key on a `Role::Tool` (or compaction summary) message listing
+/// newly unlocked deferred tool names as a JSON array string.
+pub const TOOL_ADDITIONS_META_KEY: &str = "tool_additions";
+
 /// Metadata flag on agent-injected turn-internal user messages: the
 /// loop-guard warning (`Agent::finish_tool_batch`) and the auto-continue
 /// "continue" after `MaxTokens`. Mid-turn artifacts that stay transparent
@@ -817,6 +821,8 @@ impl From<&str> for ToolOutputBlock {
 pub struct ToolOutput {
     pub contents: Vec<ToolOutputBlock>,
     pub is_error: bool,
+    /// Extra entries merged into the tool result `Message.metadata` (`_meta`).
+    pub metadata: Option<std::collections::HashMap<String, String>>,
 }
 
 impl ToolOutput {
@@ -833,6 +839,7 @@ impl ToolOutput {
         Self {
             contents: vec![ToolOutputBlock::Text { text: content }],
             is_error: false,
+            metadata: None,
         }
     }
 
@@ -841,6 +848,7 @@ impl ToolOutput {
         Self {
             contents: vec![ToolOutputBlock::Text { text: text.into() }],
             is_error: false,
+            metadata: None,
         }
     }
 
@@ -849,6 +857,7 @@ impl ToolOutput {
         Self {
             contents: vec![ToolOutputBlock::Text { text: text.into() }],
             is_error: true,
+            metadata: None,
         }
     }
 
@@ -860,6 +869,7 @@ impl ToolOutput {
                 mime_type: None,
             }],
             is_error: false,
+            metadata: None,
         }
     }
 
@@ -874,6 +884,7 @@ impl ToolOutput {
                 ToolOutputBlock::Text { text: text.into() },
             ],
             is_error: false,
+            metadata: None,
         }
     }
 
@@ -908,6 +919,14 @@ impl ToolOutput {
         } else {
             self.contents.push(ToolOutputBlock::Text { text });
         }
+    }
+    /// Attach a `_meta` entry to the persisted tool result message.
+    #[must_use]
+    pub fn with_meta(mut self, key: &str, value: impl Into<String>) -> Self {
+        self.metadata
+            .get_or_insert_with(Default::default)
+            .insert(key.to_string(), value.into());
+        self
     }
 }
 

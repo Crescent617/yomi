@@ -84,6 +84,22 @@ impl KernelServer {
                     .await,
             ),
 
+            // ── MCP ────────────────────────────────────────────────────
+            ReqMethod::McpList => {
+                rpc_body("mcp_list_failed", self.kernel.mcp_list_rpc().await)
+            }
+            ReqMethod::McpTest { name } => rpc_body(
+                "mcp_test_failed",
+                self.kernel.mcp_test_rpc(name).await,
+            ),
+            ReqMethod::McpReconnect { name } => rpc_body(
+                "mcp_reconnect_failed",
+                self.kernel.mcp_reconnect_rpc(name).await,
+            ),
+            ReqMethod::McpReload => {
+                rpc_body("mcp_reload_failed", self.kernel.mcp_reload_rpc().await)
+            }
+
             // ── Config ───────────────────────────────────────────────────
             ReqMethod::GetConfig => {
                 // 读路径与写路径同源：store.path() 是配置路径的唯一事实

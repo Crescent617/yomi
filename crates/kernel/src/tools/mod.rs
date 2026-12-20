@@ -1,14 +1,16 @@
 use crate::types::{Result, ToolDefinition, ToolOutput};
 use async_trait::async_trait;
 use futures::future::Either;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub mod ask_user;
 pub mod cron;
 pub mod edit;
 pub mod executor;
+pub mod exposure;
 pub mod ext;
 pub mod glob;
 pub mod grep;
@@ -16,9 +18,11 @@ pub mod helper;
 pub mod post_message;
 pub mod read;
 pub mod reminder;
+pub mod search_rank;
 pub mod shell;
 pub mod sleep;
 pub mod subagent;
+pub mod tool_search;
 #[cfg(feature = "websearch")]
 pub mod websearch;
 pub mod write;
@@ -40,6 +44,7 @@ pub use reminder::{ReminderTool, REMINDER_TOOL_NAME};
 pub use shell::{ShellTool, ShellToolCtx, SHELL_TOOL_NAME};
 pub use sleep::{SleepTool, SLEEP_TOOL_NAME};
 pub use subagent::{SubagentTool, SUBAGENT_TOOL_NAME};
+pub use tool_search::{ToolSearchTool, TOOL_SEARCH_TOOL_NAME};
 /// 历史 todo 工具名（供 TUI 识别旧消息）。
 pub const TODO_TOOL_NAME: &str = "todo";
 #[cfg(feature = "websearch")]
@@ -92,6 +97,8 @@ pub struct ToolExecCtx<'a> {
     pub turn_origin: Option<crate::types::InputOrigin>,
     /// Maximum tool output length in bytes
     pub max_tool_output_length: usize,
+    /// `tool_search` per-batch context (registry snapshot + unlocked set).
+    pub tool_search_context: Option<std::sync::Arc<crate::tools::tool_search::ToolSearchContext>>,
 }
 
 impl<'a> ToolExecCtx<'a> {
@@ -110,6 +117,7 @@ impl<'a> ToolExecCtx<'a> {
             turn: None,
             turn_origin: None,
             max_tool_output_length: crate::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+            tool_search_context: None,
         }
     }
 
@@ -166,37 +174,74 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Default declaration exposure; `deferred` tools need `tool_search` to load.
+    fn exposure(&self) -> ToolExposure {
+        ToolExposure::Direct
+    }
+
+    /// Optional namespace for search indexing (e.g. MCP server grouping).
+    fn namespace(&self) -> Option<ToolNamespace> {
+        None
+    }
+
     async fn exec(&self, args: Value, ctx: ToolExecCtx<'_>) -> Result<ToolOutput>;
 }
 
-/// Tool registry - manages available tools for an agent
-#[derive(Default)]
-pub struct ToolRegistry {
-    tools: HashMap<String, Arc<dyn Tool>>,
-    /// Cached tool definitions - each wrapped in Arc for cheap cloning
-    cached_definitions: Option<Vec<Arc<ToolDefinition>>>,
+/// How a tool is exposed to the model before and after `tool_search`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolExposure {
+    /// Declared in top-level tools from the first turn.
+    Direct,
+    /// Omitted initially; declared after `tool_search` activates it.
+    Deferred,
+    /// Never declared to the model and not discoverable via `tool_search`.
+    Hidden,
 }
 
-impl Clone for ToolRegistry {
-    fn clone(&self) -> Self {
-        Self {
-            tools: self.tools.clone(),
-            // Clone the cached Arc definitions - cheap since they're wrapped in Arc
-            cached_definitions: self.cached_definitions.clone(),
-        }
+/// Search grouping for related tools (e.g. tools from one MCP server).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolNamespace {
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// Live source of external tools that may appear after session spawn.
+/// Implementations are called on demand; returned tools are candidates and
+/// still pass through blocklist and exposure filtering.
+pub trait ToolCatalog: Send + Sync {
+    fn catalog_tools(&self) -> Vec<Arc<dyn Tool>>;
+
+    /// Static config-level hint for registering `tool_search` at spawn.
+    fn has_deferred_tools(&self) -> bool {
+        false
     }
+
+    /// Config-derived namespaces safe for the cached system prompt
+    /// (must not depend on live connection state).
+    fn static_namespaces(&self) -> Vec<ToolNamespace> {
+        Vec::new()
+    }
+}
+
+/// Tool registry - manages available tools for an agent
+#[derive(Clone, Default)]
+pub struct ToolRegistry {
+    tools: BTreeMap<String, ToolEntry>,
+}
+
+#[derive(Clone)]
+struct ToolEntry {
+    tool: Arc<dyn Tool>,
+    def: Arc<ToolDefinition>,
 }
 
 impl ToolRegistry {
     pub fn new() -> Self {
-        Self {
-            tools: HashMap::new(),
-            cached_definitions: None,
-        }
+        Self::default()
     }
 
-    /// Register a tool (mutable because registry is built during agent initialization)
-    /// Invalidates the cached definitions since tools have changed
+    /// Register a tool, replacing any existing tool with the same name.
     pub fn register(&mut self, tool: impl Tool + 'static) {
         self.register_arc(Arc::new(tool));
     }
@@ -204,23 +249,66 @@ impl ToolRegistry {
     /// Register an already-`Arc`ed tool（外部代理工具走这里）。
     pub fn register_arc(&mut self, tool: Arc<dyn Tool>) {
         let name = tool.name().to_string();
-        self.tools.insert(name, tool);
-        // Invalidate cache since tools have changed
-        self.cached_definitions = None;
+        let def = tool_definition(tool.as_ref());
+        self.tools.insert(name, ToolEntry { tool, def });
+    }
+
+    /// Register a tool only when its name is not already present.
+    /// Returns true when inserted; never replaces an existing definition.
+    pub fn register_arc_if_absent(&mut self, tool: Arc<dyn Tool>) -> bool {
+        let name = tool.name().to_string();
+        match self.tools.entry(name) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                let def = tool_definition(tool.as_ref());
+                slot.insert(ToolEntry { tool, def });
+                true
+            }
+            std::collections::btree_map::Entry::Occupied(_) => false,
+        }
+    }
+
+    /// Add tools from a live catalog without replacing existing entries or
+    /// admitting names rejected by `is_blocked`.
+    pub fn sync_catalog_add_only<F: Fn(&str) -> bool>(
+        &mut self,
+        tools: Vec<Arc<dyn Tool>>,
+        is_blocked: F,
+    ) {
+        for tool in tools {
+            if !is_blocked(tool.name()) {
+                self.register_arc_if_absent(tool);
+            }
+        }
+    }
+
+    /// Snapshot of registered tools in deterministic name order.
+    pub fn tool_snapshot(&self) -> Vec<Arc<dyn Tool>> {
+        self.tools.values().map(|e| Arc::clone(&e.tool)).collect()
+    }
+
+    /// Definitions of tools matching `pred`, in deterministic name order.
+    pub fn definitions_matching(
+        &self,
+        pred: impl Fn(&dyn Tool) -> bool,
+    ) -> Vec<Arc<ToolDefinition>> {
+        self.tools
+            .values()
+            .filter(|e| pred(e.tool.as_ref()))
+            .map(|e| Arc::clone(&e.def))
+            .collect()
+    }
+
+    pub fn any_tool(&self, pred: impl Fn(&dyn Tool) -> bool) -> bool {
+        self.tools.values().any(|e| pred(e.tool.as_ref()))
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.tools.get(name).cloned()
+        self.tools.get(name).map(|e| Arc::clone(&e.tool))
     }
 
     /// Remove a tool by name, returning it if it existed.
-    /// Invalidates the cached definitions.
     pub fn remove(&mut self, name: &str) -> Option<Arc<dyn Tool>> {
-        let removed = self.tools.remove(name);
-        if removed.is_some() {
-            self.cached_definitions = None;
-        }
-        removed
+        self.tools.remove(name).map(|e| e.tool)
     }
 
     /// 组装会话工具表：内建标准工具 + tools/ 目录外挂（spawn 时扫描
@@ -243,51 +331,6 @@ impl ToolRegistry {
             registry.register_arc(tool);
         }
         registry
-    }
-
-    /// Returns tool definitions wrapped in Arc for cheap cloning.
-    /// Cache is computed once since tools are static after registration.
-    pub fn definitions(&mut self) -> Vec<Arc<ToolDefinition>> {
-        // Check if cache is populated
-        if let Some(cached) = &self.cached_definitions {
-            tracing::debug!(
-                "ToolRegistry.definitions() returning {} cached tools",
-                cached.len()
-            );
-            return cached.clone();
-        }
-
-        // Compute definitions, wrap each in Arc
-        let mut defs: Vec<Arc<ToolDefinition>> = self
-            .tools
-            .values()
-            .map(|tool| {
-                // Calculate once when the registry builds its cached definitions;
-                // requests clone the Arc values and reuse the estimate.
-                let mut definition = ToolDefinition {
-                    name: tool.name().to_string(),
-                    description: tool.desc().to_string(),
-                    parameters: tool.schema(),
-                    estimated_tokens: 0,
-                };
-                definition.estimated_tokens = definition.estimated_tokens();
-                Arc::new(definition)
-            })
-            .collect();
-        // 确定性顺序：同一注册集 → 同一定义序列。agent 与旁问各自重建
-        // registry（HashMap 遍历序随机），排序是跨实例前缀一致（prompt
-        // cache 复用）的前提。
-        defs.sort_by(|a, b| a.name.cmp(&b.name));
-
-        tracing::debug!(
-            "ToolRegistry.definitions() computed and cached {} tools: {:?}",
-            defs.len(),
-            defs.iter().map(|d| &d.name).collect::<Vec<_>>()
-        );
-
-        // Cache for future calls
-        self.cached_definitions = Some(defs.clone());
-        defs
     }
 
     pub fn list(&self) -> Vec<String> {
@@ -412,6 +455,18 @@ impl ToolRegistry {
     }
 }
 
+/// Build a `ToolDefinition` with its cached token estimate (single source).
+pub fn tool_definition(tool: &dyn Tool) -> Arc<ToolDefinition> {
+    let mut definition = ToolDefinition {
+        name: tool.name().to_string(),
+        description: tool.desc().to_string(),
+        parameters: tool.schema(),
+        estimated_tokens: 0,
+    };
+    definition.estimated_tokens = definition.estimated_tokens();
+    Arc::new(definition)
+}
+
 /// `tool_blocklist` 命中检查（与 `with_standard_tools` 同一语义：逐条
 /// 编译、坏 pattern 跳过不拦）。ext 工具的收口与内建一致。
 pub fn passes_blocklist(name: &str, blocklist: &[String]) -> bool {
@@ -461,3 +516,7 @@ pub struct ToolRegistryConfig<'a> {
     pub tool_blocklist: Vec<String>,
     pub flags: ToolFlags,
 }
+
+#[cfg(test)]
+#[path = "tools_registry_test.rs"]
+mod tests;

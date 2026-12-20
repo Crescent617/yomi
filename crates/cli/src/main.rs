@@ -16,7 +16,7 @@ use commands::tui;
 #[command(name = "yomi")]
 #[command(
     about = "Yomi agent kernel CLI — manage sessions, cron, skills, config, channels and the daemon",
-    long_about = "Yomi is an agent kernel: a daemon hosts sessions (TUI, headless runs, channel sessions, cron-triggered runs). This CLI is its control surface, used by humans and by the agent itself for self-management.\n\nCommand map:\n  do work now       run (headless) | tui | session send (running session)\n  inspect sessions  session list | cat | search | mailbox | wait\n  schedule work     cron create | list | trigger\n  track work        task create | list | show | comment | update | status | assign | set-owner\n  configure         config show | get | set | schema\n  apply config      daemon reload | daemon config\n  extend            extension install | list | remove\n  built-in manual   doc (e.g. `yomi doc skills`)",
+    long_about = "Yomi is an agent kernel: a daemon hosts sessions (TUI, headless runs, channel sessions, cron-triggered runs). This CLI is its control surface, used by humans and by the agent itself for self-management.\n\nCommand map:\n  do work now       run (headless) | tui | session send (running session)\n  inspect sessions  session list | cat | search | mailbox | wait\n  schedule work     cron create | list | trigger\n  track work        task create | list | show | comment | update | status | assign | set-owner\n  configure         config show | get | set | schema\n  apply config      daemon reload | daemon config\n  extend            extension install | list | remove\n  mcp servers       mcp list | test | reconnect | reload\n  built-in manual   doc (e.g. `yomi doc skills`)",
     version
 )]
 struct Args {
@@ -55,6 +55,8 @@ enum Commands {
     Task(TaskArgs),
     /// Install, list and remove extension packages (see `yomi doc ext-pkg`)
     Extension(ExtensionArgs),
+    /// Manage MCP servers (list, test, reconnect, reload)
+    Mcp(commands::mcp::McpArgs),
     /// Drive platform channels (open a thread with a fresh session)
     Channel(commands::channel::ChannelArgs),
     /// Health-check the daemon, channels, cron, storage and config
@@ -645,6 +647,7 @@ async fn main() -> Result<()> {
         Some(Commands::Cron(args)) => run_cron(args).await,
         Some(Commands::Task(args)) => run_task(args).await,
         Some(Commands::Extension(args)) => run_extension(args).await,
+        Some(Commands::Mcp(args)) => commands::mcp::run(args).await,
         Some(Commands::Channel(args)) => commands::channel::run(args).await,
         Some(Commands::Doctor(global)) => commands::doctor::run(&global).await,
         Some(Commands::Doc(args)) => {

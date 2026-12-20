@@ -15,7 +15,7 @@
 | `yomi daemon config` | 盘上与运行中差异、须重启项、reload/解析失败原因 |
 
 - key 以 `.` 分隔；数组（如 `[[models]]`）不能按键索引，直接编辑文件。
-- `yomi daemon reload` 应用盘上配置（不重启不断会话），**没有部分生效**：命中资源类则整份拒绝并点名（值类也不生效），内存与文件均不改：
+- `yomi daemon reload` 应用盘上配置（不重启不断会话，同时重读 `mcp.toml`，两侧内存配置快照同成同败，见下文「延迟工具加载与 MCP」）：`config.toml` 命中资源类则整份拒绝并点名（值类也不生效），内存与文件均不改：
   - **值类（其余字段）**：新工作单元用新快照（在跑轮不换）。`[[channels]]`：非 `platform` 字段就地换（不断连）；删除/停用直接停，新增/启用探活启动；`platform`（凭据）变更蓝绿重建（先探活再切，失败留旧连接）。启动时无 `channels` 则新增须重启。
   - **资源类（须 `yomi daemon restart`）**：`data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、`skill_folders`、`skill_scan_depth`、`max_checkpoints`。
 - `[env]`：启动时注入并覆盖宿主同名变量；删项在进程内留到退出，重启拉子进程前先清旧注入值再重读。
@@ -60,3 +60,17 @@ You are {{name}}.
 
 - **ws 监听未配鉴权时，端口可达即可调全部 RPC（含 shell 执行）**，启动只告警。
 - `YOMI_EXTRA_SOCKET` 可加第二个监听（如 `ws://0.0.0.0:57231`），共用 `socket_auth_hash` 校验。
+
+## 延迟工具加载与 MCP
+
+- `agent.defer_tools`（默认 `[]`）：glob（非正则）命中的非 `hidden` 工具改延迟暴露，经 `tool_search` 激活后下一模型请求才声明；`tool_search` 恒直接暴露不被延迟。
+- `agent.tool_blocklist`（默认 `[]`，不分大小写正则）：命中不声明、不可执行，优先于 `exposure` 与激活记录。`tool_blocklist` 与 `defer_tools` 策略按 `Agent` 实例固定（存活期内含 `/clear` 不变），老会话下次重建 `Agent`（空闲 2 分钟退出、取消或重启后再唤醒）及新会话采用热更新值，`btw` 每次取最新；模型上下文协议（Model Context Protocol，MCP）工具的 `level`/`exposure`/启停与撤回对老会话现读生效。
+- `tool_search` 注册与参数（权限 `safe` 免审批）：延迟开启（`agent.defer_tools` 非空或有生效 `deferred` MCP server）时注册；`tool_blocklist` 命中则不注册、不注入命名空间段。老会话未注册但策略未禁时出现未屏蔽 `deferred` 工具自动补注册。`limit` 默认 8（上限 50）。
+- `tool_search` 选择与持久化：有未加载匹配且（最前未加载为精确命中，或无精确命中的已加载工具）时，取前 `limit` 项写激活记录并返回 `Loaded ...`（下轮生效，同批不可见）；否则有已加载匹配则只列前 `limit` 项已加载匹配（有精确命中已加载时只列前 `limit` 项精确命中项）提示直调、不写激活记录，都无匹配返回 `No matching tools found.`。激活记录持久化保存（压缩保留、回退与 `/clear` 回收），细则见 `yomi doc mcp`。
+- `# Deferred tool namespaces` 静态段：延迟开启、`tool_search` 未禁且有生效 `deferred` 命名空间时注入（每条简介 ≤250 字节，整段 ≤4096 字节）；随 `Agent` 实例 system prompt 固定（存活期内不重写），老会话下次重建 `Agent` 时重写，`btw` 与预览每次取最新段。
+- `models[].tool_support`（默认 `"auto"`，可选 `"none"`、`"system_tools"`、`"additional_tools"`、`"tool_search"`、`"inline_tools"`）：只改已声明工具集的请求体格式，不改声明集合。`"auto"` 仅在延迟开启（`defer_tools` 非空或有生效 `deferred` MCP server）且命中白名单时选增量格式，否则用顶层全量 `tools`（按 `Agent` 实例固定有效模式，`btw` 每次求值）；`"none"` 固定顶层全量 `tools`；`"system_tools"` 配 `openai`，`"additional_tools"`/`"tool_search"` 配 `openai_response`，`"inline_tools"` 配 `anthropic`，显式非 `auto` 模式与 `provider` 不符时退顶层全量。「基础工具」指当次已声明中未经激活解锁的工具（每请求重算）。
+- `tool_support` 回退：`system_tools`/`tool_search` 无增量、`additional_tools` 基础与增量皆空、`inline_tools` 基础为空，或已激活工具退出声明集（非加性收缩）时，首发前退顶层全量 `tools`。
+- `"auto"` 白名单（仅在延迟开启时按 `provider`、endpoint host 与 `model_id` 匹配，未开启延迟或未命中用顶层全量，`tool_search` 模式不进白名单）：Kimi/Moonshot 官方域名 `kimi-k3*`/`kimi-for-coding`（Chat）用 `system_tools`；`api.openai.com` 指定 GPT 型号或 `api.kimi.com` 精确 `kimi-for-coding`（Responses）用 `additional_tools`；`api.anthropic.com` 指定 Claude 型号用 `inline_tools`。
+- `tool_support` 400 降级：非顶层模式响应头 HTTP 400 用顶层全量 `tools` 重发一次，仅 2xx 按 `(endpoint, model_id, 模式)` 记进程内共享缓存（重启清空；SSE 流内错误与 HTTP 200 不触发）。
+- 兼容边界：HTTP 200 不代表遵循增量——`deepseek-v4.1-flash-1017` 对 `system_tools` 返回 200 但忽略增量，故 `"auto"` 不对 DeepSeek 或非 Kimi 官方域名开 `system_tools`；OpenAI/Anthropic 官方增量尚未做官方模型真机验证。弱搜索模型可设 `exposure = "direct"`。
+- MCP 配置：`<data_dir>/mcp.toml`（`data_dir` 取 `YOMI_DATA_DIR` > `config.toml` 的 `data_dir` > `~/.yomi`）的 `[servers.<name>]`，顶层 `enabled` 默认 `true`。`yomi daemon reload` 同时热更两份（`config.toml` 锁 → MCP 锁，各 ≤30 秒、锁内读盘；整份级失败两快照不动、原因记内存 `last_error` 不写文件，单台 `config_error` 只隔离该台）；单独热更用 `yomi mcp reload`（整文件失败保留旧配置记全局错、打印后非零；等锁超时 RPC 错误非零）。字段与 CLI 见 `yomi doc mcp`。

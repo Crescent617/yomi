@@ -152,6 +152,7 @@ impl Tool for SpawnTool {
                 Ok(ToolOutput {
                     contents,
                     is_error: false,
+                    metadata: None,
                 })
             }
             other => {

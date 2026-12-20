@@ -16,10 +16,14 @@ pub struct SystemPromptBuilder<'a> {
     project_instruction: Option<&'a str>,
     /// 扩展包 snippet 来源（`extensions/*/snippets/*.md`）；`None` = 不拼。
     data_dir: Option<&'a std::path::Path>,
+    /// Static deferred-tool namespaces (config-derived, stable across connects)
+    tool_namespaces: Vec<crate::tools::ToolNamespace>,
 }
 
 /// 项目指令（`projects.instruction`）注入上限，对齐 channel/session rules。
 pub(crate) const PROJECT_INSTRUCTION_MAX_BYTES: usize = 4096;
+const TOOL_NAMESPACES_MAX_BYTES: usize = 4096;
+const TOOL_NAMESPACE_DESC_MAX_BYTES: usize = 250;
 
 /// 剥离 GUI 项目面板用于回显的末尾元数据注释块，不注入模型上下文。
 fn strip_project_paths_meta(s: &str) -> &str {
@@ -296,6 +300,13 @@ impl<'a> SystemPromptBuilder<'a> {
         self
     }
 
+    /// 注入静态 deferred 工具命名空间索引（来自配置，不随连接状态变）。
+    #[must_use]
+    pub fn with_tool_namespaces(mut self, namespaces: Vec<crate::tools::ToolNamespace>) -> Self {
+        self.tool_namespaces = namespaces;
+        self
+    }
+
     /// Build system prompt, loading project memory from `working_dir` if set
     pub async fn build(self) -> String {
         let base = self
@@ -386,12 +397,17 @@ impl<'a> SystemPromptBuilder<'a> {
             }
         }
 
+        if !self.tool_namespaces.is_empty() {
+            prompt.push_str(&render_tool_namespaces_section(&self.tool_namespaces));
+            prompt.push_str("\n\n");
+        }
+
         prompt.push_str("# Environment\n");
         // 手册入口一行带过：说明书正文不进 prompt（成本按 turn 计），
         // `yomi doc`（编进二进制、版本锁死）是权威文档源。
         let _ = write!(
             prompt,
-            "agent kernel: Yomi (manual: `yomi doc [topic]` — about skills, config, channels, sessions, cron, tasks, daemon, extensions, debug)\nDate: {}",
+            "agent kernel: Yomi (manual: `yomi doc [topic]` — about skills, config, mcp, channels, sessions, cron, tasks, daemon, extensions, debug)\nDate: {}",
             Local::now().format("%Y-%m-%d")
         );
         if let Some(cwd) = self.working_dir {
@@ -417,6 +433,45 @@ impl<'a> SystemPromptBuilder<'a> {
         }
         prompt
     }
+}
+
+fn render_tool_namespaces_section(namespaces: &[crate::tools::ToolNamespace]) -> String {
+    let mut sorted: Vec<&crate::tools::ToolNamespace> = namespaces.iter().collect();
+    sorted.sort_by(|a, b| a.name.cmp(&b.name));
+    sorted.dedup_by(|a, b| a.name == b.name);
+
+    let mut body = String::from(
+        "# Deferred tool namespaces\n\
+         Some tools (including MCP tools) are deferred and not declared upfront. \
+         Use `tool_search` to find and load them; loaded tools are declared on the next model call.\n",
+    );
+    for ns in sorted {
+        let summary = ns
+            .description
+            .as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let summary = crate::utils::strs::truncate_with_suffix(
+            &summary,
+            TOOL_NAMESPACE_DESC_MAX_BYTES,
+            "...",
+        );
+        let line = if summary.is_empty() {
+            format!("- {}\n", ns.name)
+        } else {
+            format!("- {}: {}\n", ns.name, summary)
+        };
+        if body.len() + line.len() > TOOL_NAMESPACES_MAX_BYTES {
+            if body.len() + 6 <= TOOL_NAMESPACES_MAX_BYTES {
+                body.push_str("- ...\n");
+            }
+            break;
+        }
+        body.push_str(&line);
+    }
+    body.trim_end().to_string()
 }
 
 #[cfg(test)]

@@ -722,9 +722,11 @@
             class="overflow-hidden rounded-lg border border-border bg-card/40"
           >
             <div
-              class="grid grid-cols-[7.5rem_1fr_12rem] items-center gap-3 border-b border-border bg-secondary/40 px-3 py-1.5 max-md:grid-cols-[7rem_1fr]"
+              data-testid="task-list-header"
+              class="grid grid-cols-[7.5rem_3.5rem_1fr_12rem] items-center gap-3 border-b border-l-2 border-border border-l-transparent bg-secondary/40 px-3 py-1.5 max-md:grid-cols-[7rem_3.5rem_1fr]"
             >
               <span class="micro-label">Status</span>
+              <span class="micro-label">ID</span>
               <span class="micro-label">Task</span>
               <span class="micro-label text-right max-md:hidden">Activity</span>
             </div>

@@ -81,6 +81,18 @@ pub(super) struct Harness {
     pub(super) input_bus: Arc<InputBus>,
     pub(super) notifications: Arc<NotificationBus>,
     pub(super) runtime: Arc<MockRuntime>,
+    pub(super) config_store: crate::config::ConfigStore,
+}
+
+async fn config_store_with(level: crate::permission::Level) -> crate::config::ConfigStore {
+    let config = crate::config::Config {
+        auto_approve: level,
+        ..Default::default()
+    };
+    crate::config::ConfigStore::new(
+        crate::config::derive(&config).await,
+        std::path::PathBuf::from("config.toml"),
+    )
 }
 
 impl Harness {
@@ -106,11 +118,13 @@ impl Harness {
         let input_bus = InputBus::new();
         let subscriber = input_bus.subscribe_all();
         let notifications = Arc::new(NotificationBus::new());
+        let config_store = config_store_with(crate::permission::Level::Caution).await;
         let service = TaskService::new(
             task_store,
             Arc::clone(&sessions),
             Arc::clone(&input_bus),
             Arc::clone(&notifications),
+            config_store.clone(),
         );
         let runtime = Arc::new(MockRuntime::default());
         service.set_runtime(runtime.clone());
@@ -121,7 +135,16 @@ impl Harness {
             input_bus,
             notifications,
             runtime,
+            config_store,
         }
+    }
+
+    /// 模拟热更新生效（只换内存快照）。
+    pub(super) async fn set_config_auto_approve(&self, level: crate::permission::Level) {
+        let mut config = self.config_store.get().file.clone();
+        config.auto_approve = level;
+        self.config_store
+            .commit(crate::config::derive(&config).await);
     }
 
     /// 模拟 agent 取走输入开轮：记历史 `turn_started` + 认领内存轮次。
@@ -2716,7 +2739,7 @@ async fn subagent_cancelling_parent_bound_task_stops_parent_turn_not_subagent() 
 
 #[tokio::test]
 async fn blocked_and_review_pause_queue_gate_and_log_skipped_input_note() {
-    let mut h = Harness::new().await;
+    let h = Harness::new().await;
     let task = h.new_task("暂停门禁").await;
     let session = h.seed_session().await;
     let tracker = h.service.tracker();

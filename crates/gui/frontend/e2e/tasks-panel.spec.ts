@@ -852,3 +852,135 @@ test("new task dialog sends explicit owner_session_id and omits blank owner", as
     .map((w) => w.args);
   expect(calls[1]).not.toHaveProperty("owner_session_id");
 });
+
+test("row view keeps Task header aligned with titles across tabs and id widths", async ({
+  page,
+}) => {
+  await mountTasks(page, {
+    view: "rows",
+    tasks: [
+      rawTask(7, { title: "小编号任务" }),
+      rawTask(118, { title: "中编号任务" }),
+      rawTask(123456789, { title: "超大编号也不挤偏标题" }),
+      rawTask(5, { title: "已结案旧任务", status: "done" }),
+      rawTask(10420, { title: "已结案五位数编号", status: "done" }),
+    ],
+  });
+
+  const probe = page.locator("#tasks-probe");
+  const headerCells = probe.locator('[data-testid="task-list-header"] > span');
+
+  async function expectAligned(expectedHeaderLabels: string[]) {
+    await expect(headerCells).toHaveText(expectedHeaderLabels);
+    const taskIdx = expectedHeaderLabels.indexOf("Task");
+    const metrics = await probe.evaluate((root, taskColIdx) => {
+      const headerSpans = Array.from(
+        root.querySelectorAll<HTMLElement>(
+          '[data-testid="task-list-header"] > span',
+        ),
+      );
+      const rows = Array.from(
+        root.querySelectorAll<HTMLElement>('[data-testid="task-row"]'),
+      );
+      const colX = (el: HTMLElement) =>
+        Math.round(el.getBoundingClientRect().left * 10) / 10;
+      return rows.map((row) => {
+        const statusCell = row.children[0] as HTMLElement;
+        const idEl = row.querySelector<HTMLElement>('[data-testid="task-id"]')!;
+        const titleEl = row.querySelector<HTMLElement>(
+          '[data-testid="task-title"]',
+        )!;
+        return {
+          headerStatusX: colX(headerSpans[0]),
+          rowStatusX: colX(statusCell),
+          headerTaskX: colX(headerSpans[taskColIdx]),
+          titleX: colX(titleEl),
+          headerIdX: headerSpans[1] ? colX(headerSpans[1]) : null,
+          idX: colX(idEl),
+        };
+      });
+    }, taskIdx);
+
+    for (const m of metrics) {
+      // Row left selection border must not shift cells away from header labels.
+      expect(Math.abs(m.rowStatusX - m.headerStatusX)).toBeLessThanOrEqual(0.5);
+      // ID label sits right at its column start (no right-aligned blank gap).
+      if (m.headerIdX !== null) {
+        expect(Math.abs(m.idX - m.headerIdX)).toBeLessThanOrEqual(0.5);
+      }
+      // Task title starts directly under the Task header label.
+      expect(Math.abs(m.titleX - m.headerTaskX)).toBeLessThanOrEqual(0.5);
+    }
+    // Titles share one vertical line regardless of id digit width.
+    const titleXs = metrics.map((m) => m.titleX);
+    expect(Math.max(...titleXs) - Math.min(...titleXs)).toBeLessThanOrEqual(
+      0.5,
+    );
+  }
+
+  await expect(probe.locator('[data-testid="task-row"]')).toHaveCount(3);
+  await expectAligned(["Status", "ID", "Task", "Activity"]);
+
+  // Switching to Done (different id widths) keeps the exact same alignment.
+  await probe.getByRole("button", { name: /^Done/ }).click();
+  await expect(probe.locator('[data-testid="task-row"]')).toHaveCount(2);
+  await expectAligned(["Status", "ID", "Task", "Activity"]);
+});
+
+test("row view stays aligned on narrow viewport and with drawer open", async ({
+  page,
+}) => {
+  await mountTasks(page, {
+    view: "rows",
+    tasks: [
+      rawTask(7, { title: "小编号任务标题" }),
+      rawTask(10420, { title: "五位数编号任务标题" }),
+    ],
+  });
+
+  const probe = page.locator("#tasks-probe");
+  const rows = probe.locator('[data-testid="task-row"]');
+  await expect(rows).toHaveCount(2);
+
+  async function expectVisibleColumnsAligned(wantLabels: string[]) {
+    const pairs = await probe.evaluate((root) => {
+      const visible = (els: HTMLElement[]) =>
+        els.filter((el) => getComputedStyle(el).display !== "none");
+      const headerSpans = visible(
+        Array.from(
+          root.querySelectorAll<HTMLElement>(
+            '[data-testid="task-list-header"] > span',
+          ),
+        ),
+      );
+      const row = root.querySelector<HTMLElement>('[data-testid="task-row"]')!;
+      // Row cells: status, id, title block, activity (activity hidden on narrow).
+      const rowCells = visible(Array.from(row.children) as HTMLElement[]);
+      return headerSpans.map((h, i) => ({
+        label: h.textContent?.trim(),
+        dx:
+          Math.round(
+            (rowCells[i].getBoundingClientRect().left -
+              h.getBoundingClientRect().left) *
+              10,
+          ) / 10,
+      }));
+    });
+    expect(pairs.map((p) => p.label)).toEqual(wantLabels);
+    for (const p of pairs) {
+      expect(Math.abs(p.dx), `column ${p.label} dx`).toBeLessThanOrEqual(0.5);
+    }
+  }
+
+  await expectVisibleColumnsAligned(["Status", "ID", "Task", "Activity"]);
+
+  // Narrow viewport (< md) drops Activity and switches to 3 fixed tracks.
+  await page.setViewportSize({ width: 700, height: 800 });
+  await expectVisibleColumnsAligned(["Status", "ID", "Task"]);
+
+  // Back to desktop with the detail drawer open (narrower main pane).
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await rows.first().click();
+  await expect(probe.locator('[aria-label^="Task #"]')).toBeVisible();
+  await expectVisibleColumnsAligned(["Status", "ID", "Task", "Activity"]);
+});

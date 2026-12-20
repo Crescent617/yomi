@@ -2,6 +2,7 @@
 
 pub(crate) mod btw;
 pub mod conductor;
+mod mcp_ops;
 pub(crate) mod persist_pool;
 pub mod reload;
 mod tasks;
@@ -127,6 +128,8 @@ pub struct Kernel {
     /// 启动新实例（与 `server/mod.rs` 的 `Arc::downgrade` 惯例同源），
     /// 由 `build_kernel` 在 Arc 建成后填充。
     self_weak: std::sync::OnceLock<std::sync::Weak<Kernel>>,
+    #[cfg(feature = "mcp")]
+    pub(crate) mcp_manager: Arc<crate::mcp::McpManager>,
 }
 
 const SESSION_JSONL_CHUNK_BYTES: u64 = 256 * 1024;
@@ -544,8 +547,26 @@ impl Kernel {
             storage.session_store(),
             Arc::clone(&input_bus),
             notification_bus.clone(),
+            config_store.clone(),
         );
         let agent_shared = agent_shared.with_turn_tracker(tasks.tracker());
+        // Wire the MCP catalog into `AgentShared` before it is frozen into an `Arc`,
+        // so main sessions, subagents, and `btw` all share it. `with_config` loads
+        // `mcp.toml`; `Kernel::start` -> `McpManager::start` spawns initial preconnect
+        // and background maintenance tasks; servers also connect lazily.
+        #[cfg(feature = "mcp")]
+        let (agent_shared, mcp_manager) = {
+            let data_dir = agent_shared.data_dir.clone();
+            let mgr = crate::mcp::McpManager::new_with_parent(
+                data_dir.clone(),
+                crate::utils::path::session_workspace_dir(&data_dir, None),
+                shutdown.child_token(),
+            );
+            let shared = agent_shared
+                .with_tool_catalogs(vec![mgr.clone() as Arc<dyn crate::tools::ToolCatalog>]);
+            (shared, mgr)
+        };
+
         let agent_shared = Arc::new(agent_shared);
         agent_shared
             .background_tasks
@@ -599,10 +620,14 @@ impl Kernel {
             daemon_guard: std::sync::Mutex::new(daemon_guard),
             config_store,
             self_weak: std::sync::OnceLock::new(),
+            #[cfg(feature = "mcp")]
+            mcp_manager,
         }))
     }
 
     pub fn start(&self) {
+        #[cfg(feature = "mcp")]
+        self.mcp_manager.start();
         let conductor = self.conductor.clone();
         let token = self.shutdown.clone();
         tokio::spawn(async move { conductor.run(token).await });
@@ -713,6 +738,8 @@ impl Kernel {
     pub fn close_tokens(&self) {
         self.intake.cancel();
         self.shutdown.cancel();
+        #[cfg(feature = "mcp")]
+        self.mcp_manager.initiate_shutdown();
     }
 
     /// Gracefully stop the kernel and all background tasks（outside-in
@@ -749,6 +776,9 @@ impl Kernel {
         // 并发收：单个任务最坏要走满宽限期（3s），串行 N 个会把停机拖成
         // 3N 秒，而 release_daemon_guard 排在最后、重启进程在等锁。
         terminate_shell_tasks(background_shells).await;
+        // run 排空后关闭 MCP 连接
+        #[cfg(feature = "mcp")]
+        self.mcp_manager.shutdown().await;
         // ④ 拆除。
         self.shutdown.cancel();
         // 等 conductor 兜底臂静止再关 bus（二轮评审 Should-fix）：只被

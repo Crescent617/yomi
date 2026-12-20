@@ -35,6 +35,8 @@ pub struct AgentConfig {
     pub system_prompt: String,
     /// Tool blocklist (regex patterns) for disabling tools
     pub tool_blocklist: Vec<String>,
+    /// Tool names or glob patterns deferred until `tool_search` loads them
+    pub defer_tools: Vec<String>,
     /// Compactor configuration for context management
     pub compactor: Compactor,
     /// Maximum tool output length in bytes (default `16_000`)
@@ -81,6 +83,7 @@ pub struct AgentSpawnArgs {
     /// wire 外部扩展工具的代理（spawn 时快照；agent 生命周期内不刷新，
     /// 新注册的工具在下一次 agent respawn 时生效）。
     pub ext_tools: Vec<Arc<dyn crate::tools::Tool>>,
+    pub defer_tools: Vec<String>,
     /// 所属项目的自定义指令（`projects.instruction`），由 `SystemPromptBuilder` 注入。
     pub project_instruction: Option<String>,
 }
@@ -101,6 +104,7 @@ impl std::fmt::Debug for AgentSpawnArgs {
             .field("cancel_token", &self.cancel_token.is_some())
             .field("tool_flags", &self.tool_flags)
             .field("tool_blocklist", &self.tool_blocklist)
+            .field("defer_tools", &self.defer_tools)
             .field("max_tool_output_length", &self.max_tool_output_length)
             .field("mailbox", &self.mailbox)
             .field("input_bus", &self.input_bus.is_some())
@@ -128,6 +132,7 @@ impl AgentSpawnArgs {
             cancel_token: None,
             tool_flags: crate::tools::ToolFlags::new(true),
             tool_blocklist: Vec::new(),
+            defer_tools: Vec::new(),
             max_tool_output_length: crate::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
             input_bus: None,
             mailbox: mailbox.into(),
@@ -147,6 +152,12 @@ impl AgentSpawnArgs {
     #[must_use]
     pub fn with_ext_tools(mut self, tools: Vec<Arc<dyn crate::tools::Tool>>) -> Self {
         self.ext_tools = tools;
+        self
+    }
+
+    #[must_use]
+    pub fn with_defer_tools(mut self, patterns: Vec<String>) -> Self {
+        self.defer_tools = patterns;
         self
     }
 
@@ -238,6 +249,7 @@ impl Default for AgentConfig {
             enable_subagent: true,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             tool_blocklist: Vec::new(),
+            defer_tools: Vec::new(),
             compactor: Compactor::default(),
             max_tool_output_length: crate::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
             grep_max_files: crate::tools::grep::DEFAULT_GREP_MAX_FILES,
@@ -445,6 +457,8 @@ pub struct AgentShared {
     /// 所以 `yomi daemon reload` 之后新建的会话立刻用上新值。构造时注入一次，
     /// 之后只被 reload 换掉——没有第二份副本可漂移。
     pub config: crate::config::ConfigStore,
+    /// Live external tool catalogs (e.g. MCP) shared across sessions and btw
+    pub tool_catalogs: Vec<Arc<dyn crate::tools::ToolCatalog>>,
     /// 任务轮次的上报口：取走任务输入时记一条 `turn_started` 并拿回它的
     /// 序号（`None` = 没有任务系统，测试/裁剪构建）。
     pub turn_tracker: Option<Arc<dyn crate::tasks::TurnTracker>>,
@@ -496,6 +510,7 @@ impl AgentShared {
     ) -> Self {
         Self {
             config,
+            tool_catalogs: Vec::new(),
             todo_storage,
             compactor,
             session_store,
@@ -556,6 +571,13 @@ impl AgentShared {
     ) -> Self {
         self.cron_store = store;
         self.cron_scheduler = scheduler;
+        self
+    }
+
+    /// Set shared live tool catalogs (called before wrapping in `Arc`).
+    #[must_use]
+    pub fn with_tool_catalogs(mut self, catalogs: Vec<Arc<dyn crate::tools::ToolCatalog>>) -> Self {
+        self.tool_catalogs = catalogs;
         self
     }
 

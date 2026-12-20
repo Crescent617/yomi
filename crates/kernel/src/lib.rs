@@ -30,6 +30,8 @@ pub mod extension;
 pub mod hook;
 pub mod kernel;
 pub mod kv_cache;
+#[cfg(feature = "mcp")]
+pub(crate) mod mcp;
 pub mod memory;
 pub mod notification;
 pub mod permission;
@@ -120,9 +122,18 @@ pub fn create_provider_for_model(model: &ModelConfig) -> Result<Arc<dyn Provider
         return Ok(Arc::new(NoKeyProvider));
     }
     match model.provider {
-        ModelProvider::OpenAI => Ok(Arc::new(OpenAIProvider::new()?)),
-        ModelProvider::OpenAIResponse => Ok(Arc::new(OpenAIResponseProvider::new()?)),
-        ModelProvider::Anthropic => Ok(Arc::new(AnthropicProvider::new()?)),
+        ModelProvider::OpenAI => Ok(Arc::new(
+            OpenAIProvider::new()?
+                .with_tool_fallback(crate::provider::tool_mode::ToolProjectionFallback::shared()),
+        )),
+        ModelProvider::OpenAIResponse => Ok(Arc::new(
+            OpenAIResponseProvider::new()?
+                .with_tool_fallback(crate::provider::tool_mode::ToolProjectionFallback::shared()),
+        )),
+        ModelProvider::Anthropic => Ok(Arc::new(
+            AnthropicProvider::new()?
+                .with_tool_fallback(crate::provider::tool_mode::ToolProjectionFallback::shared()),
+        )),
     }
 }
 

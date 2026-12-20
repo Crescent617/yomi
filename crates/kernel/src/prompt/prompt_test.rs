@@ -64,8 +64,9 @@ async fn environment_section_points_to_builtin_manual() {
     // 一行指针覆盖"手册在哪"的盲区；说明书正文不进 SP，权威源是 `yomi doc`。
     let prompt = SystemPromptBuilder::new().base_prompt("base").build().await;
     assert!(prompt.contains("manual: `yomi doc [topic]`"));
-    assert!(prompt
-        .contains("skills, config, channels, sessions, cron, tasks, daemon, extensions, debug"));
+    assert!(prompt.contains(
+        "skills, config, mcp, channels, sessions, cron, tasks, daemon, extensions, debug"
+    ));
 }
 
 #[tokio::test]
@@ -677,4 +678,212 @@ async fn builder_strips_project_paths_meta_comment_before_injection() {
         .build()
         .await;
     assert!(prompt2.contains("正文"), "{prompt2}");
+}
+
+#[test]
+fn tool_namespaces_section_sorted_capped_and_deduped() {
+    use crate::tools::ToolNamespace;
+
+    // Absent namespaces -> no section in prompt.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let prompt_without = rt.block_on(SystemPromptBuilder::new().build());
+    assert!(!prompt_without.contains("# Deferred tool namespaces"));
+
+    let ns = vec![
+        ToolNamespace {
+            name: "mcp__zeta".to_string(),
+            description: Some("z".repeat(400)),
+        },
+        ToolNamespace {
+            name: "mcp__alpha".to_string(),
+            description: Some("  alpha   server\n description ".to_string()),
+        },
+        ToolNamespace {
+            name: "mcp__alpha".to_string(),
+            description: Some("duplicate ignored".to_string()),
+        },
+    ];
+    let prompt = rt.block_on(SystemPromptBuilder::new().with_tool_namespaces(ns).build());
+    assert!(prompt.contains("# Deferred tool namespaces"));
+    assert!(prompt.contains("\n\n# Deferred tool namespaces"));
+    assert!(!prompt.contains("\n\n\n# Deferred"));
+    assert!(prompt.contains("\n\n# Environment\n"));
+    assert!(!prompt.contains("\n\n\n# Environment"));
+    assert!(prompt.lines().any(|l| l == "# Environment"));
+    assert!(prompt.contains("- mcp__alpha: alpha server description"));
+    let alpha_pos = prompt.find("mcp__alpha:").unwrap();
+    let zeta_pos = prompt.find("mcp__zeta:").unwrap();
+    assert!(alpha_pos < zeta_pos, "sorted by namespace name");
+
+    // Build directly and check byte budget.
+    let big: Vec<ToolNamespace> = (0..80)
+        .map(|i| ToolNamespace {
+            name: format!("mcp__srv_{i:03}"),
+            description: Some("d".repeat(250)),
+        })
+        .collect();
+    let section = render_tool_namespaces_section(&big);
+    assert!(
+        section.len() <= TOOL_NAMESPACES_MAX_BYTES,
+        "section bytes {} > cap",
+        section.len()
+    );
+    // Each description line (if present without "...") capped at 250 chars.
+    for line in section.lines().filter(|l| l.starts_with("- mcp__")) {
+        if let Some((_, desc)) = line.split_once(": ") {
+            assert!(desc.chars().count() <= 250 + 3);
+        }
+    }
+}
+
+#[test]
+fn tool_namespaces_budget_reserves_overflow_marker_bytes() {
+    use crate::tools::ToolNamespace;
+
+    let probe = render_tool_namespaces_section(&[ToolNamespace {
+        name: "a".to_string(),
+        description: None,
+    }]);
+    let header_len = probe.len() - 3;
+
+    for target in 4090..=4096 {
+        let fill_len = target - header_len - 7;
+        let ns = vec![
+            ToolNamespace {
+                name: "a".to_string(),
+                description: None,
+            },
+            ToolNamespace {
+                name: format!("b{}", "b".repeat(fill_len - 1)),
+                description: None,
+            },
+            ToolNamespace {
+                name: "z_overflow".to_string(),
+                description: Some("overflowing line".to_string()),
+            },
+        ];
+        let section = render_tool_namespaces_section(&ns);
+        assert!(
+            section.len() <= TOOL_NAMESPACES_MAX_BYTES,
+            "target {target}: section bytes {} > cap",
+            section.len()
+        );
+        if target + 6 <= TOOL_NAMESPACES_MAX_BYTES {
+            assert!(section.ends_with("- ..."), "{target}: {section}");
+        } else {
+            assert!(!section.contains("- ..."), "{target}");
+            assert_eq!(section.len(), target - 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn deferred_namespaces_spacing_with_and_without_skills() {
+    use crate::tools::ToolNamespace;
+    let ns = vec![ToolNamespace {
+        name: "mcp__srv".to_string(),
+        description: Some("server".to_string()),
+    }];
+    let skill = crate::skill::Skill {
+        name: "s1".to_string(),
+        description: "d1".to_string(),
+        disable_model_invocation: false,
+        source_path: std::path::PathBuf::from("/tmp/s1/SKILL.md"),
+    };
+    for skills in [Vec::new(), vec![std::sync::Arc::new(skill)]] {
+        let prompt = SystemPromptBuilder::new()
+            .base_prompt("BASE")
+            .with_skills(&skills)
+            .with_tool_namespaces(ns.clone())
+            .build()
+            .await;
+        assert!(prompt.contains("\n\n# Deferred tool namespaces\n"));
+        assert!(prompt.contains("\n\n# Environment\n"), "{prompt}");
+        assert!(!prompt.contains("\n\n\n# Deferred"), "{prompt}");
+        assert!(!prompt.contains("\n\n\n# Environment"), "{prompt}");
+        assert!(prompt.lines().any(|l| l == "# Environment"));
+        let d = prompt.find("# Deferred tool namespaces").unwrap();
+        let e = prompt.find("# Environment\n").unwrap();
+        assert!(d < e);
+    }
+
+    // Also verify no-namespace case has exact single blank line before Environment.
+    let prompt = SystemPromptBuilder::new().base_prompt("BASE").build().await;
+    assert!(prompt.contains("\n\n# Environment\n"));
+    assert!(!prompt.contains("\n\n\n# Environment"));
+}
+
+#[tokio::test]
+async fn blocklisted_tool_search_omits_deferred_namespace_guidance() {
+    use crate::tools::tool_search::build_session_tools;
+    use crate::tools::{Tool, ToolCatalog, ToolExecCtx, ToolExposure, ToolNamespace, ToolRegistry};
+    use crate::types::{Result, ToolOutput};
+
+    struct DeferredProbe;
+    #[async_trait::async_trait]
+    impl Tool for DeferredProbe {
+        fn name(&self) -> &'static str {
+            "mcp__srv__probe"
+        }
+        fn desc(&self) -> &'static str {
+            "probe"
+        }
+        fn schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        fn exposure(&self) -> ToolExposure {
+            ToolExposure::Deferred
+        }
+        async fn exec(&self, _a: serde_json::Value, _c: ToolExecCtx<'_>) -> Result<ToolOutput> {
+            Ok(ToolOutput::text("ok"))
+        }
+    }
+    struct ProbeCatalog;
+    impl ToolCatalog for ProbeCatalog {
+        fn catalog_tools(&self) -> Vec<std::sync::Arc<dyn Tool>> {
+            vec![std::sync::Arc::new(DeferredProbe)]
+        }
+        fn has_deferred_tools(&self) -> bool {
+            true
+        }
+        fn static_namespaces(&self) -> Vec<ToolNamespace> {
+            vec![ToolNamespace {
+                name: "mcp__srv".into(),
+                description: Some("srv".into()),
+            }]
+        }
+    }
+
+    let set = build_session_tools(
+        ToolRegistry::new(),
+        &["search".to_string()],
+        &["mcp__*".to_string()],
+        vec![std::sync::Arc::new(ProbeCatalog)],
+    );
+    assert!(set.namespaces.is_empty());
+    assert!(!set.registry.has("tool_search"));
+    let prompt = SystemPromptBuilder::new()
+        .base_prompt("BASE")
+        .with_tool_namespaces(set.namespaces)
+        .build()
+        .await;
+    assert!(!prompt.contains("# Deferred tool namespaces"), "{prompt}");
+    assert!(!prompt.contains("tool_search"), "{prompt}");
+    assert!(prompt.contains("\n\n# Environment\n"));
+
+    // Control: without blocklist, namespaces and guidance are present and well-spaced.
+    let set = build_session_tools(
+        ToolRegistry::new(),
+        &[],
+        &["mcp__*".to_string()],
+        vec![std::sync::Arc::new(ProbeCatalog)],
+    );
+    assert!(!set.namespaces.is_empty());
+    let prompt = SystemPromptBuilder::new()
+        .base_prompt("BASE")
+        .with_tool_namespaces(set.namespaces)
+        .build()
+        .await;
+    assert!(prompt.contains("\n\n# Deferred tool namespaces\n"));
+    assert!(prompt.contains("\n\n# Environment\n"));
 }

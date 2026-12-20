@@ -120,6 +120,8 @@ pub struct Agent {
     tool_loop_guard: super::LoopGuard,
     // Tool registry - each agent has its own set of tools
     tool_registry: crate::tools::ToolRegistry,
+    tool_exposure_policy: crate::tools::exposure::ToolExposurePolicy,
+    defer_active: bool,
     // Permission checker for tool execution
     permission_checker: Option<Arc<Checker>>,
     // Working directory for tool execution
@@ -185,6 +187,28 @@ impl Agent {
             })),
         );
 
+        let tool_blocklist = args.tool_blocklist.clone();
+        let defer_tools = args.defer_tools.clone();
+
+        let shared = shared.clone();
+        let base_registry = ToolRegistry::assemble(
+            &ToolRegistryConfig {
+                shared: &shared,
+                event_bus: &event_bus,
+                session_id: &args.session_id,
+                input_bus: args.input_bus.as_ref(),
+                tool_blocklist: tool_blocklist.clone(),
+                flags: args.tool_flags,
+            },
+            args.ext_tools.clone(),
+        );
+        let session_tools = crate::tools::tool_search::build_session_tools(
+            base_registry,
+            &tool_blocklist,
+            &defer_tools,
+            shared.tool_catalogs.clone(),
+        );
+
         let system_prompt = SystemPromptBuilder::new()
             .base_prompt(&args.base_prompt)
             .with_skills(&args.skills)
@@ -192,6 +216,7 @@ impl Agent {
             .with_session_id(&args.session_id)
             .with_project_instruction(args.project_instruction.as_deref())
             .with_data_dir(&shared.data_dir)
+            .with_tool_namespaces(session_tools.namespaces)
             .build()
             .await;
 
@@ -200,19 +225,12 @@ impl Agent {
         messages.extend(args.history.into_iter().filter(|m| m.role != Role::System));
         let message_buffer = MessageBuffer::from_arc_messages(&messages);
 
-        let shared = shared.clone();
-
-        let tool_registry = ToolRegistry::assemble(
-            &ToolRegistryConfig {
-                shared: &shared,
-                event_bus: &event_bus,
-                session_id: &args.session_id,
-                input_bus: args.input_bus.as_ref(),
-                tool_blocklist: args.tool_blocklist.clone(),
-                flags: args.tool_flags,
-            },
-            args.ext_tools,
-        );
+        let crate::tools::tool_search::SessionToolSet {
+            registry: tool_registry,
+            policy: tool_exposure_policy,
+            namespaces: _,
+            defer_active,
+        } = session_tools;
 
         let permission_checker = shared
             .permission_state
@@ -245,6 +263,8 @@ impl Agent {
             max_iterations: args.max_iterations,
             tool_loop_guard: args.tool_loop_guard,
             tool_registry,
+            tool_exposure_policy,
+            defer_active,
             permission_checker,
             working_dir: args.working_dir,
             mailbox,
@@ -1032,6 +1052,12 @@ impl Agent {
             .resolve_model(&self.session_id)
             .await
             .map_err(|e| AgentError::Other(format!("Model resolution failed: {e}")))?;
+        let mut effective_config = (*model_config).clone();
+        effective_config.tool_support = crate::provider::tool_mode::session_tool_support(
+            effective_config.tool_support,
+            self.defer_active,
+        );
+        let model_config = Arc::new(effective_config);
         self.current_provider = Some(Arc::clone(&provider));
         self.current_model_config = Some(Arc::clone(&model_config));
         Ok((provider, model_config))
@@ -1213,6 +1239,35 @@ impl Agent {
         }
     }
 
+    pub(crate) fn sync_dynamic_tools(&mut self) {
+        for source in &self.shared.tool_catalogs {
+            self.tool_registry
+                .sync_catalog_add_only(source.catalog_tools(), |name| {
+                    self.tool_exposure_policy.is_blocked(name)
+                });
+        }
+
+        // Self-heal tool_search when deferred tools arrive after spawn; static
+        // prompt namespaces intentionally stay a spawn-time snapshot for caching.
+        let ts_name = crate::tools::tool_search::TOOL_SEARCH_TOOL_NAME;
+        if !self.tool_registry.has(ts_name) && !self.tool_exposure_policy.is_blocked(ts_name) {
+            let has_deferred = self.tool_registry.any_tool(|t| {
+                self.tool_exposure_policy.exposure_of(t) == crate::tools::ToolExposure::Deferred
+            });
+            if has_deferred {
+                self.tool_registry
+                    .register(crate::tools::tool_search::ToolSearchTool::new(
+                        self.tool_exposure_policy.clone(),
+                    ));
+            }
+        }
+    }
+
+    pub(crate) fn current_declared_tools(&self) -> Vec<Arc<crate::types::ToolDefinition>> {
+        self.tool_exposure_policy
+            .declared_definitions_for_messages(&self.tool_registry, self.message_buffer.messages())
+    }
+
     async fn handle_streaming(&mut self) -> Result<(), AgentError> {
         // Resolve current model for this session (cached in self.current_provider / current_model_config)
         let (provider, model_config) = self.resolve_model().await?;
@@ -1226,7 +1281,6 @@ impl Agent {
         }
 
         // 2. Prepare streaming
-        let tools = self.tool_registry.definitions();
         tracing::debug!(
             "iteration {}/{}",
             self.context.iteration_count(),
@@ -1248,6 +1302,8 @@ impl Agent {
             .into_iter()
             .filter(|m| !matches!(m.role, Role::Internal))
             .collect();
+
+        let tools = self.current_declared_tools();
 
         let request_config =
             crate::provider::resolve_request_config(&provider_messages, &tools, &model_config)
@@ -1474,6 +1530,8 @@ impl Agent {
                 return Err(CompactError::Failed(error));
             }
         };
+        self.message_buffer.sanitize();
+        self.sync_dynamic_tools();
         let Some(compactor) = self.shared.compactor.as_ref() else {
             let error = "No compactor configured".to_string();
             self.emit_compaction_event(false);
@@ -1482,7 +1540,7 @@ impl Agent {
             return Err(CompactError::Failed(error));
         };
         let old_count = self.message_buffer.len();
-        let tools = self.tool_registry.definitions();
+        let tools = self.current_declared_tools();
         self.run_pre_compact_hook(trigger, compactor, &tools, &model_config)
             .await;
 
@@ -1716,10 +1774,12 @@ impl Agent {
         provider: &Arc<dyn crate::provider::Provider>,
         model_config: &crate::provider::ModelConfig,
     ) -> Result<bool, AgentError> {
+        self.message_buffer.sanitize();
+        self.sync_dynamic_tools();
         let Some(compactor) = self.shared.compactor.as_ref() else {
             return Ok(false); // No compactor configured, skip
         };
-        let tools = self.tool_registry.definitions();
+        let tools = self.current_declared_tools();
         // Pre-check so quiet turns do not flash Compacting state; auto_compact
         // re-evaluates the threshold and then honors the micro-compaction
         // config before falling back to a full summary.

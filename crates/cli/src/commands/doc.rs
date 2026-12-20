@@ -30,6 +30,12 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../../docs/config.md"),
     },
     Topic {
+        name: "mcp",
+        aliases: &["mcp-server"],
+        summary: "MCP 与延迟工具：mcp.toml（stdio/Streamable HTTP）、tool_search、exposure、权限与超时、mcp list/test/reconnect/reload、tool_support",
+        content: include_str!("../../docs/mcp.md"),
+    },
+    Topic {
         name: "channels",
         aliases: &["channel"],
         summary: "通道：connect 扫码接入、平台能力对照、门禁与白名单、生效方式、微信 24 小时窗口",

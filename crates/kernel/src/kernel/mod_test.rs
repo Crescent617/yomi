@@ -980,6 +980,170 @@ async fn preview_system_prompt_matches_spawn() {
     kernel.stop().await;
 }
 
+/// deferred MCP 配置下 preview 与 spawn 同样携带静态命名空间段（逐字一致回归锁）。
+#[cfg(feature = "mcp")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn preview_system_prompt_with_deferred_namespaces_matches_spawn() {
+    use crate::provider::ModelConfig;
+    use std::sync::{Arc, Mutex};
+
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    {
+        let bodies = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let bodies = Arc::clone(&bodies);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let header_end = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) =
+                            buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+                        {
+                            break pos;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_length: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    while buf.len() - header_end < content_length {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    bodies
+                        .lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[header_end..]).to_string());
+                    let body = "data: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"stub\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"x\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"stub\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n{body}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    // deferred server 指向不存在的二进制：静态 namespace/has_deferred_tools 只看配置，
+    // 预连接快速失败且不产生子进程，不干扰 prompt 对比。
+    std::fs::write(
+        tmp.path().join("mcp.toml"),
+        "enabled = true\n\n[servers.nsdemo]\ncommand = \"/nonexistent/yomi-preview-ns-bin\"\nexposure = \"deferred\"\ndescription = \"Deferred namespace demo server\"\n",
+    )
+    .unwrap();
+
+    let mut config = crate::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        ..Default::default()
+    };
+    config.models.clear();
+    config.models.push(ModelConfig {
+        name: "stub".to_string(),
+        model_id: "stub".to_string(),
+        endpoint: format!("http://{addr}"),
+        api_key: "stub".to_string(),
+        context_window: 128_000,
+        ..ModelConfig::default()
+    });
+    config.agent.default_model = "stub".to_string();
+    config.finalize();
+
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
+    kernel.start();
+    let sid = kernel
+        .create_session(super::CreateSessionInput {
+            origin: crate::storage::SessionOrigin::User,
+            project_id: None,
+            working_dir: Some(tmp.path().to_path_buf()),
+            auto_approve_level: None,
+            tool_blocklist: Vec::new(),
+            model_key: None,
+            context_window: None,
+        })
+        .await
+        .unwrap();
+
+    kernel
+        .send_message_inner(
+            &sid,
+            vec![crate::types::ContentBlock::Text {
+                text: "hi".to_string(),
+            }],
+            false,
+        )
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while bodies.lock().unwrap().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "mock LLM never received a request"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    while kernel.conductor.is_running(&sid) {
+        assert!(std::time::Instant::now() < deadline, "run never finished");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let body: serde_json::Value =
+        serde_json::from_str(&bodies.lock().unwrap()[0]).expect("request body is JSON");
+    let spawn_system = {
+        let sys = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "system")
+            .expect("request carries a system message");
+        match sys["content"].as_str() {
+            Some(s) => s.to_string(),
+            None => sys["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|b| b["text"].as_str())
+                .collect::<Vec<_>>()
+                .join(""),
+        }
+    };
+
+    let preview = kernel
+        .preview_system_prompt(
+            Some(tmp.path().to_string_lossy().to_string()),
+            Some(sid.0.to_string()),
+            None,
+        )
+        .await
+        .expect("preview ok");
+    assert!(preview.contains("# Deferred tool namespaces"), "{preview}");
+    assert!(preview.contains("- mcp__nsdemo:"), "{preview}");
+    assert_eq!(
+        spawn_system, preview,
+        "preview_system_prompt 与 spawn 在 deferred 命名空间段上必须逐字一致"
+    );
+
+    kernel.stop().await;
+}
+
 // ── 关停前置：stop_active_runs ─────────────────────────────────────
 
 const SSE_READ_TOOL_CALL: &str = concat!(

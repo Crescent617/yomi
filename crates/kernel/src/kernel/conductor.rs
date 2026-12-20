@@ -1115,6 +1115,11 @@ impl Conductor {
             data_dir: &self.data_dir,
         })
         .await;
+        let defer_plan = crate::tools::tool_search::plan_session_defer(
+            &cfg.agent.tool_blocklist,
+            &cfg.agent.defer_tools,
+            &self.agent_shared.tool_catalogs,
+        );
         Ok(crate::prompt::SystemPromptBuilder::new()
             .base_prompt(&composed)
             .with_skills(&skills)
@@ -1122,6 +1127,7 @@ impl Conductor {
             .with_session_id(effective_sid.unwrap_or("preview"))
             .with_project_instruction(project_instruction.as_deref())
             .with_data_dir(&self.data_dir)
+            .with_tool_namespaces(defer_plan.namespaces)
             .build()
             .await)
     }
@@ -1155,24 +1161,10 @@ impl Conductor {
         let prepared = async {
             // 只读观察：历史内存关账不落盘（closed 由 spawn 落盘）。
             let ctx = self.resolve_session_context(&sid).await;
-            // system prompt 与 agent 构造同路径（SystemPromptBuilder：
-            // base + 项目 memory + skills 表 + working_dir + session_id）。
-            let system_prompt = crate::prompt::SystemPromptBuilder::new()
-                .base_prompt(&ctx.base_prompt)
-                .with_skills(&ctx.skills)
-                .with_working_dir(&ctx.cwd)
-                .with_session_id(&sid.0)
-                .with_project_instruction(ctx.project_instruction.as_deref())
-                .with_data_dir(&self.data_dir)
-                .build()
-                .await;
-            // 快照 = system + 历史 + 事件流半截 + 包裹问题。
-            let history = crate::kernel::btw::assemble_btw_history(system_prompt, &ctx.history);
-            let partial = self.btw.partial_of(&sid);
-            let messages = crate::kernel::btw::build_btw_snapshot(&history, partial, &question);
-
+            // 工具表与主 loop 同一组装函数（含 add-only 动态工具、
+            // tool_search 注册与静态 namespace 段），保 prompt cache 同源。
             let event_bus_handle = self.event_bus.handle(sid.clone());
-            let mut registry = crate::tools::ToolRegistry::assemble(
+            let base_registry = crate::tools::ToolRegistry::assemble(
                 &crate::tools::ToolRegistryConfig {
                     shared: &ctx.base_clone,
                     event_bus: &event_bus_handle,
@@ -1181,15 +1173,43 @@ impl Conductor {
                     tool_blocklist: ctx.tool_blocklist.clone(),
                     flags: ctx.tool_flags,
                 },
-                ctx.ext_tools,
+                ctx.ext_tools.clone(),
             );
-            let tools = registry.definitions();
+            let session_tools = crate::tools::tool_search::build_session_tools(
+                base_registry,
+                &ctx.tool_blocklist,
+                &ctx.cfg.agent.defer_tools,
+                ctx.base_clone.tool_catalogs.clone(),
+            );
+            let defer_active = session_tools.defer_active;
+            let system_prompt = crate::prompt::SystemPromptBuilder::new()
+                .base_prompt(&ctx.base_prompt)
+                .with_skills(&ctx.skills)
+                .with_working_dir(&ctx.cwd)
+                .with_session_id(&sid.0)
+                .with_project_instruction(ctx.project_instruction.as_deref())
+                .with_data_dir(&self.data_dir)
+                .with_tool_namespaces(session_tools.namespaces.clone())
+                .build()
+                .await;
+            // 快照 = system + 历史 + 事件流半截 + 包裹问题。
+            let history = crate::kernel::btw::assemble_btw_history(system_prompt, &ctx.history);
+            let partial = self.btw.partial_of(&sid);
+            let messages = crate::kernel::btw::build_btw_snapshot(&history, partial, &question);
+            let tools = session_tools
+                .policy
+                .declared_definitions_for_messages(&session_tools.registry, &messages);
 
             let (provider, model_config) = ctx
                 .base_clone
                 .resolve_model(&sid)
                 .await
                 .map_err(|e| format!("Model resolution failed: {e}"))?;
+            let mut model_config = (*model_config).clone();
+            model_config.tool_support = crate::provider::tool_mode::session_tool_support(
+                model_config.tool_support,
+                defer_active,
+            );
             let request_config =
                 crate::provider::resolve_request_config(&messages, &tools, &model_config)
                     .map_err(|e| e.to_string())?;
@@ -1352,6 +1372,7 @@ impl Conductor {
             .with_tool_loop_guard(ctx.cfg.agent.tool_loop_guard())
             .with_tool_flags(ctx.tool_flags)
             .with_tool_blocklist(ctx.tool_blocklist)
+            .with_defer_tools(ctx.cfg.agent.defer_tools.clone())
             .with_max_tool_output_length(ctx.cfg.agent.max_tool_output_length)
             .with_cancel_token(cancel_token.clone())
             .with_input_bus(self.input_bus.clone())

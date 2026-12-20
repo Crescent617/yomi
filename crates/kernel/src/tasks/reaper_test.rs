@@ -24,6 +24,10 @@ async fn service() -> Arc<TaskService> {
         sessions,
         InputBus::new(),
         Arc::new(NotificationBus::new()),
+        crate::config::ConfigStore::new(
+            crate::config::derive(&crate::config::Config::default()).await,
+            std::path::PathBuf::from("config.toml"),
+        ),
     )
 }
 
