@@ -47,37 +47,102 @@ pub fn get_nested_value<'a>(
     Some(current)
 }
 
-/// Set a value in a TOML Table using dot notation (e.g., "`model.api_key`")
-pub fn set_nested_value(table: &mut toml::Table, key: &str, value: String) -> Result<()> {
+/// Set a value in a TOML document using dot notation (e.g., "`model.api_key`",
+/// "`models.0.max_tokens`"). Preserves comments and formatting of untouched parts.
+pub fn set_nested_value(doc: &mut toml_edit::DocumentMut, key: &str, value: &str) -> Result<()> {
     let parts: Vec<&str> = key.split('.').collect();
-
-    let (last, init) = parts
-        .split_last()
-        .ok_or_else(|| anyhow::anyhow!("Empty config key"))?;
-
-    let mut current: &mut toml::Table = table;
-
-    for part in init {
-        current = current
-            .entry(*part)
-            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
-            .as_table_mut()
-            .ok_or_else(|| anyhow::anyhow!("Cannot set nested value in non-table"))?;
+    if parts.iter().any(|p| p.is_empty()) {
+        anyhow::bail!("Empty config key segment in '{key}'");
     }
 
     let parsed_value = if let Ok(b) = value.parse::<bool>() {
-        toml::Value::Boolean(b)
+        toml_edit::Value::from(b)
     } else if let Ok(n) = value.parse::<i64>() {
-        toml::Value::Integer(n)
+        toml_edit::Value::from(n)
     } else if let Ok(f) = value.parse::<f64>() {
-        toml::Value::Float(f)
+        toml_edit::Value::from(f)
     } else {
-        toml::Value::String(value)
+        toml_edit::Value::from(value)
     };
 
-    current.insert((*last).to_string(), parsed_value);
+    set_table_like_path(doc.as_table_mut(), &parts, parsed_value)
+}
 
-    Ok(())
+fn set_item_path(
+    item: &mut toml_edit::Item,
+    parts: &[&str],
+    value: toml_edit::Value,
+) -> Result<()> {
+    if let Some(aot) = item.as_array_of_tables_mut() {
+        let (first, rest) = parts
+            .split_first()
+            .ok_or_else(|| anyhow::anyhow!("Missing key after array index"))?;
+        let idx: usize = first
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Expected numeric array index, got '{first}'"))?;
+        let len = aot.len();
+        let table = aot
+            .get_mut(idx)
+            .ok_or_else(|| anyhow::anyhow!("Array index {idx} out of bounds (len {len})"))?;
+        return set_table_like_path(table, rest, value);
+    }
+    if let Some(arr) = item.as_array_mut() {
+        let (first, rest) = parts
+            .split_first()
+            .ok_or_else(|| anyhow::anyhow!("Missing key after array index"))?;
+        let idx: usize = first
+            .parse()
+            .map_err(|_| anyhow::anyhow!("Expected numeric array index, got '{first}'"))?;
+        let len = arr.len();
+        if rest.is_empty() {
+            if idx >= len {
+                anyhow::bail!("Array index {idx} out of bounds (len {len})");
+            }
+            arr.replace(idx, value);
+            return Ok(());
+        }
+        let elem = arr
+            .get_mut(idx)
+            .ok_or_else(|| anyhow::anyhow!("Array index {idx} out of bounds (len {len})"))?;
+        let inline = elem
+            .as_inline_table_mut()
+            .ok_or_else(|| anyhow::anyhow!("Array element {idx} is not an inline table"))?;
+        return set_table_like_path(inline, rest, value);
+    }
+    if item.is_none() {
+        *item = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let table = item
+        .as_table_like_mut()
+        .ok_or_else(|| anyhow::anyhow!("Cannot set nested value in non-table"))?;
+    set_table_like_path(table, parts, value)
+}
+
+fn set_table_like_path(
+    table: &mut dyn toml_edit::TableLike,
+    parts: &[&str],
+    value: toml_edit::Value,
+) -> Result<()> {
+    let (first, rest) = parts
+        .split_first()
+        .ok_or_else(|| anyhow::anyhow!("Empty config key"))?;
+    if rest.is_empty() {
+        if let Some(existing) = table.get_mut(first) {
+            let decor = existing.as_value().map(|v| v.decor().clone());
+            let mut nv = value;
+            if let Some(d) = decor {
+                *nv.decor_mut() = d;
+            }
+            *existing = toml_edit::Item::Value(nv);
+        } else {
+            table.insert(first, toml_edit::Item::Value(value));
+        }
+        return Ok(());
+    }
+    let child = table
+        .entry(first)
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    set_item_path(child, rest, value)
 }
 
 /// Get the data directory from global args

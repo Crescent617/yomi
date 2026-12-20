@@ -46,7 +46,7 @@ allowed_users = ["o9cq…@im.wechat"]
 - `disabled_events`（飞书 `"reaction"`/`"doc_comment"`/`"welcome"`）：仅停内核消费（零平台 API 调用），不影响 WS 广播。
 - `wake_on_reaction`（默认 `false`）：关闭时普通会话只把运行中收到的表情 steer 进当前轮、空闲丢弃；开启后空闲会话收到已映射消息的表情也 steer 起新轮并公开回复；`/watch` 会话不受影响（始终攒批静默镜像）。
 
-生效走 `yomi daemon reload`（daemon 启动时无通道，新增通道须 `daemon restart`，`reload` 整份拒）。`channel connect` **整块替换**同名 `[[channels]]`：手写名单、`observability`、`enabled=false` 会被覆盖；备份在 `config.toml.bak`（含明文凭据，unix 0600，仅一份、再连覆盖）。
+生效走 `yomi daemon reload`（daemon 启动时无通道，新增通道须 `daemon restart`，`reload` 整份拒）。同名 `[[channels]]` 已存在时 `channel connect` **原位合并**：更新凭据与 `enabled` 等本次字段，`admin_users` 取并集，手写 `allowed_users`、`observability` 与注释保留（`platform.type` 换平台时只整段替换 `platform` 子表）；备份在 `config.toml.bak`（含明文凭据，unix 0600，仅一份、再连覆盖）。
 
 ## 飞书用法
 

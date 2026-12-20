@@ -49,7 +49,7 @@ fn feishu_state() -> FlowState {
 
 #[test]
 fn upsert_appends_to_empty() {
-    let (out, act) = upsert_channel("", "feishu-bot", BLOCK);
+    let (out, act) = upsert_channel("", "feishu-bot", BLOCK).unwrap();
     assert_eq!(act, "appended");
     assert!(out.starts_with("[[channels]]"));
     assert!(out.contains("app_id = \"cli_a\""));
@@ -59,7 +59,7 @@ fn upsert_appends_to_empty() {
 fn upsert_replaces_same_name_preserving_rest() {
     let cfg = format!("# head\n[agent]\ndefault_model = \"m\"\n\n{BLOCK}\n[tasks]\nx = 1\n");
     let new_block = BLOCK.replace("cli_a", "cli_b");
-    let (out, act) = upsert_channel(&cfg, "feishu-bot", &new_block);
+    let (out, act) = upsert_channel(&cfg, "feishu-bot", &new_block).unwrap();
     assert_eq!(act, "replaced");
     assert!(out.contains("cli_b") && !out.contains("cli_a"));
     assert!(out.starts_with("# head\n[agent]\ndefault_model = \"m\"\n"));
@@ -68,41 +68,168 @@ fn upsert_replaces_same_name_preserving_rest() {
 }
 
 #[test]
+fn upsert_preserves_manual_fields_and_comments_in_channel() {
+    let cfg = "# head\n[[channels]]\nname = \"feishu-bot\"\nenabled = true\nallowed_users = [\"ou_a\", \"ou_b\"] # keep users\n# why this user is here\nreply_in_thread = true\n\n[channels.platform]\ntype = \"feishu\"\napp_id = \"cli_old\" # app comment\napp_secret = \"sec_old\"\n\n[channels.observability]\nenabled = true\n\n[tasks]\nx = 1\n";
+    let (out, act) = upsert_channel(cfg, "feishu-bot", BLOCK).unwrap();
+    assert_eq!(act, "replaced");
+    assert!(out.contains("allowed_users = [\"ou_a\", \"ou_b\"] # keep users"));
+    assert!(out.contains("# why this user is here"));
+    assert!(out.contains("reply_in_thread = true"));
+    assert!(out.contains("app_id = \"cli_a\" # app comment"));
+    assert!(out.contains("app_secret = \"sec_a\""));
+    assert!(out.contains("[channels.observability]\nenabled = true"));
+    assert!(out.contains("[tasks]\nx = 1"));
+    // admin_users 并集：不丢已有 admin，补入新 admin
+    let cfg2 = cfg.replace(
+        "enabled = true\nallowed_users",
+        "admin_users = [\"ou_admin0\"]\nenabled = true\nallowed_users",
+    );
+    let (out2, _) = upsert_channel(&cfg2, "feishu-bot", BLOCK).unwrap();
+    assert!(out2.contains("ou_admin0") && out2.contains("ou_x"));
+    let v: toml::Value = toml::from_str(&out2).unwrap();
+    assert_eq!(v["channels"][0]["admin_users"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn upsert_platform_type_change_replaces_platform_subtable_only() {
+    let cfg = "[[channels]]\nname = \"bot\"\nenabled = false\nallowed_users = [\"ou_a\"]\n\n[channels.platform]\ntype = \"telegram\"\ntoken = \"tg-token\"\n";
+    let block = "[[channels]]\nname = \"bot\"\nenabled = true\n\n[channels.platform]\ntype = \"feishu\"\napp_id = \"cli_a\"\napp_secret = \"sec_a\"\n";
+    let (out, act) = upsert_channel(cfg, "bot", block).unwrap();
+    assert_eq!(act, "replaced");
+    assert!(out.contains("allowed_users = [\"ou_a\"]"));
+    assert!(!out.contains("tg-token"));
+    let v: toml::Value = toml::from_str(&out).unwrap();
+    assert_eq!(v["channels"][0]["enabled"].as_bool(), Some(true));
+    assert_eq!(
+        v["channels"][0]["platform"]["type"].as_str(),
+        Some("feishu")
+    );
+}
+
+#[test]
 fn upsert_idempotent() {
-    let (once, _) = upsert_channel("", "feishu-bot", BLOCK);
-    let (twice, act) = upsert_channel(&once, "feishu-bot", BLOCK);
+    let (once, _) = upsert_channel("", "feishu-bot", BLOCK).unwrap();
+    let (twice, act) = upsert_channel(&once, "feishu-bot", BLOCK).unwrap();
     assert_eq!(once, twice);
     assert_eq!(act, "replaced");
 }
 
 #[test]
 fn upsert_different_name_appends() {
-    let (once, _) = upsert_channel("", "feishu-bot", BLOCK);
-    let other = BLOCK.replace("feishu-bot", "feishu-2");
-    let (out, act) = upsert_channel(&once, "feishu-2", &other);
+    let (once, _) = upsert_channel("", "feishu-bot", BLOCK).unwrap();
+    let other = BLOCK
+        .replace("feishu-bot", "feishu-2")
+        .replace("cli_a", "cli_c")
+        .replace("sec_a", "sec_c");
+    let (out, act) = upsert_channel(&once, "feishu-2", &other).unwrap();
     assert_eq!(act, "appended");
-    assert!(out.contains("feishu-bot") && out.contains("feishu-2"));
+    let cfg: crate::config::Config = toml::from_str(&out).unwrap();
+    assert_eq!(cfg.channels.len(), 2);
+    assert_eq!(cfg.channels[0].name, "feishu-bot");
+    assert_eq!(cfg.channels[1].name, "feishu-2");
+    let crate::channels::PlatformConfig::Feishu { app_id: id0, .. } = &cfg.channels[0].platform
+    else {
+        panic!("expected feishu channel 0");
+    };
+    let crate::channels::PlatformConfig::Feishu { app_id: id1, .. } = &cfg.channels[1].platform
+    else {
+        panic!("expected feishu channel 1");
+    };
+    assert_eq!(id0, "cli_a");
+    assert_eq!(id1, "cli_c");
 }
 
 #[test]
-fn find_channel_blocks_edge_cases() {
-    // 块在文件首、无尾换行
-    let text = "[[channels]]\nname = \"a\"\nenabled = true";
-    let blocks = find_channel_blocks(text);
-    assert_eq!(blocks.len(), 1);
-    assert_eq!(blocks[0].2.as_deref(), Some("a"));
-
-    // 无尾换行时替换不吞内容
-    let (out, act) = upsert_channel(text, "a", "[[channels]]\nname = \"a\"\nenabled = false\n");
+fn upsert_adding_platform_subtable_to_middle_channel_does_not_leak_into_next() {
+    // A 起初没有 platform（中间通道新增子表是最容易串位的位置），B 在 A 之后。
+    let base = "[[channels]]\nname = \"a\"\nenabled = true\n\n[[channels]]\nname = \"b\"\nenabled = true\n[channels.platform]\ntype = \"feishu\"\napp_id = \"cli_b\"\napp_secret = \"sec_b\"\n";
+    let block_b = BLOCK.replace("feishu-bot", "a").replace("cli_a", "cli_a2");
+    let (out, act) = upsert_channel(base, "a", &block_b).unwrap();
     assert_eq!(act, "replaced");
-    assert!(out.contains("enabled = false") && !out.contains("enabled = true"));
+    let doc: toml_edit::DocumentMut = out.parse().unwrap();
+    let arr = doc["channels"].as_array_of_tables().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(
+        arr.get(0).unwrap()["platform"]["app_id"].as_str(),
+        Some("cli_a2")
+    );
+    assert_eq!(
+        arr.get(1).unwrap()["platform"]["app_id"].as_str(),
+        Some("cli_b")
+    );
+    // 全文只允许出现两个 platform 表头，且各归各的通道
+    assert_eq!(out.matches("[channels.platform]").count(), 2);
+}
 
-    // 前置无 name 的块 + 命名块，替换只动命名块
-    let text = "[[channels]]\nenabled = true\n\n[[channels]]\nname = \"b\"\nenabled = true\n";
-    let blocks = find_channel_blocks(text);
-    assert_eq!(blocks.len(), 2);
-    assert_eq!(blocks[0].2, None);
-    assert_eq!(blocks[1].2.as_deref(), Some("b"));
+#[test]
+fn upsert_inline_weixin_platform_preserves_base_url_and_account_id() {
+    // 手写内联 platform 的 weixin 通道：同类型合并须保留服务端下发的 base_url/account_id，
+    // 也不能把内联表改写成 [channels.platform] 导致与原内联键冲突。
+    let base = "[[channels]]\nname = \"weixin\"\nenabled = true\nplatform = { type = \"weixin\", bot_token = \"tok_old\", base_url = \"https://ilink.example.com\", account_id = \"bot1\" } # manual\n";
+    let new_block = "[[channels]]\nname = \"weixin\"\nenabled = true\n[channels.platform]\ntype = \"weixin\"\nbot_token = \"tok_new\"\n";
+    let (out, act) = upsert_channel(base, "weixin", new_block).unwrap();
+    assert_eq!(act, "replaced");
+    assert!(!out.contains("[channels.platform]"), "{out}");
+    let cfg: crate::config::Config = toml::from_str(&out).unwrap();
+    assert_eq!(cfg.channels.len(), 1);
+    let crate::channels::PlatformConfig::Weixin {
+        bot_token,
+        base_url,
+        account_id,
+    } = &cfg.channels[0].platform
+    else {
+        panic!("expected weixin channel");
+    };
+    assert_eq!(bot_token, "tok_new");
+    assert_eq!(base_url.as_deref(), Some("https://ilink.example.com"));
+    assert_eq!(account_id.as_deref(), Some("bot1"));
+
+    // 异类型替换内联 platform：清掉旧平台专属键且不产生孤立表
+    let feishu_block = BLOCK.replace("feishu-bot", "weixin");
+    let (out2, _) = upsert_channel(base, "weixin", &feishu_block).unwrap();
+    let cfg2: crate::config::Config = toml::from_str(&out2).unwrap();
+    let crate::channels::PlatformConfig::Feishu { app_id, .. } = &cfg2.channels[0].platform else {
+        panic!("expected feishu channel");
+    };
+    assert_eq!(app_id, "cli_a");
+    assert!(!out2.contains("base_url"), "{out2}");
+}
+
+#[test]
+fn upsert_handles_empty_channels_array_field() {
+    let cfg = "channels = []\n[agent]\ndefault_model = \"m\"\n";
+    let (out, act) = upsert_channel(cfg, "feishu-bot", BLOCK).unwrap();
+    assert_eq!(act, "appended");
+    let parsed: crate::config::Config = toml::from_str(&out).unwrap();
+    assert_eq!(parsed.channels.len(), 1);
+    assert_eq!(parsed.agent.default_model, "m");
+}
+
+#[test]
+fn upsert_edge_cases_no_trailing_newline_and_unnamed_block() {
+    let text = "[[channels]]\nname = \"a\"\nenabled = true";
+    let (out, act) =
+        upsert_channel(text, "a", "[[channels]]\nname = \"a\"\nenabled = false\n").unwrap();
+    assert_eq!(act, "replaced");
+    let v: toml::Value = toml::from_str(&out).unwrap();
+    assert_eq!(v["channels"][0]["enabled"].as_bool(), Some(false));
+
+    let text = "[[channels]]\nenabled = true\n\n[[channels]]\nname = \"b\"\nenabled = true";
+    let (out, act) =
+        upsert_channel(text, "b", "[[channels]]\nname = \"b\"\nenabled = false\n").unwrap();
+    assert_eq!(act, "replaced");
+    let v: toml::Value = toml::from_str(&out).unwrap();
+    let chans = v["channels"].as_array().unwrap();
+    assert_eq!(chans.len(), 2);
+    assert_eq!(chans[0]["enabled"].as_bool(), Some(true));
+    assert_eq!(chans[1]["enabled"].as_bool(), Some(false));
+
+    // 非空且无换行的前置配置追加后仍是合法 TOML
+    let (out, act) = upsert_channel("[agent]\ndefault_model = \"m\"", "a", BLOCK).unwrap();
+    assert_eq!(act, "appended");
+    let cfg: crate::config::Config = toml::from_str(&out).unwrap();
+    assert_eq!(cfg.channels.len(), 1);
+    assert_eq!(cfg.agent.default_model, "m");
 }
 
 // ── 平台与域名 ─────────────────────────────────────────────────────
@@ -302,7 +429,8 @@ fn apply_credentials_writes_and_replaces() {
     assert_eq!(act, "replaced");
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("cli_y") && !text.contains("cli_x"));
-    assert!(!text.contains("admin_users"));
+    // 本次绑定未涉及的手配字段保留不丢
+    assert!(text.contains("admin_users = [\"ou_owner\"]"));
 
     std::fs::remove_dir_all(&dir).ok();
 }

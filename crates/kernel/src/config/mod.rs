@@ -516,6 +516,11 @@ impl Config {
             .iter()
             .any(|m| m.name == self.agent.default_model)
         {
+            tracing::warn!(
+                "default_model '{}' not found in [[models]]; falling back to '{}'",
+                self.agent.default_model,
+                self.models[0].name
+            );
             self.agent.default_model = self.models[0].name.clone();
         }
     }

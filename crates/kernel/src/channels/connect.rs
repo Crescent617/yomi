@@ -833,9 +833,9 @@ pub fn apply_credentials(
     apply_platform_block(config_path, channel_name, &block)
 }
 
-/// 把一段已渲染好的 `[[channels]]` 块写进配置（同名原位替换），其余内容
-/// 与注释逐字节保留，写前留 `<配置文件名>.bak` 备份。凭据字段每个平台不一样，
-/// 渲染交给调用方，落盘这一段共用。
+/// 把一段已渲染好的 `[[channels]]` 块写进配置（同名原位合并凭据与本次字段，
+/// 保留白名单等其余键、子表与注释；`platform.type` 变更时整段替换 platform
+/// 子表；`admin_users` 取并集），写前留 `<配置文件名>.bak` 备份。
 pub fn apply_platform_block(
     config_path: &std::path::Path,
     channel_name: &str,
@@ -853,7 +853,7 @@ pub fn apply_platform_block(
             )))
         }
     };
-    let (new_text, action) = upsert_channel(&text, channel_name, block);
+    let (new_text, action) = upsert_channel(&text, channel_name, block)?;
     // 备份是安全网不是硬门槛：失败（如只读目录）只告警不阻断——
     // 真正的写入仍走 atomic_write，不会撕裂。
     let backup = backup_path(config_path);
@@ -926,78 +926,174 @@ fn render_channel_block(
     out
 }
 
-/// 返回 `[(start_line, end_line, name)]`，end 为开区间。块从 `[[channels]]`
-/// 行开始，到下一个顶层表头结束；`[channels.*]` 子表归属当前块。
-fn find_channel_blocks(text: &str) -> Vec<(usize, usize, Option<String>)> {
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let mut blocks = Vec::new();
-    let mut start: Option<usize> = None;
-    for (i, line) in lines.iter().enumerate() {
-        let s = line.trim();
-        if s == CHANNELS_HEADER {
-            if let Some(st) = start {
-                blocks.push((st, i, block_name(&lines[st..i])));
-            }
-            start = Some(i);
-        } else if start.is_some() && is_header(s) && !s.starts_with("[channels.") {
-            let st = start.unwrap();
-            blocks.push((st, i, block_name(&lines[st..i])));
-            start = None;
-        }
-    }
-    if let Some(st) = start {
-        blocks.push((st, lines.len(), block_name(&lines[st..])));
-    }
-    blocks
-}
-
-fn is_header(s: &str) -> bool {
-    s.starts_with('[') && !s.starts_with('#')
-}
-
-fn block_name(block_lines: &[&str]) -> Option<String> {
-    for line in block_lines {
-        let s = line.trim();
-        if s.starts_with('[') {
-            continue;
-        }
-        if let Some(rest) = s.strip_prefix("name") {
-            let rest = rest.trim_start();
-            if let Some(rest) = rest.strip_prefix('=') {
-                let rest = rest.trim();
-                if rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2 {
-                    return Some(rest[1..rest.len() - 1].to_string());
-                }
-            }
-        }
-    }
-    None
-}
-
 /// 返回 (新文本, 动作)。动作 ∈ {"replaced", "appended"}。
-fn upsert_channel(text: &str, name: &str, new_block: &str) -> (String, &'static str) {
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    for (start, end, bname) in find_channel_blocks(text) {
-        if bname.as_deref() == Some(name) {
-            let mut out = String::new();
-            for l in &lines[..start] {
-                out.push_str(l);
+/// 同名块只合并本次字段，保留手写白名单等其余键、子表与注释。
+fn upsert_channel(text: &str, name: &str, new_block: &str) -> Result<(String, &'static str)> {
+    let mut doc = text
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| KernelError::Config(format!("parse config TOML: {e}")))?;
+    let block_doc = new_block
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| KernelError::Config(format!("parse channel block TOML: {e}")))?;
+    let new_table = block_doc
+        .get("channels")
+        .and_then(toml_edit::Item::as_array_of_tables)
+        .and_then(|a| a.get(0))
+        .ok_or_else(|| KernelError::Config("channel block missing [[channels]]".into()))?;
+
+    let mut action = "appended";
+    enum ChannelsShape {
+        Missing,
+        EmptyArray,
+        ArrayOfTables,
+        Other,
+    }
+    let shape = match doc.as_table().get("channels") {
+        None => ChannelsShape::Missing,
+        Some(item) if item.as_array_of_tables().is_some() => ChannelsShape::ArrayOfTables,
+        Some(item) if item.as_array().is_some_and(toml_edit::Array::is_empty) => {
+            ChannelsShape::EmptyArray
+        }
+        Some(_) => ChannelsShape::Other,
+    };
+
+    match shape {
+        ChannelsShape::ArrayOfTables => {
+            let arr = doc
+                .as_table_mut()
+                .get_mut("channels")
+                .and_then(toml_edit::Item::as_array_of_tables_mut)
+                .expect("checked above");
+            let pos = arr
+                .iter()
+                .position(|t| t.get("name").and_then(toml_edit::Item::as_str) == Some(name));
+            if let Some(idx) = pos {
+                let existing = arr.get_mut(idx).expect("index from position");
+                merge_channel_table(existing, new_table);
+                action = "replaced";
+            } else {
+                arr.push(new_table.clone());
             }
-            out.push_str(new_block);
-            for l in &lines[end..] {
-                out.push_str(l);
-            }
-            return (out, "replaced");
+        }
+        ChannelsShape::Missing | ChannelsShape::EmptyArray => {
+            let mut arr = toml_edit::ArrayOfTables::new();
+            arr.push(new_table.clone());
+            doc.as_table_mut()
+                .insert("channels", toml_edit::Item::ArrayOfTables(arr));
+        }
+        ChannelsShape::Other => {
+            return Err(KernelError::Config(
+                "config 'channels' is not an array of tables".into(),
+            ));
         }
     }
-    let sep = if text.is_empty() || text.ends_with("\n\n") {
-        ""
-    } else if text.ends_with('\n') {
-        "\n"
-    } else {
-        "\n\n"
+    renumber_table_positions(&mut doc);
+    Ok((doc.to_string(), action))
+}
+
+fn merge_channel_table(existing: &mut toml_edit::Table, new_table: &toml_edit::Table) {
+    for (key, item) in new_table.iter() {
+        match key {
+            "name" => {}
+            "admin_users" => merge_admin_users(existing, item),
+            "platform" => merge_platform_item(existing, item),
+            _ => set_item_preserving_decor(existing, key, item),
+        }
+    }
+}
+
+fn merge_admin_users(existing: &mut toml_edit::Table, new_item: &toml_edit::Item) {
+    let Some(new_arr) = new_item.as_array() else {
+        set_item_preserving_decor(existing, "admin_users", new_item);
+        return;
     };
-    (format!("{text}{sep}{new_block}"), "appended")
+    if let Some(arr) = existing
+        .get_mut("admin_users")
+        .and_then(toml_edit::Item::as_array_mut)
+    {
+        for val in new_arr.iter() {
+            let Some(s) = val.as_str() else { continue };
+            if !arr.iter().any(|v| v.as_str() == Some(s)) {
+                arr.push(s);
+            }
+        }
+    } else {
+        existing.insert("admin_users", new_item.clone());
+    }
+}
+
+fn merge_platform_item(existing: &mut toml_edit::Table, new_item: &toml_edit::Item) {
+    let Some(new_plat) = new_item.as_table_like() else {
+        set_item_preserving_decor(existing, "platform", new_item);
+        return;
+    };
+    let new_type = new_plat.get("type").and_then(toml_edit::Item::as_str);
+    match existing
+        .get_mut("platform")
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        Some(plat) if plat.get("type").and_then(toml_edit::Item::as_str) == new_type => {
+            for (key, item) in new_plat.iter() {
+                set_item_preserving_decor(plat, key, item);
+            }
+        }
+        // 换平台类型：复用原表/内联表容器以保留表头 decor（与内联形式），只清掉旧平台键
+        Some(old) => {
+            old.clear();
+            for (key, item) in new_plat.iter() {
+                old.insert(key, item.clone());
+            }
+        }
+        None => {
+            let mut t = toml_edit::Table::new();
+            for (key, item) in new_plat.iter() {
+                t.insert(key, item.clone());
+            }
+            existing.insert("platform", toml_edit::Item::Table(t));
+        }
+    }
+}
+
+/// `toml_edit` 编码时按 `Table::position` 全局排序输出所有表；clone/新建的子表带着源文档或默认的
+/// position，不重排会被排到别的 `[[channels]]` 后面（例如 A 通道多出 B 的 platform）。
+/// 按文档结构顺序（先父表后子表）统一重编号一次，调用方无需各自维护位置。
+fn renumber_table_positions(doc: &mut toml_edit::DocumentMut) {
+    fn table(t: &mut toml_edit::Table, next: &mut isize) {
+        t.set_position(Some(*next));
+        *next += 1;
+        for (_, child) in t.iter_mut() {
+            item(child, next);
+        }
+    }
+    fn item(it: &mut toml_edit::Item, next: &mut isize) {
+        if let Some(t) = it.as_table_mut() {
+            table(t, next);
+        } else if let Some(aot) = it.as_array_of_tables_mut() {
+            for t in aot.iter_mut() {
+                table(t, next);
+            }
+        }
+    }
+    let mut next = 0;
+    for (_, it) in doc.iter_mut() {
+        item(it, &mut next);
+    }
+}
+
+fn set_item_preserving_decor(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    item: &toml_edit::Item,
+) {
+    if let Some(existing) = table.get_mut(key) {
+        if let (Some(old_v), Some(new_v)) = (existing.as_value(), item.as_value()) {
+            let mut nv = new_v.clone();
+            *nv.decor_mut() = old_v.decor().clone();
+            *existing = toml_edit::Item::Value(nv);
+            return;
+        }
+    }
+    table.insert(key, item.clone());
 }
 
 async fn http_call(

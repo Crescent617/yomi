@@ -10,7 +10,7 @@
 | --- | --- |
 | `yomi config show` | 打印生效配置（含默认值） |
 | `yomi config get <key>` | 读单值（如 `agent.default_model`）；不存在 exit 1 |
-| `yomi config set <key> <value>` | 写值（如 `env.SEARXNG_URL`） |
+| `yomi config set <key> <value>` | 原地写值并保留注释与排版（如 `env.SEARXNG_URL`；数组用数字下标如 `models.0.max_tokens`） |
 | `yomi config schema` | 打印 JSON Schema（代码生成） |
 | `yomi daemon config` | 盘上与运行中差异、须重启项、reload/解析失败原因 |
 

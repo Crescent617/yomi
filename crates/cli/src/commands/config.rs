@@ -32,17 +32,18 @@ pub fn get(global: &GlobalArgs, key: &str) -> Result<()> {
 
 pub fn set(global: &GlobalArgs, key: &str, value: String) -> Result<()> {
     let config_path = config_path(global);
-    let mut config: toml::Table = if config_path.exists() {
-        let content = std::fs::read_to_string(&config_path)?;
-        content.parse().context("Invalid config TOML")?
+    let content = if config_path.exists() {
+        std::fs::read_to_string(&config_path)?
     } else {
-        toml::Table::new()
+        String::new()
     };
+    let mut doc = content
+        .parse::<toml_edit::DocumentMut>()
+        .context("Invalid config TOML")?;
 
-    set_nested_value(&mut config, key, value)?;
+    set_nested_value(&mut doc, key, &value)?;
 
-    let content = toml::to_string_pretty(&config)?;
-    kernel::config::Config::set_kernel_config_at(&config_path, &content)?;
+    kernel::config::Config::set_kernel_config_at(&config_path, &doc.to_string())?;
     println!("Config saved to {}", config_path.display());
     Ok(())
 }

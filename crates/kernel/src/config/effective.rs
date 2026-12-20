@@ -54,14 +54,6 @@ pub async fn derive(config: &Config) -> Snapshot {
         .iter()
         .map(|model| (model.name.clone(), model.clone()))
         .collect();
-    if !models.contains_key(&agent.default_model) {
-        tracing::warn!(
-            "default_model '{}' not found in models; sessions without a valid \
-             model_key will fail to resolve a model",
-            agent.default_model
-        );
-    }
-
     Snapshot {
         file: config.clone(),
         agent,

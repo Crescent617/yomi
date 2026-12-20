@@ -674,8 +674,9 @@ impl AgentShared {
         &self,
         session_id: &crate::types::SessionId,
     ) -> Result<(Arc<dyn crate::provider::Provider>, Arc<ModelConfig>), AgentError> {
-        let models = self.models_map();
-        let default_model = self.default_model_name();
+        let snapshot = self.snapshot();
+        let models = Arc::clone(&snapshot.models);
+        let default_model = snapshot.agent.default_model.clone();
         let (stored_key, ctx_override) = match &self.session_store {
             Some(store) => match store.get(session_id).await {
                 Ok(info) => info.map_or((None, None), |i| {
