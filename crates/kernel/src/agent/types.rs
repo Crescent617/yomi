@@ -430,17 +430,10 @@ pub struct AgentShared {
     pub event_bus: Option<Arc<crate::comms::EventBus>>,
     /// Runtime tracker for asynchronous background work grouped by session.
     pub background_tasks: Arc<BgTaskTracker>,
-    /// subagent 完成回信的所有权声明（2026-08-21 follow-up 回信蒸发事
-    /// 故的根治）：`run_subagent`（sync/async 必经）启动时插入，表示
-    /// "该 session 下一次 `Stopped` 的回信归既有路径（sync `ToolOutput`
-    /// / async 完成 steer）"；conductor 的 `Stopped` 分支原子消费——
-    /// 命中则跳过，未命中（post-completion follow-up、daemon 重启恢
-    /// 复的无主完成）则把最终答案转运给 parent。sync 遇用户 steer 转后台
-    /// 的正常完成由 continuation 自己回投 steer（claim 仍归 conductor 消费
-    /// 跳过 orphan 转运）；父轮取消时 continuation 退出并保留 claim，抑制
-    /// 本次回信（结果不回投，避免 /stop 后回信重唤醒父会话）。插入/消费正
-    /// 常平衡；永不停止的 subagent 会残留一条，最坏后果是下一次完成被误跳
-    /// 过一次转运（下下次自愈），不做清理。
+    /// 回信所有权标记：`run_subagent` 插入，conductor `Stopped` 臂原子消费并跳过转运。
+    /// 未命中（follow-up、重启恢复的无主完成）才由 conductor 转运给 parent。
+    /// 转后台续跑回投、父轮取消退出均保留 claim 给 conductor 消费（后者抑制回信）。
+    /// 若 `Stopped` 丢失或子代理不停，残留 claim 会吞掉下一次无主回信且不补发。
     pub subagent_claims: Arc<dashmap::DashSet<crate::types::SessionId>>,
     /// 会话持久化 worker 池（2026-08-22 洪峰丢回复根治）：conductor
     /// 的 `MessageAdded`/`MessageReplaced` 落盘出口——慢 IO 写（生产

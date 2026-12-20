@@ -30,11 +30,21 @@ pub struct BgTaskTracker {
     counts: dashmap::DashMap<(SessionId, BackgroundTaskKind), usize>,
     shell_tasks: dashmap::DashMap<String, BackgroundShellTask>,
     notification_bus: OnceLock<Arc<NotificationBus>>,
+    shutting_down: std::sync::atomic::AtomicBool,
 }
 
 impl BgTaskTracker {
     pub fn set_notification_bus(&self, notification_bus: Arc<NotificationBus>) {
         let _ = self.notification_bus.set(notification_bus);
+    }
+
+    pub(crate) fn mark_shutting_down(&self) {
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn start(self: &Arc<Self>, session_id: SessionId, kind: BackgroundTaskKind) -> BgTaskGuard {
@@ -124,6 +134,12 @@ pub struct BgTaskGuard {
     session_id: SessionId,
     kind: BackgroundTaskKind,
     task_id: Option<String>,
+}
+
+impl BgTaskGuard {
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.tracker.is_shutting_down()
+    }
 }
 
 impl Drop for BgTaskGuard {

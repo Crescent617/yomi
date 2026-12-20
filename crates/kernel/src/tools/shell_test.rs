@@ -584,6 +584,67 @@ async fn finish_sync_deletes_log_only_when_not_truncated() {
     );
 }
 
+#[tokio::test]
+async fn publish_run_result_keeps_log_when_shutting_down() {
+    use crate::agent::{BackgroundShellTask, BackgroundTaskKind, BgTaskTracker};
+    use crate::comms::InputBus;
+    use crate::types::SessionId;
+    use std::sync::Arc;
+
+    for shutting_down in [false, true] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = dir.path().join("output.log");
+        tokio::fs::write(&log, "short output\n").await.unwrap();
+
+        let tracker = Arc::new(BgTaskTracker::default());
+        let session_id = SessionId::from("sess_bg".to_string());
+        let task_id = format!("sh_test_{shutting_down}");
+        let guard = tracker.start_shell(BackgroundShellTask {
+            task_id: task_id.clone(),
+            session_id: session_id.clone(),
+            pid: 12345,
+            command: "echo short output".to_string(),
+            output_path: log.to_string_lossy().to_string(),
+            started_at: chrono::Utc::now(),
+        });
+        if shutting_down {
+            tracker.mark_shutting_down();
+        }
+        let done_handle = tokio::spawn(async { Ok(done(0)) });
+        ShellTool::publish_run_result(
+            InputBus::new(),
+            session_id.clone(),
+            super::ShellRun {
+                task_id,
+                pid: 12345,
+                output_path: log.clone(),
+                done: done_handle,
+            },
+            dir.path().to_path_buf(),
+            16_000,
+            guard,
+        )
+        .await;
+
+        assert_eq!(
+            log.exists(),
+            shutting_down,
+            "log retention mismatch for shutting_down={shutting_down}"
+        );
+        if shutting_down {
+            assert_eq!(
+                tokio::fs::read_to_string(&log).await.unwrap(),
+                "short output\n"
+            );
+        }
+        assert_eq!(
+            tracker.count(&session_id, BackgroundTaskKind::Shell),
+            0,
+            "guard must be dropped after publishing"
+        );
+    }
+}
+
 /// 结局口径：被信号打死算错误（OOM / 外部 kill），普通非零退出不算。
 #[test]
 fn run_outcome_error_semantics() {

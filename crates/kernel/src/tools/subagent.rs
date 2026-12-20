@@ -22,7 +22,7 @@ pub struct SubagentTool {
     input_bus: Arc<InputBus>,
     /// Parent session ID for task store sharing
     parent_session_id: SessionId,
-    /// 会话收件箱（仅 sync 等用户 steer 用；旁问等不执行工具的注册传 None）。
+    /// 会话收件箱（sync 等用户 steer 用；旁问只组装声明不执行工具，传 None）。
     mailbox: Option<std::sync::Arc<crate::comms::Mailbox>>,
 }
 
@@ -322,7 +322,7 @@ impl SubagentTool {
         }
     }
 
-    /// sync 等待：子代理先完成则直接返回结果；用户 steer 先到则移交后台继续跑
+    /// sync 执行：用户 steer 先到则移交后台续跑（无 mailbox 时纯等待）。
     async fn exec_sync(
         &self,
         params: RunSubagentParams,
@@ -338,7 +338,7 @@ impl SubagentTool {
             return sync_output(self.run_subagent(params).await);
         };
 
-        // async move 自持 tool 使 future 为 'static，才能原样移交 spawn 续跑而不重发 prompt
+        // async move 自持 tool 使 future 'static，移交 spawn 续跑而不重发 prompt
         let tool = self.clone();
         let mut run = Box::pin(async move { tool.run_subagent(params).await });
         let turn_origin = ctx.turn_origin.clone();
@@ -353,7 +353,7 @@ impl SubagentTool {
                 let this = self.clone();
                 let sid = session_id.clone();
                 let desc_for_task = description.to_string();
-                // None 时给一个永不取消的新 token，统一走同一 select!
+                // None 用新 token（永不取消），复用同一 select!
                 let cancel = ctx.cancel_token.clone().unwrap_or_default();
                 tokio::spawn(async move {
                     let result = tokio::select! {
@@ -367,9 +367,7 @@ impl SubagentTool {
                 ToolOutput::text(agent_prefix(
                     session_id,
                     format!(
-                        "Subagent '{description}' moved to background because a user message arrived. \
-                         It is still running — handle the user's message now, and do not sleep, poll, or \
-                         re-launch this subagent. Its result will be sent automatically when complete."
+                        "Subagent '{description}' moved to background on a user steer. Handle the user's message now — do not sleep, poll, or re-launch. Its result will be sent automatically when complete."
                     ),
                 ))
             }
@@ -394,7 +392,7 @@ impl Tool for SubagentTool {
 
 ## Execution Mode
 - Defaults to async (`wait_for_completion: false`): returns an agent ID immediately; result is delivered on completion. Coordinate via `post_message`.
-- Pass `wait_for_completion: true` only when you must wait for the result. If a user message arrives while you are waiting, the subagent keeps running in the background, this call returns a handoff note immediately so you can reply to the user, and the subagent's result is later delivered to you as a steer message.
+- Pass `wait_for_completion: true` only when you must wait for the result.
 
 ## When NOT to Use
 - Read a specific file → use read tool
@@ -435,12 +433,12 @@ Brief the agent like a smart colleague who just walked in — it has no context.
                 },
                 "wait_for_completion": {
                     "type": "boolean",
-                    "description": "Wait for the subagent to finish before returning (default: false). When true, an arriving user message switches the wait to background and delivers the result later as a steer message",
+                    "description": "Wait for the subagent to finish (default: false). A user steer during the wait moves it to background and its result later arrives as a steer",
                     "default": false
                 },
                 "template": {
                     "type": "string",
-                    "description": "Optional role template name (builtin: planner/verifier/explorer, or a name under ~/.yomi/agents/ or .yomi/agents/ — convention详见工具描述). Omit or pass an empty string to spawn without a role."
+                    "description": "Optional role template name (builtin: planner/verifier/explorer, or a name under ~/.yomi/agents/ or .yomi/agents/ — see tool description for conventions). Omit or pass an empty string to spawn without a role."
                 },
                 "model": {
                     "type": "string",

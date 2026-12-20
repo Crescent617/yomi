@@ -59,3 +59,16 @@ fn shell_task_details_are_removed_with_guard() {
     assert!(tracker.shell_tasks().is_empty());
     assert_eq!(tracker.count(&session, BackgroundTaskKind::Shell), 0);
 }
+
+#[test]
+fn shutting_down_flag_is_visible_to_guards() {
+    let tracker = Arc::new(BgTaskTracker::default());
+    assert!(!tracker.is_shutting_down());
+
+    let guard = tracker.start(SessionId::from("session"), BackgroundTaskKind::Shell);
+    assert!(!guard.is_shutting_down());
+
+    tracker.mark_shutting_down();
+    assert!(tracker.is_shutting_down());
+    assert!(guard.is_shutting_down());
+}

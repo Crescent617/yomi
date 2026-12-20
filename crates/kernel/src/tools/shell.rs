@@ -417,7 +417,8 @@ impl ShellTool {
 
         // 与 sync 同一口径：结果没被截断就不留日志（可能含敏感输出）。
         // 「没截断」按最终渲染判断——正文读全了但排版放不下时日志还得留。
-        if !cut && !keep_log {
+        // 停机时保留日志供中断说明里的 log= 查证。
+        if !tracker_guard.is_shutting_down() && !cut && !keep_log {
             let _ = tokio::fs::remove_file(&output_path).await;
         }
 

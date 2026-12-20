@@ -45,6 +45,19 @@ async fn schema_does_not_accept_agent_id() {
         schema["properties"]["wait_for_completion"]["default"],
         serde_json::json!(false)
     );
+    let desc = tool.desc();
+    let wait_desc = schema["properties"]["wait_for_completion"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(wait_desc.contains("user steer"), "{wait_desc}");
+    assert!(wait_desc.contains("moves it to background"), "{wait_desc}");
+    assert!(!desc.contains("user message arrives"), "{desc}");
+    assert!(!desc.contains("handoff note"), "{desc}");
+    assert!(!wait_desc.contains("arriving user message"), "{wait_desc}");
+    assert!(!schema["properties"]["template"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("详见"));
 }
 
 #[tokio::test]
@@ -1447,8 +1460,12 @@ async fn sync_hands_off_on_user_steer_and_delivers_result_as_steer() {
         .unwrap();
     assert!(!out.is_error, "handoff is not a tool error: {out:?}");
     let text = output_text(&out);
-    assert!(text.contains("moved to background"), "{text}");
+    assert!(
+        text.contains("moved to background on a user steer"),
+        "{text}"
+    );
     assert!(text.contains(&sub_sid.to_string()), "{text}");
+    assert!(!text.contains("user message arrived"), "{text}");
     assert!(
         !text.contains("end your current turn immediately"),
         "steer handoff must not tell model to end turn blindly: {text}"
@@ -1677,7 +1694,7 @@ async fn sync_handoff_parent_cancel_keeps_claim_and_sends_no_steer() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn sync_handoff_continuation_cancel_beats_ready_result() {
-    // 不加 biased 时 select! 随机选臂：跑 32 轮使随机蒙对取消臂的概率降至 2^-32。
+    // 每轮确定性构造双臂同 ready；无 biased 时 select 随机先 poll 臂，多轮降漏检。
     for _ in 0..32 {
         let (tool, shared, event_bus, input_bus, parent_id) = ho_fixture().await;
         let mut input_sub = input_bus.subscribe_all();
@@ -1700,14 +1717,14 @@ async fn sync_handoff_continuation_cancel_beats_ready_result() {
             .expect("handoff happens")
             .unwrap()
             .unwrap();
-        assert!(output_text(&out).contains("moved to background"));
+        assert!(output_text(&out).contains("moved to background on a user steer"));
 
         // current_thread 下两句同步调用之间不切换任务：shutdown 同步断开订阅端，
         // 使 continuation 下次 poll 时 run（recv 返回 None）与 cancel 同时就绪。
         parent_cancel.cancel();
         event_bus.shutdown();
 
-        // deliver_background_result 先 publish 再 drop guard：tracker 归零后 steer 必已入队。
+        // 若误走结果臂：publish 先于 drop guard，tracker 归零后 steer 必已入队。
         ho_wait_tracker_zero(&shared, &parent_id).await;
         assert!(
             input_sub.is_empty(),

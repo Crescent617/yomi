@@ -194,14 +194,13 @@ impl Mailbox {
         } else {
             self.normal.lock().await.push_back(MailboxEntry::new(input));
         }
-        // 先广播醒所有工具等待者，再留一个 permit 给 idle 等待者
+        // notify_waiters 不留 permit，补一次 notify_one 给尚未注册的等待者兜底
         self.notify.notify_waiters();
         self.notify.notify_one();
     }
 
-    /// 当前轮可消费的用户 steer 是否已在 steer 队列（只 peek 不 pop，不截断：
-    /// 截断会在前 20 条内部 steer 未被拉走时自锁；DuringTurn 拉取已优先挑用户 steer）。
-    pub async fn has_user_steer(&self, current: Option<&InputOrigin>) -> bool {
+    /// 当前轮可消费的用户 steer 是否在队（只 peek 不 pop；截断会在内部 steer 积压时自锁）。
+    pub(crate) async fn has_user_steer(&self, current: Option<&InputOrigin>) -> bool {
         let q = self.steer.lock().await;
         q.iter().any(|entry| {
             matches!(
@@ -215,8 +214,8 @@ impl Mailbox {
         })
     }
 
-    /// 等待当前轮可消费的用户 steer 已在 mailbox（先注册通知再查队列）。
-    pub async fn wait_for_user_steer(&self, current: Option<&InputOrigin>) {
+    /// 等待当前轮可消费的用户 steer（先 enable 通知再查队列，防漏唤醒）。
+    pub(crate) async fn wait_for_user_steer(&self, current: Option<&InputOrigin>) {
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -238,6 +237,7 @@ impl Mailbox {
         self.notify.notify_one();
     }
 
+    #[cfg(test)]
     pub async fn push_steer(&self, content: Vec<ContentBlock>) {
         self.push(AgentInput::steer(content)).await;
     }
@@ -248,8 +248,8 @@ impl Mailbox {
         self.pull_steer(count, SteerMode::StartTurn).await
     }
 
-    /// 轮次进行中：只消费无来源的 steer，以及与当前轮同来源（同任务或同任务
-    /// 通知）的 steer；其他来源的 steer 跳过、留在队列里等空闲独立起轮（不堵队头）。
+    /// 轮次进行中：拉无来源及与当前轮同来源的 steer，异来源跳过留队（不堵队头）；
+    /// 名额内用户触发 steer 优先，批内按原 FIFO 合并。
     pub async fn try_pull_turn_steer(
         &self,
         count: usize,
@@ -300,8 +300,7 @@ impl Mailbox {
                 }
             }
             SteerMode::DuringTurn(current) => {
-                // 跳过异来源继续后扫（不堵队头），用户触发 steer 优先占名额；
-                // 选中后按下标升序合并，正文仍保持原 FIFO 顺序。
+                // 先挑用户 steer 占名额，再挑其余；按下标升序合并保批内 FIFO。
                 for want_user in [true, false] {
                     for (idx, entry) in q.iter().enumerate() {
                         if picked.len() >= count {

@@ -759,9 +759,9 @@ impl Kernel {
     /// 落盘写不被进程退出截断；只需"立即信号"的场景请直接取消
     /// `shutdown` token。
     pub async fn stop(&self) {
-        // 留痕列表在取消任何 turn 之前快照：turn 取消会连带杀掉其后台命令并把任务
-        // 移出 tracker（完成 steer 也随 bus 关闭丢失），停机中途再取会漏掉这批。
-        // 真正发信号杀进程仍用第③步现取的存活列表，避免对已退出进程组重复发信号。
+        self.agent_shared.background_tasks.mark_shutting_down();
+        // 取消 turn 会连带杀后台 shell 并移出 tracker、完成 steer 随关停丢失，故提前快照并与实杀列表取并集。
+        // 杀进程仍用第③步现取列表，避免向已退出进程组重复发信号。
         let shells_for_notes = self.agent_shared.background_tasks.shell_tasks();
         // ① 关入口。
         self.intake.cancel();
@@ -779,7 +779,7 @@ impl Kernel {
         }
         // 并发收：单个任务最坏要走满宽限期（3s），串行 N 个会把停机拖成
         // 3N 秒，而 release_daemon_guard 排在最后、重启进程在等锁。
-        terminate_shell_tasks(live_shells).await;
+        terminate_shell_tasks(live_shells.clone()).await;
         // run 排空后关闭 MCP 连接
         #[cfg(feature = "mcp")]
         self.mcp_manager.shutdown().await;
@@ -796,18 +796,22 @@ impl Kernel {
         {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
+        let mut drain_timed_out = false;
         if let Some(ref pool) = self.agent_shared.persist_pool {
             if tokio::time::timeout(std::time::Duration::from_secs(10), pool.wait_all_idle())
                 .await
                 .is_err()
             {
                 tracing::warn!("persist pool drain timed out on shutdown; tail writes may be lost");
+                drain_timed_out = true;
             }
         }
-        // 全池排空之后再直写中断说明：池内所有 Append/Replace（含 turn 收尾快照、
-        // [interrupted: daemon shutdown]）均已落盘，此后无任何 replace 会把它覆盖。
-        if let Some(store) = self.agent_shared.message_store.as_deref() {
-            persist_stopped_shell_notes(store, shells_for_notes).await;
+        // 排空超时池 worker 可能仍在写同一 jsonl，跳过直写防并发 append。
+        if !drain_timed_out {
+            // 持久化池排空后再直写，避免被池内排队的全量 replace 覆盖。
+            if let Some(store) = self.agent_shared.message_store.as_deref() {
+                persist_stopped_shell_notes(store, shells_for_notes, live_shells).await;
+            }
         }
         self.input_bus.shutdown();
         if let Some(ref bus) = self.agent_shared.event_bus {
@@ -2762,23 +2766,24 @@ fn agent_state_phase(state: AgentState) -> &'static str {
     }
 }
 
-/// 并发按进程组收掉一批后台 shell：单个最坏走满宽限期（3s），串行 N 个会
-/// 拖成 3N 秒。进程恰在「列出来」与「终止」之间退出的，`kill` 报 ESRCH，
-/// 属正常，只记 debug。
-/// 停机收掉后台 shell 后按会话落一条中断说明（`interrupted` 元数据：模型可见、
-/// GUI 渲染分割线、不作为新轮次起点、不唤醒模型）。调用方须保证在
-/// `persist_pool.wait_all_idle()` 之后调用，避免被池内后续全量 `replace` 覆盖。
-/// 直写失败只告警，不拖住停机（与 `mark_interrupted` 的 shutdown 直写同款）。
+/// 按会话直写后台 shell 停机说明（`interrupted` 元数据：续聊可见、不起新轮、不唤醒模型），
+/// 持久化池排空后调用；直写失败只告警，不拖住停机。
 async fn persist_stopped_shell_notes(
     store: &dyn crate::storage::MessageStore,
-    tasks: Vec<crate::agent::BackgroundShellTask>,
+    snapshot_tasks: Vec<crate::agent::BackgroundShellTask>,
+    live_tasks: Vec<crate::agent::BackgroundShellTask>,
 ) {
-    if tasks.is_empty() {
+    let mut by_id: std::collections::BTreeMap<String, crate::agent::BackgroundShellTask> =
+        std::collections::BTreeMap::new();
+    for task in snapshot_tasks.into_iter().chain(live_tasks) {
+        by_id.entry(task.task_id.clone()).or_insert(task);
+    }
+    if by_id.is_empty() {
         return;
     }
     let mut by_session: std::collections::BTreeMap<String, Vec<crate::agent::BackgroundShellTask>> =
         std::collections::BTreeMap::new();
-    for task in tasks {
+    for task in by_id.into_values() {
         by_session
             .entry(task.session_id.0.to_string())
             .or_default()
@@ -2806,24 +2811,30 @@ async fn persist_stopped_shell_notes(
 }
 
 fn format_stopped_shell_note(tasks: &[crate::agent::BackgroundShellTask]) -> String {
-    let items: Vec<String> = tasks
+    let mut sorted: Vec<_> = tasks.iter().collect();
+    sorted.sort_by(|a, b| a.task_id.cmp(&b.task_id));
+    let lines: Vec<String> = sorted
         .iter()
         .map(|t| {
             let cmd = t.command.split_whitespace().collect::<Vec<_>>().join(" ");
             let cmd = crate::utils::strs::truncate_with_suffix(&cmd, 80, "...");
-            format!(
-                "task {} (pid {}, cmd \"{}\") log={}",
-                t.task_id, t.pid, cmd, t.output_path
-            )
+            let mut line = format!("task {} (pid {}, cmd \"{}\")", t.task_id, t.pid, cmd);
+            if std::path::Path::new(&t.output_path).exists() {
+                use std::fmt::Write as _;
+                let _ = write!(line, " log={}", t.output_path);
+            }
+            line
         })
         .collect();
     format!(
-        "[interrupted: daemon shutdown ended {} tracked background shell(s) that were running at shutdown; check log for final output: {}]",
+        "[interrupted: daemon shutdown ({} background shell(s))]\n{}",
         tasks.len(),
-        items.join("; ")
+        lines.join("\n")
     )
 }
 
+/// 并发按进程组收掉一批后台 shell，避免串行走满 3s 宽限拖慢停机；
+/// 终止前已退出的进程组只记 debug。
 async fn terminate_shell_tasks(tasks: Vec<crate::agent::BackgroundShellTask>) {
     let mut handles = Vec::with_capacity(tasks.len());
     for task in tasks {

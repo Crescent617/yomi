@@ -51,7 +51,7 @@ pub enum AgentInput {
     Steer {
         content: Vec<ContentBlock>,
         origin: Option<crate::types::InputOrigin>,
-        /// 用户触发（`send_steer`/排队提升）；内部回信为 false。
+        /// 人类侧触发的 steer（`send_steer`/排队提升）；内部回执 steer 为 false。
         user_initiated: bool,
     },
     /// 按任务定向取消：撤回该任务的排队/待注入信封；`stop_running` 为真且当前
@@ -110,7 +110,7 @@ impl AgentInput {
         }
     }
 
-    /// 用户触发的 steer（人类插话、排队消息手动提升）。
+    /// 构造 `user_initiated = true` 的 steer（`send_steer`/排队提升用）。
     pub fn user_steer(content: Vec<ContentBlock>) -> Self {
         Self::Steer {
             content,

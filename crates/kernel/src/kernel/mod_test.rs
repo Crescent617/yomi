@@ -2998,78 +2998,99 @@ async fn task_notice_turn_skips_task_ledger_and_ignores_cancel_task() {
     kernel.stop().await;
 }
 
+struct ShellNoteMemStore(std::sync::Mutex<Vec<(String, crate::types::Message)>>);
+
+#[async_trait::async_trait]
+impl crate::storage::MessageStore for ShellNoteMemStore {
+    async fn append(&self, sid: &str, msgs: &[crate::types::Message]) -> crate::types::Result<()> {
+        let mut v = self.0.lock().unwrap();
+        for m in msgs {
+            v.push((sid.to_string(), m.clone()));
+        }
+        Ok(())
+    }
+    async fn get(&self, sid: &str) -> crate::types::Result<Vec<crate::types::Message>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(s, _)| s == sid)
+            .map(|(_, m)| m.clone())
+            .collect())
+    }
+    async fn get_inlined(&self, sid: &str) -> crate::types::Result<Vec<crate::types::Message>> {
+        self.get(sid).await
+    }
+    async fn replace(&self, _: &str, _: &[crate::types::Message]) -> crate::types::Result<()> {
+        Ok(())
+    }
+}
+
+fn interrupted_texts(view: &[crate::types::SessionMessage]) -> Vec<String> {
+    view.iter()
+        .filter_map(|m| match m {
+            crate::types::SessionMessage::Interrupted(u) => Some(
+                u.content
+                    .iter()
+                    .filter_map(|b| b.as_text())
+                    .collect::<Vec<_>>()
+                    .join(""),
+            ),
+            _ => None,
+        })
+        .collect()
+}
+
+fn prior_shutdown_marker() -> crate::types::Message {
+    let mut msg = crate::types::Message::user("[interrupted: daemon shutdown]");
+    msg.metadata = Some(std::collections::HashMap::from([(
+        crate::types::INTERRUPTED_META_KEY.to_string(),
+        "true".to_string(),
+    )]));
+    msg
+}
+
 #[tokio::test]
 async fn stopped_shell_notes_persist_per_session_as_interrupted_markers() {
     use crate::storage::MessageStore;
-    use std::sync::Mutex;
 
-    struct MemStore(Mutex<Vec<(String, crate::types::Message)>>);
-    #[async_trait::async_trait]
-    impl MessageStore for MemStore {
-        async fn append(
-            &self,
-            sid: &str,
-            msgs: &[crate::types::Message],
-        ) -> crate::types::Result<()> {
-            let mut v = self.0.lock().unwrap();
-            for m in msgs {
-                v.push((sid.to_string(), m.clone()));
-            }
-            Ok(())
-        }
-        async fn get(&self, sid: &str) -> crate::types::Result<Vec<crate::types::Message>> {
-            Ok(self
-                .0
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(s, _)| s == sid)
-                .map(|(_, m)| m.clone())
-                .collect())
-        }
-        async fn get_inlined(&self, sid: &str) -> crate::types::Result<Vec<crate::types::Message>> {
-            self.get(sid).await
-        }
-        async fn replace(&self, _: &str, _: &[crate::types::Message]) -> crate::types::Result<()> {
-            Ok(())
-        }
+    let dir = tempfile::TempDir::new().unwrap();
+    let log_path = |task_id: &str| dir.path().join(format!("{task_id}.log"));
+    for id in ["sh_1", "sh_2", "sh_3"] {
+        std::fs::write(log_path(id), "log body\n").unwrap();
     }
-
     let mk = |sid: &str, task_id: &str, cmd: &str| crate::agent::BackgroundShellTask {
         task_id: task_id.to_string(),
         session_id: crate::types::SessionId::from(sid.to_string()),
         pid: 4321,
         command: cmd.to_string(),
-        output_path: format!("/tmp/{task_id}.log"),
+        output_path: log_path(task_id).to_string_lossy().to_string(),
         started_at: chrono::Utc::now(),
     };
 
-    let store = MemStore(Mutex::new(Vec::new()));
+    let store = ShellNoteMemStore(std::sync::Mutex::new(Vec::new()));
     // 停机现场：sess_a 文件里已有 agent 自己落盘的 [interrupted: daemon shutdown] 标记
-    let mut prior_marker = crate::types::Message::user("[interrupted: daemon shutdown]");
-    prior_marker.metadata = Some(std::collections::HashMap::from([(
-        crate::types::INTERRUPTED_META_KEY.to_string(),
-        "true".to_string(),
-    )]));
-    store.append("sess_a", &[prior_marker]).await.unwrap();
-    super::persist_stopped_shell_notes(
-        &store,
-        vec![
-            mk("sess_b", "sh_2", "sleep 30 && echo done"),
-            mk("sess_a", "sh_1", "echo line1\necho line2"),
-            mk("sess_a", "sh_3", "python3 long.py"),
-        ],
-    )
-    .await;
-    super::persist_stopped_shell_notes(&store, Vec::new()).await;
+    store
+        .append("sess_a", &[prior_shutdown_marker()])
+        .await
+        .unwrap();
+    let tasks = vec![
+        mk("sess_a", "sh_3", "python3 long.py"),
+        mk("sess_b", "sh_2", "sleep 30 && echo done"),
+        mk("sess_a", "sh_1", "echo line1\necho line2"),
+    ];
+    super::persist_stopped_shell_notes(&store, tasks.clone(), Vec::new()).await;
+    super::persist_stopped_shell_notes(&store, Vec::new(), Vec::new()).await;
 
-    let rows = store.0.lock().unwrap();
-    assert_eq!(
-        rows.len(),
-        3,
-        "prior marker kept + one note per affected session, empty input no-op"
-    );
-    drop(rows);
+    {
+        let rows = store.0.lock().unwrap();
+        assert_eq!(
+            rows.len(),
+            3,
+            "prior marker kept + one note per affected session, empty input no-op"
+        );
+    }
 
     let sa_msgs = store.get("sess_a").await.unwrap();
     assert_eq!(
@@ -3078,35 +3099,292 @@ async fn stopped_shell_notes_persist_per_session_as_interrupted_markers() {
         "prior shutdown marker preserved alongside note"
     );
     assert_eq!(sa_msgs[0].text_content(), "[interrupted: daemon shutdown]");
-    let sa_msgs = sa_msgs[1..].to_vec();
-    let text = sa_msgs[0].text_content();
-    assert!(
-        text.starts_with("[interrupted: daemon shutdown ended 2 tracked background shell(s)"),
-        "{text}"
+    let text = sa_msgs[1].text_content();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines.len(),
+        3,
+        "first-line label + one line per task: {text}"
     );
-    assert!(
-        text.ends_with(']') && !text.contains('\n'),
-        "single-line divider format: {text}"
+    assert_eq!(
+        lines[0],
+        "[interrupted: daemon shutdown (2 background shell(s))]"
     );
-    assert!(
-        text.contains("sh_1")
-            && text.contains("/tmp/sh_1.log")
-            && text.contains("sh_3")
-            && text.contains("/tmp/sh_3.log"),
-        "{text}"
+    assert_eq!(
+        lines[1],
+        format!(
+            "task sh_1 (pid 4321, cmd \"echo line1 echo line2\") log={}",
+            log_path("sh_1").display()
+        )
     );
-    assert!(
-        text.contains("echo line1 echo line2"),
-        "newlines flattened: {text}"
+    assert_eq!(
+        lines[2],
+        format!(
+            "task sh_3 (pid 4321, cmd \"python3 long.py\") log={}",
+            log_path("sh_3").display()
+        )
+    );
+    assert!(!text.contains("that were running at shutdown"), "{text}");
+    assert!(!text.contains("check log for final output"), "{text}");
+
+    // 完整消息列表（不切片）连续中断标记都映射为 Interrupted，顺序与文案对应
+    let view = crate::types::SessionMessage::from_storage(sa_msgs.clone());
+    assert_eq!(view.len(), 2, "got {view:?}");
+    assert_eq!(
+        interrupted_texts(&view),
+        vec!["[interrupted: daemon shutdown]".to_string(), text.clone(),]
     );
 
-    // 转换后会话视图：映射为 Interrupted（GUI 分割线），而非普通 User 气泡
-    let view = crate::types::SessionMessage::from_storage(sa_msgs.clone());
-    assert_eq!(view.len(), 1);
+    let sb_msgs = store.get("sess_b").await.unwrap();
+    assert_eq!(sb_msgs.len(), 1);
+    let sb_text = sb_msgs[0].text_content();
     assert!(
-        matches!(view[0], crate::types::SessionMessage::Interrupted(_)),
-        "got {view:?}"
+        sb_text.starts_with("[interrupted: daemon shutdown (1 background shell(s))]\n"),
+        "{sb_text}"
     );
+    assert!(
+        sb_text.contains(&format!("log={}", log_path("sh_2").display())),
+        "{sb_text}"
+    );
+
+    // 日志文件删除后重写说明：不再附带已不存在的 log= 路径
+    for id in ["sh_1", "sh_2", "sh_3"] {
+        std::fs::remove_file(log_path(id)).unwrap();
+    }
+    let store_no_logs = ShellNoteMemStore(std::sync::Mutex::new(Vec::new()));
+    super::persist_stopped_shell_notes(&store_no_logs, tasks, Vec::new()).await;
+    let rewritten = store_no_logs.get("sess_a").await.unwrap()[0].text_content();
+    assert_eq!(
+        rewritten,
+        "[interrupted: daemon shutdown (2 background shell(s))]\n\
+         task sh_1 (pid 4321, cmd \"echo line1 echo line2\")\n\
+         task sh_3 (pid 4321, cmd \"python3 long.py\")"
+    );
+    assert!(!rewritten.contains("log="), "{rewritten}");
+}
+
+#[tokio::test]
+async fn stopped_shell_notes_union_dedups_and_covers_live_only() {
+    use crate::storage::MessageStore;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let mk = |sid: &str, task_id: &str, cmd: &str| {
+        let path = dir.path().join(format!("{task_id}.log"));
+        std::fs::write(&path, "x").unwrap();
+        crate::agent::BackgroundShellTask {
+            task_id: task_id.to_string(),
+            session_id: crate::types::SessionId::from(sid.to_string()),
+            pid: 100,
+            command: cmd.to_string(),
+            output_path: path.to_string_lossy().to_string(),
+            started_at: chrono::Utc::now(),
+        }
+    };
+
+    let snapshot = vec![
+        mk("sess_a", "sh_2", "snapshot version of dup"),
+        mk("sess_a", "sh_1", "early snapshot only"),
+    ];
+    let live = vec![
+        mk("sess_a", "sh_2", "live list version of dup"),
+        mk("sess_a", "sh_3", "killed in step 3 only"),
+        mk("sess_c", "sh_4", "other session live only"),
+    ];
+
+    let store = ShellNoteMemStore(std::sync::Mutex::new(Vec::new()));
+    super::persist_stopped_shell_notes(&store, snapshot, live).await;
+
+    let sa = store.get("sess_a").await.unwrap();
+    assert_eq!(sa.len(), 1);
+    let sa_text = sa[0].text_content();
+    let sa_lines: Vec<&str> = sa_text.lines().collect();
+    assert_eq!(sa_lines.len(), 4, "{sa_text}");
+    assert_eq!(
+        sa_lines[0],
+        "[interrupted: daemon shutdown (3 background shell(s))]"
+    );
+    assert_eq!(
+        sa_text.matches("task sh_2 (").count(),
+        1,
+        "duplicate task_id across two lists must appear once: {sa_text}"
+    );
+    assert!(sa_lines[1].contains("task sh_1") && sa_lines[1].contains("early snapshot only"));
+    assert!(sa_lines[2].contains("task sh_2") && sa_lines[2].contains("snapshot version of dup"));
+    assert!(sa_lines[3].contains("task sh_3") && sa_lines[3].contains("killed in step 3 only"));
+    for line in &sa_lines[1..] {
+        assert!(
+            line.contains(" log="),
+            "log file exists so log= included: {line}"
+        );
+    }
+
+    let sc = store.get("sess_c").await.unwrap();
+    assert_eq!(sc.len(), 1);
+    assert!(sc[0]
+        .text_content()
+        .starts_with("[interrupted: daemon shutdown (1 background shell(s))]\ntask sh_4"));
+}
+
+#[tokio::test]
+async fn kernel_stop_keeps_shell_log_and_persists_note_to_jsonl() {
+    use crate::storage::{JsonlMessageStore, MessageStore};
+
+    struct LogCleanup(Vec<std::path::PathBuf>);
+    impl Drop for LogCleanup {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+
+    let addr = hanging_llm_server().await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (kernel, sid_a) =
+        ho_kernel_and_session(&format!("http://{addr}"), tmp.path(), tmp.path()).await;
+    let sid_b = kernel
+        .create_session(crate::kernel::CreateSessionInput {
+            origin: crate::storage::SessionOrigin::User,
+            project_id: None,
+            working_dir: Some(tmp.path().to_path_buf()),
+            auto_approve_level: Some(crate::permission::Level::Caution),
+            tool_blocklist: Vec::new(),
+            model_key: None,
+            context_window: None,
+        })
+        .await
+        .unwrap();
+
+    // 预置一条 agent 侧中断标记，验证与停机 shell note 连续共存且各自映射为 Interrupted。
+    let store = kernel.message_store().await;
+    store
+        .append(&sid_a.0, &[prior_shutdown_marker()])
+        .await
+        .unwrap();
+
+    let tracker = kernel.agent_shared.background_tasks.clone();
+    assert!(!tracker.is_shutting_down());
+    let tool = crate::tools::ShellTool::new().with_ctx(crate::tools::ShellToolCtx::new(
+        Some(kernel.input_bus.clone()),
+        tracker.clone(),
+        tmp.path().to_path_buf(),
+    ));
+
+    for (sid, marker) in [(&sid_a, "alpha-marker"), (&sid_b, "beta-marker")] {
+        let mut ctx = crate::tools::ToolExecCtx::new("call_bg_stop", tmp.path(), sid.0.clone());
+        ctx.max_tool_output_length = 16_000;
+        let out = crate::tools::Tool::exec(
+            &tool,
+            serde_json::json!({
+                "command": format!("echo {marker}; sleep 30"),
+                "background": true,
+            }),
+            ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!out.is_error, "background shell launch failed: {out:?}");
+    }
+
+    let tasks_a = tracker.shell_tasks_for(&sid_a);
+    let tasks_b = tracker.shell_tasks_for(&sid_b);
+    assert_eq!(tasks_a.len(), 1);
+    assert_eq!(tasks_b.len(), 1);
+    let (task_a, log_a) = (
+        tasks_a[0].task_id.clone(),
+        std::path::PathBuf::from(&tasks_a[0].output_path),
+    );
+    let (task_b, log_b) = (
+        tasks_b[0].task_id.clone(),
+        std::path::PathBuf::from(&tasks_b[0].output_path),
+    );
+    let _cleanup = LogCleanup(vec![log_a.clone(), log_b.clone()]);
+
+    // 条件轮询确认两个命令的输出已落日志，而非裸 sleep 固定等待
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    for (log, marker) in [(&log_a, "alpha-marker"), (&log_b, "beta-marker")] {
+        loop {
+            let content = tokio::fs::read_to_string(log).await.unwrap_or_default();
+            if content.contains(marker) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "shell log {log:?} did not receive {marker} before deadline"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    kernel.stop().await;
+    assert!(tracker.is_shutting_down());
+
+    // 日志文件仍在且非空、含命令输出
+    for (log, marker) in [(&log_a, "alpha-marker"), (&log_b, "beta-marker")] {
+        assert!(log.exists(), "shutdown must not delete shell log {log:?}");
+        let content = tokio::fs::read_to_string(log).await.unwrap();
+        assert!(
+            !content.is_empty() && content.contains(marker),
+            "{log:?}: {content}"
+        );
+    }
+
+    // 用全新 JsonlMessageStore 从磁盘读回，并逐行严格解析原始 jsonl 防粘行
+    let disk_store = JsonlMessageStore::new(tmp.path().join("sessions"), tmp.path());
+    for sid in [&sid_a, &sid_b] {
+        let jsonl_path = disk_store.file_path(&sid.0);
+        let raw = tokio::fs::read_to_string(&jsonl_path).await.unwrap();
+        for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+            serde_json::from_str::<crate::types::Message>(line)
+                .unwrap_or_else(|e| panic!("invalid jsonl line in {jsonl_path:?}: {e}: {line}"));
+        }
+    }
+
+    let a_view =
+        crate::types::SessionMessage::from_storage(disk_store.get(&sid_a.0).await.unwrap());
+    let a_interrupted = interrupted_texts(&a_view);
+    assert_eq!(a_interrupted.len(), 2, "{a_view:?}");
+    assert_eq!(a_interrupted[0], "[interrupted: daemon shutdown]");
+    let note_a = &a_interrupted[1];
+    assert!(
+        note_a.starts_with(&format!(
+            "[interrupted: daemon shutdown (1 background shell(s))]\ntask {task_a} (pid "
+        )),
+        "{note_a}"
+    );
+    assert!(
+        !note_a.contains(&task_b),
+        "sessions must not mix tasks: {note_a}"
+    );
+    assert!(
+        !note_a.contains("that were running at shutdown"),
+        "{note_a}"
+    );
+    assert!(!note_a.contains("check log for final output"), "{note_a}");
+    let note_log_a = note_a
+        .lines()
+        .nth(1)
+        .and_then(|l| l.split_once(" log=").map(|(_, p)| p))
+        .expect("note line must carry log= path");
+    assert_eq!(std::path::Path::new(note_log_a), log_a);
+    assert!(std::path::Path::new(note_log_a).exists());
+
+    let b_view =
+        crate::types::SessionMessage::from_storage(disk_store.get(&sid_b.0).await.unwrap());
+    let b_interrupted = interrupted_texts(&b_view);
+    assert_eq!(b_interrupted.len(), 1, "{b_view:?}");
+    let note_b = &b_interrupted[0];
+    assert!(
+        note_b.contains(&format!("task {task_b} (pid ")) && !note_b.contains(&task_a),
+        "{note_b}"
+    );
+    let note_log_b = note_b
+        .lines()
+        .nth(1)
+        .and_then(|l| l.split_once(" log=").map(|(_, p)| p))
+        .expect("note line must carry log= path");
+    assert_eq!(std::path::Path::new(note_log_b), log_b);
+    assert!(std::path::Path::new(note_log_b).exists());
 }
 
 // ── sync subagent user-steer handoff: public entry flags + kernel E2E ─────
@@ -3460,7 +3738,7 @@ async fn sync_subagent_user_steer_handoff_end_to_end() {
         .cloned()
         .expect("recorded request body with user steer");
     assert!(
-        handoff_body.contains("moved to background"),
+        handoff_body.contains("moved to background on a user steer"),
         "{handoff_body}"
     );
     assert!(
