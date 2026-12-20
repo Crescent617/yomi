@@ -31,7 +31,7 @@ pub use installed::{
     write_lockfile, ExtLockfile, ExtensionHealth, ExtensionInfo, InstalledExt, LockEntry,
     Provenance, Resources,
 };
-pub use manifest::{parse_manifest, CronEntry, ExtManifest, ExtMeta};
+pub use manifest::{parse_manifest, parse_manifest_for_install, CronEntry, ExtManifest, ExtMeta};
 pub use snippets::{load_snippets, Snippet, SnippetLoader};
 pub use source::{fetch_source, parse_source, ExtSource};
 

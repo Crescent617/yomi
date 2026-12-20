@@ -897,6 +897,51 @@ async fn remove_deletes_installed_dir_with_meta() {
 }
 
 #[tokio::test]
+async fn remove_deletes_package_with_broken_installed_mcp_toml() {
+    let pkg = write_pkg();
+    std::fs::write(
+        pkg.path().join("mcp.toml"),
+        "[servers.s]\ncommand = \"python3\"\n",
+    )
+    .unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = test_cron_store().await;
+    install(
+        data.path(),
+        pkg.path(),
+        &store,
+        crate::permission::Level::Caution,
+        &manifest_of(&pkg),
+        &provenance(),
+    )
+    .await
+    .unwrap();
+
+    // 已装后用户手改坏 mcp.toml（语法错误）：属运行时包级隔离，不应破坏包归属与卸载。
+    let ext_dir = data.path().join("extensions/demo");
+    std::fs::write(ext_dir.join("mcp.toml"), "enabled = [\n").unwrap();
+
+    let listed = super::super::list_installed(data.path()).await;
+    assert_eq!(listed.len(), 1);
+    assert!(
+        listed[0].meta.is_some(),
+        "broken mcp.toml must not drop lock ownership"
+    );
+
+    let installed = super::super::read_installed(data.path(), &ext_dir).ok();
+    assert!(
+        installed.is_some(),
+        "read_installed must ignore mcp.toml validity"
+    );
+    let report = remove(data.path(), "demo", &store, installed.as_ref())
+        .await
+        .unwrap();
+    assert!(report.ext_dir_removed);
+    assert!(!ext_dir.exists());
+    assert!(installed_meta(&data, "demo").await.is_none());
+}
+
+#[tokio::test]
 async fn manifest_copied_verbatim() {
     // ext.toml 原封不动：包内带 [install] 表也随它进副本——无害（归属
     // 只看包外 sidecar lock），author 的文件 byte 级保持原样。hash 与

@@ -71,6 +71,15 @@ pub fn parse_manifest(pkg_dir: &Path) -> Result<ExtManifest, ExtError> {
     Ok(manifest)
 }
 
+/// 解析并校验 install 候选包：在 `ext.toml` 之外做 `mcp.toml` 装前预校验。
+/// 已装目录读取（`read_installed`/`list_installed`）只用 `parse_manifest`：
+/// `mcp.toml` 是运行时可手改热更的文件，写坏由包级 `config_error` 隔离，不应阻断卸载。
+pub fn parse_manifest_for_install(pkg_dir: &Path) -> Result<ExtManifest, ExtError> {
+    let manifest = parse_manifest(pkg_dir)?;
+    validate_package_mcp(pkg_dir)?;
+    Ok(manifest)
+}
+
 /// 路径必须是常规文件（跟随 symlink 后的目标也算）。FIFO/设备文件的
 /// open 会无限阻塞——install 跑在 daemon 的 RPC 路径上，一个恶意包能
 /// 挂死整个 daemon。
@@ -198,7 +207,6 @@ impl ExtManifest {
                 )));
             }
         }
-        validate_package_mcp(pkg_dir)?;
         Ok(())
     }
 }

@@ -2588,8 +2588,8 @@ impl Kernel {
         // 此时没碰任何槽位，"partial install" 提示只适用于变更后的失败。
         let src = crate::extension::parse_source(&source)?;
         let (_tmp, root, rev) = crate::extension::fetch_source(&src).await?;
-        // 只 parse 一次：name/已装查询/物化共用同一 manifest（TOCTOU）。
-        let manifest = crate::extension::parse_manifest(&root)?;
+        // 只 parse 一次 ext.toml：name/已装查询/物化共用同一 manifest（TOCTOU）；mcp.toml 仅此处装前预校验。
+        let manifest = crate::extension::parse_manifest_for_install(&root)?;
         // 可否原位刷新由 install 持锁后从注册表判定（锁外预读是
         // 陈旧快照，不可取）；读不到 = 槽位空或 foreign（用户手放）。
         let result = crate::extension::install(

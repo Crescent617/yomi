@@ -2658,6 +2658,47 @@ def scenario_plugin_mcp_lifecycle(ctx, http_state):
         f"rc={p_rm_multi.returncode} pid_status={pid_status(new_single_pid) if new_single_pid else None} slot_exists={os.path.exists(ext_root)}",
     )
 
+    # P10: 已装后手改坏 mcp.toml → 包级隔离但归属/health 不丢，extension remove 可彻底卸载并清除 config_error
+    c_pid_file = os.path.join(ctx.tmp_root, "corruptme.pid")
+    p_c_add = ctx.cli([
+        "mcp", "add", "corruptme", "--", "python3", add_srv, c_pid_file, "ping_c",
+    ], timeout=60)
+    c_dir = os.path.join(ctx.data_dir, "extensions", "corruptme")
+    c_pid = _wait_until(lambda: _read_plain_pid(c_pid_file))
+    if c_pid:
+        ctx.known_pids.add(c_pid)
+    with open(os.path.join(c_dir, "mcp.toml"), "w", encoding="utf-8") as f:
+        f.write("enabled = [\n")
+    p_c_rel = ctx.cli(["mcp", "reload", "--json"], timeout=30)
+    lst_c = mcp_list(ctx)
+    c_pid_dead = _wait_until(lambda: c_pid is not None and pid_status(c_pid) != "alive", timeout=10)
+    p_c_list = ctx.cli(["extension", "list"], timeout=30)
+    c_row = next((ln for ln in p_c_list.stdout.splitlines() if "corruptme" in ln), "")
+    check(
+        "P10a syntax-broken installed mcp.toml isolates package and keeps health modified",
+        p_c_add.returncode == 0
+        and p_c_rel.returncode != 0
+        and "corruptme/mcp.toml" in str(lst_c.get("config_error") or "")
+        and server_by_name(lst_c, "corruptme") is None
+        and bool(c_pid_dead)
+        and p_c_list.returncode == 0
+        and "modified" in c_row.lower()
+        and "foreign" not in c_row.lower(),
+        f"add_rc={p_c_add.returncode} rel_rc={p_c_rel.returncode} cfg_err={lst_c.get('config_error')!r} row={c_row!r}",
+    )
+    p_c_rm = ctx.cli(["extension", "remove", "corruptme"], timeout=60)
+    lst_after_c = mcp_list(ctx)
+    p_c_list_after = ctx.cli(["extension", "list"], timeout=30)
+    check(
+        "P10b extension remove uninstalls package with broken mcp.toml and clears config_error",
+        p_c_rm.returncode == 0
+        and not os.path.exists(c_dir)
+        and "corruptme" not in p_c_list_after.stdout
+        and lst_after_c.get("config_error") is None
+        and server_by_name(lst_after_c, "corruptme") is None,
+        f"rm_rc={p_c_rm.returncode} rm_err={p_c_rm.stderr[-200:]!r} slot_exists={os.path.exists(c_dir)} cfg_err={lst_after_c.get('config_error')!r}",
+    )
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 场景 8：进程树整树收尾（含忽略 SIGTERM 的 killer 与 sleep 300 孙进程）
