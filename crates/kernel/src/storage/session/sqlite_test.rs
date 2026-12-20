@@ -775,3 +775,233 @@ async fn test_touch_refreshes_updated_at() {
     let age = chrono::Utc::now().signed_duration_since(info.updated_at);
     assert!(age.num_minutes() < 1, "updated_at not refreshed: {age}");
 }
+
+#[tokio::test]
+async fn test_query_filters_title_dir_origin_parent() {
+    let store = create_test_store().await;
+
+    let s1 = SessionId::from("sess_q1".to_string());
+    store
+        .create(NewSession {
+            working_dir: Some("/d1".into()),
+            ..NewSession::new(s1.clone())
+        })
+        .await
+        .unwrap();
+    store.update_title(&s1, "发版 AbC 计划").await.unwrap();
+
+    let s2 = SessionId::from("sess_q2".to_string());
+    store
+        .create(NewSession {
+            working_dir: Some("/d1".into()),
+            origin: SessionOrigin::Cron,
+            ..NewSession::new(s2.clone())
+        })
+        .await
+        .unwrap();
+    store.update_title(&s2, "100% 进度_check").await.unwrap();
+
+    let s3 = SessionId::from("sess_q3".to_string());
+    store
+        .create(NewSession {
+            working_dir: Some("/d2".into()),
+            ..NewSession::new(s3.clone())
+        })
+        .await
+        .unwrap();
+    store.update_title(&s3, "1000x 进度xcheck").await.unwrap();
+
+    let sub = SessionId::from("sub_qchild".to_string());
+    store
+        .create(NewSession {
+            parent_id: Some(s1.clone()),
+            origin: SessionOrigin::Subagent,
+            ..NewSession::new(sub.clone())
+        })
+        .await
+        .unwrap();
+
+    // default query returns all origins including subagents
+    let all = store.query(&SessionQuery::default()).await.unwrap();
+    assert_eq!(all.len(), 4);
+
+    // empty origins returns empty
+    let none = store
+        .query(&SessionQuery {
+            origins: Some(vec![]),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert!(none.is_empty());
+
+    // title LIKE escapes % and _ literally, ASCII case-insensitive
+    let pct = store
+        .query(&SessionQuery {
+            title_like: Some("100%".into()),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(pct.len(), 1);
+    assert_eq!(pct[0].id, s2);
+
+    let us = store
+        .query(&SessionQuery {
+            title_like: Some("进度_check".into()),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(us.len(), 1);
+    assert_eq!(us[0].id, s2);
+
+    let ci = store
+        .query(&SessionQuery {
+            title_like: Some("abc".into()),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ci.len(), 1);
+    assert_eq!(ci[0].id, s1);
+
+    // working_dir exact pushdown
+    let d1 = store
+        .query(&SessionQuery {
+            working_dir: Some(vec!["/d1".into()]),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(d1.len(), 2);
+    assert!(d1.iter().all(|s| s.working_dir.as_deref() == Some("/d1")));
+
+    // default non-subagent origin list
+    let non_sub = store
+        .query(&SessionQuery {
+            origins: Some(vec![
+                SessionOrigin::User,
+                SessionOrigin::Channel,
+                SessionOrigin::Cron,
+                SessionOrigin::Ext,
+            ]),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(non_sub.len(), 3);
+    assert!(non_sub.iter().all(|s| s.origin != SessionOrigin::Subagent));
+
+    // explicit subagent origin works
+    let subs = store
+        .query(&SessionQuery {
+            origins: Some(vec![SessionOrigin::Subagent]),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(subs.len(), 1);
+    assert_eq!(subs[0].id, sub);
+
+    // parent_id filter
+    let children = store
+        .query(&SessionQuery {
+            parent_id: Some(s1.0.to_string()),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].id, sub);
+}
+
+#[tokio::test]
+async fn test_query_non_ascii_title_and_multi_dir_and_glob_sub_prefix() {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    crate::storage::migrations::run_migrations(&pool)
+        .await
+        .unwrap();
+    let store = SqliteSessionStore::new(pool);
+
+    let s1 = SessionId::new();
+    let s2 = SessionId::new();
+    store
+        .create(NewSession {
+            working_dir: Some("/raw/link".into()),
+            ..NewSession::new(s1.clone())
+        })
+        .await
+        .unwrap();
+    store
+        .create(NewSession {
+            working_dir: Some("/canon/dir".into()),
+            ..NewSession::new(s2.clone())
+        })
+        .await
+        .unwrap();
+    store.update_title(&s1, "Äpfel 派").await.unwrap();
+    store.update_title(&s2, "普通标题").await.unwrap();
+
+    // S3: exact non-ASCII substring must match itself; ASCII case still folds.
+    let r1 = store
+        .query(&SessionQuery {
+            title_like: Some("Äpfel".into()),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(r1.len(), 1, "Äpfel exact substring must match");
+    let r2 = store
+        .query(&SessionQuery {
+            title_like: Some("PFEL".into()),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(r2.len(), 1, "ASCII letters in title still fold case");
+
+    // S4: multiple equivalent working_dir forms matched via IN.
+    let r3 = store
+        .query(&SessionQuery {
+            working_dir: Some(vec!["/raw/link".into(), "/canon/dir".into()]),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(r3.len(), 2);
+    let r4 = store
+        .query(&SessionQuery {
+            working_dir: Some(vec![]),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert!(r4.is_empty());
+
+    // N1: literal sub_ prefix via GLOB (subX123 must not be excluded by sub_ prefix rule when origin in list).
+    let subx = SessionId::from("subX123_not_sub_prefix".to_string());
+    store
+        .create(NewSession {
+            id: subx.clone(),
+            origin: SessionOrigin::User,
+            ..NewSession::new(subx.clone())
+        })
+        .await
+        .unwrap();
+    let non_sub = store
+        .query(&SessionQuery {
+            origins: Some(vec![SessionOrigin::User]),
+            ..SessionQuery::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        non_sub.iter().any(|s| s.id == subx),
+        "GLOB 'sub_*' only excludes literal sub_ prefix"
+    );
+}

@@ -1,476 +1,589 @@
-//! `yomi session search <query>` — 会话历史全文检索（含工具文本），
-//! 按会话分组输出带**行号**的命中片段，最近活跃的排前面；行号直接喂给
-//! `yomi session cat --line <n>` 取全文。
-//!
-//! 性能：先用 `rg -ilF` 预筛命中文件（yomi 本就依赖 ripgrep），再只对
-//! 候选文件逐行做**零分配** ASCII 大小写不敏感匹配——不要对全量语料
-//! 做 `to_lowercase()`（近百 MB 语料含 MB 级 base64 图片行，分配即慢）。
+//! `yomi session search <QUERY>` — local full-text search over logical session items.
 
+use super::list::{flatten_ws, head_chars};
+use super::transcript::{
+    build_search_next_cmd, fold_lower, parse_bytes, snippet_for_field, transcript_path,
+    truncate_field, MsgKind, LIST_SEARCH_BUDGET,
+};
+use super::{limit_100, limit_50, non_blank, usage_err, OriginArg, TextJsonFormat};
 use crate::args::GlobalArgs;
-use anyhow::{Context, Result};
-use std::io::BufRead;
+use anyhow::Result;
+use chrono::{DateTime, Local, Utc};
+use kernel::storage::{open_read_only_session_store, SessionInfo, SessionQuery};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
-/// 单个命中片段。
-struct Hit {
-    line: usize,
-    role: String,
+const SNIPPET_CTX_CHARS: usize = 60;
+const PER_SESSION_BLOCK_CAP: usize = 12_000;
+
+#[derive(Debug, clap::Args)]
+pub struct SearchArgs {
+    /// Substring to search (case-insensitive)
+    #[arg(value_parser = non_blank)]
+    pub query: String,
+
+    /// Only search this session id (cannot combine with --origin/--parent)
+    #[arg(short, long, value_parser = non_blank, conflicts_with_all = ["origin", "parent"])]
+    pub session: Option<String>,
+
+    /// Only sessions of these origins (repeatable)
+    #[arg(long, value_enum)]
+    pub origin: Vec<OriginArg>,
+
+    /// Only sessions with this parent session id
+    #[arg(long, value_parser = non_blank)]
+    pub parent: Option<String>,
+
+    /// Max matching sessions to return
+    #[arg(long, default_value = "10", value_parser = limit_100)]
+    pub limit: usize,
+
+    /// Max snippets per session
+    #[arg(long, default_value = "3", value_parser = limit_50)]
+    pub snippets: usize,
+
+    /// Include thinking blocks in search
+    #[arg(long)]
+    pub verbose: bool,
+
+    /// Output format
+    #[arg(long, value_enum, default_value = "text", conflicts_with = "json")]
+    pub format: TextJsonFormat,
+
+    /// Shortcut for --format json
+    #[arg(long, conflicts_with = "format")]
+    pub json: bool,
+}
+
+#[derive(Debug)]
+pub(crate) enum SearchFail {
+    Usage(clap::Error),
+    Runtime(anyhow::Error),
+}
+
+impl From<anyhow::Error> for SearchFail {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Runtime(e)
+    }
+}
+
+impl From<clap::Error> for SearchFail {
+    fn from(e: clap::Error) -> Self {
+        Self::Usage(e)
+    }
+}
+
+struct PreparedHit {
+    session_id: String,
+    first_seq: usize,
+    snips_truncated: bool,
+    text_block: String,
+    json_elem: String,
+}
+
+pub async fn run(global: &GlobalArgs, args: SearchArgs) -> Result<()> {
+    let data_dir = crate::utils::data_dir(global)?;
+    match run_with(&data_dir, global.dir.as_deref(), &args).await {
+        Ok(out) => {
+            print!("{out}");
+            std::io::stdout().flush()?;
+            Ok(())
+        }
+        Err(SearchFail::Usage(e)) => e.exit(),
+        Err(SearchFail::Runtime(e)) => Err(e),
+    }
+}
+
+pub(crate) async fn run_with(
+    data_dir: &Path,
+    dir: Option<&Path>,
+    args: &SearchArgs,
+) -> std::result::Result<String, SearchFail> {
+    let needle_lower = fold_lower(&args.query);
+    let dir_variants = dir.map(super::dir_match_variants);
+    let need_meta = dir_variants.is_some() || !args.origin.is_empty() || args.parent.is_some();
+    let ro_store = open_read_only_session_store(data_dir).await.ok();
+
+    let mut meta_map: HashMap<String, SessionInfo> = HashMap::new();
+    let mut filtered_ids: Option<Vec<String>> = None;
+
+    if need_meta {
+        let store = ro_store.as_deref().ok_or_else(|| {
+            SearchFail::Runtime(anyhow::anyhow!(
+                "session database unavailable; cannot apply -d/--origin/--parent filters"
+            ))
+        })?;
+        let q = SessionQuery {
+            title_like: None,
+            working_dir: dir_variants.clone(),
+            origins: if args.origin.is_empty() {
+                None
+            } else {
+                Some(args.origin.iter().copied().map(Into::into).collect())
+            },
+            parent_id: args.parent.clone(),
+        };
+        let rows = store.query(&q).await.map_err(|e| {
+            SearchFail::Runtime(anyhow::anyhow!("session metadata query failed: {e}"))
+        })?;
+        let ids = rows.iter().map(|r| r.id.0.to_string()).collect();
+        for r in rows {
+            meta_map.insert(r.id.0.to_string(), r);
+        }
+        filtered_ids = Some(ids);
+    } else if let Some(store) = &ro_store {
+        if let Ok(all) = store.query(&SessionQuery::default()).await {
+            for r in all {
+                meta_map.insert(r.id.0.to_string(), r);
+            }
+        }
+    }
+
+    let sessions_dir = data_dir.join("sessions");
+    let mut candidate_paths: Vec<PathBuf> = Vec::new();
+    if let Some(sid) = &args.session {
+        let p = transcript_path(data_dir, sid);
+        let jsonl_exists = p.is_file();
+        let info = super::ensure_session_exists(data_dir, sid, jsonl_exists, ro_store.as_deref())
+            .await
+            .map_err(SearchFail::Runtime)?;
+        if let Some(i) = info {
+            meta_map.entry(sid.clone()).or_insert(i);
+        }
+        if let Some(variants) = &dir_variants {
+            if let Some(meta_wd) = meta_map.get(sid).and_then(|i| i.working_dir.as_deref()) {
+                if !variants.iter().any(|v| v == meta_wd) {
+                    return Err(SearchFail::Usage(usage_err(format!(
+                        "session {sid} working_dir ({meta_wd}) does not match -d ({})",
+                        variants.join(" or ")
+                    ))));
+                }
+            }
+        }
+        if jsonl_exists {
+            candidate_paths.push(p);
+        }
+    } else if let Some(ids) = filtered_ids {
+        candidate_paths = ids
+            .iter()
+            .map(|id| transcript_path(data_dir, id))
+            .filter(|p| p.is_file())
+            .collect();
+        candidate_paths.sort();
+    } else if let Ok(rd) = std::fs::read_dir(&sessions_dir) {
+        candidate_paths = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "jsonl"))
+            .collect();
+        candidate_paths.sort();
+    }
+
+    let candidate_logs = candidate_paths.len();
+    let prefiltered = rg_prefilter(
+        &sessions_dir,
+        &args.query,
+        candidate_logs,
+        args.session.is_some(),
+    );
+
+    let mut hits: Vec<PreparedHit> = Vec::new();
+    let mut scanned_hits: Vec<RawHit> = Vec::new();
+
+    for path in &candidate_paths {
+        let keep_by_name = path.file_name().and_then(|n| n.to_str());
+        if let Some(set) = &prefiltered {
+            if let Some(name) = keep_by_name {
+                if !set.contains(name) {
+                    continue;
+                }
+            }
+        }
+        let Ok(raw) = std::fs::read(path) else {
+            if args.session.is_some() {
+                return Err(SearchFail::Runtime(anyhow::anyhow!(
+                    "failed to read {}",
+                    path.display()
+                )));
+            }
+            continue;
+        };
+        if !raw_may_contain(&raw, &args.query, &needle_lower) {
+            continue;
+        }
+        let sid = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let t = parse_bytes(&raw, data_dir);
+        let mut matches_count = 0usize;
+        let mut snippets = Vec::new();
+        for item in &t.items {
+            if let Some(field) = item.first_match_field(&needle_lower, args.verbose, true) {
+                matches_count += 1;
+                if snippets.len() < args.snippets {
+                    let raw_snip = snippet_for_field(field, &needle_lower, SNIPPET_CTX_CHARS)
+                        .unwrap_or_else(|| field.chars().take(80).collect());
+                    let snippet = flatten_ws(&raw_snip);
+                    let tool_name = if item.kind == MsgKind::Tool {
+                        Some(item.tool_name.clone())
+                    } else {
+                        None
+                    };
+                    let tag = match (&item.kind, &tool_name) {
+                        (MsgKind::Tool, Some(n)) if !n.is_empty() => {
+                            format!(
+                                "tool {}",
+                                flatten_ws(n).chars().take(40).collect::<String>()
+                            )
+                        }
+                        (MsgKind::Tool, _) => "tool".to_string(),
+                        (k, _) => k.as_str().to_string(),
+                    };
+                    snippets.push(RawSnippet {
+                        seq: item.seq,
+                        kind: item.kind.as_str(),
+                        tool_name,
+                        tag,
+                        snippet,
+                    });
+                }
+            }
+        }
+        if matches_count == 0 {
+            continue;
+        }
+        let info = meta_map.get(&sid);
+        let (title, origin, fallback_ts) = match info {
+            Some(i) => (
+                i.title.clone(),
+                i.origin.as_str().to_string(),
+                Some(i.updated_at),
+            ),
+            None => (None, "unknown".to_string(), None),
+        };
+        let active_at = std::fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(DateTime::<Utc>::from)
+            .or(fallback_ts)
+            .unwrap_or(DateTime::<Utc>::from(std::time::UNIX_EPOCH));
+        scanned_hits.push(RawHit {
+            session_id: sid,
+            title,
+            origin,
+            active_at,
+            matches: matches_count,
+            snippets,
+        });
+    }
+
+    scanned_hits.sort_by(|a, b| {
+        b.active_at
+            .cmp(&a.active_at)
+            .then_with(|| b.session_id.cmp(&a.session_id))
+    });
+    let matched_sessions = scanned_hits.len();
+
+    for h in scanned_hits.into_iter().take(args.limit) {
+        hits.push(prepare_hit(&h));
+    }
+
+    let format = if args.json {
+        TextJsonFormat::Json
+    } else {
+        args.format
+    };
+    let q_preview = head_chars(&flatten_ws(&args.query), 80);
+    let build = |k: usize| -> String {
+        build_search_output(
+            &hits[..k],
+            &args.query,
+            &q_preview,
+            args.verbose,
+            candidate_logs,
+            matched_sessions,
+            k < hits.len() || hits[..k].iter().any(|h| h.snips_truncated),
+            format,
+        )
+    };
+
+    let (mut lo, mut hi) = (0usize, hits.len());
+    let mut best = 0usize;
+    while lo <= hi {
+        let mid = lo.midpoint(hi);
+        if build(mid).len() <= LIST_SEARCH_BUDGET {
+            best = mid;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out = build(best);
+    if out.len() > LIST_SEARCH_BUDGET {
+        out = build(0);
+    }
+    debug_assert!(out.len() <= LIST_SEARCH_BUDGET);
+    Ok(out)
+}
+
+struct RawSnippet {
+    seq: usize,
+    kind: &'static str,
+    tool_name: Option<String>,
+    tag: String,
     snippet: String,
 }
 
-struct SessionHits {
+struct RawHit {
     session_id: String,
-    hits: Vec<Hit>,
-    total: usize,
+    title: Option<String>,
+    origin: String,
+    active_at: DateTime<Utc>,
+    matches: usize,
+    snippets: Vec<RawSnippet>,
 }
 
-/// 零分配大小写不敏感子串匹配。`needle_lower` 必须已小写。
-/// 纯 ASCII needle 走逐字节比较；含非 ASCII 时（如中文，无大小写概念）
-/// 先直接 contains，命中不了再退回分配式小写化兜底（罕见路径）。
-fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
-    if needle_lower.is_empty() {
-        return true;
-    }
-    if !needle_lower.is_ascii() {
-        return haystack.contains(needle_lower) || haystack.to_lowercase().contains(needle_lower);
-    }
-    let h = haystack.as_bytes();
-    let n = needle_lower.as_bytes();
-    if h.len() < n.len() {
-        return false;
-    }
-    'outer: for w in 0..=h.len() - n.len() {
-        for (i, &nb) in n.iter().enumerate() {
-            if h[w + i].to_ascii_lowercase() != nb {
-                continue 'outer;
-            }
+fn prepare_hit(h: &RawHit) -> PreparedHit {
+    let sid_json = serde_json::to_string(&h.session_id).unwrap();
+    let title_json =
+        serde_json::to_string(&h.title.as_deref().map(|t| truncate_field(t, 1000, None).0))
+            .unwrap_or_else(|_| "null".into());
+    let origin_json = serde_json::to_string(&h.origin).unwrap();
+    let active_rfc = serde_json::to_string(&h.active_at.to_rfc3339()).unwrap();
+    let active_local = h.active_at.with_timezone(&Local).format("%m-%d %H:%M");
+    let title_disp = h.title.as_deref().map_or_else(
+        || "(no title)".to_string(),
+        |t| head_chars(&flatten_ws(t), 60),
+    );
+
+    let snip_line = |s: &RawSnippet| format!("  #{}  [{}]  {}\n", s.seq, s.tag, s.snippet);
+    let snip_json = |s: &RawSnippet| {
+        format!(
+            "{{\"seq\":{},\"kind\":{},\"tool_name\":{},\"snippet\":{}}}",
+            s.seq,
+            serde_json::to_string(s.kind).unwrap(),
+            s.tool_name
+                .as_ref()
+                .map_or_else(|| "null".into(), |n| serde_json::to_string(n).unwrap()),
+            serde_json::to_string(&s.snippet).unwrap()
+        )
+    };
+
+    let sid_disp: String = h
+        .session_id
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect();
+    let head_line = |m: usize| {
+        format!(
+            "{sid_disp}  active {active_local}  origin={}  matches={} (showing {m})  title={title_disp:?}\n",
+            h.origin, h.matches
+        )
+    };
+
+    // Cap snippets within a single session so one session block stays <= PER_SESSION_BLOCK_CAP.
+    let fixed_json = sid_json.len()
+        + title_json.len()
+        + origin_json.len()
+        + active_rfc.len()
+        + 110
+        + h.matches.to_string().len();
+    let fit_single = |m: usize| -> bool {
+        let head = head_line(m);
+        let mut text_len = head.len();
+        let mut json_len = fixed_json;
+        for s in h.snippets.iter().take(m) {
+            text_len += snip_line(s).len();
+            json_len += snip_json(s).len() + 1;
         }
-        return true;
-    }
-    false
-}
-
-/// 大小写不敏感计数（非重叠匹配，对齐 `str::matches` 语义）。
-/// 纯字节比较、不做任何切片——中文等多字节字符不会切出非法边界。
-fn count_ci(haystack: &str, needle_lower: &str) -> usize {
-    if needle_lower.is_empty() {
-        return 0;
-    }
-    if !needle_lower.is_ascii() {
-        return haystack.to_lowercase().matches(needle_lower).count();
-    }
-    let h = haystack.as_bytes();
-    let n = needle_lower.as_bytes();
-    let mut count = 0;
-    let mut pos = 0;
-    while pos + n.len() <= h.len() {
-        if n.iter()
-            .enumerate()
-            .all(|(i, &b)| h[pos + i].to_ascii_lowercase() == b)
-        {
-            count += 1;
-            // needle 纯 ASCII，命中区必为单字节字符，+n 后仍在边界上。
-            pos += n.len();
+        text_len <= PER_SESSION_BLOCK_CAP && json_len <= PER_SESSION_BLOCK_CAP
+    };
+    let (mut lo, mut hi) = (0usize, h.snippets.len());
+    let mut best_m = 0usize;
+    while lo <= hi {
+        let mid = lo.midpoint(hi);
+        if fit_single(mid) {
+            best_m = mid;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
         } else {
-            pos += 1;
+            hi = mid - 1;
         }
     }
-    count
+
+    let mut text_block = head_line(best_m);
+    let mut json_elems = Vec::with_capacity(best_m);
+    for s in h.snippets.iter().take(best_m) {
+        text_block.push_str(&snip_line(s));
+        json_elems.push(snip_json(s));
+    }
+    let json_elem = format!(
+        "{{\"session_id\":{sid_json},\"title\":{title_json},\"origin\":{origin_json},\"active_at\":{active_rfc},\"matches\":{},\"snippets\":[{}]}}",
+        h.matches,
+        json_elems.join(",")
+    );
+
+    PreparedHit {
+        session_id: h.session_id.clone(),
+        first_seq: h.snippets.first().map_or(1, |s| s.seq),
+        snips_truncated: best_m < h.snippets.len(),
+        text_block,
+        json_elem,
+    }
 }
 
-/// `rg -iF --json` 一遍拿回全部命中（路径 + 行号 + 行内容）——行内容
-/// 直接用于 JSONL 解析与片段提取，不再重读文件。rg 不可用/失败时返回
-/// None，调用方退回逐行扫描的慢路径。
-struct RgMatch {
-    path: std::path::PathBuf,
-    line: usize,
-    text: String,
+#[allow(clippy::too_many_arguments)]
+fn build_search_output(
+    selected: &[PreparedHit],
+    query: &str,
+    q_preview: &str,
+    verbose: bool,
+    candidate_logs: usize,
+    matched_sessions: usize,
+    truncated_by_budget: bool,
+    format: TextJsonFormat,
+) -> String {
+    let returned = selected.len();
+    match format {
+        TextJsonFormat::Json => {
+            let q_json = serde_json::to_string(&truncate_field(query, 1000, None).0)
+                .unwrap_or_else(|_| "\"\"".into());
+            let elems: Vec<&str> = selected.iter().map(|h| h.json_elem.as_str()).collect();
+            format!(
+                "{{\"query\":{q_json},\"candidate_logs\":{candidate_logs},\"matched_sessions\":{matched_sessions},\"returned_sessions\":{returned},\"truncated_by_budget\":{truncated_by_budget},\"sessions\":[{}]}}\n",
+                elems.join(",")
+            )
+        }
+        TextJsonFormat::Text => {
+            let mut out = String::new();
+            if returned == 0 {
+                if matched_sessions == 0 {
+                    let _ = writeln!(
+                        out,
+                        "No matches for {q_preview:?} (candidate_logs={candidate_logs})."
+                    );
+                } else {
+                    let _ = writeln!(out, "Matched sessions exist but none fit budget (candidate_logs={candidate_logs}, matched_sessions={matched_sessions}).");
+                }
+            } else {
+                for h in selected {
+                    out.push_str(&h.text_block);
+                }
+            }
+            let _ = writeln!(out, "summary candidate_logs={candidate_logs} matched_sessions={matched_sessions} returned_sessions={returned} truncated_by_budget={truncated_by_budget}");
+            if returned > 0 {
+                out.push_str(&build_search_next_cmd(
+                    &selected[0].session_id,
+                    selected[0].first_seq,
+                    verbose,
+                    query,
+                ));
+                out.push('\n');
+            }
+            out
+        }
+    }
 }
 
-fn rg_matches(query: &str, sessions_dir: &std::path::Path) -> Option<Vec<RgMatch>> {
-    // 非 UTF-8 路径宁可走慢路径，也不让 rg 拿替换符路径静默报"无命中"。
-    let dir = sessions_dir.to_str()?;
-    let out = std::process::Command::new("rg")
-        .args(["-iF", "--json", "--glob", "*.jsonl", "--", query, dir])
-        .output()
-        .ok()?;
-    // rg: 0=有命中, 1=无命中（合法，空列表）, 其他=错误（回退慢路径）
-    if !out.status.success() && out.status.code() != Some(1) {
+/// `rg` prefilter returns basenames that may contain a decoded match; `None` means skip prefilter.
+///
+/// Unions files matching `query` (`rg -iF`) with files containing a literal `\u` sequence
+/// (so `\uXXXX`-escaped ASCII characters are left for `parse_bytes` + `first_match_field`).
+/// Uses `--null` so unusual filenames (spaces/newlines) never corrupt path splitting.
+fn rg_prefilter(
+    sessions_dir: &Path,
+    query: &str,
+    candidate_count: usize,
+    scoped_session: bool,
+) -> Option<HashSet<String>> {
+    if candidate_count <= 64
+        || scoped_session
+        || !query.is_ascii()
+        || !query_has_no_json_escape(query)
+    {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut matches = Vec::new();
-    for line in stdout.lines() {
-        let Ok(ev) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if ev["type"] != "match" {
-            continue;
+    let dir_str = sessions_dir.to_str()?;
+    let run_rg = |pattern: &str, case_insensitive: bool| -> Option<HashSet<String>> {
+        let mut cmd = std::process::Command::new("rg");
+        // `-a` prevents NUL bytes (torn/preallocated files) from binary-detection skipping;
+        // `--no-config` ignores RIPGREP_CONFIG_PATH so user config cannot drop candidates.
+        cmd.args([
+            "-l",
+            "--null",
+            "-a",
+            "--no-config",
+            "-F",
+            "--no-messages",
+            "--glob",
+            "*.jsonl",
+        ]);
+        if case_insensitive {
+            cmd.arg("-i");
         }
-        let data = &ev["data"];
-        let (Some(path), Some(line_no), Some(text)) = (
-            data["path"]["text"].as_str(),
-            data["line_number"].as_u64(),
-            data["lines"]["text"].as_str(),
-        ) else {
-            continue;
-        };
-        matches.push(RgMatch {
-            path: std::path::PathBuf::from(path),
-            line: line_no as usize,
-            text: text.trim_end_matches('\n').to_string(),
-        });
-    }
-    Some(matches)
-}
-
-/// 折叠空白并截取 match 前后各 ±ctx 字符的片段（char 安全，仅命中行调
-/// 用，分配可接受）。
-fn snippet(text: &str, needle_lower: &str, ctx: usize) -> Option<String> {
-    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let flat_lower = flat.to_lowercase();
-    let byte_pos = flat_lower.find(needle_lower)?;
-    // 命中点在 flat 中的 char 位置：to_lowercase 可展开字符（'İ'→2 字
-    // 符），lower 串的 char 数与 flat 串不对应，必须双串并行 walk 映射。
-    let target = flat_lower[..byte_pos].chars().count();
-    let mut match_pos = 0usize;
-    let mut lower_seen = 0usize;
-    for (i, c) in flat.chars().enumerate() {
-        if lower_seen >= target {
-            match_pos = i;
-            break;
+        let out = cmd.arg("--").arg(pattern).arg(dir_str).output().ok()?;
+        if !out.status.success() && out.status.code() != Some(1) {
+            return None;
         }
-        lower_seen += c.to_lowercase().count();
-        match_pos = i + 1;
-    }
-    let chars: Vec<char> = flat.chars().collect();
-    let start = match_pos.saturating_sub(ctx);
-    let end = (match_pos + needle_lower.chars().count() + ctx).min(chars.len());
-    let start = start.min(end);
-    let mut out = String::new();
-    if start > 0 {
-        out.push('…');
-    }
-    out.extend(chars[start..end].iter());
-    if end < chars.len() {
-        out.push('…');
-    }
-    Some(out)
-}
-
-/// 从一行 JSONL 中提取全部可搜索文本（user/assistant 消息的 text 块、
-/// 工具调用的 name/args、工具结果的 text）。
-fn harvest_text(line: &serde_json::Value, verbose: bool, out: &mut Vec<(String, String)>) {
-    let role = line["role"].as_str().unwrap_or("?").to_string();
-    let mut buf = String::new();
-    harvest_strs(&line["content"], verbose, &mut buf);
-    harvest_strs(&line["tool_calls"], verbose, &mut buf);
-    if !buf.trim().is_empty() {
-        out.push((role, buf));
-    }
-}
-
-fn harvest_strs(v: &serde_json::Value, verbose: bool, buf: &mut String) {
-    // 单字符串上限：base64 图片等大负载不进索引（防护意图保留）。
-    const MAX_STR: usize = 64 * 1024;
-    match v {
-        serde_json::Value::String(s) if s.len() <= MAX_STR => {
-            buf.push_str(s);
-            buf.push('\n');
-        }
-        serde_json::Value::Array(items) => {
-            for item in items {
-                harvest_strs(item, verbose, buf);
+        let mut set = HashSet::new();
+        for chunk in out.stdout.split(|b| *b == 0) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let path_str = String::from_utf8_lossy(chunk);
+            if let Some(name) = Path::new(path_str.as_ref())
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+            {
+                set.insert(name);
             }
         }
-        serde_json::Value::Object(map) => {
-            for (key, val) in map {
-                // 已知重负载/不可检索字段跳过；thinking 默认不采
-                // （--verbose 才纳入，与 cat 口径一致）。其余键值全采——
-                // 工具 arguments 是任意 object（command/file_path/…），
-                // 白名单会把它们丢光。
-                if matches!(
-                    key.as_str(),
-                    "image_url" | "url" | "data" | "source" | "signature"
-                ) || (key == "thinking" && !verbose)
-                {
-                    continue;
-                }
-                harvest_strs(val, verbose, buf);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn search_file(
-    path: &std::path::Path,
-    needle_lower: &str,
-    max_snippets: usize,
-    verbose: bool,
-) -> SessionHits {
-    let session_id = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let mut acc = SessionHits {
-        session_id,
-        hits: Vec::new(),
-        total: 0,
+        Some(set)
     };
-    let Ok(file) = std::fs::File::open(path) else {
-        return acc;
-    };
-    for (idx, line) in std::io::BufReader::new(file).lines().enumerate() {
-        let Ok(line) = line else { continue };
-        if !contains_ci(&line, needle_lower) {
-            continue; // 行级粗筛（零分配），省下 JSON 解析
-        }
-        process_line(
-            &mut acc,
-            idx + 1,
-            &line,
-            needle_lower,
-            max_snippets,
-            verbose,
-        );
-    }
-    acc
+    let mut set = run_rg(query, true)?;
+    let u_files = run_rg(r"\u", false)?;
+    set.extend(u_files);
+    Some(set)
 }
 
-/// 一条命中行的处理：解析 JSONL → 提取文本 → 计数/片段/行号。
-fn process_line(
-    acc: &mut SessionHits,
-    line_no: usize,
-    raw: &str,
-    needle_lower: &str,
-    max_snippets: usize,
-    verbose: bool,
-) {
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return;
-    };
-    let mut texts = Vec::new();
-    harvest_text(&json, verbose, &mut texts);
-    for (role, text) in texts {
-        if !contains_ci(&text, needle_lower) {
-            continue;
-        }
-        acc.total += count_ci(&text, needle_lower);
-        if acc.hits.len() < max_snippets {
-            if let Some(s) = snippet(&text, needle_lower, 60) {
-                // 同一片段（不同工具调用复读同一内容）只留一条。
-                if acc.hits.iter().all(|h: &Hit| h.snippet != s) {
-                    acc.hits.push(Hit {
-                        line: line_no,
-                        role,
-                        snippet: s,
-                    });
-                }
-            }
-        }
-    }
+/// True when `query` contains no character that JSON string encoding may escape as
+/// something other than `\uXXXX` (`"`, `\`, `/` via `\/`, or control chars `< 0x20`).
+/// `\uXXXX` itself is handled by the `rg` `\u` union and `raw_may_contain`'s `\u` rule.
+pub(crate) fn query_has_no_json_escape(query: &str) -> bool {
+    !query
+        .chars()
+        .any(|c| c == '"' || c == '\\' || c == '/' || (c as u32) < 0x20)
 }
 
-pub async fn run(
-    global: &GlobalArgs,
-    query: &str,
-    session: Option<String>,
-    limit: usize,
-    snippets: usize,
-    json_out: bool,
-    verbose: bool,
-) -> Result<()> {
-    let data_dir = crate::utils::data_dir(global)?;
-    let sessions_dir = data_dir.join("sessions");
-    if !sessions_dir.is_dir() {
-        println!("No sessions directory at {}", sessions_dir.display());
-        return Ok(());
+/// Sound necessary-condition precheck on raw JSONL bytes (never drops a real match).
+pub(crate) fn raw_may_contain(raw: &[u8], query: &str, needle_lower: &str) -> bool {
+    if !query_has_no_json_escape(query) {
+        return true;
     }
-    // 空 query：rg 会匹配每一行、把整个语料（含 base64 行）读进内存。
-    anyhow::ensure!(!query.trim().is_empty(), "query must not be empty");
-    let needle_lower = query.to_lowercase();
-
-    let mut results: Vec<SessionHits> = Vec::new();
-    let mut scoped_files: Option<Vec<std::path::PathBuf>> = None;
-    if let Some(sid) = &session {
-        let safe = sid.replace(['/', '\\'], "_");
-        let p = sessions_dir.join(format!("{safe}.jsonl"));
-        scoped_files = Some(if p.exists() { vec![p] } else { vec![] });
+    let qb = query.as_bytes();
+    if !qb.is_empty() && qb.len() <= raw.len() && raw.windows(qb.len()).any(|w| w == qb) {
+        return true;
     }
-
-    // 快路径：rg 一遍拿回全部命中行；慢路径（rg 不可用或单文件 scope）
-    // 逐文件扫描。
-    let rg_result = if scoped_files.is_none() {
-        rg_matches(query, &sessions_dir)
-    } else {
-        None
-    };
-    match rg_result {
-        Some(matches) => {
-            let mut by_file: std::collections::HashMap<std::path::PathBuf, SessionHits> =
-                std::collections::HashMap::new();
-            for m in matches {
-                let acc = by_file
-                    .entry(m.path.clone())
-                    .or_insert_with(|| SessionHits {
-                        session_id: m
-                            .path
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_default(),
-                        hits: Vec::new(),
-                        total: 0,
-                    });
-                process_line(acc, m.line, &m.text, &needle_lower, snippets, verbose);
-            }
-            results = by_file.into_values().filter(|r| r.total > 0).collect();
+    // External producers may encode non-ASCII characters as \uXXXX; conservatively scan.
+    if raw.windows(2).any(|w| w == b"\\u") {
+        return true;
+    }
+    if raw.is_ascii() {
+        let nb = needle_lower.as_bytes();
+        if nb.is_empty() || !nb.is_ascii() || nb.len() > raw.len() {
+            return false;
         }
-        None => {
-            let files = scoped_files.unwrap_or_else(|| {
-                std::fs::read_dir(&sessions_dir)
-                    .map(|rd| {
-                        rd.filter_map(|e| e.ok())
-                            .map(|e| e.path())
-                            .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            });
-            for path in &files {
-                let hits = search_file(path, &needle_lower, snippets, verbose);
-                if hits.total > 0 {
-                    results.push(hits);
-                }
-            }
-        }
+        return raw.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
     }
-
-    if results.is_empty() {
-        println!("No matches for \"{query}\".");
-        return Ok(());
-    }
-
-    // 标题与活跃度（best-effort；storage 打不开也不影响检索）。
-    let storage = crate::utils::open_storage(global).await.ok();
-    let mut meta = std::collections::HashMap::new();
-    if let Some(storage) = &storage {
-        if let Ok((sessions, _)) = storage
-            .session_store()
-            .list(
-                None,
-                kernel::storage::session::SessionListScope::All,
-                None,
-                None,
-                1000,
-            )
-            .await
-        {
-            for s in sessions {
-                meta.insert(s.id.0.to_string(), (s.title, s.updated_at));
-            }
-        }
-    }
-    results.sort_by_key(|r| {
-        meta.get(&r.session_id)
-            .map(|(_, ts)| *ts)
-            .unwrap_or_default()
-    });
-    results.reverse();
-    results.truncate(limit);
-
-    if json_out {
-        let out: Vec<serde_json::Value> = results
-            .iter()
-            .map(|r| {
-                serde_json::json!({
-                    "session_id": r.session_id,
-                    "title": meta.get(&r.session_id).and_then(|(t, _)| t.clone()),
-                    "matches": r.total,
-                    "snippets": r.hits.iter().map(|h| serde_json::json!({
-                        "line": h.line, "role": h.role, "snippet": h.snippet,
-                    })).collect::<Vec<_>>(),
-                })
-            })
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&out)?);
-        return Ok(());
-    }
-
-    for r in &results {
-        let (title, age) = meta.get(&r.session_id).map_or_else(
-            || ("(unknown session)".to_string(), "?".to_string()),
-            |(t, ts)| {
-                let title = t.clone().unwrap_or_else(|| "(no title)".to_string());
-                let secs = (chrono::Utc::now() - *ts).num_seconds().max(0);
-                let age = if secs < 3600 {
-                    format!("{}m", secs / 60)
-                } else if secs < 86400 {
-                    format!("{}h", secs / 3600)
-                } else {
-                    format!("{}d", secs / 86400)
-                };
-                (title, age)
-            },
-        );
-        let title: String = title.chars().take(60).collect();
-        println!(
-            "{}  {:<6} {:<60} ({} match{})",
-            r.session_id,
-            age,
-            title,
-            r.total,
-            if r.total == 1 { "" } else { "es" }
-        );
-        for h in &r.hits {
-            println!("    L{:<6} [{}] {}", h.line, h.role, h.snippet);
-        }
-        println!();
-    }
-    Ok(())
-}
-
-/// 供 main.rs 路由调用。
-pub async fn run_cli(args: &SearchArgs) -> Result<()> {
-    run(
-        &args.global,
-        &args.query,
-        args.session.clone(),
-        args.limit,
-        args.snippets,
-        args.json,
-        args.verbose,
-    )
-    .await
-    .with_context(|| "session search failed".to_string())
-}
-
-#[derive(clap::Parser)]
-pub struct SearchArgs {
-    #[command(flatten)]
-    pub global: GlobalArgs,
-
-    /// 搜索词（大小写不敏感的子串匹配）
-    pub query: String,
-
-    /// 只搜指定 session
-    #[arg(short, long)]
-    pub session: Option<String>,
-
-    /// 最多显示几个 session
-    #[arg(long, default_value = "10")]
-    pub limit: usize,
-
-    /// 每个 session 最多显示几条片段
-    #[arg(long, default_value = "3")]
-    pub snippets: usize,
-
-    /// JSON 输出
-    #[arg(long)]
-    pub json: bool,
-
-    /// thinking 内容也纳入检索（默认排除，与 cat 口径一致）
-    #[arg(long)]
-    pub verbose: bool,
+    // Non-ASCII raw bytes (Unicode case folding, combining expansions) are decided
+    // authoritatively after parsing by first_match_field.
+    true
 }
 
 #[cfg(test)]

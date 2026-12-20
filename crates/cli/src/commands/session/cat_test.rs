@@ -1,242 +1,461 @@
 use super::*;
-use kernel::types::{Message, MessageId, ToolCall};
-use std::collections::HashMap;
+use clap::Parser;
+use kernel::storage::NewSession;
+use kernel::types::{Message, MessageId, SessionId};
 use std::path::PathBuf;
+use tempfile::TempDir;
 
-fn data_dir() -> PathBuf {
-    PathBuf::from("/tmp/yomi-test-data")
+fn write_log(dir: &Path, sid: &str, msgs: &[Message]) -> PathBuf {
+    let p = transcript_path(dir, sid);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let body: Vec<String> = msgs
+        .iter()
+        .map(|m| serde_json::to_string(m).unwrap())
+        .collect();
+    std::fs::write(&p, body.join("\n") + "\n").unwrap();
+    p
 }
 
-/// Assistant message carrying a tool call, paired with its tool result.
-fn tool_pair(name: &str, args: serde_json::Value, result: &str) -> Vec<Message> {
-    let mut assistant = Message::assistant("");
-    assistant.content = vec![];
-    assistant.tool_calls = Some(vec![ToolCall {
-        id: "call-1".to_string(),
-        name: name.to_string(),
-        arguments: args,
-    }]);
-    vec![
-        assistant,
-        Message::tool_result(MessageId::new(), "call-1", result),
-    ]
-}
-
-#[test]
-fn user_and_assistant_text_only() {
-    let messages = vec![
-        Message::system("system prompt"),
-        Message::user("hello"),
-        Message::assistant("hi there"),
-    ];
-    let out = format_transcript(messages, &data_dir(), false, false);
-    assert!(out.contains("## user · "));
-    assert!(out.contains("hello"));
-    assert!(out.contains("## assistant · "));
-    assert!(out.contains("hi there"));
-    assert!(!out.contains("system prompt"));
-}
-
-#[test]
-fn thinking_is_skipped() {
-    let messages = vec![Message::assistant_with_thinking(
-        "answer",
-        "secret reasoning",
-    )];
-    let out = format_transcript(messages, &data_dir(), false, false);
-    assert!(out.contains("answer"));
-    assert!(!out.contains("secret reasoning"));
-}
-
-#[test]
-fn image_asset_resolves_to_real_path() {
-    let messages = vec![Message::user_with_image(
-        "look at this",
-        "asset://abc123.png",
-    )];
-    let out = format_transcript(messages, &data_dir(), false, false);
-    assert!(out.contains("[image: /tmp/yomi-test-data/assets/abc123.png]"));
-    assert!(!out.contains("asset://"));
-}
-
-#[test]
-fn inline_base64_image_is_summarized() {
-    let messages = vec![Message::user_with_image(
-        "pic",
-        "data:image/png;base64,iVBORw0KGgo=",
-    )];
-    let out = format_transcript(messages, &data_dir(), false, false);
-    assert!(out.contains("[image: (inline base64 image)]"));
-}
-
-#[test]
-fn empty_turns_are_skipped() {
-    // Assistant message with no text content and no tool calls.
-    let mut empty = Message::assistant("");
-    empty.content = vec![];
-    let messages = vec![empty, Message::user("next")];
-    let out = format_transcript(messages, &data_dir(), false, false);
-    assert!(!out.contains("assistant"));
-    assert!(out.contains("next"));
-}
-
-#[test]
-fn no_displayable_messages_returns_empty() {
-    let messages = vec![Message::system("sys")];
-    assert!(format_transcript(messages, &data_dir(), false, false).is_empty());
-}
-
-#[test]
-fn steer_message_is_labeled() {
-    let mut msg = Message::user("steer note");
-    msg.metadata = Some(HashMap::from([(
-        "is_steer".to_string(),
-        "true".to_string(),
-    )]));
-    let out = format_transcript(vec![msg], &data_dir(), false, false);
-    assert!(out.contains("## user (steer) · "));
-}
-
-#[test]
-fn tool_message_shows_name_args_and_result() {
-    let messages = tool_pair(
-        "read",
-        serde_json::json!({"path": "/tmp/x.rs"}),
-        "file contents",
-    );
-    let out = format_transcript(messages, &data_dir(), true, false);
-    assert!(out.contains("## tool · read · "));
-    assert!(out.contains(r#"args: {"path":"/tmp/x.rs"}"#));
-    assert!(out.contains("file contents"));
-    // tool-call-only assistant turn itself stays hidden
-    assert!(!out.contains("## assistant · "));
-}
-
-#[test]
-fn tool_result_image_resolves_to_real_path() {
-    let mut tool_msg = Message::tool_result(MessageId::new(), "call-1", "shot taken");
-    tool_msg.content.push(ContentBlock::ImageUrl {
-        image_url: kernel::types::ImageUrl {
-            url: "asset://deadbeef.png".to_string(),
-            detail: None,
+fn args_from(argv: &[&str]) -> CatArgs {
+    match crate::Args::try_parse_from(argv.iter().map(|s| s.to_string())) {
+        Ok(a) => match a.command {
+            Some(crate::Commands::Session(s)) => match s.command {
+                crate::SessionsCommands::Cat(c) => c,
+                _ => panic!("expected cat subcommand"),
+            },
+            _ => panic!("expected session command"),
         },
-    });
-    let mut assistant = Message::assistant("");
-    assistant.content = vec![];
-    assistant.tool_calls = Some(vec![ToolCall {
-        id: "call-1".to_string(),
-        name: "browser".to_string(),
-        arguments: serde_json::json!({}),
+        Err(e) => panic!("clap parse failed for {argv:?}: {e}"),
+    }
+}
+
+fn try_cat(argv: &[&str]) -> std::result::Result<CatArgs, clap::Error> {
+    crate::Args::try_parse_from(argv.iter().map(|s| s.to_string())).map(|a| match a.command {
+        Some(crate::Commands::Session(s)) => match s.command {
+            crate::SessionsCommands::Cat(c) => c,
+            _ => panic!("not cat"),
+        },
+        _ => panic!("not session"),
+    })
+}
+
+#[tokio::test]
+async fn cat_windows_filters_and_existence() {
+    let tmp = TempDir::new().unwrap();
+    let sid = "sess_cat_w";
+    let msgs: Vec<Message> = (0..40)
+        .map(|i| Message::user(format!("msg-{i:02}")))
+        .collect();
+    write_log(tmp.path(), sid, &msgs);
+
+    // Default last 30 (seq 11..=40 -> msg-10..=msg-39)
+    let a = args_from(&["yomi", "session", "cat", sid]);
+    let w = resolve_window(&a).unwrap();
+    let out = run_with(tmp.path(), sid, w, &a).await.unwrap();
+    assert!(out.contains("msg-10") && out.contains("msg-39"));
+    assert!(!out.contains("msg-09") && !out.contains("msg-40"));
+
+    // --around 20 --context 2 -> seq 18..=22 -> msg-17..=msg-21
+    let a2 = args_from(&[
+        "yomi",
+        "session",
+        "cat",
+        sid,
+        "--around",
+        "20",
+        "--context",
+        "2",
+    ]);
+    let out2 = run_with(tmp.path(), sid, resolve_window(&a2).unwrap(), &a2)
+        .await
+        .unwrap();
+    assert!(out2.contains("msg-17") && out2.contains("msg-21"));
+    assert!(!out2.contains("msg-16") && !out2.contains("msg-22"));
+
+    // --role user excludes assistant; --role tool includes tool without --tools
+    let sid_r = "sess_cat_roles";
+    let mut am = Message::assistant("assistant-say");
+    am.tool_calls = Some(vec![kernel::types::ToolCall {
+        id: "tc1".into(),
+        name: "shell".into(),
+        arguments: serde_json::json!({"command": "echo hi"}),
     }]);
-    let out = format_transcript(vec![assistant, tool_msg], &data_dir(), true, false);
-    assert!(out.contains("[image: /tmp/yomi-test-data/assets/deadbeef.png]"));
+    write_log(
+        tmp.path(),
+        sid_r,
+        &[
+            Message::user("user-say"),
+            am,
+            Message::tool_result(MessageId::new(), "tc1", "tool-say"),
+        ],
+    );
+    let at = args_from(&["yomi", "session", "cat", sid_r, "--role", "tool"]);
+    let outt = run_with(tmp.path(), sid_r, resolve_window(&at).unwrap(), &at)
+        .await
+        .unwrap();
+    assert!(
+        outt.contains("tool-say") && !outt.contains("user-say") && !outt.contains("assistant-say")
+    );
+
+    // --json shortcut maps to OutFormat::Json
+    let aj = args_from(&["yomi", "session", "cat", sid, "--json"]);
+    let outj = run_with(tmp.path(), sid, resolve_window(&aj).unwrap(), &aj)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&outj).unwrap();
+    assert_eq!(v["session_id"], sid);
+    assert_eq!(v["shown"], 30);
+
+    // Out-of-range window exits 0 with explicit explanation
+    let ao = args_from(&["yomi", "session", "cat", sid, "--from", "999"]);
+    let outo = run_with(tmp.path(), sid, resolve_window(&ao).unwrap(), &ao)
+        .await
+        .unwrap();
+    assert!(outo.contains("matched=0 shown=0") && !outo.trim().is_empty());
 }
 
-#[test]
-fn orphan_tool_result_is_skipped() {
-    // No matching assistant tool_call → dropped by from_storage
-    let messages = vec![Message::tool_result(
-        MessageId::new(),
-        "missing-call",
-        "orphan output",
-    )];
-    let out = format_transcript(messages, &data_dir(), true, false);
-    assert!(!out.contains("orphan output"));
-}
+#[tokio::test]
+async fn cat_existence_rules_with_and_without_db() {
+    let tmp = TempDir::new().unwrap();
+    // Neither db nor jsonl -> Err
+    let a = args_from(&["yomi", "session", "cat", "sess_missing"]);
+    assert!(
+        run_with(tmp.path(), "sess_missing", resolve_window(&a).unwrap(), &a)
+            .await
+            .is_err()
+    );
 
-#[test]
-fn long_tool_args_are_truncated() {
-    let big = "x".repeat(1000);
-    let messages = tool_pair("write", serde_json::json!({"content": big}), "ok");
-    let out = format_transcript(messages, &data_dir(), true, false);
-    assert!(out.contains("args: "));
-    assert!(out.contains("..."));
-    // args capped well below the raw 1000-char payload
-    assert!(!out.contains(&big));
-}
+    // DB record without JSONL -> Ok, empty transcript message
+    let storage = kernel::storage::StorageSet::open(tmp.path()).await.unwrap();
+    let sid = SessionId::from("sess_db_only".to_string());
+    storage
+        .session_store()
+        .create(NewSession::new(sid.clone()))
+        .await
+        .unwrap();
+    storage
+        .session_store()
+        .update_title(&sid, "DB Only Title")
+        .await
+        .unwrap();
 
-#[test]
-fn long_tool_result_is_truncated() {
-    let big = "y".repeat(5000);
-    let messages = tool_pair("shell", serde_json::json!({"command": "ls"}), &big);
-    let out = format_transcript(messages, &data_dir(), true, false);
-    assert!(out.contains("...[truncated]"));
-    assert!(!out.contains(&big));
-}
+    let out = run_with(tmp.path(), sid.as_str(), WindowSpec::Tail(30), &a)
+        .await
+        .unwrap();
+    assert!(out.contains("total=0") && out.contains("matched=0") && out.contains("end "));
+    let aj = args_from(&["yomi", "session", "cat", "--json"]);
+    let jout = run_with(tmp.path(), sid.as_str(), WindowSpec::Tail(30), &aj)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&jout).unwrap();
+    assert_eq!(v["title"], "DB Only Title");
+    assert_eq!(v["total"], 0);
 
-#[test]
-fn dangling_tool_call_is_shown_as_interrupted() {
-    // Assistant issued a tool call but no result message exists (cancel/crash).
-    let mut assistant = Message::assistant("let me check");
-    assistant.tool_calls = Some(vec![ToolCall {
-        id: "call-9".to_string(),
-        name: "shell".to_string(),
-        arguments: serde_json::json!({"command": "make"}),
-    }]);
-    let out = format_transcript(vec![assistant], &data_dir(), true, false);
-    assert!(out.contains("## assistant · "));
-    assert!(out.contains("let me check"));
-    assert!(out.contains("## tool · shell · "));
-    assert!(out.contains(r#"args: {"command":"make"}"#));
-    assert!(out.contains("(no result — interrupted?)"));
-}
+    // JSONL present but DB unreadable (point data_dir at dir without db after moving jsonl)
+    let tmp2 = TempDir::new().unwrap();
+    write_log(
+        tmp2.path(),
+        "sess_file_only",
+        &[Message::user("file-only-token")],
+    );
+    let out2 = run_with(tmp2.path(), "sess_file_only", WindowSpec::Tail(30), &a)
+        .await
+        .unwrap();
+    assert!(out2.contains("file-only-token"));
 
-#[test]
-fn tools_hidden_without_flag() {
-    // Paired tool call + dangling call: both invisible without show_tools.
-    let mut messages = tool_pair("read", serde_json::json!({"path": "/tmp/x.rs"}), "contents");
-    let mut dangling_assistant = Message::assistant("trying");
-    dangling_assistant.tool_calls = Some(vec![ToolCall {
-        id: "call-9".to_string(),
-        name: "shell".to_string(),
-        arguments: serde_json::json!({"command": "make"}),
-    }]);
-    messages.push(dangling_assistant);
-    let out = format_transcript(messages, &data_dir(), false, false);
-    assert!(!out.contains("## tool · "));
-    assert!(!out.contains("args: "));
-    assert!(!out.contains("no result"));
-    // user/assistant text still shown
-    assert!(out.contains("trying"));
-}
-
-#[test]
-fn redact_base64_elides_large_payload() {
-    let blob = "A".repeat(5000);
-    let line = format!(r#"{{"url":"data:image/png;base64,{blob}"}}"#);
-    let out = redact_base64(&line);
-    assert_eq!(out, r#"{"url":"data:image/png;base64,[omitted:5000]"}"#);
-    // still valid JSON
-    assert!(serde_json::from_str::<serde_json::Value>(&out).is_ok());
-}
-
-#[test]
-fn redact_base64_keeps_small_payload() {
-    let line = r#"{"url":"data:image/gif;base64,R0lGODlhAQABAAAAAC"}"#;
-    assert_eq!(redact_base64(line), line);
-}
-
-#[test]
-fn redact_base64_handles_multiple_and_trailing() {
-    let blob = "B".repeat(1000);
-    let line = format!(r#"["data:image/png;base64,{blob}","data:image/gif;base64,{blob}"]"#);
-    let out = redact_base64(&line);
+    // Directory pointer resolution is read-only and honors dir
+    let work = tmp.path().join("proj");
+    std::fs::create_dir_all(&work).unwrap();
+    let work_c = work.canonicalize().unwrap();
+    let tmp3 = TempDir::new().unwrap();
+    let ro = crate::storage::AppStorage::new_read_only(tmp3.path());
+    assert!(ro.load_session(&work_c).await.unwrap().is_none());
+    assert!(!tmp3.path().join("app_data").exists());
+    let rw = crate::storage::AppStorage::new(tmp.path()).unwrap();
+    rw.save_session(&work_c, "sess_ptr_1").await.unwrap();
+    let resolved = super::super::resolve_session_id_in(tmp.path(), &work_c, None)
+        .await
+        .unwrap();
+    assert_eq!(resolved, "sess_ptr_1");
     assert_eq!(
-        out,
-        r#"["data:image/png;base64,[omitted:1000]","data:image/gif;base64,[omitted:1000]"]"#
+        super::super::resolve_session_id_in(tmp.path(), &work_c, Some("sess_explicit".into()))
+            .await
+            .unwrap(),
+        "sess_explicit"
     );
 }
 
 #[test]
-fn redact_base64_ignores_plain_text() {
-    // ";base64," outside a data URL must stay verbatim even when long.
-    let blob = "C".repeat(1000);
-    let line = format!(r#"{{"role":"user","content":"see ;base64,{blob} here"}}"#);
-    assert_eq!(redact_base64(&line), line);
+fn cat_clap_rejections_and_value_errors_exit_2() {
+    for argv in [
+        vec!["yomi", "session", "cat", "sess_x", "-s", "sess_x"],
+        vec!["yomi", "session", "cat", "--line", "3"],
+        vec!["yomi", "session", "cat", "--raw"],
+        vec!["yomi", "session", "cat", "--tail", "5", "--from", "2"],
+        vec!["yomi", "session", "cat", "--tail", "5", "--around", "3"],
+        vec!["yomi", "session", "cat", "--from", "2", "--around", "3"],
+        vec!["yomi", "session", "cat", "--context", "2"],
+        vec!["yomi", "session", "cat", "--to", "5"],
+        vec!["yomi", "session", "cat", "--max-bytes", "1999"],
+        vec!["yomi", "session", "cat", "--item-bytes", "99"],
+        vec!["yomi", "session", "cat", "--grep", " "],
+        vec!["yomi", "session", "cat", "--tail", "0"],
+        vec!["yomi", "session", "cat", "--role", "bogus"],
+        vec!["yomi", "session", "cat", "--format", "yaml"],
+        vec!["yomi", "session", "cat", "--json", "--format", "jsonl"],
+    ] {
+        let err = try_cat(&argv)
+            .err()
+            .unwrap_or_else(|| panic!("must reject {argv:?}"));
+        assert_eq!(err.exit_code(), 2, "{argv:?}");
+    }
+
+    // --max-bytes 0 and --item-bytes 0 accepted
+    assert!(try_cat(&[
+        "yomi",
+        "session",
+        "cat",
+        "--max-bytes",
+        "0",
+        "--item-bytes",
+        "0"
+    ])
+    .is_ok());
+
+    // from > to is a runtime clap InvalidValue (exit code 2)
+    let a = args_from(&["yomi", "session", "cat", "--from", "10", "--to", "3"]);
+    let err = resolve_window(&a).unwrap_err();
+    assert_eq!(err.exit_code(), 2);
+    assert_eq!(err.kind(), clap::error::ErrorKind::InvalidValue);
+
+    // extreme values do not overflow
+    let huge = args_from(&[
+        "yomi",
+        "session",
+        "cat",
+        "--around",
+        &usize::MAX.to_string(),
+        "--context",
+        &usize::MAX.to_string(),
+    ]);
+    assert!(resolve_window(&huge).is_ok());
 }
 
-#[test]
-fn redact_base64_no_marker_is_identity() {
-    let line = r#"{"role":"user","content":"hello"}"#;
-    assert_eq!(redact_base64(line), line);
+#[tokio::test]
+async fn cat_next_command_round_trips_via_clap_parser() {
+    let tmp = TempDir::new().unwrap();
+    let sid = "sess_roundtrip";
+    let mut lines = Vec::new();
+    let mut am = Message::assistant("");
+    am.tool_calls = Some(
+        (0..40)
+            .map(|i| kernel::types::ToolCall {
+                id: format!("rt{i}"),
+                name: "shell".into(),
+                arguments: serde_json::json!({"command": "ls"}),
+            })
+            .collect(),
+    );
+    lines.push(serde_json::to_string(&am).unwrap());
+    for i in 0..40 {
+        let body = format!("row {i} unique-tok-{i} {}", "内容🙂\"\\".repeat(500));
+        lines.push(
+            serde_json::to_string(&Message::tool_result(
+                MessageId::new(),
+                format!("rt{i}"),
+                body,
+            ))
+            .unwrap(),
+        );
+    }
+    let p = transcript_path(tmp.path(), sid);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+
+    let a = args_from(&[
+        "yomi",
+        "session",
+        "cat",
+        sid,
+        "--tools",
+        "--from",
+        "1",
+        "--max-bytes",
+        "6000",
+    ]);
+    let w = resolve_window(&a).unwrap();
+    let out = run_with(tmp.path(), sid, w, &a).await.unwrap();
+    assert!(out.len() <= 6000);
+    let last = out.lines().last().unwrap();
+    assert!(last.starts_with("yomi session cat "), "last line: {last}");
+
+    // Parse the emitted command line with the real clap parser and re-run.
+    let argv: Vec<String> = last.split_whitespace().map(str::to_string).collect();
+    let parsed = crate::Args::try_parse_from(&argv).expect("emitted command must parse");
+    let Some(crate::Commands::Session(s)) = parsed.command else {
+        panic!("expected session")
+    };
+    let crate::SessionsCommands::Cat(c2) = s.command else {
+        panic!("expected cat")
+    };
+    assert_eq!(c2.session_id.as_deref(), Some(sid));
+    let w2 = resolve_window(&c2).unwrap();
+    let mut j_opts = c2.clone();
+    j_opts.format = OutFormat::Json;
+    let j2 = run_with(tmp.path(), sid, w2, &j_opts).await.unwrap();
+    let v2: serde_json::Value = serde_json::from_str(&j2).unwrap();
+    let replay_seqs: std::collections::BTreeSet<u64> = v2["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["seq"].as_u64().unwrap())
+        .collect();
+    // Compare against original window's omitted set: run original args in JSON mode.
+    let mut j1_opts = a.clone();
+    j1_opts.format = OutFormat::Json;
+    let j1 = run_with(tmp.path(), sid, w, &j1_opts).await.unwrap();
+    let v1: serde_json::Value = serde_json::from_str(&j1).unwrap();
+    let shown1: std::collections::BTreeSet<usize> = v1["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["seq"].as_u64().unwrap() as usize)
+        .collect();
+    let omitted_ranges = v1["omitted_ranges"].as_array().unwrap();
+    assert!(
+        !omitted_ranges.is_empty(),
+        "budget 6000 must omit some messages: {j1}"
+    );
+    let mut expected_omitted = std::collections::BTreeSet::new();
+    for r in omitted_ranges {
+        let arr = r.as_array().unwrap();
+        for x in arr[0].as_u64().unwrap() as usize..=arr[1].as_u64().unwrap() as usize {
+            expected_omitted.insert(x);
+        }
+    }
+    assert!(j2.len() <= c2.max_bytes);
+    assert!(!replay_seqs.is_empty(), "replay must return messages");
+    let replay_usize: std::collections::BTreeSet<usize> =
+        replay_seqs.iter().map(|s| *s as usize).collect();
+    assert!(
+        replay_usize.is_subset(&expected_omitted),
+        "replay seqs {replay_usize:?} must come from omitted {expected_omitted:?}"
+    );
+    assert!(
+        replay_usize.is_disjoint(&shown1),
+        "replay must not overlap shown messages"
+    );
+}
+
+#[tokio::test]
+async fn corrupt_db_with_missing_jsonl_reports_db_error_not_session_not_found() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join("yomi.db"),
+        b"not a sqlite database at all \x00\x01\x02",
+    )
+    .unwrap();
+    let a = args_from(&["yomi", "session", "cat", "sess_any_id"]);
+    let err = run_with(tmp.path(), "sess_any_id", WindowSpec::Tail(30), &a)
+        .await
+        .unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        !msg.contains("session not found"),
+        "DB corruption must not be misreported as missing session: {msg}"
+    );
+
+    let s_err = crate::commands::session::search::run_with(
+        tmp.path(),
+        None,
+        &crate::commands::session::search::SearchArgs {
+            query: "x".into(),
+            session: Some("sess_any_id".into()),
+            origin: Vec::new(),
+            parent: None,
+            limit: 10,
+            snippets: 3,
+            verbose: false,
+            format: crate::commands::session::TextJsonFormat::Text,
+            json: false,
+        },
+    )
+    .await
+    .unwrap_err();
+    match s_err {
+        crate::commands::session::search::SearchFail::Runtime(e) => {
+            assert!(
+                !format!("{e:#}").contains("session not found"),
+                "search -s corrupt db misreported: {e:#}"
+            );
+        }
+        crate::commands::session::search::SearchFail::Usage(e) => {
+            panic!("expected runtime error, got usage {e}")
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cat_on_disk_control_char_filename_respects_budget() {
+    let tmp = TempDir::new().unwrap();
+    let sid = "\u{1}".repeat(249); // 249 + 6 (.jsonl) = 255 bytes filename
+    let msgs: Vec<Message> = (0..30)
+        .map(|i| Message::user(format!("u{i} {}", "x".repeat(100))))
+        .collect();
+    write_log(tmp.path(), &sid, &msgs);
+    for fmt in [OutFormat::Text, OutFormat::Json, OutFormat::Jsonl] {
+        let a = args_from(&[
+            "yomi",
+            "session",
+            "cat",
+            "--format",
+            match fmt {
+                OutFormat::Text => "text",
+                OutFormat::Json => "json",
+                OutFormat::Jsonl => "jsonl",
+            },
+            "--max-bytes",
+            "2000",
+        ]);
+        let out = run_with(
+            tmp.path(),
+            &sid,
+            WindowSpec::Around {
+                seq: 15,
+                context: 5,
+            },
+            &a,
+        )
+        .await
+        .unwrap();
+        assert!(out.len() <= 2000, "{fmt:?} got {}", out.len());
+        match fmt {
+            OutFormat::Json => {
+                let _: serde_json::Value = serde_json::from_str(&out).unwrap();
+            }
+            OutFormat::Jsonl => {
+                for l in out.lines() {
+                    let _: serde_json::Value = serde_json::from_str(l).unwrap();
+                }
+            }
+            OutFormat::Text => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn corrupt_db_with_existing_jsonl_still_reads_transcript() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(tmp.path().join("yomi.db"), b"not a sqlite database  ").unwrap();
+    write_log(
+        tmp.path(),
+        "sess_jsonl_only",
+        &[Message::user("jsonl survives corrupt db")],
+    );
+    let a = args_from(&["yomi", "session", "cat", "sess_jsonl_only"]);
+    let out = run_with(tmp.path(), "sess_jsonl_only", WindowSpec::Tail(30), &a)
+        .await
+        .unwrap();
+    assert!(out.contains("jsonl survives corrupt db"), "{out}");
 }

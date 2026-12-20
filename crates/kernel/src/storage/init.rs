@@ -306,6 +306,27 @@ impl StorageSet {
     }
 }
 
+/// Open a read-only session store without migrations or directory creation
+pub async fn open_read_only_session_store(data_dir: &Path) -> Result<Arc<dyn super::SessionStore>> {
+    let db_path = data_dir.join("yomi.db");
+    if !db_path.is_file() {
+        return Err(KernelError::storage(format!(
+            "database not found: {}",
+            db_path.display()
+        )));
+    }
+    let connect_options = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .read_only(true)
+        .busy_timeout(std::time::Duration::from_secs(2));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect_with(connect_options)
+        .await
+        .map_err(|e| KernelError::storage(format!("failed to open read-only db: {e}")))?;
+    Ok(Arc::new(super::SqliteSessionStore::new(pool)))
+}
+
 #[cfg(test)]
 #[path = "init_test.rs"]
 mod tests;

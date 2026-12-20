@@ -45,8 +45,6 @@ enum Commands {
     Usage(UsageArgs),
     /// Stream session events from the daemon as NDJSON
     Events(EventsArgs),
-    /// Ask an ephemeral side question against a session's context (no trace left)
-    Btw(BtwArgs),
     /// Send a raw wire-protocol request to the daemon (debug/tooling)
     Rpc(RpcArgs),
     /// Manage cron jobs
@@ -81,12 +79,8 @@ struct SessionArgs {
 
 #[derive(Subcommand)]
 enum SessionsCommands {
-    /// List sessions (all by default; -d/--dir filters to a directory)
-    List {
-        /// Deprecated no-op: listing now defaults to all sessions
-        #[arg(short, long)]
-        all: bool,
-    },
+    /// List sessions (read-only; -d/--dir filters by working directory)
+    List(commands::session::list::ListArgs),
     /// Cancel an active session (stops the agent loop)
     Cancel {
         /// Session ID to cancel (defaults to current directory's last session)
@@ -116,35 +110,18 @@ enum SessionsCommands {
         #[arg(long)]
         steer: bool,
     },
-    /// Read a session's message log (friendly transcript by default)
-    Cat {
-        /// Session ID (defaults to current directory's last session)
-        #[arg(short, long)]
-        session: Option<String>,
-        /// Dump the raw JSONL file (large inline base64 payloads elided)
-        #[arg(long)]
-        raw: bool,
-        /// Include tool calls (name/args/result) in the transcript
-        #[arg(long)]
-        tools: bool,
-        /// Include thinking blocks (excluded by default; --raw always shows everything)
-        #[arg(long)]
-        verbose: bool,
-        /// Show the message at this JSONL line number (from `session search`)
-        #[arg(long, conflicts_with = "raw")]
-        line: Option<usize>,
-        /// Also show this many lines before/after --line
-        #[arg(long, requires = "line", default_value = "2")]
-        context: usize,
-    },
+    /// Read a session's message log window by seq (local read-only)
+    Cat(commands::session::cat::CatArgs),
     /// List pending mailbox items (steer + queued messages)
     Mailbox {
         /// Session ID (defaults to current directory's last session)
         #[arg(short, long)]
         session: Option<String>,
     },
-    /// Full-text search across session histories
+    /// Full-text search across session histories (returns seq + cat command)
     Search(commands::session::search::SearchArgs),
+    /// Ask an ephemeral side question against a session's context (needs daemon)
+    Btw(commands::session::btw::BtwArgs),
     /// Show, set, or reset the session's context-window override
     Ctx {
         /// Session ID (defaults to current directory's last session)
@@ -269,19 +246,6 @@ struct UsageArgs {
     /// Filter by provider name (e.g. anthropic, openai)
     #[arg(long)]
     provider: Option<String>,
-}
-
-#[derive(Parser)]
-struct BtwArgs {
-    #[command(flatten)]
-    global: GlobalArgs,
-
-    /// Question text (reads from stdin when omitted)
-    question: Vec<String>,
-
-    /// Session ID (defaults to current directory's last session)
-    #[arg(short, long)]
-    session: Option<String>,
 }
 
 #[derive(Parser)]
@@ -641,9 +605,6 @@ async fn main() -> Result<()> {
         Some(Commands::Config(args)) => run_config(args).await,
         Some(Commands::Usage(args)) => run_usage(args).await,
         Some(Commands::Events(args)) => commands::events::run(args).await,
-        Some(Commands::Btw(args)) => {
-            commands::btw::run(&args.global, args.question, args.session).await
-        }
         Some(Commands::Rpc(args)) => commands::rpc::run(args).await,
         Some(Commands::Cron(args)) => run_cron(args).await,
         Some(Commands::Task(args)) => run_task(args).await,
@@ -665,7 +626,7 @@ async fn main() -> Result<()> {
 
 async fn run_session(args: SessionArgs) -> Result<()> {
     match args.command {
-        SessionsCommands::List { all } => commands::session::list(&args.global, all).await,
+        SessionsCommands::List(a) => commands::session::list::run(&args.global, a).await,
         SessionsCommands::Cancel { session } => {
             commands::session::cancel::run(&args.global, session).await
         }
@@ -679,23 +640,12 @@ async fn run_session(args: SessionArgs) -> Result<()> {
             session,
             steer,
         } => commands::session::send::run(&args.global, message, session, steer).await,
-        SessionsCommands::Cat {
-            session,
-            raw,
-            tools,
-            verbose,
-            line,
-            context,
-        } => {
-            commands::session::cat::run(&args.global, session, raw, tools, verbose, line, context)
-                .await
-        }
+        SessionsCommands::Cat(a) => commands::session::cat::run(&args.global, a).await,
         SessionsCommands::Mailbox { session } => {
             commands::session::mailbox::list(&args.global, session).await
         }
-        SessionsCommands::Search(search_args) => {
-            commands::session::search::run_cli(&search_args).await
-        }
+        SessionsCommands::Search(a) => commands::session::search::run(&args.global, a).await,
+        SessionsCommands::Btw(a) => commands::session::btw::run(&args.global, a).await,
         SessionsCommands::Ctx { session, value } => {
             commands::session::ctx::run(&args.global, session, value).await
         }
@@ -879,3 +829,7 @@ async fn run_cron(args: CronArgs) -> Result<()> {
         CronCommands::Trigger { job_id } => commands::cron::trigger(&args.global, job_id).await,
     }
 }
+
+#[cfg(test)]
+#[path = "main_test.rs"]
+mod main_test;

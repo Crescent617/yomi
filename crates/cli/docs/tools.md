@@ -40,7 +40,7 @@ $YOMI_DATA_DIR/tools/<名>/  # 如 stock_quote；跟随符号链接
 | env | 值 | 用途 |
 |---|---|---|
 | `YOMI_EVENT` | `tool` | 一脚本多用途时分辨 |
-| `YOMI_SESSION_ID` | 同 stdin `session_id` | 回连 CLI（`yomi session cat -s "$YOMI_SESSION_ID"` 等） |
+| `YOMI_SESSION_ID` | 同 stdin `session_id` | 回连 CLI（`yomi session cat "$YOMI_SESSION_ID"` 等） |
 | `YOMI_DATA_DIR` | 数据目录 | 定位资产（`<data_dir>/bin` 进 PATH） |
 | `YOMI_STATE_DIR` | `<data_dir>/state/tools/<名>/` | 持久状态目录（调用前创建，失败不致命） |
 

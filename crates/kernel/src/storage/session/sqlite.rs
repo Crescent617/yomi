@@ -1,6 +1,9 @@
 //! `SQLite` implementation of `SessionStore`
 
-use super::{storage_err, NewSession, SessionInfo, SessionListScope, SessionStore};
+use super::{
+    storage_err, NewSession, SessionInfo, SessionListScope, SessionOrigin, SessionQuery,
+    SessionStore,
+};
 use crate::types::{Result, SessionId};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -208,6 +211,65 @@ impl SessionStore for SqliteSessionStore {
                 .unwrap_or_default()
         });
         Ok((sessions, next_cursor))
+    }
+
+    async fn query(&self, q: &SessionQuery) -> Result<Vec<SessionInfo>> {
+        if matches!(&q.origins, Some(v) if v.is_empty()) {
+            return Ok(Vec::new());
+        }
+        let mut builder = sqlx::QueryBuilder::new(
+            "SELECT id, created_at, updated_at, parent_id, title, message_count, working_dir, project_id, auto_approve_level, model_key, template, origin, settings FROM sessions WHERE 1=1",
+        );
+        if let Some(title) = q
+            .title_like
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut escaped = String::new();
+            for ch in title.to_ascii_lowercase().chars() {
+                if matches!(ch, '\\' | '%' | '_') {
+                    escaped.push('\\');
+                }
+                escaped.push(ch);
+            }
+            builder.push(" AND LOWER(title) LIKE ");
+            builder.push_bind(format!("%{escaped}%"));
+            builder.push(" ESCAPE '\\'");
+        }
+        if let Some(dirs) = &q.working_dir {
+            if dirs.is_empty() {
+                return Ok(Vec::new());
+            }
+            builder.push(" AND working_dir IN (");
+            let mut sep = builder.separated(", ");
+            for d in dirs {
+                sep.push_bind(d.as_str());
+            }
+            sep.push_unseparated(")");
+        }
+        if let Some(origins) = &q.origins {
+            builder.push(" AND origin IN (");
+            let mut sep = builder.separated(", ");
+            for o in origins {
+                sep.push_bind(o.as_str());
+            }
+            sep.push_unseparated(")");
+            if !origins.contains(&SessionOrigin::Subagent) {
+                builder.push(" AND id NOT GLOB 'sub_*'");
+            }
+        }
+        if let Some(pid) = &q.parent_id {
+            builder.push(" AND parent_id = ");
+            builder.push_bind(pid.as_str());
+        }
+        builder.push(" ORDER BY updated_at DESC, id DESC");
+        let rows = builder
+            .build_query_as::<SessionRow>()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| storage_err(format!("failed to query sessions: {e}")))?;
+        Ok(rows.into_iter().map(Into::into).collect())
     }
 
     async fn list_subagents(&self, parent_id: &SessionId) -> Result<Vec<SessionInfo>> {

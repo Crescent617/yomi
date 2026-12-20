@@ -1,4 +1,4 @@
-//! `yomi btw` — ask an ephemeral side question against a session's live context.
+//! `yomi session btw` — ask an ephemeral side question against a session's live context.
 //!
 //! A single tool-free completion off a frozen snapshot of the session's
 //! history (kernel `agent::btw`): the answer streams to stdout and leaves
@@ -11,12 +11,26 @@ use kernel::event::{BtwEndReason, BtwEvent, Event};
 use kernel::types::SessionId;
 use std::io::{IsTerminal, Read as _, Write as _};
 
-pub async fn run(
+#[derive(Debug, clap::Args)]
+pub struct BtwArgs {
+    /// Question text (reads from stdin when omitted)
+    pub question: Vec<String>,
+
+    /// Session ID (defaults to current directory's last session pointer)
+    #[arg(short, long, value_parser = super::non_blank)]
+    pub session: Option<String>,
+}
+
+pub async fn run(global: &GlobalArgs, args: BtwArgs) -> Result<()> {
+    run_question(global, args.question, args.session).await
+}
+
+async fn run_question(
     global: &GlobalArgs,
     question: Vec<String>,
     session: Option<String>,
 ) -> Result<()> {
-    let session_id = super::session::resolve_session_id(global, session).await?;
+    let session_id = super::resolve_session_id(global, session).await?;
     let sid = SessionId::from(session_id.clone());
     let kernel = crate::daemon::connect_strict().await?;
 

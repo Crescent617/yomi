@@ -24,7 +24,7 @@ $YOMI_DATA_DIR/hooks/<事件点>/
 | 字段 | 类型 | 说明 |
 |---|---|---|
 | `v` | number | spawn 契约版本（当前 1） |
-| `session_id` | string | 会话 id（查历史用 `yomi session cat -s "$YOMI_SESSION_ID"`） |
+| `session_id` | string | 会话 id（查历史用 `yomi session cat "$YOMI_SESSION_ID"`） |
 | `cwd` | string | 会话 working_dir（同进程 cwd） |
 | `hook_event_name` | string | 恒 `"pre_tool_use"` |
 | `tool_name` | string | 工具名（`shell`/`read`/`write`/`grep` 等） |
@@ -78,7 +78,7 @@ stdin 只读一次：需复用先 `cat > 文件` 存盘再读。`jq` 报错或�
 - 失败/超时：无否决（exit 2 不否决）；非零、超时 30s、spawn 失败仅 warn 不中断后续；超时按进程组 SIGTERM 3s 后 SIGKILL 并 fail-open 放行（另有收割与 ≤2s 排空宽限）。stderr 捕获 ≤64KB（头尾各 32KB），非零 warn 含 stderr，超时/spawn 失败不含。
 - 锁与状态：同 session 各通知点共用一锁串行（跨 respawn 不并发、不保因果序），跨 session 并发；`YOMI_STATE_DIR`（`<data_dir>/state/hooks/<事件点>/<条目名>`，运行前创建）同点同名跨 session 共享，落盘按 `session_id` 分文件。
 - stdin/env/cwd：进程 cwd = 会话工作目录；stdin 单行 compact JSON 含 `v:1/session_id/cwd/hook_event_name`（`hook_event_name` = 事件点名，只增不改）；env 注入 `YOMI_SESSION_ID`（= `session_id`）、`YOMI_EVENT`（= 事件点名）、`YOMI_DATA_DIR`（`<data_dir>/bin` 进 PATH）、`YOMI_STATE_DIR`，移除 `YOMI_HOOK_EVENT`。
-- 回连：锁内同步跑，可用非阻塞 `yomi session cat -s <id>`、`session send -s <id> <文本>`；勿对本会话同步 `yomi session wait`（默认无限等）或 RPC `command` 的 `rewind`（等 agent 循环处理），否则卡到 hook 超时。
+- 回连：锁内同步跑，可用非阻塞 `yomi session cat <id>`、`session send -s <id> <文本>`；勿对本会话同步 `yomi session wait`（默认无限等）或 RPC `command` 的 `rewind`（等 agent 循环处理），否则卡到 hook 超时。
 
 ## turn 生命周期点（turn_start / turn_end）
 

@@ -35,7 +35,7 @@ pub mod usage;
 
 // Unified initialization
 mod init;
-pub use init::StorageSet;
+pub use init::{open_read_only_session_store, StorageSet};
 
 // Migrations are internal - use StorageSet::open() instead
 pub(crate) mod migrations;
@@ -50,7 +50,7 @@ pub use pinned_session::{
 pub use project::{ProjectStore, SqliteProjectStore};
 pub use session::{
     format_age, NewSession, SessionInfo, SessionListScope, SessionOrigin, SessionOverrides,
-    SessionStore, SqliteSessionStore,
+    SessionQuery, SessionStore, SqliteSessionStore,
 };
 pub use task::{
     BlockedOn, LogAuthor, LogKind, SqliteTaskStore, Task, TaskCounts, TaskFilter, TaskLog,

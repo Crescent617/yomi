@@ -23,7 +23,7 @@
 //! # 与 Claude Code 的已知差异（移植 hook 前必读）
 //!
 //! - 无 `transcript_path` 字段（yomi 消息在 sqlite；要历史用
-//!   `yomi session cat -s "$YOMI_SESSION_ID"`）
+//!   `yomi session cat "$YOMI_SESSION_ID"`）
 //! - 超时阈值固定 30s（CC 默认 60s；超时先 SIGTERM 3s 宽限再 SIGKILL）：30–60s
 //!   慢 guard 在 CC 超时否决、在此 fail-open 放行——慢 hook 必须自行提速
 //! - 不支持 CC 的 stdout JSON 高级协议（`permissionDecision`）；stdout 丢弃
@@ -485,7 +485,7 @@ pub async fn run_daemon_point(data_dir: &Path, point: &str) {
 /// 通知点同一套语义——按条目名字典序串行、无否决（退出码只留痕）、
 /// fail-open、单条 30s 超时阈值不接取消；差异在会话语义：进程 cwd = 会话
 /// 工作目录，注入 `YOMI_SESSION_ID`（hook 可回连 CLI，如
-/// `yomi session cat -s "$YOMI_SESSION_ID"`）。
+/// `yomi session cat "$YOMI_SESSION_ID"`）。
 ///
 /// **同 session 的链串行是结构保证**（不是时序巧合）：/stop 后旧
 /// agent 的 `turn_end` 链与 respawn 新 agent 的 `turn_start` 可能并发

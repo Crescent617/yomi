@@ -3,7 +3,7 @@
 相关：`yomi doc daemon`、`yomi doc deployment`、`yomi doc wire`。
 
 - `yomi run "<prompt>"`：headless 一次性运行。退出码 0 成功 / 1 启动、配置或用法错 / 2 失败 / 3 超迭代 / 124 超时（`--timeout <秒>`）/ 130 取消。默认 `safe` 审批（只读直接跑）；`-y`/`--yolo` 或 `--auto-approve dangerous` 全批准（含 `--resume`）；`--auto-approve safe|caution` 只设新会话，`--resume` 沿用原级别。`--fg` 用进程内核不经 daemon。
-- shell 工具与 cron shell 子进程注入 `YOMI_DATA_DIR`（有会话加 `YOMI_SESSION_ID`），可用它回连 CLI（如 `yomi session cat -s "$YOMI_SESSION_ID"`）。
+- shell 工具与 cron shell 子进程注入 `YOMI_DATA_DIR`（有会话加 `YOMI_SESSION_ID`），可用它回连 CLI（如 `yomi session cat "$YOMI_SESSION_ID"`）。
 - `yomi events [-s <sid>]`：事件 NDJSON（默认当前目录最近会话）；`--all` 跨会话仅实时；`--after-event-id <id>` 断点续传（限单会话，与 `--all`/`--channels` 同给报错）；`--channels [--channel <name>] [--raw]` 入站通道事件。
 - `yomi rpc <method> [params-json]`：wire 逃生舱口；`--help` 列方法、`<method> --help` 看参数 schema（无需 daemon）。流式方法只回 ack，事件用 `yomi events`。
 - `yomi usage [-n 天数] [--model <名>] [--provider <名>]`：token 用量（默认 7 天）。

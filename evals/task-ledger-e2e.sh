@@ -60,7 +60,8 @@ owner_of()  { field_of "$1" owner | awk '{print $1}'; }
 show_has()  { local out; out=$(show "$1"); [[ $out == *"$2"* ]]; }
 log_has()   { local out; out=$(log_of "$1"); [[ $out == *"$2"* ]]; }
 blocked_has() { local out; out=$("$YOMI" task list --status blocked 2>/dev/null); [[ $out == *"$1"* ]]; }
-session_has() { local out; out=$("$YOMI" session cat --session "$1" 2>/dev/null); [[ $out == *"$2"* ]]; }
+session_has() { local out; out=$("$YOMI" session cat "$1" --from 1 --max-bytes 0 --item-bytes 0 2>/dev/null) || return 1; [[ $out == *"$2"* ]]; }
+session_lacks() { local out; out=$("$YOMI" session cat "$1" --from 1 --max-bytes 0 --item-bytes 0 2>/dev/null) || return 1; [[ $out != *"$2"* ]]; }
 
 wait_for() { # wait_for <描述> <超时秒> <命令>
   local desc=$1 timeout=$2; shift 2
@@ -412,7 +413,7 @@ T15C=$(YOMI_SESSION_ID="$S1" "$YOMI" task create "E2E-15c 评论不唤醒" --ass
 YOMI_SESSION_ID="$S2" "$YOMI" task comment "$T15C" "COMMENT_NOWAKE_15C_TOKEN" >/dev/null
 sleep 4
 log_has "$T15C" "COMMENT_NOWAKE_15C_TOKEN" && ok "15c 执行方普通评论落账" || bad "15c 评论落账"
-session_has "$S1" "COMMENT_NOWAKE_15C_TOKEN" && bad "15c 普通评论不应推送给 owner S1" || ok "15c 普通评论未推送 owner 会话"
+session_lacks "$S1" "COMMENT_NOWAKE_15C_TOKEN" && ok "15c 普通评论未推送 owner 会话" || bad "15c 普通评论不应推送给 owner S1"
 YOMI_SESSION_ID="$S2" "$YOMI" task status review "$T15C" --note "REVIEW_WAKE_15C_TOKEN" >/dev/null \
   && ok "15c 随后交 review 成功" || bad "15c 交 review"
 wait_for "15c review 通知送达 owner S1" 90 "session_has '$S1' 'REVIEW_WAKE_15C_TOKEN'"
@@ -442,7 +443,7 @@ if [ -n "$S3" ]; then
   # S3 收到通知后会自己起模型轮（甚至可能自行 done），这里只断言「通知到 S3 且没到 S1」。
   wait_for "16 交件进 review 且通知送达显式 owner S3" 180 "log_has $T16 'status → review' && session_has '$S3' 'OWNER_ROUTE_16_TOKEN'"
   sleep 3
-  session_has "$S1" "OWNER_ROUTE_16_TOKEN" && bad "16 creator S1 不应收到日常 review 通知" || ok "16 creator S1 未收到日常 review 通知"
+  session_lacks "$S1" "OWNER_ROUTE_16_TOKEN" && ok "16 creator S1 未收到日常 review 通知" || bad "16 creator S1 不应收到日常 review 通知"
   env -u YOMI_SESSION_ID "$YOMI" task status done "$T16" --note "E2E 人收尾" >/dev/null 2>&1 || true
   wait_for "16 进入终态" 30 "[ \"\$(status_of $T16)\" = done ] || [ \"\$(status_of $T16)\" = cancelled ]"
 fi
@@ -541,7 +542,7 @@ YOMI_SESSION_ID="$S1" "$YOMI" task comment "$T18A" "停止sleep循环，现在�
 wait_for "18a 当前轮跨过队头乙吃到纠偏并交 review" 120 "[ \"\$(status_of $T18A)\" = review ] && log_has $T18A '跨头纠偏成功'"
 log_has "$T18A" "status → review  跨头纠偏成功" && ok "18a 纠偏说明落账" || bad "18a 纠偏 note（$(log_of "$T18A")）"
 wait_for "18b 留队 steer 随后独立起轮跑完" 120 "[ \"\$(turns_of $T18B)\" = 1 ] && log_has $T18B 'turn ended (completed)'"
-S2_TXT=$("$YOMI" session cat --session "$S2" 2>/dev/null)
+S2_TXT=$("$YOMI" session cat "$S2" --from 1 --max-bytes 0 --item-bytes 0 2>/dev/null)
 L_A=$(printf '%s\n' "$S2_TXT" | grep -n "跨头纠偏成功" | head -1 | cut -d: -f1)
 L_B=$(printf '%s\n' "$S2_TXT" | grep -n "乙的独立意见HEAD18" | head -1 | cut -d: -f1)
 if [ -n "$L_A" ] && [ -n "$L_B" ] && [ "$L_A" -lt "$L_B" ]; then

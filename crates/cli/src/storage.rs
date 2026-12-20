@@ -56,6 +56,13 @@ impl AppStorage {
         })
     }
 
+    /// Create an `AppStorage` handle that never creates directories on read
+    pub fn new_read_only(base_dir: impl AsRef<Path>) -> Self {
+        Self {
+            base_dir: base_dir.as_ref().join(APP_DATA_DIR),
+        }
+    }
+
     /// Hash a working directory path to a filename using std hasher
     fn hash_path(working_dir: &Path) -> String {
         use std::collections::hash_map::DefaultHasher;

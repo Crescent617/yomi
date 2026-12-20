@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `yomi session cat` 改用位置参数传会话 ID，并以从 1 开始的逻辑序号 `seq` 定位（支持 `--tail`/`--from`/`--to`/`--around`/`--context`/`--role`/`--grep`），删除 `-s`/`--line`/`--raw`，默认末 30 条且总输出封顶 12,000 字节。
+- `yomi session list` 与 `yomi session search` 改为本地只读读取、输出 `seq` 与可直接执行的 `cat` 回读命令，新增 `--format`/`--json` 与过滤参数，输出封顶 14,000 字节；`list` 默认按 JSONL 修改时间排序并排除子代理（`--origin`/`--parent` 可查子代理）。
+- `yomi session list` 移除恒为 0 的 `MSGS` 列与 `message_count` 字段；`list` 与 `search` 的 `-d` 在目录已删除时按路径字符串匹配。
+- `yomi btw` 移至 `yomi session btw`，会话参数仍为 `-s/--session`；脚本解析请改用 `--format json`/`jsonl`（`--json` 为等价快捷参数），不再输出物理 JSONL 行号。
+
 ## [0.13.26] - 2026-12-20
 
 ### Added

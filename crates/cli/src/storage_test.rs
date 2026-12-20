@@ -92,3 +92,19 @@ async fn test_input_history_trim() {
     assert_eq!(history.len(), limit / 2);
     assert_eq!(history.last().unwrap(), "old_2000");
 }
+
+#[tokio::test]
+async fn test_new_read_only_does_not_create_dirs() {
+    let temp_dir = TempDir::new().unwrap();
+    let ro = AppStorage::new_read_only(temp_dir.path());
+    assert!(!temp_dir.path().join("app_data").exists());
+    let wd = PathBuf::from("/some/project");
+    assert!(ro.load_session(&wd).await.unwrap().is_none());
+    assert!(!temp_dir.path().join("app_data").exists());
+
+    let rw = AppStorage::new(temp_dir.path()).unwrap();
+    rw.save_session(&wd, "sess_ro_ok").await.unwrap();
+    drop(rw);
+    let entry = ro.load_session(&wd).await.unwrap().unwrap();
+    assert_eq!(entry.session_id, "sess_ro_ok");
+}
