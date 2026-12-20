@@ -48,7 +48,10 @@ fn assert_envelope_steer_to(
 ) -> String {
     let (sid, input) = got.expect("expected envelope Steer");
     assert_eq!(&sid, expected_sid);
-    let AgentInput::Steer { content, origin } = input else {
+    let AgentInput::Steer {
+        content, origin, ..
+    } = input
+    else {
         panic!("expected envelope Steer");
     };
     assert!(
@@ -64,7 +67,10 @@ pub(super) fn assert_steer_to(
 ) -> String {
     let (sid, input) = got.expect("expected a Steer notification");
     assert_eq!(&sid, expected_sid);
-    let AgentInput::Steer { content, origin } = input else {
+    let AgentInput::Steer {
+        content, origin, ..
+    } = input
+    else {
         panic!("expected Steer");
     };
     assert!(
@@ -239,7 +245,10 @@ async fn blocked_and_review_notify_creator_and_creator_reply_reopens() {
         .await
         .expect("creator 评论 steer 给 assignee");
     assert_eq!(sid, assignee);
-    let AgentInput::Steer { content, origin } = input else {
+    let AgentInput::Steer {
+        content, origin, ..
+    } = input
+    else {
         panic!("expected Steer input");
     };
     assert!(matches!(
@@ -320,7 +329,10 @@ async fn human_and_creator_comments_steer_assignee_with_task_origin() {
     for expected in ["停下，先改方向", "人也补一句"] {
         let (sid, input) = h.next_input().await.expect("人/creator 评论直接 steer");
         assert_eq!(sid, assignee);
-        let AgentInput::Steer { content, origin } = input else {
+        let AgentInput::Steer {
+            content, origin, ..
+        } = input
+        else {
             panic!("expected Steer");
         };
         assert!(matches!(
@@ -441,7 +453,10 @@ async fn status_open_uses_steer_and_wakes_idle_self_unblock() {
         .await
         .expect("creator 重开以 Steer 投复工信封");
     assert_eq!(sid, assignee);
-    let AgentInput::Steer { content, origin } = input else {
+    let AgentInput::Steer {
+        content, origin, ..
+    } = input
+    else {
         panic!("expected Steer input");
     };
     assert!(matches!(
@@ -487,7 +502,10 @@ async fn status_open_uses_steer_and_wakes_idle_self_unblock() {
     for _ in 0..2 {
         let (sid, input) = h.next_input().await.expect("自解封投递 + owner 知会");
         if sid == assignee {
-            let AgentInput::Steer { content, origin } = input else {
+            let AgentInput::Steer {
+                content, origin, ..
+            } = input
+            else {
                 panic!("expected Steer to assignee");
             };
             assert!(matches!(origin, Some(InputOrigin::Task { .. })));
@@ -1452,7 +1470,10 @@ async fn b2_cross_role_comment_reopen_notifies_effective_owner_without_loop() {
         let Some((sid, input)) = h.next_input().await else {
             break;
         };
-        let AgentInput::Steer { content, origin } = input else {
+        let AgentInput::Steer {
+            content, origin, ..
+        } = input
+        else {
             panic!("expected Steer");
         };
         let text = text_of(&content);
@@ -1783,7 +1804,10 @@ async fn review_to_status_open_with_and_without_note_uses_steer_and_records_reas
         .unwrap();
     let (sid, input) = h.next_input().await.expect("review -> open 投递 Steer");
     assert_eq!(sid, assignee);
-    let AgentInput::Steer { content, origin } = input else {
+    let AgentInput::Steer {
+        content, origin, ..
+    } = input
+    else {
         panic!("expected Steer");
     };
     assert!(matches!(
@@ -2052,7 +2076,10 @@ async fn human_reopen_done_delivers_before_owner_notice() {
 
     let (env_sid, env_input) = h.next_input().await.expect("第一条是执行方重开信封");
     assert_eq!(env_sid, assignee);
-    let AgentInput::Steer { content, origin } = env_input else {
+    let AgentInput::Steer {
+        content, origin, ..
+    } = env_input
+    else {
         panic!("expected Steer envelope");
     };
     assert!(matches!(origin, Some(InputOrigin::Task { .. })));

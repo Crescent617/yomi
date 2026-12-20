@@ -1883,7 +1883,7 @@ impl Kernel {
         crate::utils::image::normalize_image_blocks(&mut content).await;
         if let Err(e) = self
             .input_bus
-            .publish(session_id.clone(), AgentInput::steer(content))
+            .publish(session_id.clone(), AgentInput::user_steer(content))
         {
             tracing::warn!("Failed to publish steer input: {}", e);
         }
@@ -1948,7 +1948,8 @@ impl Kernel {
         // 注意：提升为普通 steer 会丢弃 origin（不带任务来源）。一条
         // 被提升的 cron 消息不再产生自己的回执——job 的 last_error 滞留
         // 到下一次运行。可接受：steer 提升是人对排队消息的显式干预。
-        mb.push_steer(mark_user_steer(content)).await;
+        mb.push(AgentInput::user_steer(mark_user_steer(content)))
+            .await;
         self.conductor.emit_mailbox_changed(session_id, &mb).await;
         true
     }

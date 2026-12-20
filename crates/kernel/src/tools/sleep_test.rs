@@ -215,6 +215,7 @@ fn test_should_wake_filter() {
 
 fn task_steer(task_id: i64) -> AgentInput {
     AgentInput::Steer {
+        user_initiated: false,
         content: vec![ContentBlock::Text {
             text: "task steer".into(),
         }],
@@ -240,6 +241,7 @@ fn test_should_wake_matches_only_consumable_task_steers() {
         task_id: crate::types::TaskId(1),
     };
     let notice_steer = AgentInput::Steer {
+        user_initiated: false,
         content: vec![],
         origin: Some(notice.clone()),
     };

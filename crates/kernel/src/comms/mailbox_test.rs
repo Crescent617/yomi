@@ -265,6 +265,7 @@ async fn retract_task_removes_only_matching_task_envelopes() {
     mailbox.push(user_input("plain")).await;
     mailbox
         .push(AgentInput::Steer {
+            user_initiated: false,
             content: vec![text("a-steer")],
             origin: task_origin(task_a),
         })
@@ -307,6 +308,7 @@ async fn idle_steer_batches_only_same_origin() {
         })
     };
     let steer_for = |origin, body: &str| AgentInput::Steer {
+        user_initiated: false,
         content: vec![text(body)],
         origin,
     };
@@ -362,6 +364,7 @@ async fn mid_turn_steer_takes_only_plain_or_running_task() {
         })
     };
     let steer_for = |origin, body: &str| AgentInput::Steer {
+        user_initiated: false,
         content: vec![text(body)],
         origin,
     };
@@ -398,6 +401,7 @@ async fn plain_chat_turn_defers_task_steer() {
     mailbox.push_steer(vec![text("chat-steer")]).await;
     mailbox
         .push(AgentInput::Steer {
+            user_initiated: false,
             content: vec![text("t8-comment")],
             origin: Some(InputOrigin::Task {
                 task_id: TaskId(8),
@@ -429,6 +433,7 @@ async fn retract_task_only_removes_entries_at_or_before_cutoff() {
     mailbox.push(task_user(task_a, "a-old-normal")).await;
     mailbox
         .push(AgentInput::Steer {
+            user_initiated: false,
             content: vec![text("a-old-steer")],
             origin: Some(InputOrigin::Task {
                 task_id: task_a,
@@ -441,6 +446,7 @@ async fn retract_task_only_removes_entries_at_or_before_cutoff() {
     mailbox.push(task_user(task_a, "a-new-normal")).await;
     mailbox
         .push(AgentInput::Steer {
+            user_initiated: false,
             content: vec![text("a-new-steer")],
             origin: Some(InputOrigin::Task {
                 task_id: task_a,
@@ -480,6 +486,7 @@ async fn during_turn_steer_skips_blocker_and_keeps_remaining_order() {
         turn_seq: Some(3),
     });
     let task_steer = |id: i64, body: &str| AgentInput::Steer {
+        user_initiated: false,
         content: vec![text(body)],
         origin: Some(InputOrigin::Task {
             task_id: TaskId(id),
@@ -530,6 +537,7 @@ async fn task_notice_steer_isolated_during_turn_and_batched_by_source_when_idle(
     use crate::types::{InputOrigin, TaskId};
 
     let notice = |id: i64, body: &str| AgentInput::Steer {
+        user_initiated: false,
         content: vec![text(body)],
         origin: Some(InputOrigin::TaskNotice {
             task_id: TaskId(id),
@@ -600,12 +608,14 @@ async fn retract_task_and_has_task_preserve_task_notice() {
     let task_id = TaskId(42);
     mailbox
         .push(AgentInput::Steer {
+            user_initiated: false,
             content: vec![text("owner 通知一")],
             origin: Some(InputOrigin::TaskNotice { task_id }),
         })
         .await;
     mailbox
         .push(AgentInput::Steer {
+            user_initiated: false,
             content: vec![text("执行方信封")],
             origin: Some(InputOrigin::Task {
                 task_id,
@@ -639,4 +649,138 @@ async fn retract_task_and_has_task_preserve_task_notice() {
     let (batch, origin) = mailbox.try_pull_steer(10).await;
     assert_eq!(batch, vec![text("owner 通知一")]);
     assert_eq!(origin, Some(InputOrigin::TaskNotice { task_id }));
+}
+
+// ── user-triggered steer detection & broadcast wait ───────────────────────
+
+use crate::types::{InputOrigin, TaskId};
+use std::time::Duration;
+
+fn task_origin(id: i64) -> InputOrigin {
+    InputOrigin::Task {
+        task_id: TaskId(id),
+        turn_seq: None,
+    }
+}
+
+#[tokio::test]
+async fn has_user_steer_only_matches_user_initiated_accepted_steer() {
+    let mb = Mailbox::new();
+    assert!(!mb.has_user_steer(None).await);
+
+    // 内部回信 / 后台任务 steer（非用户触发）不算。
+    mb.push(AgentInput::steer(vec![text("[From Agent: sub_1] done")]))
+        .await;
+    mb.push(AgentInput::Steer {
+        content: vec![text("[From User] internal with user prefix")],
+        origin: None,
+        user_initiated: false,
+    })
+    .await;
+    assert!(!mb.has_user_steer(None).await);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), mb.wait_for_user_steer(None))
+            .await
+            .is_err(),
+        "non-user steer must not wake user-steer waiter"
+    );
+
+    // 用户触发但来源在轮中不可消费的 steer 也不算（防御性；当前用户 steer 均 origin=None）。
+    mb.push(AgentInput::Steer {
+        content: vec![text("foreign task comment")],
+        origin: Some(task_origin(2)),
+        user_initiated: true,
+    })
+    .await;
+    assert!(!mb.has_user_steer(Some(&task_origin(1))).await);
+
+    // 用户触发且无来源：无论当前轮来源是什么都可消费。
+    mb.push(AgentInput::user_steer(vec![text("human插话")]))
+        .await;
+    assert!(mb.has_user_steer(None).await);
+    assert!(mb.has_user_steer(Some(&task_origin(1))).await);
+    tokio::time::timeout(
+        Duration::from_millis(40),
+        mb.wait_for_user_steer(Some(&task_origin(1))),
+    )
+    .await
+    .expect("queued user steer returns immediately");
+
+    // 只 peek 不 pop：队列长度不变，拉取仍归 Streaming / Idle 臂统一做。
+    assert_eq!(mb.lens().await.0, 4);
+}
+
+#[tokio::test]
+async fn wait_for_user_steer_wakes_all_concurrent_waiters() {
+    let mb = std::sync::Arc::new(Mailbox::new());
+    let mut handles = Vec::new();
+    for _ in 0..5 {
+        let mb = std::sync::Arc::clone(&mb);
+        handles.push(tokio::spawn(async move {
+            mb.wait_for_user_steer(None).await;
+        }));
+    }
+    // 先推非用户 steer：不应唤醒任何 waiter。
+    mb.push(AgentInput::steer(vec![text("bg shell result")]))
+        .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        handles.iter().all(|h| !h.is_finished()),
+        "internal steer woke a user-steer waiter"
+    );
+
+    mb.push(AgentInput::user_steer(vec![text("wake everyone")]))
+        .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        for h in handles {
+            h.await.unwrap();
+        }
+    })
+    .await
+    .expect("all concurrent user-steer waiters must wake on one push");
+}
+
+#[tokio::test]
+async fn wait_for_user_steer_handles_racing_push_before_registration() {
+    for _ in 0..20 {
+        let mb = std::sync::Arc::new(Mailbox::new());
+        let mb2 = std::sync::Arc::clone(&mb);
+        let pusher = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            mb2.push(AgentInput::user_steer(vec![text("race")])).await;
+        });
+        tokio::time::timeout(Duration::from_secs(1), mb.wait_for_user_steer(None))
+            .await
+            .expect("must not miss push racing with wait registration");
+        pusher.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn user_steer_behind_internal_backlog_still_peeks_and_pulls_in_first_batch() {
+    let mb = Mailbox::new();
+    for i in 0..20 {
+        mb.push(AgentInput::steer(vec![text(&format!("internal-{i}"))]))
+            .await;
+    }
+    mb.push(AgentInput::user_steer(vec![text("urgent-user")]))
+        .await;
+
+    // 第 21 条用户 steer 也必须 peek 命中（否则 ExecutingTool 中无人拉前 20 条会自锁）。
+    assert!(mb.has_user_steer(None).await);
+    assert_eq!(mb.lens().await.0, 21);
+
+    // 下一次轮内拉取当批即包含用户 steer，其余名额留给前 19 条内部 steer，合并仍按原顺序。
+    let (merged, _) = mb.try_pull_turn_steer(20, None).await;
+    let merged_text: String = merged.iter().filter_map(|b| b.as_text()).collect();
+    assert!(merged_text.contains("urgent-user"), "{merged_text}");
+    assert!(merged_text.contains("internal-0"), "{merged_text}");
+    assert!(merged_text.contains("internal-18"), "{merged_text}");
+    assert!(!merged_text.contains("internal-19"), "{merged_text}");
+    assert!(
+        merged_text.find("internal-18").unwrap() < merged_text.find("urgent-user").unwrap(),
+        "merged text keeps queue FIFO order: {merged_text}"
+    );
+    assert_eq!(mb.lens().await.0, 1);
+    assert!(!mb.has_user_steer(None).await);
 }

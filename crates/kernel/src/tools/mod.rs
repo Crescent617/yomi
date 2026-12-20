@@ -377,7 +377,8 @@ impl ToolRegistry {
         if config.flags.subagent && !session_id.starts_with(crate::types::SUB_PREFIX) {
             if let Some(bus) = config.input_bus {
                 let subagent_tool =
-                    SubagentTool::new(Arc::clone(config.shared), bus.clone(), session_id);
+                    SubagentTool::new(Arc::clone(config.shared), bus.clone(), session_id)
+                        .with_mailbox(config.mailbox.clone());
                 self.register(subagent_tool);
             } else {
                 tracing::warn!(
@@ -513,6 +514,7 @@ pub struct ToolRegistryConfig<'a> {
     pub event_bus: &'a crate::comms::EventBusHandle,
     pub session_id: &'a str,
     pub input_bus: Option<&'a Arc<crate::comms::InputBus>>,
+    pub mailbox: Option<std::sync::Arc<crate::comms::Mailbox>>,
     pub tool_blocklist: Vec<String>,
     pub flags: ToolFlags,
 }

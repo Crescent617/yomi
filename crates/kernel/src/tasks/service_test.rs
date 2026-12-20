@@ -257,7 +257,10 @@ async fn human_comment_logs_and_delivers_with_task_origin() {
     h.service.comment(&task.id, "先看这个").await.unwrap();
 
     let (session_id, input) = h.next_input().await.expect("评论应被投递");
-    let crate::agent::AgentInput::Steer { content, origin } = input else {
+    let crate::agent::AgentInput::Steer {
+        content, origin, ..
+    } = input
+    else {
         panic!("expected steer input");
     };
     assert_eq!(
@@ -512,7 +515,10 @@ async fn review_is_non_terminal_and_human_comment_reopens_it() {
     assert_eq!(reopened.status, TaskStatus::Open);
     let (sid, input) = h.next_input().await.expect("review 评论应投给执行方");
     assert_eq!(sid, session);
-    let AgentInput::Steer { content, origin } = input else {
+    let AgentInput::Steer {
+        content, origin, ..
+    } = input
+    else {
         panic!("expected Steer input");
     };
     assert!(matches!(
@@ -1000,7 +1006,10 @@ async fn assign_delivers_to_new_session_and_retracts_previous_queue() {
     ));
     let (deliver_sid, deliver_input) = h.next_input().await.expect("投递新会话信封");
     assert_eq!(deliver_sid, new_session);
-    let AgentInput::Steer { content, origin } = deliver_input else {
+    let AgentInput::Steer {
+        content, origin, ..
+    } = deliver_input
+    else {
         panic!("expected Steer envelope");
     };
     assert!(matches!(origin, Some(InputOrigin::Task { task_id, .. }) if task_id == task.id));
@@ -2275,7 +2284,10 @@ async fn human_only_reopens_done_with_note_and_cancelled_is_irreversible() {
     let mut got_resume = false;
     while let Some((sid, input)) = h.next_input().await {
         if sid == assignee {
-            if let AgentInput::Steer { content, origin } = input {
+            if let AgentInput::Steer {
+                content, origin, ..
+            } = input
+            {
                 assert!(matches!(origin, Some(InputOrigin::Task { .. })));
                 assert!(text_of(&content).contains("还差边界用例没过"));
                 got_resume = true;

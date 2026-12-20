@@ -1256,3 +1256,501 @@ async fn async_direct_cancel_keeps_partial_output_and_hint() {
     assert!(text.contains("cancelled"), "{text}");
     assert!(text.contains("post_message"), "{text}");
 }
+
+// ── sync subagent steer handoff ───────────────────────────────────────────
+
+use crate::agent::AgentInput;
+use crate::comms::{InputBusSubscriber, Mailbox};
+use crate::event::{AgentStatus, InternalEvent, StopReason};
+use crate::types::{ContentBlock, Message, Role};
+use std::time::Duration;
+
+fn ho_text(s: &str) -> ContentBlock {
+    ContentBlock::Text {
+        text: s.to_string(),
+    }
+}
+
+async fn ho_fixture() -> (
+    SubagentTool,
+    Arc<AgentShared>,
+    Arc<EventBus>,
+    Arc<InputBus>,
+    SessionId,
+) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    let session_store: Arc<dyn SessionStore> = Arc::new(SqliteSessionStore::new(pool));
+    let parent_id = SessionId::from("parent_session");
+    session_store
+        .create(NewSession::new(parent_id.clone()))
+        .await
+        .unwrap();
+
+    let event_bus = EventBus::new();
+    let shared = Arc::new(
+        AgentShared::new(
+            Default::default(),
+            String::new(),
+            None,
+            None,
+            Some(Arc::clone(&session_store)),
+            None,
+            None,
+            None,
+            Vec::new(),
+            None,
+        )
+        .with_event_bus(Arc::clone(&event_bus)),
+    );
+    let input_bus = InputBus::new();
+    let tool = SubagentTool::new(shared.clone(), input_bus.clone(), parent_id.clone());
+    (tool, shared, event_bus, input_bus, parent_id)
+}
+
+fn ho_exec(
+    tool: SubagentTool,
+    description: &'static str,
+    call_id: &'static str,
+    mailbox: Option<Arc<Mailbox>>,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+) -> tokio::task::JoinHandle<crate::types::Result<crate::types::ToolOutput>> {
+    let tool = tool.with_mailbox(mailbox);
+    tokio::spawn(async move {
+        tool.exec(
+            serde_json::json!({
+                "description": description,
+                "prompt": format!("prompt for {description}"),
+                "wait_for_completion": true,
+            }),
+            crate::tools::ToolExecCtx {
+                cancel_token: cancel,
+                ..crate::tools::ToolExecCtx::new(call_id, ".", "parent_session")
+            },
+        )
+        .await
+    })
+}
+
+fn ho_publish_text(bus: &EventBus, sid: &SessionId, text: &str) {
+    bus.publish(
+        sid.clone(),
+        crate::event::Envelope::new(
+            sid.clone(),
+            crate::event::Event::Internal(InternalEvent::MessageAdded {
+                message: Arc::new(Message {
+                    role: Role::Assistant,
+                    content: vec![ho_text(text)],
+                    ..Default::default()
+                }),
+            }),
+        ),
+    )
+    .unwrap();
+}
+
+fn ho_publish_stop(bus: &EventBus, sid: &SessionId, reason: StopReason) {
+    bus.publish(
+        sid.clone(),
+        crate::event::Envelope::new(
+            sid.clone(),
+            crate::event::Event::Agent(crate::event::AgentEvent::Lifecycle {
+                state: AgentStatus::Stopped {
+                    reason,
+                    origin: None,
+                },
+            }),
+        ),
+    )
+    .unwrap();
+}
+
+async fn ho_recv(sub: &mut InputBusSubscriber) -> (SessionId, AgentInput) {
+    tokio::time::timeout(Duration::from_secs(3), sub.recv())
+        .await
+        .expect("input bus item within timeout")
+        .expect("input bus open")
+}
+
+fn ho_steer_text(input: AgentInput) -> (String, Option<crate::types::InputOrigin>, bool) {
+    let AgentInput::Steer {
+        content,
+        origin,
+        user_initiated,
+    } = input
+    else {
+        panic!("expected Steer input");
+    };
+    let text = content
+        .iter()
+        .filter_map(|b| b.as_text())
+        .collect::<Vec<_>>()
+        .join("");
+    (text, origin, user_initiated)
+}
+
+async fn ho_wait_tracker_zero(shared: &AgentShared, parent_id: &SessionId) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while shared
+            .background_tasks
+            .count(parent_id, crate::agent::BackgroundTaskKind::Subagent)
+            != 0
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("background tracker guard dropped");
+}
+
+#[tokio::test]
+async fn sync_hands_off_on_user_steer_and_delivers_result_as_steer() {
+    let (tool, shared, event_bus, input_bus, parent_id) = ho_fixture().await;
+    let mut input_sub = input_bus.subscribe_all();
+    let mailbox = Arc::new(Mailbox::new());
+    let parent_cancel = tokio_util::sync::CancellationToken::new();
+
+    let mut exec = ho_exec(
+        tool,
+        "long work",
+        "call_1",
+        Some(mailbox.clone()),
+        Some(parent_cancel),
+    );
+
+    let (sub_sid, _) = ho_recv(&mut input_sub).await;
+    assert!(shared.subagent_claims.contains(&sub_sid));
+
+    // 非用户 steer（如其它后台回信）不触发转后台。
+    mailbox
+        .push(AgentInput::steer(vec![ho_text("other background result")]))
+        .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut exec)
+            .await
+            .is_err(),
+        "non-user steer must not hand off sync subagent"
+    );
+
+    // 用户 steer 到达：立即转后台，工具先返回。
+    mailbox
+        .push(AgentInput::user_steer(vec![ho_text("user urgent")]))
+        .await;
+    let out = tokio::time::timeout(Duration::from_secs(2), &mut exec)
+        .await
+        .expect("user steer releases sync wait")
+        .unwrap()
+        .unwrap();
+    assert!(!out.is_error, "handoff is not a tool error: {out:?}");
+    let text = output_text(&out);
+    assert!(text.contains("moved to background"), "{text}");
+    assert!(text.contains(&sub_sid.to_string()), "{text}");
+    assert!(
+        !text.contains("end your current turn immediately"),
+        "steer handoff must not tell model to end turn blindly: {text}"
+    );
+
+    // 用户 steer 仍在 mailbox 中（由 agent Streaming 臂消费），子代理仍在跑且后台计数已挂。
+    assert!(mailbox.has_user_steer(None).await);
+    assert_eq!(
+        shared
+            .background_tasks
+            .count(&parent_id, crate::agent::BackgroundTaskKind::Subagent),
+        1
+    );
+    assert!(shared.subagent_claims.contains(&sub_sid));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(60), input_sub.recv())
+            .await
+            .is_err(),
+        "result steer must not arrive before child finishes"
+    );
+
+    // 子代理稍后完成：结果以普通（非 user_initiated）steer 恰好一次送回父会话。
+    ho_publish_text(&event_bus, &sub_sid, "FINAL_ANSWER_42");
+    ho_publish_stop(
+        &event_bus,
+        &sub_sid,
+        StopReason::Completed {
+            finish_reason: None,
+        },
+    );
+    let (dst_sid, result_input) = ho_recv(&mut input_sub).await;
+    assert_eq!(dst_sid, parent_id);
+    let (result_text, origin, user_initiated) = ho_steer_text(result_input);
+    assert_eq!(origin, None);
+    assert!(
+        !user_initiated,
+        "subagent result steer is not user-initiated"
+    );
+    assert!(result_text.contains("FINAL_ANSWER_42"), "{result_text}");
+    assert!(
+        result_text.contains("Subagent 'long work' completed"),
+        "{result_text}"
+    );
+    ho_wait_tracker_zero(&shared, &parent_id).await;
+}
+
+#[tokio::test]
+async fn parallel_sync_subagents_all_hand_off_on_single_user_steer() {
+    let (tool, shared, event_bus, input_bus, parent_id) = ho_fixture().await;
+    let mut input_sub = input_bus.subscribe_all();
+    let mailbox = Arc::new(Mailbox::new());
+
+    let mut h1 = ho_exec(
+        tool.clone(),
+        "work-a",
+        "call_1",
+        Some(mailbox.clone()),
+        None,
+    );
+    let mut h2 = ho_exec(tool, "work-b", "call_2", Some(mailbox.clone()), None);
+
+    let (sub1, _) = ho_recv(&mut input_sub).await;
+    let (sub2, _) = ho_recv(&mut input_sub).await;
+    assert_ne!(sub1, sub2);
+
+    mailbox
+        .push(AgentInput::steer(vec![ho_text("internal")]))
+        .await;
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut h1)
+        .await
+        .is_err());
+    assert!(tokio::time::timeout(Duration::from_millis(50), &mut h2)
+        .await
+        .is_err());
+
+    mailbox
+        .push(AgentInput::user_steer(vec![ho_text("one steer for both")]))
+        .await;
+    let r1 = tokio::time::timeout(Duration::from_secs(2), &mut h1)
+        .await
+        .expect("h1 hands off")
+        .unwrap()
+        .unwrap();
+    let r2 = tokio::time::timeout(Duration::from_secs(2), &mut h2)
+        .await
+        .expect("h2 hands off")
+        .unwrap()
+        .unwrap();
+    assert!(output_text(&r1).contains("moved to background"));
+    assert!(output_text(&r2).contains("moved to background"));
+    assert_eq!(
+        shared
+            .background_tasks
+            .count(&parent_id, crate::agent::BackgroundTaskKind::Subagent),
+        2
+    );
+
+    ho_publish_text(&event_bus, &sub1, "ANSWER_ONE");
+    ho_publish_stop(
+        &event_bus,
+        &sub1,
+        StopReason::Completed {
+            finish_reason: None,
+        },
+    );
+    ho_publish_text(&event_bus, &sub2, "ANSWER_TWO");
+    ho_publish_stop(
+        &event_bus,
+        &sub2,
+        StopReason::Completed {
+            finish_reason: None,
+        },
+    );
+
+    let (_, i1) = ho_recv(&mut input_sub).await;
+    let (_, i2) = ho_recv(&mut input_sub).await;
+    let (t1, _, u1) = ho_steer_text(i1);
+    let (t2, _, u2) = ho_steer_text(i2);
+    assert!(!u1 && !u2);
+    let combined = format!("{t1}\n{t2}");
+    assert!(
+        combined.contains("ANSWER_ONE") && combined.contains("ANSWER_TWO"),
+        "{combined}"
+    );
+    ho_wait_tracker_zero(&shared, &parent_id).await;
+}
+
+#[tokio::test]
+async fn sync_handoff_on_backlog_user_steer_and_next_turn_pull_contains_it() {
+    let (tool, shared, _event_bus, _input_bus, parent_id) = ho_fixture().await;
+    let mailbox = Arc::new(Mailbox::new());
+    for _ in 0..20 {
+        mailbox
+            .push(AgentInput::steer(vec![ho_text("internal note")]))
+            .await;
+    }
+    mailbox
+        .push(AgentInput::user_steer(vec![ho_text("USER_BACKLOG_STEER")]))
+        .await;
+
+    // 已在队列的用户 steer（即使前面压着 20 条内部 steer 无人拉）也立即放行并计入后台任务。
+    let exec = ho_exec(tool, "backlog sync", "call_1", Some(mailbox.clone()), None);
+    let out = tokio::time::timeout(Duration::from_secs(2), exec)
+        .await
+        .expect("user steer behind internal backlog still hands off immediately")
+        .unwrap()
+        .unwrap();
+    assert!(output_text(&out).contains("moved to background"));
+    assert_eq!(
+        shared
+            .background_tasks
+            .count(&parent_id, crate::agent::BackgroundTaskKind::Subagent),
+        1
+    );
+
+    // 父回 Streaming 后的第一次拉取当批必含用户 steer。
+    let (steers, _) = mailbox.try_pull_turn_steer(20, None).await;
+    let text: String = steers.iter().filter_map(|b| b.as_text()).collect();
+    assert!(text.contains("USER_BACKLOG_STEER"), "{text}");
+}
+
+#[tokio::test]
+async fn sync_handoff_parent_cancel_keeps_claim_and_sends_no_steer() {
+    let (tool, shared, event_bus, input_bus, parent_id) = ho_fixture().await;
+    let mut input_sub = input_bus.subscribe_all();
+    let mailbox = Arc::new(Mailbox::new());
+    let parent_cancel = tokio_util::sync::CancellationToken::new();
+
+    let exec = ho_exec(
+        tool,
+        "cancellable",
+        "call_1",
+        Some(mailbox.clone()),
+        Some(parent_cancel.clone()),
+    );
+    let (sub_sid, _) = ho_recv(&mut input_sub).await;
+    mailbox
+        .push(AgentInput::user_steer(vec![ho_text("user steer")]))
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), exec)
+        .await
+        .expect("handoff happens")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        shared
+            .background_tasks
+            .count(&parent_id, crate::agent::BackgroundTaskKind::Subagent),
+        1
+    );
+
+    // 父会话取消：只撤后台计数并退出 continuation，保留 claim 由 conductor 消费。
+    parent_cancel.cancel();
+    ho_wait_tracker_zero(&shared, &parent_id).await;
+    assert!(
+        shared.subagent_claims.contains(&sub_sid),
+        "parent cancel must leave claim for conductor Stopped branch"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), input_sub.recv())
+            .await
+            .is_err(),
+        "parent cancel must not publish wake-up steer"
+    );
+
+    // 子代理幸存并以 Completed 收尾：continuation 已退出不发 steer；conductor 消费 claim 后跳过转运。
+    ho_publish_stop(
+        &event_bus,
+        &sub_sid,
+        StopReason::Completed {
+            finish_reason: None,
+        },
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), input_sub.recv())
+            .await
+            .is_err(),
+        "child Completed after parent cancel must not publish steer"
+    );
+    // should_forward_orphan 的判定是 remove(sid).is_none()：命中保留的 claim 才不转运。
+    assert!(
+        shared.subagent_claims.remove(&sub_sid).is_some(),
+        "retained claim must be consumed by conductor to suppress orphan forward"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn sync_handoff_continuation_cancel_beats_ready_result() {
+    // 不加 biased 时 select! 随机选臂：跑 32 轮使随机蒙对取消臂的概率降至 2^-32。
+    for _ in 0..32 {
+        let (tool, shared, event_bus, input_bus, parent_id) = ho_fixture().await;
+        let mut input_sub = input_bus.subscribe_all();
+        let mailbox = Arc::new(Mailbox::new());
+        let parent_cancel = tokio_util::sync::CancellationToken::new();
+
+        let exec = ho_exec(
+            tool,
+            "bias",
+            "call_1",
+            Some(mailbox.clone()),
+            Some(parent_cancel.clone()),
+        );
+        let (_, _) = ho_recv(&mut input_sub).await;
+        mailbox
+            .push(AgentInput::user_steer(vec![ho_text("user steer")]))
+            .await;
+        let out = tokio::time::timeout(Duration::from_secs(2), exec)
+            .await
+            .expect("handoff happens")
+            .unwrap()
+            .unwrap();
+        assert!(output_text(&out).contains("moved to background"));
+
+        // current_thread 下两句同步调用之间不切换任务：shutdown 同步断开订阅端，
+        // 使 continuation 下次 poll 时 run（recv 返回 None）与 cancel 同时就绪。
+        parent_cancel.cancel();
+        event_bus.shutdown();
+
+        // deliver_background_result 先 publish 再 drop guard：tracker 归零后 steer 必已入队。
+        ho_wait_tracker_zero(&shared, &parent_id).await;
+        assert!(
+            input_sub.is_empty(),
+            "biased cancel arm must win when both cancel and result are ready"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sync_handoff_child_cancel_alone_still_notifies_parent() {
+    let (tool, shared, event_bus, input_bus, parent_id) = ho_fixture().await;
+    let mut input_sub = input_bus.subscribe_all();
+    let mailbox = Arc::new(Mailbox::new());
+    let parent_cancel = tokio_util::sync::CancellationToken::new();
+
+    let mut exec = ho_exec(
+        tool,
+        "child cancel",
+        "call_1",
+        Some(mailbox.clone()),
+        Some(parent_cancel),
+    );
+    let (sub_sid, _) = ho_recv(&mut input_sub).await;
+    mailbox
+        .push(AgentInput::user_steer(vec![ho_text("user steer")]))
+        .await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), &mut exec)
+        .await
+        .expect("handoff happens")
+        .unwrap()
+        .unwrap();
+
+    // 只取消子代理（父 token 未取消）：父会话仍应收到一次 cancelled 通知。
+    ho_publish_stop(
+        &event_bus,
+        &sub_sid,
+        StopReason::Cancelled { operation: None },
+    );
+    let (dst, input) = ho_recv(&mut input_sub).await;
+    assert_eq!(dst, parent_id);
+    let (text, origin, user_initiated) = ho_steer_text(input);
+    assert_eq!(origin, None);
+    assert!(!user_initiated);
+    assert!(text.contains("cancelled"), "{text}");
+    ho_wait_tracker_zero(&shared, &parent_id).await;
+}

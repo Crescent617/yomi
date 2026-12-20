@@ -538,10 +538,15 @@ impl Conductor {
                             .await,
                         origin,
                     },
-                    AgentInput::Steer { content, origin } => AgentInput::Steer {
+                    AgentInput::Steer {
+                        content,
+                        origin,
+                        user_initiated,
+                    } => AgentInput::Steer {
                         content: crate::utils::asset::process_image_blocks(content, &self.data_dir)
                             .await,
                         origin,
+                        user_initiated,
                     },
                     other => other,
                 };
@@ -1170,6 +1175,7 @@ impl Conductor {
                     event_bus: &event_bus_handle,
                     session_id: &sid.0,
                     input_bus: Some(&self.input_bus),
+                    mailbox: None,
                     tool_blocklist: ctx.tool_blocklist.clone(),
                     flags: ctx.tool_flags,
                 },

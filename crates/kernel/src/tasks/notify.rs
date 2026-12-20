@@ -245,7 +245,11 @@ impl TaskService {
             turn_seq: None,
         });
         let input = if steer {
-            AgentInput::Steer { content, origin }
+            AgentInput::Steer {
+                content,
+                origin,
+                user_initiated: false,
+            }
         } else {
             AgentInput::User { content, origin }
         };
@@ -512,6 +516,7 @@ impl TaskService {
             AgentInput::Steer {
                 content: vec![ContentBlock::Text { text }],
                 origin: Some(InputOrigin::TaskNotice { task_id: task.id }),
+                user_initiated: false,
             },
         ) {
             tracing::warn!(task = %task.id, owner = %target.session_id, "failed to notify owner: {e}");

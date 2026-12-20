@@ -194,7 +194,38 @@ impl Mailbox {
         } else {
             self.normal.lock().await.push_back(MailboxEntry::new(input));
         }
+        // 先广播醒所有工具等待者，再留一个 permit 给 idle 等待者
+        self.notify.notify_waiters();
         self.notify.notify_one();
+    }
+
+    /// 当前轮可消费的用户 steer 是否已在 steer 队列（只 peek 不 pop，不截断：
+    /// 截断会在前 20 条内部 steer 未被拉走时自锁；DuringTurn 拉取已优先挑用户 steer）。
+    pub async fn has_user_steer(&self, current: Option<&InputOrigin>) -> bool {
+        let q = self.steer.lock().await;
+        q.iter().any(|entry| {
+            matches!(
+                &entry.input,
+                AgentInput::Steer {
+                    origin,
+                    user_initiated: true,
+                    ..
+                } if steer_accepted_during_turn(origin.as_ref(), current)
+            )
+        })
+    }
+
+    /// 等待当前轮可消费的用户 steer 已在 mailbox（先注册通知再查队列）。
+    pub async fn wait_for_user_steer(&self, current: Option<&InputOrigin>) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.has_user_steer(current).await {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// 放回队首：`take` 拿走的条目被拒时用它，排队顺序不变（编号会重发，
@@ -233,54 +264,89 @@ impl Mailbox {
         mode: SteerMode<'_>,
     ) -> (Vec<ContentBlock>, Option<InputOrigin>) {
         let mut q = self.steer.lock().await;
-        let mut batch_origin: Option<Option<InputOrigin>> = None;
-        let mut merged = Vec::new();
-        let mut origin = None;
         let mut picked: Vec<usize> = Vec::new();
 
-        for (idx, entry) in q.iter().enumerate() {
-            if picked.len() >= count {
-                break;
+        match mode {
+            SteerMode::StartTurn => {
+                let mut batch_origin: Option<Option<InputOrigin>> = None;
+                for (idx, entry) in q.iter().enumerate() {
+                    if picked.len() >= count {
+                        break;
+                    }
+                    let AgentInput::Steer {
+                        origin: entry_origin,
+                        ..
+                    } = &entry.input
+                    else {
+                        debug_assert!(false, "steer queue holds only Steer inputs");
+                        break;
+                    };
+                    let accepted = match &batch_origin {
+                        None => true,
+                        Some(batch) => match (batch, entry_origin) {
+                            (None, None) => true,
+                            (Some(a), Some(b)) => a.same_source(b),
+                            _ => false,
+                        },
+                    };
+                    if !accepted {
+                        // 空闲起轮保留前缀合并：跨任务 FIFO，交错批次留给后续轮。
+                        break;
+                    }
+                    if batch_origin.is_none() {
+                        batch_origin = Some(entry_origin.clone());
+                    }
+                    picked.push(idx);
+                }
             }
+            SteerMode::DuringTurn(current) => {
+                // 跳过异来源继续后扫（不堵队头），用户触发 steer 优先占名额；
+                // 选中后按下标升序合并，正文仍保持原 FIFO 顺序。
+                for want_user in [true, false] {
+                    for (idx, entry) in q.iter().enumerate() {
+                        if picked.len() >= count {
+                            break;
+                        }
+                        let AgentInput::Steer {
+                            origin: entry_origin,
+                            user_initiated: item_user,
+                            ..
+                        } = &entry.input
+                        else {
+                            debug_assert!(false, "steer queue holds only Steer inputs");
+                            break;
+                        };
+                        if item_user != &want_user
+                            || !steer_accepted_during_turn(entry_origin.as_ref(), current)
+                        {
+                            continue;
+                        }
+                        picked.push(idx);
+                    }
+                }
+            }
+        }
+
+        picked.sort_unstable();
+        let mut merged = Vec::new();
+        let mut origin = None;
+        for (pos, &idx) in picked.iter().enumerate() {
             let AgentInput::Steer {
                 content: message,
                 origin: entry_origin,
-            } = &entry.input
+                ..
+            } = &q[idx].input
             else {
-                debug_assert!(false, "steer queue holds only Steer inputs");
-                break;
-            };
-            let accepted = match (mode, &batch_origin) {
-                (SteerMode::StartTurn, None) => true,
-                (SteerMode::StartTurn, Some(batch)) => match (batch, entry_origin) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) => a.same_source(b),
-                    _ => false,
-                },
-                // DuringTurn 跳过不匹配项继续向后扫：异任务评论排在队头也不堵
-                // 后面的同任务纠偏或人类插话。
-                (SteerMode::DuringTurn(current), _) => {
-                    steer_accepted_during_turn(entry_origin.as_ref(), current)
-                }
-            };
-            if !accepted {
-                if matches!(mode, SteerMode::StartTurn) {
-                    // 空闲起轮保留前缀合并：跨任务 FIFO，交错批次留给后续轮。
-                    break;
-                }
                 continue;
-            }
-            if batch_origin.is_none() {
-                batch_origin = Some(entry_origin.clone());
+            };
+            if pos == 0 {
                 origin.clone_from(entry_origin);
-            }
-            if !picked.is_empty() {
+            } else {
                 merged.push(ContentBlock::Text {
                     text: "\n\n".to_string(),
                 });
             }
             merged.extend(message.iter().cloned());
-            picked.push(idx);
         }
         // 倒序按索引移除已取项：未取项保持原有相对顺序。
         for idx in picked.into_iter().rev() {

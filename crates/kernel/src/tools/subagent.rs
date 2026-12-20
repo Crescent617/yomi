@@ -22,6 +22,8 @@ pub struct SubagentTool {
     input_bus: Arc<InputBus>,
     /// Parent session ID for task store sharing
     parent_session_id: SessionId,
+    /// 会话收件箱（仅 sync 等用户 steer 用；旁问等不执行工具的注册传 None）。
+    mailbox: Option<std::sync::Arc<crate::comms::Mailbox>>,
 }
 
 /// Parameters for executing a sub-agent via `run_subagent`.
@@ -156,7 +158,14 @@ impl SubagentTool {
             shared,
             input_bus,
             parent_session_id,
+            mailbox: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_mailbox(mut self, mailbox: Option<Arc<crate::comms::Mailbox>>) -> Self {
+        self.mailbox = mailbox;
+        self
     }
 
     /// 订阅事件流等终态；Err 表示投递失败
@@ -287,6 +296,85 @@ impl SubagentTool {
 
         Ok(SubagentOutcome { text, reason })
     }
+
+    /// 投递后台子代理结果：先 publish 回信再撤后台计数
+    fn deliver_background_result(
+        &self,
+        session_id: &SessionId,
+        description: &str,
+        result: std::result::Result<SubagentOutcome, String>,
+        tracker_guard: crate::agent::BgTaskGuard,
+    ) {
+        let text = match result {
+            Ok(outcome) => outcome.to_async_text(session_id, description),
+            Err(error) => agent_prefix(
+                session_id,
+                format!("Subagent '{description}' failed to start:\n[error: {error}]"),
+            ),
+        };
+        let published = self.input_bus.publish(
+            self.parent_session_id.clone(),
+            crate::agent::AgentInput::steer(vec![ContentBlock::Text { text }]),
+        );
+        drop(tracker_guard);
+        if let Err(e) = published {
+            tracing::warn!("Failed to publish subagent async result: {}", e);
+        }
+    }
+
+    /// sync 等待：子代理先完成则直接返回结果；用户 steer 先到则移交后台继续跑
+    async fn exec_sync(
+        &self,
+        params: RunSubagentParams,
+        description: &str,
+        session_id: &SessionId,
+        ctx: &ToolExecCtx<'_>,
+    ) -> ToolOutput {
+        let sync_output = |result: std::result::Result<SubagentOutcome, String>| match result {
+            Ok(outcome) => outcome.to_tool_output(session_id),
+            Err(error) => ToolOutput::error(agent_prefix(session_id, error)),
+        };
+        let Some(mailbox) = self.mailbox.clone() else {
+            return sync_output(self.run_subagent(params).await);
+        };
+
+        // async move 自持 tool 使 future 为 'static，才能原样移交 spawn 续跑而不重发 prompt
+        let tool = self.clone();
+        let mut run = Box::pin(async move { tool.run_subagent(params).await });
+        let turn_origin = ctx.turn_origin.clone();
+        tokio::select! {
+            biased;
+            result = &mut run => sync_output(result),
+            () = mailbox.wait_for_user_steer(turn_origin.as_ref()) => {
+                let tracker_guard = self.shared.background_tasks.start(
+                    self.parent_session_id.clone(),
+                    crate::agent::BackgroundTaskKind::Subagent,
+                );
+                let this = self.clone();
+                let sid = session_id.clone();
+                let desc_for_task = description.to_string();
+                // None 时给一个永不取消的新 token，统一走同一 select!
+                let cancel = ctx.cancel_token.clone().unwrap_or_default();
+                tokio::spawn(async move {
+                    let result = tokio::select! {
+                        biased;
+                        // 留 claim 给 conductor 跳过无主转运；guard 随 return 自动 drop
+                        () = cancel.cancelled() => return,
+                        result = &mut run => result,
+                    };
+                    this.deliver_background_result(&sid, &desc_for_task, result, tracker_guard);
+                });
+                ToolOutput::text(agent_prefix(
+                    session_id,
+                    format!(
+                        "Subagent '{description}' moved to background because a user message arrived. \
+                         It is still running — handle the user's message now, and do not sleep, poll, or \
+                         re-launch this subagent. Its result will be sent automatically when complete."
+                    ),
+                ))
+            }
+        }
+    }
 }
 
 #[async_trait]
@@ -306,7 +394,7 @@ impl Tool for SubagentTool {
 
 ## Execution Mode
 - Defaults to async (`wait_for_completion: false`): returns an agent ID immediately; result is delivered on completion. Coordinate via `post_message`.
-- Pass `wait_for_completion: true` only when you must wait for the result.
+- Pass `wait_for_completion: true` only when you must wait for the result. If a user message arrives while you are waiting, the subagent keeps running in the background, this call returns a handoff note immediately so you can reply to the user, and the subagent's result is later delivered to you as a steer message.
 
 ## When NOT to Use
 - Read a specific file → use read tool
@@ -347,7 +435,7 @@ Brief the agent like a smart colleague who just walked in — it has no context.
                 },
                 "wait_for_completion": {
                     "type": "boolean",
-                    "description": "Wait for the subagent to finish before returning (default: false)",
+                    "description": "Wait for the subagent to finish before returning (default: false). When true, an arriving user message switches the wait to background and delivers the result later as a steer message",
                     "default": false
                 },
                 "template": {
@@ -575,30 +663,20 @@ Brief the agent like a smart colleague who just walked in — it has no context.
                         }
                         result = self_clone.run_subagent(params) => result,
                     };
-                    let text = match result {
-                        Ok(outcome) => outcome.to_async_text(&session_id, &description),
-                        Err(error) => agent_prefix(
-                            &session_id,
-                            format!("Subagent '{description}' failed to start:\n[error: {error}]"),
-                        ),
-                    };
-                    let published = self_clone.input_bus.publish(
-                        self_clone.parent_session_id.clone(),
-                        crate::agent::AgentInput::steer(vec![ContentBlock::Text { text }]),
+                    self_clone.deliver_background_result(
+                        &session_id,
+                        &description,
+                        result,
+                        tracker_guard,
                     );
-                    // 回信入队后再撤后台计数
-                    drop(tracker_guard);
-                    if let Err(e) = published {
-                        tracing::warn!("Failed to publish subagent async result: {}", e);
-                    }
                 });
 
                 ToolOutput::text(result_text)
             }
-            SubAgentMode::Sync => match self.run_subagent(params).await {
-                Ok(outcome) => outcome.to_tool_output(&session_id),
-                Err(error) => ToolOutput::error(agent_prefix(&session_id, error)),
-            },
+            SubAgentMode::Sync => {
+                self.exec_sync(params, &description, &session_id, &ctx)
+                    .await
+            }
         };
 
         Ok(result)

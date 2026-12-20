@@ -2111,6 +2111,7 @@ async fn idle_task_steer_records_a_full_turn() {
         .publish(
             sid.clone(),
             AgentInput::Steer {
+                user_initiated: false,
                 content: vec![ContentBlock::Text {
                     text: "空闲兜底开轮".into(),
                 }],
@@ -2289,6 +2290,7 @@ async fn mid_turn_same_task_steer_injects_into_running_turn() {
         .publish(
             sid.clone(),
             AgentInput::Steer {
+                user_initiated: false,
                 content: vec![ContentBlock::Text {
                     text: "同任务纠偏标记".into(),
                 }],
@@ -2434,6 +2436,7 @@ async fn mid_turn_cross_task_steer_waits_for_own_turn() {
         .publish(
             sid.clone(),
             AgentInput::Steer {
+                user_initiated: false,
                 content: vec![ContentBlock::Text {
                     text: "异任务评论标记".into(),
                 }],
@@ -2580,6 +2583,7 @@ async fn cancel_task_cutoff_spares_post_cutoff_turn_and_envelope() {
         .publish(
             sid.clone(),
             AgentInput::Steer {
+                user_initiated: false,
                 content: vec![ContentBlock::Text {
                     text: "挂起的任务轮".into(),
                 }],
@@ -2876,6 +2880,7 @@ async fn task_notice_turn_skips_task_ledger_and_ignores_cancel_task() {
         .publish(
             sid.clone(),
             AgentInput::Steer {
+                user_initiated: false,
                 content: vec![ContentBlock::Text {
                     text: "[task notice] 请验收".into(),
                 }],
@@ -2909,6 +2914,7 @@ async fn task_notice_turn_skips_task_ledger_and_ignores_cancel_task() {
         .publish(
             sid.clone(),
             AgentInput::Steer {
+                user_initiated: false,
                 content: vec![ContentBlock::Text {
                     text: "取消水位占位信封MARK".into(),
                 }],
@@ -3101,4 +3107,554 @@ async fn stopped_shell_notes_persist_per_session_as_interrupted_markers() {
         matches!(view[0], crate::types::SessionMessage::Interrupted(_)),
         "got {view:?}"
     );
+}
+
+// ── sync subagent user-steer handoff: public entry flags + kernel E2E ─────
+
+async fn ho_kernel_and_session(
+    endpoint: &str,
+    data_dir: &std::path::Path,
+    working_dir: &std::path::Path,
+) -> (
+    std::sync::Arc<crate::kernel::Kernel>,
+    crate::types::SessionId,
+) {
+    use crate::permission::Level;
+    use crate::provider::ModelConfig;
+
+    let mut config = crate::config::Config {
+        data_dir: data_dir.to_path_buf(),
+        models: vec![ModelConfig {
+            name: "stub".into(),
+            model_id: "stub".into(),
+            endpoint: endpoint.to_string(),
+            api_key: "stub".into(),
+            context_window: 128_000,
+            ..ModelConfig::default()
+        }],
+        ..Default::default()
+    };
+    config.agent.default_model = "stub".into();
+    config.agent.max_iterations = 20;
+    config.finalize();
+
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
+    kernel.start();
+    let sid = kernel
+        .create_session(crate::kernel::CreateSessionInput {
+            origin: crate::storage::SessionOrigin::User,
+            project_id: None,
+            working_dir: Some(working_dir.to_path_buf()),
+            auto_approve_level: Some(Level::Caution),
+            tool_blocklist: Vec::new(),
+            model_key: None,
+            context_window: None,
+        })
+        .await
+        .unwrap();
+    (kernel, sid)
+}
+
+#[tokio::test]
+async fn steer_mailbox_item_promote_sets_user_initiated() {
+    // 挂起模型占住会话，使 queue 稳定留在 mailbox（send_steer 入口标记由 E2E 覆盖）。
+    let addr = hanging_llm_server().await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (kernel, sid) =
+        ho_kernel_and_session(&format!("http://{addr}"), tmp.path(), tmp.path()).await;
+
+    kernel
+        .send_message(
+            &sid,
+            vec![ContentBlock::Text {
+                text: "blocker".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while kernel
+        .get_session(&sid)
+        .await
+        .map(|s| s.phase)
+        .ok()
+        .as_deref()
+        != Some("streaming")
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "agent did not enter streaming"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    kernel
+        .send_message(
+            &sid,
+            vec![ContentBlock::Text {
+                text: "queued".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    let item_id = loop {
+        let snap = kernel.mailbox_snapshot(&sid).await;
+        if let Some(item) = snap.queue.first() {
+            break item.id.clone();
+        }
+        assert!(std::time::Instant::now() < deadline, "queued item missing");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    assert!(kernel.steer_mailbox_item(&sid, item_id.as_str()).await);
+    let mb = kernel.conductor.mailbox(&sid).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !mb.has_user_steer(None).await {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("promoted item visible as user steer in mailbox");
+
+    kernel.cancel(&sid);
+    kernel.stop().await;
+}
+
+struct HoMockState {
+    bodies: std::sync::Mutex<Vec<String>>,
+    child_entered: std::sync::atomic::AtomicUsize,
+    child_finished: std::sync::atomic::AtomicUsize,
+    parent_steer_calls: std::sync::atomic::AtomicUsize,
+    parent_tool_only_calls: std::sync::atomic::AtomicUsize,
+    parent_followup_calls: std::sync::atomic::AtomicUsize,
+    child_release: tokio::sync::Notify,
+}
+
+fn ho_json_msg_text(v: &serde_json::Value) -> String {
+    match &v["content"] {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Array(arr) => arr
+            .iter()
+            .filter_map(|b| b["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+fn ho_sse_text(text: &str) -> String {
+    let c1 = serde_json::json!({
+        "id": "x", "object": "chat.completion.chunk", "created": 1, "model": "stub",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": null}]
+    });
+    let c2 = serde_json::json!({
+        "id": "x", "object": "chat.completion.chunk", "created": 1, "model": "stub",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+    });
+    format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+}
+
+fn ho_sse_sync_agent_call() -> String {
+    let args = serde_json::json!({
+        "description": "handoff-child",
+        "prompt": "CHILD_TASK_PROMPT",
+        "wait_for_completion": true,
+    })
+    .to_string();
+    let c1 = serde_json::json!({
+        "id": "x", "object": "chat.completion.chunk", "created": 1, "model": "stub",
+        "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": [{
+            "index": 0, "id": "call_agent_sync_1", "type": "function",
+            "function": {"name": "agent", "arguments": args}
+        }]}, "finish_reason": null}]
+    });
+    let c2 = serde_json::json!({
+        "id": "x", "object": "chat.completion.chunk", "created": 1, "model": "stub",
+        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+    });
+    format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n")
+}
+
+async fn ho_llm_server() -> (std::net::SocketAddr, std::sync::Arc<HoMockState>) {
+    use std::sync::atomic::Ordering;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let state = std::sync::Arc::new(HoMockState {
+        bodies: std::sync::Mutex::new(Vec::new()),
+        child_entered: std::sync::atomic::AtomicUsize::new(0),
+        child_finished: std::sync::atomic::AtomicUsize::new(0),
+        parent_steer_calls: std::sync::atomic::AtomicUsize::new(0),
+        parent_tool_only_calls: std::sync::atomic::AtomicUsize::new(0),
+        parent_followup_calls: std::sync::atomic::AtomicUsize::new(0),
+        child_release: tokio::sync::Notify::new(),
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn({
+        let state = std::sync::Arc::clone(&state);
+        async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let state = std::sync::Arc::clone(&state);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 8192];
+                    let header_end = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) =
+                            buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
+                        {
+                            break pos;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_length: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|v| v.trim().parse().ok())
+                        })
+                        .unwrap_or(0);
+                    while buf.len() - header_end < content_length {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let request_body = String::from_utf8_lossy(&buf[header_end..]).to_string();
+                    state.bodies.lock().unwrap().push(request_body.clone());
+                    let body: serde_json::Value =
+                        serde_json::from_str(&request_body).unwrap_or_default();
+                    let msgs = body["messages"].as_array().cloned().unwrap_or_default();
+                    let last = msgs.last().cloned().unwrap_or_default();
+                    let role = last["role"].as_str().unwrap_or("");
+                    let last_text = ho_json_msg_text(&last);
+                    let is_child_initial = role == "user"
+                        && last_text.contains("CHILD_TASK_PROMPT")
+                        && !msgs.iter().any(|m| m["role"] == "assistant");
+
+                    let sse = if role == "user"
+                        && last_text.contains("CHILD_FINAL_ANSWER")
+                        && last_text.contains("[From Agent:")
+                    {
+                        state.parent_followup_calls.fetch_add(1, Ordering::SeqCst);
+                        ho_sse_text("PARENT_FOLLOWUP_DONE")
+                    } else if role == "user" && last_text.contains("URGENT_USER_STEER") {
+                        state.parent_steer_calls.fetch_add(1, Ordering::SeqCst);
+                        ho_sse_text("PARENT_URGENT_REPLY")
+                    } else if role == "tool" {
+                        state.parent_tool_only_calls.fetch_add(1, Ordering::SeqCst);
+                        ho_sse_text("PARENT_TOOL_ONLY_REPLY")
+                    } else if is_child_initial {
+                        state.child_entered.fetch_add(1, Ordering::SeqCst);
+                        state.child_release.notified().await;
+                        state.child_finished.fetch_add(1, Ordering::SeqCst);
+                        ho_sse_text("CHILD_FINAL_ANSWER")
+                    } else {
+                        ho_sse_sync_agent_call()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncache-control: no-cache\r\nconnection: close\r\n\r\n{sse}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        }
+    });
+    (addr, state)
+}
+
+/// 全链路：真实 conductor + 真实子代理会话 + 桩模型。sync 子代理等待时用户
+/// `send_steer` 到达 → 子代理转后台、父轮直接带 steer 调模型回复用户（子代理
+/// 仍在跑）→ 子代理放行完成后结果恰好一次以 steer 回父会话触发跟进轮。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sync_subagent_user_steer_handoff_end_to_end() {
+    use crate::agent::AgentInput;
+    use std::sync::atomic::Ordering;
+
+    let (addr, state) = ho_llm_server().await;
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (kernel, sid) =
+        ho_kernel_and_session(&format!("http://{addr}"), tmp.path(), tmp.path()).await;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    kernel
+        .send_message(
+            &sid,
+            vec![ContentBlock::Text {
+                text: "PARENT_START_PROMPT".into(),
+            }],
+        )
+        .await
+        .unwrap();
+
+    // 子代理模型请求已进入并挂起，父 agent 阻塞在 sync 工具上。
+    while state.child_entered.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child request not in flight"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        state.bodies.lock().unwrap().len(),
+        2,
+        "parent + child requests"
+    );
+
+    // 非用户触发的内部 steer 不触发转后台（父模型仍停在首次工具调用，未发第 2 轮请求）。
+    kernel
+        .input_bus
+        .publish(
+            sid.clone(),
+            AgentInput::steer(vec![ContentBlock::Text {
+                text: "INTERNAL_NOTE".into(),
+            }]),
+        )
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(state.parent_steer_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(state.parent_tool_only_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        state.bodies.lock().unwrap().len(),
+        2,
+        "internal steer alone must not release sync wait"
+    );
+
+    // 用户 `send_steer` 到达：不等子代理完成，父会话直接把 steer 带进下一轮模型调用。
+    kernel
+        .send_steer(
+            &sid,
+            vec![ContentBlock::Text {
+                text: "URGENT_USER_STEER".into(),
+            }],
+        )
+        .await;
+    while state.parent_steer_calls.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "parent did not call model after user steer handoff"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        state.child_finished.load(Ordering::SeqCst),
+        0,
+        "child still running in background"
+    );
+    assert_eq!(
+        state.parent_tool_only_calls.load(Ordering::SeqCst),
+        0,
+        "steer must join the immediate next model call"
+    );
+
+    let handoff_body = state
+        .bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|b| b.contains("URGENT_USER_STEER"))
+        .cloned()
+        .expect("recorded request body with user steer");
+    assert!(
+        handoff_body.contains("moved to background"),
+        "{handoff_body}"
+    );
+    assert!(
+        kernel
+            .agent_shared
+            .background_tasks
+            .count(&sid, crate::agent::BackgroundTaskKind::Subagent)
+            >= 1,
+        "handed-off subagent counted as background task"
+    );
+
+    // 放行子代理：子代理完成后结果以 steer 唤醒父会话跟进，且恰好投递一次。
+    state.child_release.notify_waiters();
+    state.child_release.notify_one();
+    while state.parent_followup_calls.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child completion did not trigger parent follow-up"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // 等父跟进轮文本落盘并给潜在重复投递留出窗口。
+    let has_text = |m: &crate::types::Message, needle: &str| {
+        m.content
+            .iter()
+            .filter_map(|b| b.as_text())
+            .any(|t| t.contains(needle))
+    };
+    let storage = crate::storage::StorageSet::open(tmp.path().to_path_buf())
+        .await
+        .unwrap();
+    let store = storage.message_store();
+    loop {
+        let msgs = store.get(sid.as_str()).await.unwrap();
+        let has_followup = msgs.iter().any(|m| {
+            m.role == crate::types::Role::Assistant && has_text(m, "PARENT_FOLLOWUP_DONE")
+        });
+        if has_followup {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "parent follow-up reply not persisted"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let msgs = store.get(sid.as_str()).await.unwrap();
+    let user_answers = msgs
+        .iter()
+        .filter(|m| m.role == crate::types::Role::User && has_text(m, "CHILD_FINAL_ANSWER"))
+        .count();
+    assert_eq!(
+        user_answers, 1,
+        "child answer delivered exactly once as steer"
+    );
+    assert_eq!(state.parent_tool_only_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        kernel
+            .agent_shared
+            .background_tasks
+            .count(&sid, crate::agent::BackgroundTaskKind::Subagent),
+        0,
+        "background tracker cleaned up after delivery"
+    );
+
+    kernel.stop().await;
+}
+
+/// 转后台后用户对父会话 `/stop`（`Kernel::cancel`）：continuation 退出但保留
+/// claim；子代理已在 turn_end hook（WindingDown）中，放行后发 Stopped(Completed)，
+/// conductor 消费 claim 并跳过无主转运，不回信 steer、不重唤醒父会话跑模型轮。
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sync_subagent_handoff_parent_stop_no_rewake() {
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::atomic::Ordering;
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    // hook 脚本放 data_dir/hooks，工作目录独立子目录避免互相污染。
+    let work_dir = tmp.path().join("work");
+    let hooks_dir = tmp.path().join("hooks").join("turn_end");
+    std::fs::create_dir_all(&hooks_dir).unwrap();
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let started_file = tmp.path().join("child_hook_started");
+    let release_file = tmp.path().join("child_hook_release");
+    let script = format!(
+        "#!/bin/sh\ncase \"$YOMI_SESSION_ID\" in\n  sub_*)\n    touch '{}'\n    while [ ! -f '{}' ]; do sleep 0.02; done\n    ;;\nesac\nexit 0\n",
+        started_file.display(),
+        release_file.display()
+    );
+    let script_path = hooks_dir.join("10-block-child");
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (addr, state) = ho_llm_server().await;
+    let (kernel, sid) =
+        ho_kernel_and_session(&format!("http://{addr}"), tmp.path(), &work_dir).await;
+
+    kernel
+        .send_message(
+            &sid,
+            vec![ContentBlock::Text {
+                text: "PARENT_START_PROMPT".into(),
+            }],
+        )
+        .await
+        .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while state.child_entered.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child request in flight"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    kernel
+        .send_steer(
+            &sid,
+            vec![ContentBlock::Text {
+                text: "URGENT_USER_STEER".into(),
+            }],
+        )
+        .await;
+    while state.parent_steer_calls.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "parent called model after handoff"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let child_sid = {
+        let mut iter = kernel.agent_shared.subagent_claims.iter();
+        let child = iter.next().expect("one claimed child").key().clone();
+        assert!(iter.next().is_none());
+        child
+    };
+
+    // 放行子代理模型响应：子代理记 Completed 进 WindingDown，卡在 turn_end hook（未发 Stopped）。
+    state.child_release.notify_waiters();
+    state.child_release.notify_one();
+    while !started_file.exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child reached turn_end hook before Stopped"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let bodies_before_stop = state.bodies.lock().unwrap().len();
+
+    // `/stop`：取消父轮令牌并清空父 mailbox；continuation 退出后必须仍保留 claim。
+    kernel.cancel(&sid);
+    while kernel
+        .agent_shared
+        .background_tasks
+        .count(&sid, crate::agent::BackgroundTaskKind::Subagent)
+        != 0
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "continuation exited on parent cancel"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        kernel.agent_shared.subagent_claims.contains(&child_sid),
+        "parent stop must leave claim for conductor"
+    );
+
+    // 放行子代理 turn_end hook：子代理发 Stopped(Completed)，conductor 消费 claim 即跳过转运。
+    std::fs::write(&release_file, b"go").unwrap();
+    while kernel.agent_shared.subagent_claims.contains(&child_sid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "conductor consumed claim on child Stopped"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    assert_eq!(state.parent_followup_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        state.bodies.lock().unwrap().len(),
+        bodies_before_stop,
+        "no model call from parent or child after /stop"
+    );
+    let snap = kernel.mailbox_snapshot(&sid).await;
+    assert!(
+        snap.steer.is_empty() && snap.queue.is_empty(),
+        "no reply steer left in parent mailbox"
+    );
+
+    kernel.stop().await;
 }
