@@ -306,7 +306,6 @@ impl StorageSet {
     }
 }
 
-/// Open a read-only session store without migrations or directory creation
 pub async fn open_read_only_session_store(data_dir: &Path) -> Result<Arc<dyn super::SessionStore>> {
     let db_path = data_dir.join("yomi.db");
     if !db_path.is_file() {

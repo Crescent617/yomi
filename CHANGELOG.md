@@ -15,12 +15,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `yomi session list` 新增位置参数 `QUERY` 做标题子串过滤，不区分英文大小写，默认不过滤。
+- `yomi session list` 与 `yomi session search` 新增可重复的 `--origin` 过滤参数（取值 `user`/`channel`/`cron`/`ext`/`subagent`/`all`，`all` 表示不限来源），`list` 默认排除子代理而 `search` 默认不限来源。
+- `yomi session list` 与 `yomi session search` 新增 `--parent` 参数按父会话 ID 过滤，默认不按父会话过滤。
+- `yomi session search` 新增 `--include-self` 参数用于包含当前会话，默认不开启。
+- `yomi session list`、`yomi session search`、`yomi session cat` 新增 `--format` 参数，可选 `text` 或 `json`（`cat` 另支持 `jsonl`），默认均为 `text`。
+- `yomi session list` 与 `yomi session cat` 新增 `--json` 参数作为 `--format json` 的快捷开关，默认不开启。
+
 ### Changed
 
-- `yomi session cat` 改用位置参数传会话 ID，并以从 1 开始的逻辑序号 `seq` 定位（支持 `--tail`/`--from`/`--to`/`--around`/`--context`/`--role`/`--grep`），删除 `-s`/`--line`/`--raw`，默认末 30 条且总输出封顶 12,000 字节。
-- `yomi session list` 与 `yomi session search` 改为本地只读读取、输出 `seq` 与可直接执行的 `cat` 回读命令，新增 `--format`/`--json` 与过滤参数，输出封顶 14,000 字节；`list` 默认按 JSONL 修改时间排序并排除子代理（`--origin`/`--parent` 可查子代理）。
-- `yomi session list` 移除恒为 0 的 `MSGS` 列与 `message_count` 字段；`list` 与 `search` 的 `-d` 在目录已删除时按路径字符串匹配。
-- `yomi btw` 移至 `yomi session btw`，会话参数仍为 `-s/--session`；脚本解析请改用 `--format json`/`jsonl`（`--json` 为等价快捷参数），不再输出物理 JSONL 行号。
+- `yomi session cat` 会话 ID 改用位置参数传入，并以从 1 开始的逻辑消息序号替代 JSONL 物理行号定位。
+- `yomi session cat` 新增 `--tail`/`--from`/`--to`/`--around`/`--role`/`--grep` 窗口与过滤参数，默认从全量消息改为取末 30 条（等价 `--tail 30`，旧脚本读全量改传 `--from 1`）。
+- `yomi session cat` 的 `--context` 从配合 `--line` 按物理行扩展（默认 2 行）改为配合 `--around` 按逻辑序号扩展（默认 3 条）。
+- `yomi session cat` 新增 `--max-bytes` 总预算参数，默认 12,000 字节，0 表示不限，非 0 时完整输出严格不超过该字节数。
+- `yomi session cat` 新增 `--item-bytes` 单条字段上限参数，默认 2,000 字节，0 表示单条字段不截断但仍受 `--max-bytes` 总预算约束。
+- `yomi session cat` 默认单条字段截断上限改为正文与工具结果各 2,000 字节、参数 500 字节、思考 800 字节，原先正文不截断且工具参数与结果限 300 和 4,000 字节。
+- `yomi session cat` 文本输出在基准 `--item-bytes` 截断字段时于末尾统计行前新增截断提示行与单条补读命令，JSON/JSONL 不输出文本提示行。
+- `yomi session cat` 文本输出在 `--max-bytes` 预算缩放截断字段时于末尾统计行前新增预算截断提示行与单条补读命令，JSON/JSONL 不输出文本提示行。
+- `yomi session cat` 在 `--max-bytes` 为 0 或大于 16,000 且文本输出超 16,000 字节时首行新增外层 shell 截断警告，JSON/JSONL 不加此前缀。
+- `yomi session search` 保留原有 `--json` 参数，`list`/`search`/`cat` 的 `--json` 与 `--format` 同传时报错退出码 2。
+- `yomi session list` 改为只读查询本地数据库与文件元数据，不再以读写方式初始化存储、建目录或跑迁移，也不改数据库主文件（WAL 伴生文件仍可能更新）。
+- `yomi session search` 的数据库查询改为只读连接，取标题不再以读写方式初始化存储，因此不再建目录或跑迁移，也不改数据库主文件。
+- `yomi session list` 新增 `--sort`（可选 `active`/`created`/`updated`，默认 `active`），默认排序从数据库更新时间改为 JSONL 修改时间（无文件回退数据库更新时间）。
+- `yomi session list` 新增 `--limit` 与 `--offset`（默认 30 和 0，`--limit` 范围 1 到 1,000），替代原先固定拉取 200 条且 `-d` 后最多取 50 条的逻辑。
+- `yomi session list` 文本表格列由 `SESSION ID`/`AGE`/`WORKING DIR`/`PREVIEW` 改为 `SESSION ID`/`ACTIVE`/`ORIGIN`/`SIZE`/`TITLE`/`DIR`，空结果提示与汇总行格式同步更新。
+- `yomi session list` 与 `yomi session search` 的文本与 JSON 输出均封顶 14,000 字节，超预算时截断显示并在汇总或 JSON 输出中标明截断，JSON 始终完整闭合。
+- `yomi session search` 片段定位从物理行号改为逻辑消息序号，文本末行新增只定位首个返回会话首片段的可直接执行 `yomi session cat` 命令。
+- `yomi session search` 的 `--json` 顶层从会话数组改为含会话列表的对象，片段定位由物理行号改为逻辑消息序号，片段字段结构同步调整。
+- `yomi session search` 命中计数从子串非重叠出现次数改为命中消息条数，同一条消息重复出现关键词只计一次。
+- `yomi session search` 匹配范围改为只匹配 `yomi session cat` 文本渲染字段（正文与工具及未应答调用的渲染字段恒匹配，思考内容需 `--verbose`），不再匹配系统或内部元数据消息及未渲染元数据。
+- `yomi session search` 的 `--limit` 与 `--snippets` 新增取值范围限制（分别为 1 到 100、1 到 50，默认值仍为 10 和 3），超范围报退出码 2。
+- `yomi session search` 的 `-d` 参数从被忽略改为按目录过滤会话，带 `-d`、非 `all` 的 `--origin` 或 `--parent` 时要求数据库可读（不可用退出码 1 并附原因，单给 `--origin all` 不要求库可读）。
+- `yomi session search -s` 指定不存在的会话时从打印无命中并退出码 0 改为报错退出码 1。
+- `yomi session list` 与 `yomi session search` 的 `-d` 在目录已删除时改为按规范化路径串匹配不报错，原先 `list -d` 对已删目录报错退出。
+- 全局 `-d`/`--dir` 参数新增非空校验，传空字符串 `""` 时在参数解析阶段报退出码 2。
+- 环境变量 `YOMI_SESSION_ID` 非空白时 `yomi session search` 默认排除当前会话以避免自匹配抢占结果条数，显式传 `-s` 指定当前会话或加 `--include-self` 时仍可搜索。
+- 可省略会话 ID 的子命令（含 `yomi session send`、`yomi session wait`、`yomi session cat`）在省略 ID 时改读 `-d` 目录（默认当前目录）的最近会话指针，原先忽略 `-d` 固定读当前目录，使用 `-d` 的投递目标随之改变。
+- `yomi btw` 移至 `yomi session btw`，会话参数仍为 `-s/--session`（默认取目录指针），需 daemon 在线，标准输出为纯文本答案。
+- `yomi doc sessions` 精简更新为新命令用法并补全预算补读、退出码与控制面说明。
+
+### Removed
+
+- 移除 `yomi session cat` 的 `-s`/`--session` 参数，脚本改用位置参数传入会话 ID。
+- 移除 `yomi session cat` 的 `--line` 参数，按消息定位改用 `--around` 或 `--from`（坐标为逻辑消息序号而非物理行号）。
+- 移除 `yomi session cat` 的 `--raw` 参数，原始 JSONL 行需直读数据目录 `sessions/` 下对应会话的 `.jsonl` 文件，`--format jsonl` 输出重排后的逻辑消息而非原文件行。
+- 移除 `yomi session list` 的废弃参数 `-a`/`--all`，脚本中直接删去该参数即可。
 
 ## [0.13.26] - 2026-12-20
 

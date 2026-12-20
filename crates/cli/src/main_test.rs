@@ -4,6 +4,88 @@ fn parse(argv: &[&str]) -> Result<Args, clap::Error> {
     Args::try_parse_from(argv.iter().map(|s| s.to_string()))
 }
 
+fn help_text(argv: &[&str]) -> String {
+    let e = parse(argv).err().expect("--help must exit via clap error");
+    assert_eq!(e.exit_code(), 0, "{argv:?}");
+    e.to_string()
+}
+
+#[test]
+fn empty_dir_and_control_char_session_ids_exit_2() {
+    for argv in [
+        vec!["yomi", "session", "list", "-d", ""],
+        vec!["yomi", "session", "search", "q", "-d", ""],
+        vec!["yomi", "session", "cat", "-d", ""],
+        vec!["yomi", "-d", "", "session", "list"],
+        vec!["yomi", "session", "cat", "bad\nid"],
+        vec!["yomi", "session", "cat", ""],
+        vec!["yomi", "session", "search", "q", "-s", "bad\u{1}id"],
+        vec!["yomi", "session", "search", "q", "-s", "   "],
+    ] {
+        let err = parse(&argv)
+            .err()
+            .unwrap_or_else(|| panic!("must reject {argv:?}"));
+        assert_eq!(err.exit_code(), 2, "{argv:?}");
+    }
+
+    // Leading-hyphen id after `--` is accepted as positional session id.
+    let ok = parse(&["yomi", "session", "cat", "--", "-s"]).unwrap();
+    let Some(Commands::Session(s)) = ok.command else {
+        panic!("session")
+    };
+    match s.command {
+        SessionsCommands::Cat(c) => assert_eq!(c.session_id.as_deref(), Some("-s")),
+        _ => panic!("expected cat"),
+    }
+}
+
+#[test]
+fn session_help_texts_carry_ranges_and_boundaries() {
+    let list_h = help_text(&["yomi", "session", "list", "--help"]);
+    assert!(list_h.contains("1..=1000"), "{list_h}");
+    let search_h = help_text(&["yomi", "session", "search", "--help"]);
+    assert!(
+        search_h.contains("1..=100") && search_h.contains("1..=50"),
+        "{search_h}"
+    );
+    assert!(search_h.contains("skips self by default"), "{search_h}");
+    let session_h = help_text(&["yomi", "session", "--help"]);
+    assert!(session_h.contains("skips self by default"), "{session_h}");
+
+    let cat_h = help_text(&["yomi", "session", "cat", "--help"]);
+    assert!(cat_h.contains("> 16000"), "{cat_h}");
+    assert!(
+        cat_h.contains("min(I,500)") && cat_h.contains("min(I/2,800)"),
+        "{cat_h}"
+    );
+    assert!(cat_h.contains("matched by --grep"), "{cat_h}");
+
+    let btw_h = help_text(&["yomi", "session", "btw", "--help"]);
+    assert!(btw_h.contains("10") && btw_h.contains("model"), "{btw_h}");
+    assert!(
+        btw_h.contains("summary")
+            && btw_h.contains("stdin")
+            && btw_h.contains("compressed sessions"),
+        "{btw_h}"
+    );
+    let btw_short = help_text(&["yomi", "session", "btw", "-h"]);
+    assert!(
+        btw_short
+            .lines()
+            .next()
+            .unwrap_or("")
+            .contains("side question"),
+        "{btw_short}"
+    );
+    assert!(
+        !btw_short.contains("compressed sessions"),
+        "short -h stays concise: {btw_short}"
+    );
+
+    let send_h = help_text(&["yomi", "session", "send", "--help"]);
+    assert!(send_h.contains("next model call"), "{send_h}");
+}
+
 #[test]
 fn top_level_btw_removed_and_session_btw_present() {
     let err = parse(&["yomi", "btw", "hello"])

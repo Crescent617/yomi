@@ -3,7 +3,7 @@
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use clap::ValueEnum;
-use kernel::types::{ContentBlock, Role, SessionMessage, ToolCall};
+use kernel::types::{ContentBlock, MessageId, Role, SessionMessage, ToolCall};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -12,8 +12,11 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_MAX_BYTES: usize = 12_000;
 pub const DEFAULT_ITEM_BYTES: usize = 2_000;
 pub const LIST_SEARCH_BUDGET: usize = 14_000;
+const OUTER_SHELL_LIMIT: usize = 16_000;
 const MATCH_FIELD_LIMIT: usize = 64 * 1024;
 const META_VALUE_CAP: usize = 200;
+const META_KEY_CAP: usize = 100;
+const META_KEYS_MAX: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ValueEnum, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,38 +127,36 @@ impl Item {
         if needle_lower.is_empty() {
             return None;
         }
-        let mut fields: Vec<&str> = Vec::with_capacity(6 + self.pending.len() * 2);
-        if !self.text.is_empty() {
-            fields.push(&self.text);
+        let hit = |f: &str| find_ci_span(f, needle_lower).is_some();
+        if !self.text.is_empty() && hit(&self.text) {
+            return Some(&self.text);
         }
-        if include_thinking && !self.thinking.is_empty() {
-            fields.push(&self.thinking);
+        if include_thinking && !self.thinking.is_empty() && hit(&self.thinking) {
+            return Some(&self.thinking);
         }
         if include_tools && self.kind == MsgKind::Tool {
             for s in [&self.tool_name, &self.tool_args, &self.tool_result] {
-                if !s.is_empty() {
-                    fields.push(s.as_str());
+                if !s.is_empty() && hit(s) {
+                    return Some(s);
                 }
             }
         }
         if include_tools {
             for p in &self.pending {
-                if !p.name.is_empty() {
-                    fields.push(p.name.as_str());
+                if !p.name.is_empty() && hit(&p.name) {
+                    return Some(&p.name);
                 }
-                if !p.args.is_empty() {
-                    fields.push(p.args.as_str());
+                if !p.args.is_empty() && hit(&p.args) {
+                    return Some(&p.args);
                 }
                 if let Some(v) = p.meta.get("subagent_session_id") {
-                    if !v.is_empty() {
-                        fields.push(v.as_str());
+                    if !v.is_empty() && hit(v) {
+                        return Some(v.as_str());
                     }
                 }
             }
         }
-        fields
-            .into_iter()
-            .find(|f| find_ci_span(f, needle_lower).is_some())
+        None
     }
 }
 
@@ -167,6 +168,17 @@ pub struct Transcript {
     pub jsonl_bytes: u64,
 }
 
+impl Transcript {
+    pub(crate) fn empty() -> Self {
+        Self {
+            items: Vec::new(),
+            total: 0,
+            unparsed_count: 0,
+            jsonl_bytes: 0,
+        }
+    }
+}
+
 pub fn transcript_path(data_dir: &Path, session_id: &str) -> PathBuf {
     kernel::storage::JsonlMessageStore::new(data_dir.join("sessions"), data_dir)
         .file_path(session_id)
@@ -175,12 +187,7 @@ pub fn transcript_path(data_dir: &Path, session_id: &str) -> PathBuf {
 pub fn load(data_dir: &Path, session_id: &str) -> Result<Transcript> {
     let path = transcript_path(data_dir, session_id);
     if !path.exists() {
-        return Ok(Transcript {
-            items: Vec::new(),
-            total: 0,
-            unparsed_count: 0,
-            jsonl_bytes: 0,
-        });
+        return Ok(Transcript::empty());
     }
     let raw = std::fs::read(&path).with_context(|| format!("failed to read {}", path.display()))?;
     Ok(parse_bytes(&raw, data_dir))
@@ -206,30 +213,17 @@ pub(crate) fn parse_bytes(raw: &[u8], data_dir: &Path) -> Transcript {
         .filter(|m| m.role == Role::Tool)
         .filter_map(|m| m.tool_call_id.clone())
         .collect();
-    let mut tool_error_by_call: HashMap<String, bool> = HashMap::new();
+    let mut tool_error_by_id: HashMap<MessageId, bool> = HashMap::new();
     let mut meta_by_call: HashMap<String, HashMap<String, String>> = HashMap::new();
     let mut assistant_tool_calls: Vec<Vec<ToolCall>> = Vec::new();
     for m in &raw_msgs {
         match m.role {
             Role::Tool => {
-                if let Some(tid) = &m.tool_call_id {
-                    tool_error_by_call
-                        .entry(tid.clone())
-                        .or_insert(m.is_tool_error());
-                    if let Some(meta) = &m.metadata {
-                        let entry = meta_by_call.entry(tid.clone()).or_default();
-                        for (k, v) in meta {
-                            entry.insert(k.clone(), v.clone());
-                        }
-                    }
-                }
+                tool_error_by_id.insert(m.id.clone(), m.is_tool_error());
             }
             Role::Internal => {
                 if let (Some(tid), Some(meta)) = (&m.tool_call_id, &m.metadata) {
-                    let entry = meta_by_call.entry(tid.clone()).or_default();
-                    for (k, v) in meta {
-                        entry.insert(k.clone(), v.clone());
-                    }
+                    meta_by_call.insert(tid.clone(), meta.clone());
                 }
             }
             Role::Assistant => {
@@ -241,7 +235,7 @@ pub(crate) fn parse_bytes(raw: &[u8], data_dir: &Path) -> Transcript {
 
     let converted = SessionMessage::from_storage(raw_msgs);
     let mut items = Vec::with_capacity(converted.len());
-    let mut a_idx = 0usize;
+    let mut assistant_calls = assistant_tool_calls.into_iter();
     for sm in converted {
         let seq = items.len() + 1;
         match sm {
@@ -268,10 +262,14 @@ pub(crate) fn parse_bytes(raw: &[u8], data_dir: &Path) -> Transcript {
             )),
             SessionMessage::Assistant(am) => {
                 let text = render_blocks_text(&am.content, data_dir);
-                let thinking = am.thinking_content().unwrap_or_default();
+                let thinking = am
+                    .content
+                    .iter()
+                    .filter_map(|b| b.as_thinking())
+                    .collect::<Vec<_>>()
+                    .join("\n");
                 let ts = am.created_at;
-                let calls = assistant_tool_calls.get(a_idx).cloned().unwrap_or_default();
-                a_idx += 1;
+                let calls = assistant_calls.next().unwrap_or_default();
                 let pending = calls
                     .into_iter()
                     .filter(|c| !answered_ids.contains(&c.id))
@@ -297,10 +295,7 @@ pub(crate) fn parse_bytes(raw: &[u8], data_dir: &Path) -> Transcript {
                 });
             }
             SessionMessage::Tool(tm) => {
-                let is_error = tool_error_by_call
-                    .get(&tm.tool_call_id)
-                    .copied()
-                    .unwrap_or(false);
+                let is_error = tool_error_by_id.get(&tm.id).copied().unwrap_or(false);
                 items.push(Item {
                     seq,
                     kind: MsgKind::Tool,
@@ -407,6 +402,11 @@ pub(crate) fn find_ci_span(s: &str, needle_lower: &str) -> Option<(usize, usize)
             .position(|w| w.eq_ignore_ascii_case(nb))
             .map(|p| (p, p + nb.len()));
     }
+    if is_case_invariant(needle_lower) {
+        return prefix
+            .find(needle_lower)
+            .map(|p| (p, p + needle_lower.len()));
+    }
     let mut lower = String::with_capacity(prefix.len());
     let mut lower_starts: Vec<usize> = Vec::with_capacity(prefix.len() / 2 + 2);
     let mut src_pos: Vec<usize> = Vec::with_capacity(prefix.len() / 2 + 2);
@@ -438,6 +438,16 @@ pub(crate) fn find_ci_span(s: &str, needle_lower: &str) -> Option<(usize, usize)
 /// Context-free per-character lowercase (matches how `find_ci_span` folds source text).
 pub(crate) fn fold_lower(s: &str) -> String {
     s.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// True when every character has identical simple lower and upper mappings
+/// (caseless scripts like CJK, digits, punctuation, emoji). For such needles no
+/// other character lowercases to them, so exact substring search is equivalent.
+pub(crate) fn is_case_invariant(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars().all(|c| {
+            c.to_lowercase().eq(std::iter::once(c)) && c.to_uppercase().eq(std::iter::once(c))
+        })
 }
 
 pub(crate) fn snippet_around(s: &str, span: (usize, usize), ctx_chars: usize) -> String {
@@ -580,25 +590,56 @@ struct FieldCaps {
     text: usize,
     args: usize,
     thinking: usize,
+    name: usize,
+    meta_val: usize,
+    meta_key: usize,
+    meta_max: usize,
     pending_max: usize,
 }
 
 impl FieldCaps {
     fn for_item(item: &Item, item_bytes: usize) -> Self {
+        let pending_max = item.pending.len();
         if item_bytes > 0 {
             Self {
                 text: item_bytes,
                 args: item_bytes.min(500),
                 thinking: (item_bytes / 2).min(800),
-                pending_max: item.pending.len(),
+                name: item_bytes.min(200),
+                meta_val: META_VALUE_CAP,
+                meta_key: META_KEY_CAP,
+                meta_max: META_KEYS_MAX,
+                pending_max,
             }
         } else {
             let max_p_args = item.pending.iter().map(|p| p.args.len()).max().unwrap_or(0);
+            let max_p_name = item.pending.iter().map(|p| p.name.len()).max().unwrap_or(0);
+            let max_meta_val = item
+                .pending
+                .iter()
+                .flat_map(|p| p.meta.values().map(String::len))
+                .max()
+                .unwrap_or(0);
+            let max_meta_key = item
+                .pending
+                .iter()
+                .flat_map(|p| p.meta.keys().map(String::len))
+                .max()
+                .unwrap_or(0);
+            let max_meta_cnt = item.pending.iter().map(|p| p.meta.len()).max().unwrap_or(0);
             Self {
-                text: item.text.len().max(item.tool_result.len()).max(1),
-                args: item.tool_args.len().max(max_p_args).max(1),
-                thinking: item.thinking.len().max(1),
-                pending_max: item.pending.len(),
+                text: item.text.len().max(item.tool_result.len()),
+                args: item.tool_args.len().max(max_p_args),
+                thinking: item.thinking.len(),
+                name: item
+                    .tool_name
+                    .len()
+                    .max(item.tool_call_id.len())
+                    .max(max_p_name),
+                meta_val: max_meta_val,
+                meta_key: max_meta_key,
+                meta_max: max_meta_cnt,
+                pending_max,
             }
         }
     }
@@ -609,17 +650,24 @@ impl FieldCaps {
             text: s(self.text),
             args: s(self.args),
             thinking: s(self.thinking),
-            pending_max: s(self.pending_max),
+            name: s(self.name),
+            meta_val: s(self.meta_val),
+            meta_key: s(self.meta_key),
+            meta_max: self.meta_max,
+            pending_max: self.pending_max,
         }
     }
 }
 
 #[derive(Clone)]
+#[allow(clippy::struct_excessive_bools)] // Truncation and fidelity flags on one rendered item.
 struct PreparedOut {
-    text_block: String,
-    json_str: String,
-    jsonl_line: String,
+    body: String,
     content_len: usize,
+    item_cut: bool,
+    scaled_by_budget: bool,
+    grep_kept: bool,
+    has_content: bool,
 }
 
 fn pending_matches(p: &PendingCall, nl: &str) -> bool {
@@ -659,7 +707,7 @@ fn prepare_out(
 
     let is_tool = item.kind == MsgKind::Tool;
     let (tool_name_out, tool_args_out, tool_result_out) = if is_tool {
-        let (tn, tr_n) = truncate_field(&item.tool_name, caps.text.min(200), grep_lower);
+        let (tn, tr_n) = truncate_field(&item.tool_name, caps.name, grep_lower);
         if tr_n {
             truncated.push("tool_name");
         }
@@ -676,7 +724,7 @@ fn prepare_out(
         (String::new(), String::new(), String::new())
     };
     let call_id_out = if is_tool {
-        let (cid, tr_cid) = truncate_field(&item.tool_call_id, caps.text.min(200), grep_lower);
+        let (cid, tr_cid) = truncate_field(&item.tool_call_id, caps.name, grep_lower);
         if tr_cid {
             truncated.push("call_id");
         }
@@ -696,7 +744,7 @@ fn prepare_out(
             p_refs.sort_by_key(|p| !pending_matches(p, nl));
         }
         for p in p_refs.into_iter().take(caps.pending_max) {
-            let (pname, pn_cut) = truncate_field(&p.name, caps.text.min(200), grep_lower);
+            let (pname, pn_cut) = truncate_field(&p.name, caps.name, grep_lower);
             if pn_cut {
                 tr_pending = true;
             }
@@ -706,7 +754,7 @@ fn prepare_out(
             }
             let mut meta_out = HashMap::new();
             if let Some(v) = p.meta.get("subagent_session_id") {
-                let (mv, cut) = truncate_field(v, META_VALUE_CAP, grep_lower);
+                let (mv, cut) = truncate_field(v, caps.meta_val, grep_lower);
                 if cut {
                     tr_pending = true;
                 }
@@ -715,17 +763,24 @@ fn prepare_out(
             let mut kv: Vec<(&String, &String)> = p.meta.iter().collect();
             kv.sort_by(|a, b| a.0.cmp(b.0));
             for (k, v) in kv {
-                if meta_out.len() >= 8 {
+                if meta_out.len() >= caps.meta_max {
                     break;
                 }
                 if k.as_str() == "subagent_session_id" {
                     continue;
                 }
-                let (mv, cut) = truncate_field(v, META_VALUE_CAP, None);
+                let (mv, cut) = truncate_field(v, caps.meta_val, None);
                 if cut {
                     tr_pending = true;
                 }
-                meta_out.insert(truncate_field(k, 100, None).0, mv);
+                let (ko, k_cut) = truncate_field(k, caps.meta_key, None);
+                if k_cut {
+                    tr_pending = true;
+                }
+                meta_out.insert(ko, mv);
+            }
+            if meta_out.len() < p.meta.len() {
+                tr_pending = true;
             }
             pending_out.push((p.call_id.clone(), pname, pa, meta_out));
         }
@@ -736,95 +791,126 @@ fn prepare_out(
 
     let content_len =
         text_out.len() + thinking_out.len() + tool_args_out.len() + tool_result_out.len();
+    let has_content = !text_out.is_empty()
+        || !thinking_out.is_empty()
+        || !tool_args_out.is_empty()
+        || !tool_result_out.is_empty()
+        || pending_out
+            .iter()
+            .any(|(_, n, a, _)| !n.is_empty() || !a.is_empty());
+    let grep_kept = match grep_lower {
+        None => true,
+        Some(nl) => {
+            let has = |s: &str| !s.is_empty() && find_ci_span(s, nl).is_some();
+            has(&text_out)
+                || has(&thinking_out)
+                || (is_tool
+                    && (has(&tool_name_out) || has(&tool_args_out) || has(&tool_result_out)))
+                || pending_out.iter().any(|(_, n, a, meta)| {
+                    has(n) || has(a) || meta.get("subagent_session_id").is_some_and(|v| has(v))
+                })
+        }
+    };
+    let item_cut = !truncated.is_empty();
 
-    // Text block (ends with blank line)
-    let mut tb = String::new();
-    let ts_local = item
-        .ts
-        .with_timezone(&chrono::Local)
-        .format("%m-%d %H:%M:%S");
-    if is_tool {
-        let _ = writeln!(
-            tb,
-            "## tool {} #{} · {} · err={}",
-            tool_name_out, item.seq, ts_local, item.is_error
-        );
-        let _ = writeln!(tb, "args: {tool_args_out}\nresult:\n{tool_result_out}");
-    } else {
-        let _ = writeln!(tb, "## {} #{} · {}", item.kind.as_str(), item.seq, ts_local);
-        if has_thinking && !thinking_out.is_empty() {
-            let _ = writeln!(tb, "[thinking]\n{thinking_out}");
-        }
-        if !text_out.is_empty() {
-            tb.push_str(&text_out);
-            tb.push('\n');
-        }
-        for (_cid, name, args, meta) in &pending_out {
-            let sub = meta
-                .get("subagent_session_id")
-                .map(|v| format!(", subagent={v}"))
-                .unwrap_or_default();
-            let _ = writeln!(tb, "pending tool {name} (no result{sub}): {args}");
-        }
-    }
-    tb.push('\n');
-
-    // JSON object
-    let mut m = serde_json::Map::new();
-    m.insert("seq".into(), Value::from(item.seq));
-    m.insert("kind".into(), Value::from(item.kind.as_str()));
-    m.insert("ts".into(), Value::from(item.ts.to_rfc3339()));
-    m.insert("text".into(), Value::from(text_out));
-    if !thinking_out.is_empty() {
-        m.insert("thinking".into(), Value::from(thinking_out));
-    }
-    if is_tool {
-        m.insert(
-            "tool".into(),
-            json!({
-                "name": tool_name_out,
-                "call_id": call_id_out,
-                "args": tool_args_out,
-                "result": tool_result_out,
-                "is_error": item.is_error,
-            }),
-        );
-    }
-    if !pending_out.is_empty() {
-        let arr: Vec<Value> = pending_out
-            .into_iter()
-            .map(|(call_id, name, args, meta)| {
-                let mut pm = serde_json::Map::new();
-                pm.insert("call_id".into(), Value::from(call_id));
-                pm.insert("name".into(), Value::from(name));
-                pm.insert("args".into(), Value::from(args));
-                if !meta.is_empty() {
-                    pm.insert("meta".into(), json!(meta));
+    let body = match opts.format {
+        OutFormat::Text => {
+            let mut tb = String::new();
+            let ts_local = item
+                .ts
+                .with_timezone(&chrono::Local)
+                .format("%m-%d %H:%M:%S");
+            if is_tool {
+                let _ = writeln!(
+                    tb,
+                    "## tool {} #{} · {} · err={}",
+                    tool_name_out, item.seq, ts_local, item.is_error
+                );
+                let _ = writeln!(tb, "args: {tool_args_out}\nresult:\n{tool_result_out}");
+            } else {
+                let _ = writeln!(tb, "## {} #{} · {}", item.kind.as_str(), item.seq, ts_local);
+                if has_thinking && !thinking_out.is_empty() {
+                    let _ = writeln!(tb, "[thinking]\n{thinking_out}");
                 }
-                Value::Object(pm)
-            })
-            .collect();
-        m.insert("pending_calls".into(), Value::Array(arr));
-    }
-    if !truncated.is_empty() {
-        m.insert(
-            "truncated".into(),
-            Value::Array(truncated.into_iter().map(Value::from).collect()),
-        );
-    }
-    let json_str = serde_json::to_string(&Value::Object(m)).unwrap_or_else(|_| "{}".into());
-    let inner = &json_str[1..json_str.len().saturating_sub(1).max(1)];
-    let jsonl_line = if inner.is_empty() {
-        "{\"type\":\"message\"}\n".to_string()
-    } else {
-        format!("{{\"type\":\"message\",{inner}}}\n")
+                if !text_out.is_empty() {
+                    tb.push_str(&text_out);
+                    tb.push('\n');
+                }
+                for (_cid, name, args, meta) in &pending_out {
+                    let sub = meta
+                        .get("subagent_session_id")
+                        .map(|v| format!(", subagent={v}"))
+                        .unwrap_or_default();
+                    let _ = writeln!(tb, "pending tool {name} (no result{sub}): {args}");
+                }
+            }
+            tb.push('\n');
+            tb
+        }
+        OutFormat::Json | OutFormat::Jsonl => {
+            let mut m = serde_json::Map::new();
+            m.insert("seq".into(), Value::from(item.seq));
+            m.insert("kind".into(), Value::from(item.kind.as_str()));
+            m.insert("ts".into(), Value::from(item.ts.to_rfc3339()));
+            m.insert("text".into(), Value::from(text_out));
+            if !thinking_out.is_empty() {
+                m.insert("thinking".into(), Value::from(thinking_out));
+            }
+            if is_tool {
+                m.insert(
+                    "tool".into(),
+                    json!({
+                        "name": tool_name_out,
+                        "call_id": call_id_out,
+                        "args": tool_args_out,
+                        "result": tool_result_out,
+                        "is_error": item.is_error,
+                    }),
+                );
+            }
+            if !pending_out.is_empty() {
+                let arr: Vec<Value> = pending_out
+                    .into_iter()
+                    .map(|(call_id, name, args, meta)| {
+                        let mut pm = serde_json::Map::new();
+                        pm.insert("call_id".into(), Value::from(call_id));
+                        pm.insert("name".into(), Value::from(name));
+                        pm.insert("args".into(), Value::from(args));
+                        if !meta.is_empty() {
+                            pm.insert("meta".into(), json!(meta));
+                        }
+                        Value::Object(pm)
+                    })
+                    .collect();
+                m.insert("pending_calls".into(), Value::Array(arr));
+            }
+            if item_cut {
+                m.insert(
+                    "truncated".into(),
+                    Value::Array(truncated.into_iter().map(Value::from).collect()),
+                );
+            }
+            let json_str = serde_json::to_string(&Value::Object(m)).unwrap_or_else(|_| "{}".into());
+            if opts.format == OutFormat::Json {
+                json_str
+            } else {
+                let inner = &json_str[1..json_str.len().saturating_sub(1).max(1)];
+                if inner.is_empty() {
+                    "{\"type\":\"message\"}\n".to_string()
+                } else {
+                    format!("{{\"type\":\"message\",{inner}}}\n")
+                }
+            }
+        }
     };
 
     PreparedOut {
-        text_block: tb,
-        json_str,
-        jsonl_line,
+        body,
         content_len,
+        item_cut,
+        scaled_by_budget: false,
+        grep_kept,
+        has_content,
     }
 }
 
@@ -837,16 +923,30 @@ struct WindowMeta {
     context: Option<usize>,
 }
 
-fn compute_omitted_runs(slots: &[Option<usize>], cands_seq: &[usize]) -> Vec<(usize, usize)> {
+#[derive(Clone, Copy)]
+struct Envelope<'a> {
+    session_id: &'a str,
+    header_sid: &'a str,
+    title: Option<&'a str>,
+    total: usize,
+    unparsed_count: usize,
+    jsonl_bytes: u64,
+    wmeta: &'a WindowMeta,
+}
+
+fn compute_omitted_runs(
+    chosen: &[Option<PreparedOut>],
+    cands_seq: &[usize],
+) -> Vec<(usize, usize)> {
     let mut runs = Vec::new();
     let mut i = 0usize;
-    while i < slots.len() {
-        if slots[i].is_some() {
+    while i < chosen.len() {
+        if chosen[i].is_some() {
             i += 1;
             continue;
         }
         let start = i;
-        while i < slots.len() && slots[i].is_none() {
+        while i < chosen.len() && chosen[i].is_none() {
             i += 1;
         }
         runs.push((cands_seq[start], cands_seq[i - 1]));
@@ -854,34 +954,56 @@ fn compute_omitted_runs(slots: &[Option<usize>], cands_seq: &[usize]) -> Vec<(us
     runs
 }
 
-#[allow(clippy::too_many_arguments)]
+fn cut_note_line(label: &str, seqs: &[usize], session_id: &str, opts: &CatOptions) -> String {
+    let preview: Vec<String> = seqs.iter().take(8).map(|s| s.to_string()).collect();
+    let more = if seqs.len() > 8 {
+        format!(",+{}", seqs.len() - 8)
+    } else {
+        String::new()
+    };
+    let head = format!("note {label} seq {}{more}", preview.join(","));
+    if session_id.chars().any(char::is_control) {
+        return format!("{head} (command omitted)");
+    }
+    let mut cmd = format!("yomi session cat --around {} --context 0", seqs[0]);
+    if opts.include_tools_fields() {
+        cmd.push_str(" --tools");
+    }
+    if opts.verbose {
+        cmd.push_str(" --verbose");
+    }
+    cmd.push_str(" --item-bytes 0 --max-bytes 0 -- ");
+    cmd.push_str(&shell_arg(session_id));
+    format!("{head}; re-read one: {cmd}")
+}
+
 fn build_output(
     opts: &CatOptions,
-    session_id: &str,
-    title: Option<&str>,
-    total: usize,
-    unparsed_count: usize,
-    jsonl_bytes: u64,
-    wmeta: &WindowMeta,
+    env: &Envelope<'_>,
     cands_seq: &[usize],
-    slots: &[Option<usize>],
-    store: &[PreparedOut],
+    chosen: &[Option<PreparedOut>],
+    base_cut: &[bool],
     empty_note: Option<&str>,
     include_next: bool,
 ) -> String {
+    let session_id = env.session_id;
+    let header_sid = env.header_sid;
+    let title = env.title;
+    let total = env.total;
+    let unparsed_count = env.unparsed_count;
+    let jsonl_bytes = env.jsonl_bytes;
+    let wmeta = env.wmeta;
     let matched = cands_seq.len();
-    let omitted_ranges = compute_omitted_runs(slots, cands_seq);
-    let chosen_idx: Vec<usize> = slots
+    let omitted_ranges = compute_omitted_runs(chosen, cands_seq);
+    let chosen_idx: Vec<usize> = chosen
         .iter()
         .enumerate()
-        .filter_map(|(i, s)| s.map(|_| i))
+        .filter_map(|(i, c)| c.as_ref().map(|_| i))
         .collect();
     let shown = chosen_idx.len();
-    let content_bytes: usize = chosen_idx
-        .iter()
-        .map(|&i| store[slots[i].unwrap()].content_len)
-        .sum();
-    let trunc_by_budget = !omitted_ranges.is_empty();
+    let content_bytes: usize = chosen.iter().flatten().map(|p| p.content_len).sum();
+    let trunc_by_budget =
+        !omitted_ranges.is_empty() || chosen.iter().flatten().any(|p| p.scaled_by_budget);
 
     match opts.format {
         OutFormat::Text => {
@@ -911,8 +1033,13 @@ fn build_output(
             } else {
                 format!(" filter={}", filter_str.trim_start())
             };
-            let _ = writeln!(out, "session {} total={total} window={} range={range_str} matched={matched} shown={shown} content_bytes={content_bytes}{filter_suffix}",
-                safe_id(session_id),
+            let unparsed_suffix = if unparsed_count > 0 {
+                format!(" unparsed={unparsed_count}")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, "session {} total={total} window={} range={range_str} matched={matched} shown={shown} content_bytes={content_bytes}{filter_suffix}{unparsed_suffix}",
+                safe_id(header_sid),
                 wmeta.label);
 
             if shown == 0 {
@@ -922,15 +1049,14 @@ fn build_output(
                 return out;
             }
 
-            // Merge chosen blocks and omitted markers in seq order
             let mut i = 0usize;
-            while i < slots.len() {
-                if let Some(slot) = slots[i] {
-                    out.push_str(&store[slot].text_block);
+            while i < chosen.len() {
+                if let Some(p) = &chosen[i] {
+                    out.push_str(&p.body);
                     i += 1;
                 } else {
                     let start = i;
-                    while i < slots.len() && slots[i].is_none() {
+                    while i < chosen.len() && chosen[i].is_none() {
                         i += 1;
                     }
                     let _ = writeln!(
@@ -940,6 +1066,34 @@ fn build_output(
                         cands_seq[i - 1]
                     );
                 }
+            }
+
+            let item_cut_seqs: Vec<usize> = chosen_idx
+                .iter()
+                .filter(|&&i| base_cut.get(i).copied().unwrap_or(false))
+                .map(|&i| cands_seq[i])
+                .collect();
+            let budget_cut_seqs: Vec<usize> = chosen_idx
+                .iter()
+                .filter(|&&i| {
+                    !base_cut.get(i).copied().unwrap_or(false)
+                        && chosen[i].as_ref().is_some_and(|p| p.scaled_by_budget)
+                })
+                .map(|&i| cands_seq[i])
+                .collect();
+            if !item_cut_seqs.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    cut_note_line("item-bytes cut", &item_cut_seqs, session_id, opts)
+                );
+            }
+            if !budget_cut_seqs.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "{}",
+                    cut_note_line("budget cut", &budget_cut_seqs, session_id, opts)
+                );
             }
             if omitted_ranges.is_empty() {
                 let _ = writeln!(out, "end shown={shown} matched={matched}");
@@ -954,7 +1108,7 @@ fn build_output(
                     "end shown={shown} matched={matched} omitted={omitted_str}"
                 );
             }
-            if include_next {
+            if include_next && !session_id.chars().any(char::is_control) {
                 let full_flags = omitted_ranges.len() == 1;
                 for &(lo, hi) in &omitted_ranges {
                     out.push_str(&build_next_cmd(session_id, lo, hi, opts, full_flags));
@@ -975,10 +1129,7 @@ fn build_output(
                 Some(t) => serde_json::to_string(&truncate_field(t, 100, None).0).unwrap(),
                 None => "null".to_string(),
             };
-            let msgs: Vec<&str> = chosen_idx
-                .iter()
-                .map(|&i| store[slots[i].unwrap()].json_str.as_str())
-                .collect();
+            let msgs: Vec<&str> = chosen.iter().flatten().map(|p| p.body.as_str()).collect();
             format!(
                 "{{\"session_id\":{},\"title\":{title_json},\"total\":{total},\"window\":{window_json},\"matched\":{matched},\"shown\":{shown},\"omitted_ranges\":{},\"unparsed_lines\":{unparsed_count},\"truncated_by_budget\":{trunc_by_budget},\"content_bytes\":{content_bytes},\"jsonl_bytes\":{jsonl_bytes},\"max_bytes\":{},\"messages\":[{}]}}\n",
                 serde_json::to_string(session_id).unwrap(),
@@ -1013,8 +1164,8 @@ fn build_output(
             });
             out.push_str(&serde_json::to_string(&header).unwrap());
             out.push('\n');
-            for &i in &chosen_idx {
-                out.push_str(&store[slots[i].unwrap()].jsonl_line);
+            for p in chosen.iter().flatten() {
+                out.push_str(&p.body);
             }
             let _ = writeln!(out, "{{\"type\":\"summary\",\"shown\":{shown},\"omitted_ranges\":{omitted_json},\"truncated_by_budget\":{trunc_by_budget},\"content_bytes\":{content_bytes}}}");
             out
@@ -1028,8 +1179,9 @@ fn safe_token(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '/' | '-'))
 }
 
-/// Format `--grep <arg>` as a shell-safe token that preserves the query (or a
-/// non-control prefix of it when too long / containing control characters).
+/// Format `--grep=<arg>` value part as a shell-safe token preserving the query
+/// (or a non-control prefix when too long / containing control characters).
+/// Callers emit it with `=` (`--grep={arg}`) so leading `-` values stay values.
 pub(crate) fn grep_flag_arg(query: &str) -> Option<String> {
     if query.is_empty() {
         return None;
@@ -1066,18 +1218,19 @@ pub(crate) fn build_search_next_cmd(
     seq: usize,
     verbose: bool,
     query: &str,
-) -> String {
-    let mut cmd = format!(
-        "yomi session cat {} --around {seq} --context 3 --tools",
-        shell_arg(session_id)
-    );
+) -> Option<String> {
+    if session_id.chars().any(char::is_control) {
+        return None;
+    }
+    let mut cmd = format!("yomi session cat --around {seq} --context 3 --tools");
     if verbose {
         cmd.push_str(" --verbose");
     }
     if let Some(g) = grep_flag_arg(query) {
-        let _ = write!(cmd, " --grep {g}");
+        let _ = write!(cmd, " --grep={g}");
     }
-    cmd
+    let _ = write!(cmd, " -- {}", shell_arg(session_id));
+    Some(cmd)
 }
 
 fn build_next_cmd(
@@ -1087,10 +1240,7 @@ fn build_next_cmd(
     opts: &CatOptions,
     full_flags: bool,
 ) -> String {
-    let mut cmd = format!(
-        "yomi session cat {} --from {lo} --to {hi}",
-        shell_arg(session_id)
-    );
+    let mut cmd = format!("yomi session cat --from {lo} --to {hi}");
     if opts.include_tools_fields() {
         cmd.push_str(" --tools");
     }
@@ -1103,7 +1253,7 @@ fn build_next_cmd(
         }
         if let Some(g) = &opts.grep {
             if let Some(g_arg) = grep_flag_arg(g) {
-                let _ = write!(cmd, " --grep {g_arg}");
+                let _ = write!(cmd, " --grep={g_arg}");
             }
         }
         if opts.max_bytes != DEFAULT_MAX_BYTES {
@@ -1113,10 +1263,39 @@ fn build_next_cmd(
             let _ = write!(cmd, " --item-bytes {}", opts.item_bytes);
         }
     }
+    let _ = write!(cmd, " -- {}", shell_arg(session_id));
     cmd
 }
 
+const OUTER_CAP_WARN: &str =
+    "warn output exceeds 16000B outer shell limit; narrow --from/--to or --grep, or redirect to file\n";
+
 pub fn render_cat(
+    session_id: &str,
+    title: Option<&str>,
+    transcript: &Transcript,
+    raw_opts: &CatOptions,
+) -> String {
+    let unbounded = raw_opts.max_bytes == 0 || raw_opts.max_bytes > OUTER_SHELL_LIMIT;
+    if raw_opts.format != OutFormat::Text || !unbounded {
+        return render_cat_budgeted(session_id, title, transcript, raw_opts);
+    }
+    let first = render_cat_budgeted(session_id, title, transcript, raw_opts);
+    if first.len() <= OUTER_SHELL_LIMIT {
+        return first;
+    }
+    if raw_opts.max_bytes == 0 {
+        return format!("{OUTER_CAP_WARN}{first}");
+    }
+    let mut inner = raw_opts.clone();
+    inner.max_bytes = raw_opts.max_bytes.saturating_sub(OUTER_CAP_WARN.len());
+    format!(
+        "{OUTER_CAP_WARN}{}",
+        render_cat_budgeted(session_id, title, transcript, &inner)
+    )
+}
+
+fn render_cat_budgeted(
     session_id: &str,
     title: Option<&str>,
     transcript: &Transcript,
@@ -1172,6 +1351,15 @@ pub fn render_cat(
             )
         }
     };
+    let env = Envelope {
+        session_id,
+        header_sid: session_id,
+        title,
+        total: transcript.total,
+        unparsed_count: transcript.unparsed_count,
+        jsonl_bytes: transcript.jsonl_bytes,
+        wmeta: &wmeta,
+    };
 
     let grep_lower = opts.grep.as_deref().map(fold_lower);
     let mut cands: Vec<&Item> = Vec::new();
@@ -1202,21 +1390,13 @@ pub fn render_cat(
             None => format!("window outside total={}", transcript.total),
             Some((lo, hi)) => format!("filter matched 0 in window seq {lo}..{hi}"),
         };
-        let empty_build = |sid: &str, t: Option<&str>, next: bool| {
-            build_output(
-                opts,
-                sid,
-                t,
-                transcript.total,
-                transcript.unparsed_count,
-                transcript.jsonl_bytes,
-                &wmeta,
-                &cands_seq,
-                &[],
-                &[],
-                Some(&note),
-                next,
-            )
+        let empty_build = |header_sid: &str, t: Option<&str>, next: bool| {
+            let e = Envelope {
+                header_sid,
+                title: t,
+                ..env
+            };
+            build_output(opts, &e, &cands_seq, &[], &[], Some(&note), next)
         };
         if opts.max_bytes == 0 {
             return empty_build(session_id, title, true);
@@ -1234,41 +1414,39 @@ pub fn render_cat(
     }
 
     let mut base_arena: Vec<PreparedOut> = Vec::with_capacity(matched);
-    let mut base_slots: Vec<usize> = Vec::with_capacity(matched);
     let mut cap_table: Vec<FieldCaps> = Vec::with_capacity(matched);
+    let mut base_cut: Vec<bool> = Vec::with_capacity(matched);
     for item in &cands {
         let caps = FieldCaps::for_item(item, opts.item_bytes);
+        let p = prepare_out(item, caps, opts, grep_lower.as_deref());
+        base_cut.push(p.item_cut);
         cap_table.push(caps);
-        base_arena.push(prepare_out(item, caps, opts, grep_lower.as_deref()));
-        base_slots.push(base_arena.len() - 1);
+        base_arena.push(p);
     }
 
-    let assemble = |sid: &str, t: Option<&str>, include_next: bool| -> Option<String> {
-        let mut arena = base_arena.clone();
-        let mut slots: Vec<Option<usize>> = vec![None; matched];
+    let assemble = |header_sid: &str, t: Option<&str>, include_next: bool| -> Option<String> {
+        let e = Envelope {
+            header_sid,
+            title: t,
+            ..env
+        };
+        let mut chosen: Vec<Option<PreparedOut>> = vec![None; matched];
 
-        let build_with = |slots: &[Option<usize>], arena: &[PreparedOut]| {
+        let build_with = |chosen: &[Option<PreparedOut>]| {
             build_output(
                 opts,
-                sid,
-                t,
-                transcript.total,
-                transcript.unparsed_count,
-                transcript.jsonl_bytes,
-                &wmeta,
+                &e,
                 &cands_seq,
-                slots,
-                arena,
-                None,
+                chosen,
+                &base_cut,
+                Some("no item fits max-bytes"),
                 include_next,
             )
         };
 
         if opts.max_bytes == 0 {
-            for i in 0..matched {
-                slots[i] = Some(base_slots[i]);
-            }
-            return Some(build_with(&slots, &arena));
+            let all_base: Vec<Option<PreparedOut>> = base_arena.iter().cloned().map(Some).collect();
+            return Some(build_with(&all_base));
         }
 
         let mut attempts: Vec<(usize, usize)> = Vec::with_capacity(matched);
@@ -1306,6 +1484,9 @@ pub fn render_cat(
             }
         }
 
+        let keeps_budget_fidelity = |idx: usize, p: &PreparedOut| {
+            p.grep_kept && (p.has_content || !base_arena[idx].has_content)
+        };
         let is_around = matches!(opts.window, WindowSpec::Around { .. });
         let mut blocked = [false, false];
 
@@ -1313,51 +1494,58 @@ pub fn render_cat(
             if blocked[side] {
                 continue;
             }
-            slots[idx] = Some(base_slots[idx]);
-            if build_with(&slots, &arena).len() <= opts.max_bytes {
+            chosen[idx] = Some(base_arena[idx].clone());
+            if build_with(&chosen).len() <= opts.max_bytes {
                 continue;
             }
-            slots[idx] = None;
-            let any_chosen = slots.iter().any(Option::is_some);
+            chosen[idx] = None;
+            let any_chosen = chosen.iter().any(Option::is_some);
 
             // Try scaling this candidate down so it fits alongside already-chosen items.
             let base = cap_table[idx];
             let (mut lo, mut hi) = (0usize, 1024usize);
-            let mut best_slot: Option<usize> = None;
+            let mut best: Option<PreparedOut> = None;
             while lo <= hi {
                 let mid = lo.midpoint(hi);
                 let sc = base.scale(mid);
-                arena.push(prepare_out(cands[idx], sc, opts, grep_lower.as_deref()));
-                let cand_slot = arena.len() - 1;
-                slots[idx] = Some(cand_slot);
-                let fits = build_with(&slots, &arena).len() <= opts.max_bytes;
+                let mut cand = prepare_out(cands[idx], sc, opts, grep_lower.as_deref());
+                cand.scaled_by_budget = mid < 1024;
+                let keeps = keeps_budget_fidelity(idx, &cand);
+                chosen[idx] = Some(cand);
+                let fits = keeps && build_with(&chosen).len() <= opts.max_bytes;
                 if fits {
-                    best_slot = Some(cand_slot);
+                    best = chosen[idx].take();
                     lo = mid + 1;
                 } else {
+                    chosen[idx] = None;
                     if mid == 0 {
                         break;
                     }
                     hi = mid - 1;
                 }
             }
-
-            match best_slot {
-                Some(bs) => slots[idx] = Some(bs),
-                None => {
-                    slots[idx] = None;
-                    if !any_chosen {
-                        break;
-                    }
-                    blocked[side] = true;
-                    if !is_around {
-                        break;
-                    }
+            chosen[idx] = best;
+            if chosen[idx].is_none() {
+                if !any_chosen {
+                    break;
+                }
+                blocked[side] = true;
+                if !is_around {
+                    break;
                 }
             }
         }
 
-        let final_out = build_with(&slots, &arena);
+        // Final fidelity guard on budget-scaled items.
+        for (idx, slot) in chosen.iter_mut().enumerate() {
+            if let Some(p) = slot.as_ref() {
+                if p.scaled_by_budget && !keeps_budget_fidelity(idx, p) {
+                    *slot = None;
+                }
+            }
+        }
+
+        let final_out = build_with(&chosen);
         if final_out.len() <= opts.max_bytes {
             Some(final_out)
         } else {
@@ -1372,17 +1560,17 @@ pub fn render_cat(
     if let Some(out) = assemble(compact_sid, None, false) {
         return out;
     }
+    let empty_env = Envelope {
+        header_sid: compact_sid,
+        title: None,
+        ..env
+    };
     build_output(
         opts,
-        compact_sid,
-        None,
-        transcript.total,
-        transcript.unparsed_count,
-        transcript.jsonl_bytes,
-        &wmeta,
+        &empty_env,
         &cands_seq,
         &vec![None; matched],
-        &base_arena,
+        &base_cut,
         None,
         false,
     )

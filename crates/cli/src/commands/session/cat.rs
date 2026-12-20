@@ -3,7 +3,7 @@
 use super::transcript::{
     load, render_cat, transcript_path, CatOptions, MsgKind, OutFormat, Transcript, WindowSpec,
 };
-use super::{non_blank, parse_item_bytes, parse_max_bytes, pos_usize, usage_err};
+use super::{non_blank, parse_item_bytes, parse_max_bytes, pos_usize, session_id_arg, usage_err};
 use crate::args::GlobalArgs;
 use anyhow::Result;
 use std::io::Write as _;
@@ -13,10 +13,10 @@ use std::path::Path;
 #[command(group = clap::ArgGroup::new("range").args(["tail", "from", "around"]).multiple(false))]
 pub struct CatArgs {
     /// Session ID (defaults to directory's last-session pointer)
-    #[arg(value_name = "SESSION_ID")]
+    #[arg(value_name = "SESSION_ID", value_parser = session_id_arg)]
     pub session_id: Option<String>,
 
-    /// Last N messages (default 30)
+    /// Last N messages, N >= 1
     #[arg(long, value_parser = pos_usize)]
     pub tail: Option<usize>,
 
@@ -24,11 +24,11 @@ pub struct CatArgs {
     #[arg(long, value_parser = pos_usize)]
     pub from: Option<usize>,
 
-    /// Last seq of range (requires --from)
+    /// Last seq of range (>= 1, requires --from)
     #[arg(long, requires = "from", value_parser = pos_usize)]
     pub to: Option<usize>,
 
-    /// Anchor seq to center on
+    /// Anchor seq to center on (>= 1)
     #[arg(long, value_parser = pos_usize)]
     pub around: Option<usize>,
 
@@ -44,7 +44,7 @@ pub struct CatArgs {
     #[arg(long)]
     pub tools: bool,
 
-    /// Include thinking blocks and search them
+    /// Include thinking blocks (also matched by --grep)
     #[arg(long)]
     pub verbose: bool,
 
@@ -52,11 +52,11 @@ pub struct CatArgs {
     #[arg(long, value_parser = non_blank)]
     pub grep: Option<String>,
 
-    /// Total output byte budget (0 = unlimited, otherwise >= 2000)
+    /// Total output byte budget (0 = unlimited, otherwise >= 2000; > 16000 risks outer shell truncation)
     #[arg(long, default_value = "12000", value_parser = parse_max_bytes)]
     pub max_bytes: usize,
 
-    /// Per-item text/result byte cap (0 = unlimited, otherwise >= 100)
+    /// Text/result cap (0 = no per-item cut, else >=100); args=min(I,500), thinking=min(I/2,800)
     #[arg(long, default_value = "2000", value_parser = parse_item_bytes)]
     pub item_bytes: usize,
 
@@ -110,21 +110,22 @@ pub(crate) async fn run_with(
 ) -> Result<String> {
     let path = transcript_path(data_dir, session_id);
     let jsonl_exists = path.is_file();
-    let ro_store = kernel::storage::open_read_only_session_store(data_dir)
-        .await
-        .ok();
-    let info =
-        super::ensure_session_exists(data_dir, session_id, jsonl_exists, ro_store.as_deref())
-            .await?;
+    let (ro_store, open_err) = match kernel::storage::open_read_only_session_store(data_dir).await {
+        Ok(s) => (Some(s), None),
+        Err(e) => (None, Some(format!("{e:#}"))),
+    };
+    let info = super::ensure_session_exists(
+        data_dir,
+        session_id,
+        jsonl_exists,
+        ro_store.as_deref(),
+        open_err.as_deref(),
+    )
+    .await?;
     let t = if jsonl_exists {
         load(data_dir, session_id)?
     } else {
-        Transcript {
-            items: Vec::new(),
-            total: 0,
-            unparsed_count: 0,
-            jsonl_bytes: 0,
-        }
+        Transcript::empty()
     };
     let opts = CatOptions {
         window,

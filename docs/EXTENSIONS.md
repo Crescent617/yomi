@@ -126,7 +126,7 @@ CLI；要常驻进程就在脚本里放后台（`nohup … &`），脚本本身�
 
 ### post_tool_use 与 pre_compact
 
-通知型点：无否决、不改写输出，单条 30s 硬顶，fail-open；与 `turn_start`/`turn_end` 共用同一会话锁串行执行，`/stop` 或 daemon 关停时终止在跑脚本并跳过后续脚本（`turn_start`/`turn_end` 收尾不取消）。脚本可回连 `session cat` / `session send` 等非阻塞命令，勿对本会话同步 `session wait` / `session rewind`（会白等至 30s 超时）。
+通知型点：无否决、不改写输出，单条 30s 硬顶，fail-open；与 `turn_start`/`turn_end` 共用同一会话锁串行执行，`/stop` 或 daemon 关停时终止在跑脚本并跳过后续脚本（`turn_start`/`turn_end` 收尾不取消）。脚本可回连 `session cat` / `session send` 等非阻塞命令，勿对本会话同步 `session wait` / RPC `command` 的 `rewind`（会白等至 30s 超时）。
 
 - `post_tool_use`：一批已执行工具的结果全部写入内存消息缓冲后，按调用顺序逐个 await。落盘经 bus 异步进行，`yomi session cat` 可能暂读不到本条结果，审计以 stdin 为准。`pre_tool_use` 否决、权限拒绝与取消批次（含取消前已完成的结果）不触发。
 - `pre_compact`：进入 `Compacting` 后、改写历史前同步 await；空会话（仅 System/Internal）不触发。

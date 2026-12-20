@@ -1,5 +1,6 @@
 use super::*;
 use crate::commands::session::cat;
+use crate::commands::session::transcript::find_ci_span;
 use clap::Parser;
 use kernel::storage::NewSession;
 use kernel::types::{Message, MessageId, SessionId, ToolCall};
@@ -17,6 +18,7 @@ fn sargs(q: &str) -> SearchArgs {
         verbose: false,
         format: TextJsonFormat::Text,
         json: false,
+        include_self: false,
     }
 }
 
@@ -193,8 +195,8 @@ async fn search_filters_dir_origin_parent_and_db_failure_rules() {
         assert!(
             s["active_at"]
                 .as_str()
-                .is_some_and(|t| t.ends_with('Z') || t.contains('+'))
-                || s["active_at"].is_string()
+                .is_some_and(|t| t.ends_with('Z') || t.contains('+')),
+            "active_at should be RFC3339: {s}"
         );
     }
 
@@ -445,7 +447,7 @@ async fn search_last_line_pure_command_roundtrip_and_fields() {
         "verbose roundtrip: {cat_v}"
     );
 
-    // 4) Unsafe token query (CJK) omits --grep but still lands around matching item
+    // 4) CJK query roundtrips via attached --grep=<value>
     write_jsonl(
         tmp.path(),
         "sess_cjk",
@@ -536,9 +538,12 @@ fn shell_argv_tokens(cmd_line: &str) -> Vec<String> {
         "shell failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    out.stdout
-        .split(|b| *b == 0)
-        .filter(|s| !s.is_empty())
+    let mut parts: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
+    if out.stdout.last() == Some(&0) {
+        parts.pop();
+    }
+    parts
+        .into_iter()
         .map(|s| String::from_utf8(s.to_vec()).expect("utf8 arg"))
         .collect()
 }
@@ -628,18 +633,39 @@ async fn search_b1_b2_non_ascii_space_quote_and_meta_roundtrips() {
     for q in ["报错原因 详情", inj_q.as_str(), "报错原因"] {
         let s_out = run_with(tmp.path(), None, &sargs(q)).await.unwrap();
         assert!(
-            s_out.contains("returned_sessions=1")
-                || s_out.contains("\"returned_sessions\":1")
-                || !s_out.contains("returned_sessions=0"),
+            s_out.contains("returned_sessions=1"),
             "search must find {q}: {s_out}"
         );
         let (tokens, cat_out) = replay_last_line(tmp.path(), &s_out).await;
-        let gpos = tokens
+        let grep_val = tokens
             .iter()
-            .position(|t| t == "--grep")
-            .expect("next cmd must embed --grep");
-        let grep_val = &tokens[gpos + 1];
-        assert!(cat_out.contains(grep_val.as_str()), "replay cat output must contain embedded --grep value {grep_val:?} for query {q:?}:\n{cat_out}");
+            .find_map(|t| t.strip_prefix("--grep="))
+            .expect("next cmd must embed --grep=<value> attached token");
+        assert!(
+            !tokens.iter().any(|t| t == "--grep"),
+            "must not emit standalone --grep token: {tokens:?}"
+        );
+        assert!(cat_out.contains(grep_val), "replay cat output must contain embedded --grep value {grep_val:?} for query {q:?}:\n{cat_out}");
+    }
+
+    // Leading-hyphen queries must round-trip via --grep=<value> attached form.
+    write_jsonl(
+        tmp.path(),
+        "sess_hyphen_q",
+        &[Message::user("cmd uses --line and -n and --verbose flags")],
+    );
+    for q in ["--line", "-n", "--verbose"] {
+        let s_out = run_with(tmp.path(), None, &sargs(q)).await.unwrap();
+        assert!(s_out.contains("sess_hyphen_q"), "must find {q}: {s_out}");
+        let (tokens, cat_out) = replay_last_line(tmp.path(), &s_out).await;
+        let attached = tokens
+            .iter()
+            .find_map(|t| t.strip_prefix("--grep="))
+            .unwrap_or_else(|| {
+                panic!("next cmd must use --grep=<value> attached syntax for {q:?}: {tokens:?}")
+            });
+        assert_eq!(attached, q, "grep value roundtrips exactly");
+        assert!(cat_out.contains(q), "replay cat contains {q}:\n{cat_out}");
     }
     assert!(
         !inj_target.exists(),
@@ -910,6 +936,16 @@ async fn search_d_flag_variants_deleted_dir_and_raw_symlink_and_meta_wd_none() {
         })
         .await
         .unwrap();
+    // Row D has working_dir = Some("").
+    let sd = SessionId::new();
+    store
+        .create(NewSession {
+            id: sd.clone(),
+            working_dir: Some(String::new()),
+            ..NewSession::new(sd.clone())
+        })
+        .await
+        .unwrap();
     drop(store);
     drop(storage);
 
@@ -926,6 +962,11 @@ async fn search_d_flag_variants_deleted_dir_and_raw_symlink_and_meta_wd_none() {
     write_jsonl(
         tmp.path(),
         &sc.to_string(),
+        &[Message::user("dirvariant token")],
+    );
+    write_jsonl(
+        tmp.path(),
+        &sd.to_string(),
         &[Message::user("dirvariant token")],
     );
 
@@ -958,6 +999,22 @@ async fn search_d_flag_variants_deleted_dir_and_raw_symlink_and_meta_wd_none() {
         "meta_wd=None with -s + -d should skip check: {scoped_c}"
     );
 
+    // -s + -d where meta working_dir is empty string: also skip check per contract.
+    let scoped_d = run_with(
+        tmp.path(),
+        Some(&raw_dir),
+        &SearchArgs {
+            session: Some(sd.to_string()),
+            ..sargs("dirvariant")
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        scoped_d.contains(&sd.to_string()),
+        "meta_wd='' with -s + -d should skip check: {scoped_d}"
+    );
+
     // -s + -d mismatched non-None meta working_dir still exit-2 usage error.
     let mismatch = run_with(
         tmp.path(),
@@ -969,10 +1026,13 @@ async fn search_d_flag_variants_deleted_dir_and_raw_symlink_and_meta_wd_none() {
     )
     .await
     .unwrap_err();
-    assert!(
-        matches!(mismatch, SearchFail::Usage(_)),
-        "mismatched meta_wd must still be usage error"
-    );
+    match mismatch {
+        SearchFail::Usage(e) => {
+            assert_eq!(e.exit_code(), 2);
+            assert_eq!(e.kind(), clap::error::ErrorKind::InvalidValue);
+        }
+        SearchFail::Runtime(e) => panic!("expected usage error, got runtime: {e}"),
+    }
 
     // Deleted directory: -d no longer errors with exit 1; matches lexical string form.
     let gone = tmp.path().join("gone_dir");
@@ -1174,4 +1234,597 @@ async fn search_rg_prefilter_does_not_drop_nul_containing_torn_jsonl() {
         bulk.contains("sess_nul_torn"),
         "bulk rg prefilter must not drop NUL-containing file that -s finds: {bulk}"
     );
+}
+
+#[tokio::test]
+async fn search_origin_all_skips_origin_filter_and_db_requirement() {
+    // No DB on disk: --origin all must not require metadata DB, while --origin user must fail.
+    let no_db = TempDir::new().unwrap();
+    write_jsonl(
+        no_db.path(),
+        "sess_plain_u",
+        &[Message::user("sharedword plain")],
+    );
+    write_jsonl(
+        no_db.path(),
+        "sub_plain_s",
+        &[Message::user("sharedword sub")],
+    );
+
+    let all_args = SearchArgs {
+        origin: vec![OriginArg::All],
+        ..sargs("sharedword")
+    };
+    let out_all = run_with(no_db.path(), None, &all_args).await.unwrap();
+    assert!(
+        out_all.contains("sess_plain_u") && out_all.contains("sub_plain_s"),
+        "{out_all}"
+    );
+
+    let user_args = SearchArgs {
+        origin: vec![OriginArg::User],
+        ..sargs("sharedword")
+    };
+    assert!(run_with(no_db.path(), None, &user_args).await.is_err());
+
+    // With DB: --origin all + -d includes both user and subagent rows in that dir.
+    let tmp = TempDir::new().unwrap();
+    let da = tmp.path().join("da");
+    let db_dir = tmp.path().join("db_dir");
+    std::fs::create_dir_all(&da).unwrap();
+    std::fs::create_dir_all(&db_dir).unwrap();
+    let da_s = da.canonicalize().unwrap().to_string_lossy().to_string();
+    let db_s = db_dir.canonicalize().unwrap().to_string_lossy().to_string();
+    let storage = kernel::storage::StorageSet::open(tmp.path()).await.unwrap();
+    let store = storage.session_store();
+    let sa = SessionId::from("sess_all_a".to_string());
+    let sub = SessionId::from("sub_all_a".to_string());
+    let other = SessionId::from("sess_all_b".to_string());
+    store
+        .create(NewSession {
+            working_dir: Some(da_s.clone()),
+            ..NewSession::new(sa.clone())
+        })
+        .await
+        .unwrap();
+    store
+        .create(NewSession {
+            id: sub.clone(),
+            working_dir: Some(da_s.clone()),
+            parent_id: Some(sa.clone()),
+            origin: kernel::storage::SessionOrigin::Subagent,
+            ..NewSession::new(sub.clone())
+        })
+        .await
+        .unwrap();
+    store
+        .create(NewSession {
+            working_dir: Some(db_s),
+            ..NewSession::new(other.clone())
+        })
+        .await
+        .unwrap();
+    for sid in [&sa, &sub, &other] {
+        write_jsonl(tmp.path(), sid.as_str(), &[Message::user("sharedword x")]);
+    }
+
+    let scoped_all = SearchArgs {
+        origin: vec![OriginArg::All],
+        ..sargs("sharedword")
+    };
+    let out_scoped = run_with(tmp.path(), Some(&da), &scoped_all).await.unwrap();
+    assert!(
+        out_scoped.contains(sa.as_str()) && out_scoped.contains(sub.as_str()),
+        "{out_scoped}"
+    );
+    assert!(!out_scoped.contains(other.as_str()), "{out_scoped}");
+
+    // Clap accepts --origin all and --include-self.
+    let parsed = crate::Args::try_parse_from([
+        "yomi",
+        "session",
+        "search",
+        "q",
+        "--origin",
+        "all",
+        "--include-self",
+    ])
+    .expect("clap parses --origin all --include-self");
+    let Some(crate::Commands::Session(s)) = parsed.command else {
+        panic!("expected session")
+    };
+    let crate::SessionsCommands::Search(sa_parsed) = s.command else {
+        panic!("expected search")
+    };
+    assert_eq!(sa_parsed.origin, vec![OriginArg::All]);
+    assert!(sa_parsed.include_self);
+}
+
+#[tokio::test]
+async fn search_excludes_self_unless_explicit_or_include_self() {
+    let tmp = TempDir::new().unwrap();
+    let self_sid = "sess_self_current";
+    let other_sid = "sess_other_past";
+    let self_p = write_jsonl(
+        tmp.path(),
+        self_sid,
+        &[Message::user("sharedword in self prompt")],
+    );
+    write_jsonl(
+        tmp.path(),
+        other_sid,
+        &[Message::user("sharedword in past session")],
+    );
+    // Make self newest so it would rank first without exclusion.
+    let future = std::time::SystemTime::now() + std::time::Duration::from_hours(1);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&self_p)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(future))
+        .unwrap();
+
+    // Default self exclusion: self skipped even with --limit 1, matched_sessions excludes self.
+    let lim1 = SearchArgs {
+        limit: 1,
+        json: true,
+        ..sargs("sharedword")
+    };
+    let j = run_with_env(tmp.path(), None, &lim1, Some(self_sid))
+        .await
+        .unwrap();
+    assert!(!j.contains(self_sid), "self must be excluded: {j}");
+    assert!(j.contains(other_sid), "other session returned: {j}");
+    let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+    assert_eq!(v["matched_sessions"], 1);
+
+    // Text mode default also excludes self when self id provided.
+    let t = run_with_env(tmp.path(), None, &sargs("sharedword"), Some(self_sid))
+        .await
+        .unwrap();
+    assert!(!t.contains(self_sid) && t.contains(other_sid), "{t}");
+
+    // Explicit -s self still searches self.
+    let explicit = SearchArgs {
+        session: Some(self_sid.to_string()),
+        ..sargs("sharedword")
+    };
+    let te = run_with_env(tmp.path(), None, &explicit, Some(self_sid))
+        .await
+        .unwrap();
+    assert!(te.contains(self_sid), "explicit -s self must work: {te}");
+
+    // --include-self overrides default exclusion.
+    let inc = SearchArgs {
+        include_self: true,
+        ..sargs("sharedword")
+    };
+    let ti = run_with_env(tmp.path(), None, &inc, Some(self_sid))
+        .await
+        .unwrap();
+    assert!(ti.contains(self_sid) && ti.contains(other_sid), "{ti}");
+}
+
+#[test]
+fn raw_may_contain_truth_table_and_caseless_cjk_exact_rule() {
+    // query_has_no_json_escape truth table.
+    assert!(query_has_no_json_escape("中文关键词"));
+    assert!(query_has_no_json_escape("hello world 'q' = 1"));
+    for bad in ["a\"b", "a\\b", "a/b", "a\nb", "a\u{1}b", "a\tb"] {
+        assert!(!query_has_no_json_escape(bad), "{bad:?}");
+    }
+
+    // CJK case-invariant query: literal bytes hit -> true; escaped \u present -> true; neither -> false.
+    let q = "中文关键词";
+    let nl = fold_lower(q);
+    let raw_hit = serde_json::to_vec(&Message::user("前文 中文关键词 后文")).unwrap();
+    assert!(raw_may_contain(&raw_hit, q, &nl));
+
+    let raw_other = serde_json::to_vec(&Message::user("其它完全不同的汉字内容")).unwrap();
+    assert!(!raw_other.is_ascii());
+    assert!(
+        !raw_may_contain(&raw_other, q, &nl),
+        "caseless CJK query absent from raw bytes and no \\u must return false"
+    );
+
+    let raw_esc = br#"{"role":"user","content":"\u4e2d\u6587\u5173\u952e\u8bcd"}"#;
+    assert!(raw_may_contain(raw_esc, q, &nl));
+
+    // Non-caseless queries keep conservative/lenient paths unchanged elsewhere.
+    let r_nonascii = serde_json::to_vec(&Message::user("温度 \u{212A} 开尔文")).unwrap();
+    assert!(raw_may_contain(&r_nonascii, "kelvin", "kelvin"));
+    assert!(raw_may_contain(&r_nonascii, "ſ", "ſ"));
+
+    // Conservative branch: ASCII raw without \u for non-caseless ASCII query.
+    let ascii_hit = br#"{"role":"user","content":"Hello KELVIN world"}"#;
+    assert!(raw_may_contain(ascii_hit, "kelvin", "kelvin"));
+    let ascii_miss = br#"{"role":"user","content":"Hello world"}"#;
+    assert!(!raw_may_contain(ascii_miss, "kelvin", "kelvin"));
+    // ASCII raw cannot contain non-ASCII needle_lower.
+    assert!(!raw_may_contain(ascii_miss, "ſ", "ſ"));
+    // Query needing JSON escape always returns true before inspecting raw.
+    assert!(raw_may_contain(ascii_miss, "a\"b", "a\"b"));
+}
+
+#[test]
+fn find_ci_span_fast_path_matches_slow_semantics() {
+    // Invariant CJK/number needles match exact substring spans.
+    assert_eq!(
+        find_ci_span("前言 中文词 后文 中文词", "中文词"),
+        Some((7, 16))
+    );
+    assert_eq!(find_ci_span("aaa 123 bbb", "123"), Some((4, 7)));
+    assert_eq!(find_ci_span("中文", "不存在的词"), None);
+    // Non-invariant needles still fold case correctly.
+    assert_eq!(find_ci_span("xxKelvinYY", "kelvin"), Some((2, 8)));
+    assert_eq!(find_ci_span("AſB", "ſ"), Some((1, 3)));
+}
+
+/// Reference slow-path implementation (per-char lowercase with source spans).
+fn ref_find_ci_span(s: &str, needle_lower: &str) -> Option<(usize, usize)> {
+    if needle_lower.is_empty() {
+        return None;
+    }
+    let prefix = &s[..kernel::utils::strs::floor_char_boundary(s, 64 * 1024)];
+    let mut lower = String::with_capacity(prefix.len());
+    let mut lower_starts: Vec<usize> = Vec::with_capacity(prefix.len() / 2 + 2);
+    let mut src_pos: Vec<usize> = Vec::with_capacity(prefix.len() / 2 + 2);
+    for (byte_i, ch) in prefix.char_indices() {
+        lower_starts.push(lower.len());
+        src_pos.push(byte_i);
+        lower.extend(ch.to_lowercase());
+    }
+    lower_starts.push(lower.len());
+    src_pos.push(prefix.len());
+
+    let mut search_from = 0usize;
+    while search_from < lower.len() {
+        let rel = lower[search_from..].find(needle_lower)?;
+        let bpos = search_from + rel;
+        let bend = bpos + needle_lower.len();
+        let ci = lower_starts
+            .partition_point(|&p| p <= bpos)
+            .saturating_sub(1);
+        let ce = lower_starts.partition_point(|&p| p < bend);
+        if lower_starts.get(ci) == Some(&bpos) && lower_starts.get(ce) == Some(&bend) && ci < ce {
+            return Some((src_pos[ci], src_pos[ce]));
+        }
+        search_from = {
+            let mut idx = (bpos + 1).min(lower.len());
+            while idx < lower.len() && !lower.is_char_boundary(idx) {
+                idx += 1;
+            }
+            idx
+        };
+    }
+    None
+}
+
+#[test]
+#[allow(clippy::unicode_not_nfc)] // Intentional NFD inputs for case-folding comparison.
+fn find_ci_span_reference_equivalence_matrix() {
+    let haystacks = [
+        String::new(),
+        "纯中文文本，包含中文关键词两次：中文关键词".to_string(),
+        "ASCII Needle and NEEDLE and needle mixed".to_string(),
+        "AſB K K k ς Σ σ İ i\u{307}".to_string(),
+        "🦀 前缀🦀needle🦀后缀".to_string(),
+        "ß ẞ STRASSE strasse".to_string(),
+        format!("e{} é É", '\u{301}'),
+    ];
+    let needles = [
+        "中文关键词",
+        "中文",
+        "needle",
+        "kelvin",
+        "ſ",
+        "s",
+        "ς",
+        "σ",
+        "i",
+        "i\u{307}",
+        "🦀",
+        "ss",
+        "straße",
+        "e",
+        "é",
+        "不存在",
+    ];
+    for s in &haystacks {
+        for q in needles {
+            let nl = fold_lower(q);
+            assert_eq!(
+                find_ci_span(s, &nl),
+                ref_find_ci_span(s, &nl),
+                "mismatch for s={s:?} q={q:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rg_prefilter_cjk_exact_caseless_union_matches_raw_precheck() {
+    if std::process::Command::new("rg")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_or(true, |s| !s.success())
+    {
+        panic!("rg is required for rg_prefilter tests");
+    }
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let write = |name: &str, content: &str| {
+        std::fs::write(dir.join(name), content).unwrap();
+    };
+    // 1. literal CJK query
+    write(
+        "literal.jsonl",
+        &format!("{}\n", serde_json::json!({"t":"中文关键词"})),
+    );
+    // 2. JSON \uXXXX-escaped CJK query -> selected via the `\u` union branch
+    write(
+        "escaped.jsonl",
+        "{\"t\":\"\\u4e2d\\u6587\\u5173\\u952e\\u8bcd\"}\n",
+    );
+    // 3. contains `\u` but not the query -> still in prefilter superset (raw precheck also true)
+    write("other_u.jsonl", "{\"t\":\"\\u4e0d\\u540c\"}\n");
+    // 4. other CJK text, no `\u`, no query -> excluded from exact prefilter
+    write(
+        "absent.jsonl",
+        &format!("{}\n", serde_json::json!({"t":"其它内容"})),
+    );
+    // 5. ASCII text -> excluded
+    write("ascii.jsonl", "{\"t\":\"hello\"}\n");
+
+    let q = "中文关键词";
+    let got = rg_prefilter(&dir, q, 70, false).expect("rg prefilter should run");
+    let want: std::collections::HashSet<String> =
+        ["literal.jsonl", "escaped.jsonl", "other_u.jsonl"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+    assert_eq!(got, want);
+
+    // Cross-check set equivalence with raw_may_contain over every file.
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let p = entry.unwrap().path();
+        let raw = std::fs::read(&p).unwrap();
+        let name = p.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(
+            got.contains(&name),
+            raw_may_contain(&raw, q, &fold_lower(q)),
+            "prefilter and raw_may_contain must agree for {name}"
+        );
+    }
+}
+
+#[test]
+fn rg_prefilter_set_matches_top_level_files_including_hidden_and_symlink() {
+    if std::process::Command::new("rg")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_or(true, |s| !s.success())
+    {
+        panic!("rg must be installed for prefilter tests");
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let sessions = tmp.path().join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+
+    let write_raw = |name: &str, content: &str| {
+        std::fs::write(sessions.join(name), content).unwrap();
+    };
+    write_raw("hit_direct.jsonl", "line with NEEDLE_Q here\n");
+    write_raw("miss.jsonl", "line without target word\n");
+    write_raw("also_miss.jsonl", "plain text only\n");
+    write_raw(".hidden_hit.jsonl", "hidden NEEDLE_Q content\n");
+    write_raw(".hidden_miss.jsonl", "hidden other\n");
+    write_raw("esc_u.jsonl", "has \\u0041 escape sequence somewhere\n");
+
+    // Subdirectory same-basename decoy: must NOT pollute top-level miss.jsonl into set.
+    let sub = sessions.join("file_states");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("miss.jsonl"), "NEEDLE_Q in nested diff state\n").unwrap();
+
+    // Symlink .jsonl pointing outside sessions/ with a hit: is_file() true, must be prefiltered too.
+    #[cfg(unix)]
+    {
+        let outside = tmp.path().join("outside_target.log");
+        std::fs::write(&outside, "symlink target NEEDLE_Q\n").unwrap();
+        std::os::unix::fs::symlink(&outside, sessions.join("sym_hit.jsonl")).unwrap();
+    }
+
+    let set = rg_prefilter(&sessions, "NEEDLE_Q", 70, false)
+        .expect("rg prefilter must return Some when rg available");
+    assert!(set.contains("hit_direct.jsonl"), "{set:?}");
+    assert!(
+        set.contains(".hidden_hit.jsonl"),
+        "hidden .jsonl must be in set: {set:?}"
+    );
+    assert!(
+        set.contains("esc_u.jsonl"),
+        "\\u file must be in set: {set:?}"
+    );
+
+    // Top-level miss.jsonl content does NOT contain query or \u:
+    assert!(
+        !set.contains("miss.jsonl"),
+        "nested file_states/miss.jsonl hit must not pull top-level miss.jsonl into set: {set:?}"
+    );
+    assert!(!set.contains("also_miss.jsonl"), "{set:?}");
+    assert!(!set.contains(".hidden_miss.jsonl"), "{set:?}");
+    #[cfg(unix)]
+    assert!(
+        set.contains("sym_hit.jsonl"),
+        "symlink .jsonl hit must be in set: {set:?}"
+    );
+}
+
+#[tokio::test]
+async fn search_bulk_unreadable_file_returns_runtime_error() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let p = write_jsonl(
+            tmp.path(),
+            "sess_noperm_bulk",
+            &[Message::user("permneedle text")],
+        );
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&p).is_err() {
+            let r = run_with(tmp.path(), None, &sargs("permneedle")).await;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+            match r {
+                Err(SearchFail::Runtime(e)) => {
+                    assert!(format!("{e:#}").contains("sess_noperm_bulk"), "{e:#}");
+                }
+                other => panic!("expected runtime error for unreadable file, got {other:?}"),
+            }
+        } else {
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_next_cmd_handles_hyphen_and_control_orphan_ids() {
+    let tmp = TempDir::new().unwrap();
+    write_jsonl(tmp.path(), "-s", &[Message::user("hyneedle orphan")]);
+    let out_hy = run_with(tmp.path(), None, &sargs("hyneedle"))
+        .await
+        .unwrap();
+    assert!(out_hy.contains("returned_sessions=1"), "{out_hy}");
+    let last = out_hy.lines().last().unwrap();
+    assert!(
+        last.starts_with("yomi session cat ") && last.ends_with(" -- -s"),
+        "{last}"
+    );
+    let (_, cat_out) = replay_last_line(tmp.path(), &out_hy).await;
+    assert!(cat_out.contains("hyneedle orphan"), "{cat_out}");
+
+    #[cfg(unix)]
+    {
+        let weird = "sess_odd\nname\u{1b}";
+        write_jsonl(tmp.path(), weird, &[Message::user("ctrlneedle orphan")]);
+        let out_c = run_with(tmp.path(), None, &sargs("ctrlneedle"))
+            .await
+            .unwrap();
+        assert!(
+            out_c.contains("matched_sessions=1") || out_c.contains("returned_sessions=1"),
+            "{out_c}"
+        );
+        assert!(
+            !out_c
+                .lines()
+                .last()
+                .unwrap()
+                .starts_with("yomi session cat "),
+            "control-char id must omit last-line command (last stays summary): {out_c}"
+        );
+        assert!(
+            out_c.lines().last().unwrap().starts_with("summary "),
+            "{out_c}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn search_meta_filter_db_open_failure_includes_cause() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let storage = kernel::storage::StorageSet::open(tmp.path()).await.unwrap();
+        drop(storage);
+        let wd = tmp.path().join("wd");
+        std::fs::create_dir_all(&wd).unwrap();
+        write_jsonl(
+            tmp.path(),
+            "sess_scoped_wd",
+            &[Message::user("findme text")],
+        );
+        let db = tmp.path().join("yomi.db");
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let open_res = kernel::storage::open_read_only_session_store(tmp.path()).await;
+        if let Err(open_e) = &open_res {
+            let cause = format!("{open_e:#}");
+            let mut a = sargs("findme");
+            a.session = Some("sess_scoped_wd".into());
+            let err = run_with(tmp.path(), Some(&wd), &a).await.unwrap_err();
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+            match err {
+                SearchFail::Runtime(e) => {
+                    let chain = format!("{e:#}");
+                    assert!(chain.contains(&cause), "expected cause {cause} in {chain}");
+                }
+                SearchFail::Usage(e) => panic!("expected runtime error, got usage {e}"),
+            }
+        } else {
+            std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn is_case_invariant_edge_chars_covered_in_search_queries() {
+    // Queries with case-folding traps must NOT take exact_caseless precheck path.
+    for q in ["kelvin", "\u{212A}", "ſ", "ς", "İ"] {
+        let inv = crate::commands::session::transcript::is_case_invariant(q);
+        assert!(!inv, "{q:?} must not be case-invariant");
+    }
+    assert!(crate::commands::session::transcript::is_case_invariant(
+        "中文关键词"
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_over_64_candidates_finds_hidden_jsonl_like_scoped() {
+    if std::process::Command::new("rg")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_or(true, |s| !s.success())
+    {
+        panic!("rg is required for prefilter end-to-end test");
+    }
+    let tmp = TempDir::new().unwrap();
+    let hid = ".hidden_batch_probe";
+    write_jsonl(
+        tmp.path(),
+        hid,
+        &[Message::user("unique_hidden_probe_token present")],
+    );
+    for i in 0..70 {
+        write_jsonl(
+            tmp.path(),
+            &format!("sess_filler_{i:03}"),
+            &[Message::user("ordinary filler content")],
+        );
+    }
+    let bulk = run_with(tmp.path(), None, &sargs("unique_hidden_probe_token"))
+        .await
+        .unwrap();
+    assert!(
+        bulk.contains(hid),
+        "bulk search must include hidden file: {bulk}"
+    );
+    let scoped = run_with(
+        tmp.path(),
+        None,
+        &SearchArgs {
+            session: Some(hid.to_string()),
+            ..sargs("unique_hidden_probe_token")
+        },
+    )
+    .await
+    .unwrap();
+    assert!(scoped.contains(hid) && scoped.contains("returned_sessions=1"));
 }

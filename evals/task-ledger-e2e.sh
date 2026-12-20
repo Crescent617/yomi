@@ -60,8 +60,10 @@ owner_of()  { field_of "$1" owner | awk '{print $1}'; }
 show_has()  { local out; out=$(show "$1"); [[ $out == *"$2"* ]]; }
 log_has()   { local out; out=$(log_of "$1"); [[ $out == *"$2"* ]]; }
 blocked_has() { local out; out=$("$YOMI" task list --status blocked 2>/dev/null); [[ $out == *"$1"* ]]; }
-session_has() { local out; out=$("$YOMI" session cat "$1" --from 1 --max-bytes 0 --item-bytes 0 2>/dev/null) || return 1; [[ $out == *"$2"* ]]; }
-session_lacks() { local out; out=$("$YOMI" session cat "$1" --from 1 --max-bytes 0 --item-bytes 0 2>/dev/null) || return 1; [[ $out != *"$2"* ]]; }
+# session_has/session_lacks 只断言 cat 默认文本角色正文（user/steer/interrupted/assistant），
+# 不含工具 args/result 与 thinking（断言这些字段会假绿）；stderr 保留，cat 失败靠非零退出码报失败。
+session_has() { local out; out=$("$YOMI" session cat "$1" --from 1 --max-bytes 0 --item-bytes 0) || return 1; [[ $out == *"$2"* ]]; }
+session_lacks() { local out; out=$("$YOMI" session cat "$1" --from 1 --max-bytes 0 --item-bytes 0) || return 1; [[ $out != *"$2"* ]]; }
 
 wait_for() { # wait_for <描述> <超时秒> <命令>
   local desc=$1 timeout=$2; shift 2
@@ -103,10 +105,88 @@ approve_by() {
   [ "$(status_of "$2")" = done ]
 }
 
-test_daemon_pids() { # 只认本目录 data_dir 的那个 daemon，别碰生产
-  pgrep -f "daemon start" 2>/dev/null | while read -r p; do
-    ps eww -p "$p" 2>/dev/null | grep -q "YOMI_DATA_DIR=$DATA" && echo "$p"
+test_daemon_pids() { # 只认本目录 data_dir 且 argv 含独立 daemon start 两个参数的 yomi 进程，别碰生产
+  local pids=() p stat comm base self_base="${YOMI##*/}"
+  for p in $(pgrep -f "daemon start" 2>/dev/null); do
+    [[ "$p" =~ ^[0-9]+$ ]] || continue
+    if [ "$p" = "$$" ] || [ "$p" = "$PPID" ]; then continue; fi
+    kill -0 "$p" 2>/dev/null || continue
+    stat=$(ps -o stat= -p "$p" 2>/dev/null) || continue
+    case "$stat" in *Z*) continue ;; esac
+    comm=$(ps -o comm= -p "$p" 2>/dev/null) || continue
+    comm="${comm%%[[:space:]]*}"
+    base="${comm##*/}"
+    case "$base" in yomi|yomi-*|"$self_base") ;; *) continue ;; esac
+    pids+=("$p")
   done
+  [ "${#pids[@]}" -gt 0 ] || return 0
+  # macOS ps -o command= 把含空格的单参数展开成普通空格，无法区分 'daemon start' 与 daemon start；
+  # ps eww 同样按空格拼接且环境值含空格会断。改读内核 NUL 分隔的 argv/envp 精确核对，
+  # 不匹配或读取失败一律不输出（宁可不杀也不错杀，优雅停机仍靠 "$YOMI" daemon stop）。
+  python3 - "$DATA" "$self_base" "${pids[@]}" <<'PY'
+import ctypes
+import os
+import struct
+import sys
+
+
+def darwin_procargs(pid):
+    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    mib = (ctypes.c_int * 4)(1, 49, pid, 0)  # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, 4, None, ctypes.byref(size), None, 0) != 0 or size.value <= 4:
+        return None
+    buf = (ctypes.c_char * size.value)()
+    if libc.sysctl(mib, 4, buf, ctypes.byref(size), None, 0) != 0 or size.value <= 4:
+        return None
+    raw = bytes(buf[:size.value])
+    argc = struct.unpack_from("i", raw, 0)[0]
+    if argc <= 0:
+        return None
+    rest = raw[4:]
+    nul = rest.find(b"\0")
+    if nul < 0:
+        return None
+    parts = rest[nul:].lstrip(b"\0").split(b"\0")
+    return parts[:argc], parts[argc:]
+
+
+def linux_procargs(pid):
+    with open(f"/proc/{pid}/cmdline", "rb") as f:
+        parts = f.read().split(b"\0")
+    argv = parts[:-1] if parts and parts[-1] == b"" else parts
+    with open(f"/proc/{pid}/environ", "rb") as f:
+        envp = [e for e in f.read().split(b"\0") if e]
+    return argv, envp
+
+
+want_env = b"YOMI_DATA_DIR=" + os.fsencode(sys.argv[1])
+self_base = os.fsencode(sys.argv[2])
+for s in sys.argv[3:]:
+    try:
+        pid = int(s)
+        if sys.platform == "darwin":
+            got = darwin_procargs(pid)
+        elif sys.platform.startswith("linux"):
+            got = linux_procargs(pid)
+        else:
+            got = None
+        if got is None:
+            continue
+        argv, envp = got
+        if not argv:
+            continue
+        base = os.path.basename(argv[0])
+        if not (base == b"yomi" or base.startswith(b"yomi-") or base == self_base):
+            continue
+        if want_env not in envp:
+            continue
+        if not any(argv[i] == b"daemon" and argv[i + 1] == b"start" for i in range(len(argv) - 1)):
+            continue
+        print(pid)
+    except Exception:
+        continue
+PY
 }
 
 kill_test_daemons() {
@@ -125,11 +205,11 @@ cleanup() {
     rm -rf "$E2E"
   fi
 }
-trap cleanup EXIT
+trap 'trap - EXIT; cleanup' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-# 跑前清场：上一轮遗留的 daemon 会占着同一个 socket，让「重启」断言失真
-kill_test_daemons
-rm -f "$SOCK"
 "$YOMI" daemon start >>"$E2E/daemon.log" 2>&1 &
 for _ in $(seq 1 50); do
   "$YOMI" task list --limit 1 >/dev/null 2>&1 && break
@@ -226,6 +306,7 @@ for attempt in 1 2 3; do
   if [ "$started" != 1 ]; then bad "任务开跑（第 $attempt 次）"; continue; fi
   if log_has "$C" "turn ended"; then echo "  第 $attempt 次：轮已自行结束，重来"; continue; fi
   PID=$(test_daemon_pids | head -1)
+  # kill -9 后该轮 agent shell 工具留下的孤儿 sleep 600 最长约 10 分钟自行退出，属预期，不另追杀。
   if [ -n "$PID" ]; then kill -9 "$PID"; ok "kill -9 daemon (pid $PID)"; else bad "找不到 daemon pid"; fi
   sleep 2
   ps -p "$PID" >/dev/null 2>&1 && bad "daemon 还在（kill 无效）" || ok "daemon 确实死了"
@@ -542,7 +623,7 @@ YOMI_SESSION_ID="$S1" "$YOMI" task comment "$T18A" "停止sleep循环，现在�
 wait_for "18a 当前轮跨过队头乙吃到纠偏并交 review" 120 "[ \"\$(status_of $T18A)\" = review ] && log_has $T18A '跨头纠偏成功'"
 log_has "$T18A" "status → review  跨头纠偏成功" && ok "18a 纠偏说明落账" || bad "18a 纠偏 note（$(log_of "$T18A")）"
 wait_for "18b 留队 steer 随后独立起轮跑完" 120 "[ \"\$(turns_of $T18B)\" = 1 ] && log_has $T18B 'turn ended (completed)'"
-S2_TXT=$("$YOMI" session cat "$S2" --from 1 --max-bytes 0 --item-bytes 0 2>/dev/null)
+S2_TXT=$("$YOMI" session cat "$S2" --from 1 --max-bytes 0 --item-bytes 0)
 L_A=$(printf '%s\n' "$S2_TXT" | grep -n "跨头纠偏成功" | head -1 | cut -d: -f1)
 L_B=$(printf '%s\n' "$S2_TXT" | grep -n "乙的独立意见HEAD18" | head -1 | cut -d: -f1)
 if [ -n "$L_A" ] && [ -n "$L_B" ] && [ "$L_A" -lt "$L_B" ]; then

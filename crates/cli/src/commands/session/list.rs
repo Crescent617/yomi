@@ -1,7 +1,7 @@
 //! `yomi session list` — local read-only session metadata listing.
 
 use super::transcript::{transcript_path, truncate_field, LIST_SEARCH_BUDGET};
-use super::{limit_1000, non_blank, OriginArg};
+use super::{flatten_ws, head_chars, non_blank, OriginArg};
 use crate::args::GlobalArgs;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local, Utc};
@@ -34,7 +34,7 @@ pub struct ListArgs {
     #[arg(value_parser = non_blank)]
     pub query: Option<String>,
 
-    /// Origins to include (repeatable; default excludes subagents)
+    /// Origins to include (repeatable; default excludes subagents; 'all' includes all)
     #[arg(long, value_enum)]
     pub origin: Vec<OriginArg>,
 
@@ -46,8 +46,8 @@ pub struct ListArgs {
     #[arg(long, value_enum, default_value = "active")]
     pub sort: SortBy,
 
-    /// Maximum sessions to return
-    #[arg(long, default_value = "30", value_parser = limit_1000)]
+    /// Maximum sessions to return (1..=1000)
+    #[arg(long, default_value = "30", value_parser = super::limit_1000)]
     pub limit: usize,
 
     /// Number of matching sessions to skip
@@ -84,19 +84,15 @@ pub(crate) async fn run_with(
     for_humans: bool,
 ) -> Result<String> {
     let working_dir = dir.map(super::dir_match_variants);
-    let origins = if args.origin.is_empty() {
-        if args.parent.is_some() {
-            None
-        } else {
-            Some(vec![
-                SessionOrigin::User,
-                SessionOrigin::Channel,
-                SessionOrigin::Cron,
-                SessionOrigin::Ext,
-            ])
-        }
+    let origins = if args.origin.is_empty() && args.parent.is_none() {
+        Some(vec![
+            SessionOrigin::User,
+            SessionOrigin::Channel,
+            SessionOrigin::Cron,
+            SessionOrigin::Ext,
+        ])
     } else {
-        Some(args.origin.iter().copied().map(Into::into).collect())
+        super::origins_query(&args.origin)
     };
     let q = SessionQuery {
         title_like: args.query.clone(),
@@ -240,13 +236,17 @@ impl ListEntry {
             .working_dir
             .as_deref()
             .map(|d| truncate_field(d, 2000, None).0);
+        let model_key_json = info
+            .model_key
+            .as_deref()
+            .map(|m| truncate_field(m, 2000, None).0);
         let val = serde_json::json!({
             "session_id": info.id.as_str(),
             "title": title_json,
             "origin": info.origin.as_str(),
             "parent_id": info.parent_id.as_ref().map(|p| p.as_str()),
             "working_dir": dir_json,
-            "model_key": info.model_key,
+            "model_key": model_key_json,
             "created_at": info.created_at.to_rfc3339(),
             "updated_at": info.updated_at.to_rfc3339(),
             "active_at": active_at.to_rfc3339(),
@@ -339,18 +339,14 @@ fn describe_filters(args: &ListArgs, dir: Option<&str>) -> String {
         parts.push(format!("query={:?}", head_chars(&flatten_ws(q), 60)));
     }
     if !args.origin.is_empty() {
-        let os: Vec<&str> = args
-            .origin
-            .iter()
-            .map(|o| match o {
-                OriginArg::User => "user",
-                OriginArg::Channel => "channel",
-                OriginArg::Cron => "cron",
-                OriginArg::Ext => "ext",
-                OriginArg::Subagent => "subagent",
-            })
-            .collect();
-        parts.push(format!("origin={}", os.join(",")));
+        let mut os: Vec<&str> = Vec::new();
+        for o in &args.origin {
+            let s = o.as_str();
+            if !os.contains(&s) {
+                os.push(s);
+            }
+        }
+        parts.push(format!("origin={}", head_chars(&os.join(","), 120)));
     }
     if let Some(p) = &args.parent {
         parts.push(format!("parent={}", head_chars(&flatten_ws(p), 120)));
@@ -358,27 +354,7 @@ fn describe_filters(args: &ListArgs, dir: Option<&str>) -> String {
     if parts.is_empty() {
         parts.push("default non-subagent scope; -d filters working_dir".to_string());
     }
-    parts.join(" ")
-}
-
-pub(crate) fn flatten_ws(s: &str) -> String {
-    let clean: String = s
-        .chars()
-        .filter(|c| !c.is_control() || c.is_whitespace())
-        .collect();
-    clean.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-pub(crate) fn head_chars(s: &str, max_chars: usize) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
+    head_chars(&parts.join(" "), 400)
 }
 
 fn abbreviate_home(s: &str, home: Option<&Path>) -> String {

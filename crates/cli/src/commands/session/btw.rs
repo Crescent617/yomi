@@ -17,19 +17,13 @@ pub struct BtwArgs {
     pub question: Vec<String>,
 
     /// Session ID (defaults to current directory's last session pointer)
-    #[arg(short, long, value_parser = super::non_blank)]
+    #[arg(short, long, value_parser = super::session_id_arg)]
     pub session: Option<String>,
 }
 
 pub async fn run(global: &GlobalArgs, args: BtwArgs) -> Result<()> {
-    run_question(global, args.question, args.session).await
-}
-
-async fn run_question(
-    global: &GlobalArgs,
-    question: Vec<String>,
-    session: Option<String>,
-) -> Result<()> {
+    let question = args.question;
+    let session = args.session;
     let session_id = super::resolve_session_id(global, session).await?;
     let sid = SessionId::from(session_id.clone());
     let kernel = crate::daemon::connect_strict().await?;

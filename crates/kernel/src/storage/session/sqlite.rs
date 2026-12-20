@@ -220,12 +220,7 @@ impl SessionStore for SqliteSessionStore {
         let mut builder = sqlx::QueryBuilder::new(
             "SELECT id, created_at, updated_at, parent_id, title, message_count, working_dir, project_id, auto_approve_level, model_key, template, origin, settings FROM sessions WHERE 1=1",
         );
-        if let Some(title) = q
-            .title_like
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(title) = q.title_like.as_deref().filter(|s| !s.is_empty()) {
             let mut escaped = String::new();
             for ch in title.to_ascii_lowercase().chars() {
                 if matches!(ch, '\\' | '%' | '_') {
@@ -249,13 +244,21 @@ impl SessionStore for SqliteSessionStore {
             sep.push_unseparated(")");
         }
         if let Some(origins) = &q.origins {
-            builder.push(" AND origin IN (");
+            let has_subagent = origins.contains(&SessionOrigin::Subagent);
+            if has_subagent {
+                builder.push(" AND (");
+            } else {
+                builder.push(" AND ");
+            }
+            builder.push("origin IN (");
             let mut sep = builder.separated(", ");
             for o in origins {
                 sep.push_bind(o.as_str());
             }
             sep.push_unseparated(")");
-            if !origins.contains(&SessionOrigin::Subagent) {
+            if has_subagent {
+                builder.push(" OR id GLOB 'sub_*')");
+            } else {
                 builder.push(" AND id NOT GLOB 'sub_*'");
             }
         }
@@ -263,7 +266,6 @@ impl SessionStore for SqliteSessionStore {
             builder.push(" AND parent_id = ");
             builder.push_bind(pid.as_str());
         }
-        builder.push(" ORDER BY updated_at DESC, id DESC");
         let rows = builder
             .build_query_as::<SessionRow>()
             .fetch_all(&self.pool)

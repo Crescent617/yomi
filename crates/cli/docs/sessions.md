@@ -1,78 +1,56 @@
 # 会话
 
-相关：`yomi doc channels`（通道与群会话）、`yomi doc tasks`（任务投递到会话）。
+参数取值与默认值见 `yomi session <子命令> --help`。相关：`yomi doc channels`、`yomi doc tasks`。
 
-## 读取选路
+## 怎么查会话
 
-- 找关键词、报错或工具调用：先 `yomi session search "<词>"`，再整行复制输出最后一行命令回读。
-- 看某会话最近进展或结论：`yomi session cat <id>`（默认末 30 条、总输出封顶 12,000 字节）。
-- daemon 在线且只要结论不要原文：`yomi session btw "<问题>" -s <id>`。
-- 跨多个长会话核对细节：交给 `agent` 子代理分批读并要求短汇报，别把全部原文塞进主会话。
-- 脚本处理一律用 `--json`（或 `--format json`、`cat` 的 `--format jsonl`），不要正则切文本模式。
-- 外层 shell 输出默认超 16,000 字节会被留头尾砍中间：`list`/`search` 已封顶 14,000 字节；`cat` 默认 12,000 字节，加大 `--max-bytes` 或用 `--max-bytes 0` 时必须重定向到文件再分段读。
+- 找关键词/报错/工具调用：`yomi session search "<词>"` → 整行复制输出末行的 `cat` 命令回读（只定位首个返回会话首片段）。看其它命中：按片段行 `#<seq>` 执行 `yomi session cat <id> --around <seq> --context 3 --tools --grep='<词>'`（原搜索带 `--verbose` 则补 `--verbose`；词含引号时建议直接改末行命令的 `--around/--context`）。
+- 看某会话最近进展/收尾：`yomi session cat <id>`。找目录下会话：`yomi session list -d <目录>`（含子代理加 `--origin all`）。
+- 只要结论不要原文（需 daemon）：`yomi session btw "<问题>" -s <id>`。跨多个长会话核对：派 `agent` 子代理分批读并短汇报，别全塞进主会话。
+- 外层 shell 工具输出超 `agent.max_tool_output_length`（默认 16,000 字节）时留头尾砍中间，该配置调小时需相应调低 `--max-bytes`。`list`/`search` 封顶 14,000、`cat` 默认 12,000 字节，默认安全；**别随手 `--max-bytes 0` 打终端**，全量重定向到文件再切片或用 `--from/--to`/`--grep` 缩小。一条 shell 串联多条 `cat` 合计仍可能超 16KB（各加 `--max-bytes 5000` 或分开跑）。脚本用 `--json`（或 `cat --format jsonl`），别用正则切文本。
 
 ## 通用规则
 
-- `seq` 是逻辑消息序号，从 1 开始连续（`1..=total`）：去掉 system/internal 行、把工具元数据并入工具结果、丢弃无配对孤儿工具结果后的顺序。运行中追加消息不改已有 `seq`；全量压缩、`/clear`、rewind 重写历史后 `seq` 重算。不再使用物理 JSONL 行号（`--line`、`--raw`、`cat -s` 已删除）。
-- 指定会话的位置：`cat` 用位置参数 `cat [SESSION_ID]`；`search`/`send`/`btw` 等首参数已是文本的命令用 `-s/--session <id>`。
-- 省略 id 时取 `-d/--dir <目录>`（未给 `-d` 则进程 cwd）的目录最近会话指针（只读 `app_data` 指针文件，不建目录）；无指针时报错（`cat`/`send` 等 exit 1，`wait` exit 2）。`yomi run --ephemeral` 等不更新指针的会话先用 `list`/`search` 找 id。
-- `-d/--dir` 是全局参数，放在 `session` 前后或子命令后均可；`list`/`search` 中 `-d` 精确匹配会话 `working_dir` 的等价形式（组件规范化后的原路径串与 canonicalize 后的路径串）；`-d` 目录已删除/不存在时不报错，按原路径串匹配。
-- `list`/`cat`/`search` 纯本地只读：不需要 daemon、不发 RPC、不建目录、不跑迁移、不写 `yomi.db` 主文件（WAL 模式下 SQLite 只读连接可能创建/更新 `yomi.db-wal`/`yomi.db-shm` 伴生文件）。`cat` 与 `search -s` 的存在性规则：JSONL 在 → 按文件读（库打不开也能读）；JSONL 不在但只读 sqlite 有记录 → 按 0 条消息正常输出；库打不开（含文件损坏）且 JSONL 不在 → exit 1 报数据库错误；库文件不存在或查询为 `None` 且 JSONL 不在 → exit 1 报 `session not found`。
-- 退出码：`0` 成功（含 `search` 0 命中、`cat` 窗口或过滤后 0 条，均有文字说明或 JSON 计数）；`1` 运行错误（会话不存在、IO 错、`list` 库打不开、`search` 给了 `-d`/`--origin`/`--parent` 但库不可读等）；`2` 参数错误（clap 互斥/`requires`/范围/枚举校验、`--from > --to`、`search` 的 `-s` 会话 `working_dir` 非空且与 `-d` 各匹配形式均不符）。
-- `--json` 是 `--format json` 的快捷写法，与 `--format` 同传 exit 2。
+- `seq` 是逻辑消息序号（1..=`total`，去掉 system/internal、并入工具元数据、去掉无配对孤儿 tool 结果后的顺序），不是 JSONL 物理行号，无法解析的坏行跳过不占 `seq`（`--line`/`--raw`/`cat -s` 已删）。追加消息不改已有 `seq`；压缩、`/clear`、rewind 后重算。
+- `cat` 用位置参数 `cat [ID]`（ID 非空无控制字符）；`search`/`send`/`btw` 等用 `-s <id>`。省略 id 取 `-d`（默认 cwd）目录的最近会话指针（`run --ephemeral` 不更新指针；无指针/坏指针报错附路径并提示 `list -d`）。
+- `-d/--dir` 是全局参数（`session` 前后或子命令后均可），在 `list`/`search` 中精确匹配 `working_dir`（相对路径先 join cwd，按原路径规范化串、折叠 `.`/`..` 的绝对路径串与 canonicalize 串去重匹配）；目录已删按规范化路径串匹配不报错；`-d ""` exit 2。
+- `--origin` 可重复（`user|channel|cron|ext|subagent|all`）：`--origin` 未传或含 `all` 时不限来源（含子代理与 `sub_` 行），但 `list` 未传 `--origin` 与 `--parent` 时默认只列非子代理来源（排除子代理与 `sub_` 行）；单给 `--origin all` 不要求库可读。显式 `--origin` 非空且不含 `all` 时：不含 `subagent` 则限指定来源且排除 `sub_` 开头 id，含 `subagent` 则取指定来源与 `sub_` 开头行（含未回填来源行）的并集。
+- `list`/`search`/`cat` 本地只读：不需 daemon、不建目录、不改 `yomi.db` 主文件（WAL 可能更新 `-wal`/`-shm`）。正文只读 JSONL，库仅判存在与取元数据。`cat` 与不带 `-d`/`--origin`/`--parent` 的 `search -s` 有 JSONL 时库坏也能读，带这些过滤需库可读（不可用 exit 1 附原因）；有库记录无 JSONL → 0 条/0 命中 exit 0；两者皆无 → `session not found` exit 1；库在但打不开/查询失败且无 JSONL → 库错误 exit 1。
+- 退出码：`0` 成功（含 `search` 0 命中、`cat` 0 条）；`1` 运行错误（不存在、IO、库不可读无法过滤）；`2` 参数/用法错误（含 `--json` 与 `--format` 同传、`search -s` 参数/目录冲突、`--from > --to`、空 `-d`）；`wait` 特殊退出码见下表。
+- 补读命令通用格式：行首 `yomi session cat`（无 `next:` 前缀），flags 在前、`-- <会话ID>` 在尾（shell 转义，`[...]` 表示按条件附带）；`--grep` 用附着形式 `--grep=<值>`（`=` 附着使以 `-` 开头的词如 `--grep=--foo` 也能作为一条命令直接执行），超 200B 或含控制字符取 ≤80B 非控制前缀（前缀空白则不带）。会话 ID 含控制字符时不给补读命令行（`cat` 末行保持 `end ...`，`search` 末行保持 `summary ...`）。
 
-## `session list`（本地只读，无 daemon）
+## `session list` / `session search`
 
-`yomi session list [QUERY] [-d <DIR>] [--origin <O>]... [--parent <ID>] [--sort <active|created|updated>] [--limit <N>] [--offset <N>] [--format <text|json>|--json]`
+- `list`：默认按 `active`（JSONL mtime，无文件回退 `updated_at`）降序，`--sort` 可选 `created`/`updated`，`--limit` 默认 30、`--offset` 默认 0。`QUERY` 过滤标题子串（字面子串不 trim，英文不区分大小写，`%`/`_`/`\` 转义，全空白 exit 2）。文本表格末行 `summary` 含 `total_matched` 与 `truncated_by_budget`；`--json` 含 `sessions[]`（`session_id,title,origin,parent_id,working_dir,active_at,active_source,jsonl_bytes` 等）。
+- `search` 范围：`-s` 只搜该会话（不存在 exit 1；与 `--origin`/`--parent` 互斥 exit 2；库内 `working_dir` 非空且与 `-d` 变体不符也 exit 2，孤儿 JSONL 或 `working_dir` 空不核对 `-d`）。无 `-s` 且无 `-d`、`--parent`，且 `--origin` 为空或含 `all` 时搜 `sessions/` 下全部 JSONL（含子代理与未入库文件），否则只搜库内匹配会话。批量读遇 NotFound 跳过，其余 IO 错误 exit 1。
+- 当前会话自排除：环境变量 `YOMI_SESSION_ID` 非空白（agent shell）且未显式 `-s`、未传 `--include-self` 时，`search` 默认排除当前会话，避免自身 prompt 自匹配抢占 `--limit`。
+- `search` 匹配：大小写不敏感子串（非正则），只匹配 `cat` 文本渲染的字段（正文、`thinking`（需 `--verbose`）、tool 的 `name`/`args`/`result`、pending 的 `name`/`args`/`subagent_session_id`；`search` 恒含工具字段），不搜 `call_id` 等未渲染 meta。`matches` 计命中消息条数。
+- `search` 片段：取首个命中字段前后约 60 字符，按 `seq` 升序取前 `--snippets` 条（每会话条数默认 3，非字符数；单会话块封顶 12,000 字节，超出二分减片段条数）。会话按 `active_at` 降序，`--limit` 默认 10。文本每会话首行 `<id>  active <时间>  origin=<来源>  matches=<命中条数> (showing <m>)  title=...`，下接 `  #<seq>  [<标签>]  <片段>`，末尾恒有 `summary candidate_logs=... matched_sessions=... returned_sessions=... truncated_by_budget=...`；仅当 `returned_sessions>0` 且会话 ID 不含控制字符时，末行才是补读命令 `yomi session cat --around <seq> --context 3 --tools [--verbose] [--grep=<值>] -- <会话ID>`（按原命令带 `--verbose` 与 `--grep`，只定位首个返回会话首片段；否则末行保持 `summary`，0 命中另打 `No matches for ...` 行）。`--json` 顶层含 `sessions[]`，每项 `snippets` 元素为 `{seq,kind,tool_name,snippet}`。
 
-- `QUERY`：可选位置参数，标题子串（ASCII 忽略大小写，`%`/`_` 按字面）；纯空白 exit 2。
-- `--origin`：`user|channel|cron|ext|subagent`，可重复。默认排除子代理；传了 `--origin` 按给定值；只传 `--parent` 不传 `--origin` 时按 `parent_id` 过滤且不限来源。
-- `--sort`：默认 `active`（JSONL mtime 降序，无文件回退 `updated_at` 且 JSON `active_source="updated_at"`，正常为 `"mtime"`）；`created`/`updated` 按 `created_at`/`updated_at` 降序。同分按 session id 降序。`--limit` 默认 30（1..=1000），`--offset` 默认 0。
-- 文本为表格（列 `SESSION ID ACTIVE ORIGIN SIZE TITLE DIR`），末行 `summary showing=<a>..<b> total_matched=<N> returned=<k> sort=<sort> truncated_by_budget=<bool>`（`showing=0..0` 为本页 0 条；翻页 `--offset` 加 `returned`）。输出封顶 14,000 字节，超预算时少装尾部条目并标 `truncated_by_budget=true`。
-- JSON 信封 `{"total_matched","offset","limit","returned","truncated_by_budget","sessions":[...]}`，元素含 `session_id,title,origin,parent_id,working_dir,model_key,created_at,updated_at,active_at,active_source,jsonl_bytes`（`title`/`working_dir` 超 2,000 字节截断；无 JSONL 文件时 `jsonl_bytes=null`）。
+## `session cat`
 
-## `session search`（本地只读，无 daemon）
+- 窗口与过滤（默认 `--tail 30`；`--tail`/`--from`/`--around` 互斥，`--to` 需配 `--from`，`--context` 需配 `--around`）：先按 `seq` 圈窗口（`--tail N` 取末 N 条序号，N>total 取全部；`--from F [--to T]` 取 F..=T；`--around S [--context K]` 取夹紧到 1..=total 的 S-K..=S+K，K 默认 3，S>total 为空窗口），再按 `--role`/`--grep` 过滤。超预算试装顺序：`tail` 从尾往前、`from` 从头往后、`around` 从首个 `seq>=S` 候选左右交替；最终按 `seq` 升序输出。窗口与 `1..=total` 无交集（含 `total=0`）或过滤后无候选时 0 条、exit 0，正文打 `(no messages: <原因>)` 与 `end shown=0 matched=0`。
+- 种类：默认只含 `user/steer/interrupted/assistant` 文本；`--tools` 加工具消息与 pending 调用；`--role <kind>` 传了严格按集合（`--role tool` 无需 `--tools`）；`--verbose` 加 `thinking`。
+- pending 与中断：未获 `Tool` 结果的调用挂在所属 assistant 段（不占 `seq`），渲染为 `pending tool <name> (no result[, subagent=<子会话id>]): <args>`；`interrupted` 行是落盘的中断标记（正文形如 `[interrupted: ...]`）。`pending` 只按落盘 JSONL 判定；`pending` 与随后的 `interrupted` 行同现，通常说明中断时工具结果尚未落盘。追子代理：`list --parent <父id>` 找子会话，或按 `subagent=<id>` 直接 `cat <子会话id> --tools`。
+- 字段上限（`--item-bytes` 记为 `I`，默认 2,000）：`I>0` 时 `text`/`result` 限 `I`、`args=min(I,500)`、`thinking=min(I/2,800)`、工具名/`call_id`/pending 名 `min(I,200)`，meta 值 200B/键名 100B/每调用最多 8 键；`I=0` 单条字段基准不截断但仍受 `--max-bytes` 约束（`--item-bytes 0 --max-bytes 0` 才不受预算二次缩放）。meta 超键数或键名/值被截时 `truncated` 数组含 `"pending_calls"` 并计入文本提示，被截处标 `...[+NB]...`。
+- `note` 截断提示（仅文本，在 `end` 行前，计入 `max_bytes`）：基准 `--item-bytes` 截断行 `note item-bytes cut seq <csv>; re-read one: <cmd>`，预算缩放截断行（不含基准已截项）`note budget cut seq <csv>; re-read one: <cmd>`，最多各一行按此序。`<csv>` 为前 8 个 seq 逗号分隔、超出 `,+N`；`<cmd>` 为 `yomi session cat --around <首个seq> --context 0 [--tools] [--verbose] --item-bytes 0 --max-bytes 0 -- <会话ID>`（`--tools`/`--verbose` 按原命令含工具字段/带 `--verbose` 附带）。会话 ID 含控制字符时以 ` (command omitted)` 替代 `; re-read one: ...`；JSON/JSONL 不出 `note`。（执行时复制 `re-read one: ` 之后的命令部分）。也可加 `--grep '<词>'` 围绕命中补读，**别对大区间整体 `--item-bytes 0`**（易超外层 16KB 被砍中间）。
+- 总预算（`--max-bytes` 记为 `B`，默认 12,000，0 不限）：`B>0` 时严格 `<= B` 且 JSON 闭合。缩放只缩字段字节上限（不缩 pending 条数与 meta 键数上限），且不输出丢失 `--grep` 命中词的块，也不把有内容的非空消息缩成只剩标题的空头块计入 `shown`（实际显示候选数）；试装遇连缩放也装不下的项即停该方向后续试装（`around` 只停该侧，其余未试项一并计入省略段）；装不下标 `[omitted seq a..b by max-bytes]`，`end` 行写 `end shown=<k> matched=<m>`（有省略附 ` omitted=<a..b,c..d>`），随后每段一行 `yomi session cat --from <lo> --to <hi> [--tools] [过滤旗标] -- <会话ID>`（`--tools` 按含工具字段附带，`[过滤旗标]` 仅单段省略时带：`--verbose`、各 `--role`、附着 `--grep=<值>`、非默认 `--max-bytes`/`--item-bytes`；无省略则无补读命令）。补读只取 `[lo,hi]` 内未显示项（不重复已显示项），但 `--grep` 截短前缀或多段省略精简参数时可能多带区间内原被过滤排除项。预算连单条最小渲染都装不下时早退（正文打 `(no messages: no item fits max-bytes)`、`end shown=0 matched=<m>`，无 `note`/补读命令），调大 `--max-bytes` 或缩小窗口。
+- 文本 header 在有坏行时末尾追加 ` unparsed=<n>`（JSON/JSONL 有 `unparsed_lines`）。仅文本、`--max-bytes` 为 0 或大于 16,000 且文本输出超 16,000 字节时首行加 `warn output exceeds 16000B outer shell limit; narrow --from/--to or --grep, or redirect to file`（`--max-bytes` 大于 16,000 时总长仍 `<= --max-bytes`，JSON/JSONL 不加）。
+- `--json`：`messages[]` 必有 `seq,kind,ts,text`，tool 项另有 `tool:{name,call_id,args,result,is_error}`，未应答调用在 `pending_calls`，截断字段在 `truncated`，另有 `omitted_ranges` 等；`truncated_by_budget` 在有省略或预算缩放截断时为 `true`（JSONL header/summary 同）。`jsonl` 逐行为 header/message/summary JSON。
 
-`yomi session search <QUERY> [-s <ID>] [-d <DIR>] [--origin <O>]... [--parent <ID>] [--limit <N>] [--snippets <K>] [--verbose] [--format <text|json>|--json]`
-
-- `<QUERY>`：非空白子串（大小写不敏感）。`-s <ID>` 只可与 `-d` 组合，与 `--origin`/`--parent` 同传 exit 2。省略 `-s` 且无元数据过滤时搜 `sessions/` 下全部 `*.jsonl`（含子代理与未入库文件）；给了 `-d`/`--origin`/`--parent` 时搜满足条件的入库会话 JSONL。`--limit` 默认 10（1..=100）个会话，`--snippets` 默认每会话 3（1..=50）条片段。坏行（撕裂写/非法 UTF-8）跳过不使整个会话失败。
-- 匹配字段与 `cat` 文本模式实际渲染的字段一致（与 `cat --grep` 共用同一匹配函数）：正文文本（含图片路径占位）、`thinking`（仅 `--verbose`）、工具消息的 `tool_name`/`args`/`result` 以及 assistant 未应答调用（`pending`）的 `name`/`args`/`subagent_session_id` 值（工具与 pending 字段需选中 `tool` 种类：`cat` 传 `--tools` 或 `--role tool`，`search` 恒纳入）。不搜 `call_id`、`parent_tool_id`、`subagent_description` 等其他元数据键（文本不显示）；单字段只查前 64 KiB；不含 base64 与 signature。匹配对 ASCII 大小写不敏感，非 ASCII 按逐字符小写折叠（如 `Äpfel` 匹配 `äpfel`）。
-- 计数与片段：一条逻辑消息（一个 `seq`）任一字段命中计 1 次 `matches`；片段取第一个命中字段前后各约 60 字符（压平空白），按 `seq` 升序取前 K 条、不去重。命中会话按 `active_at`（mtime，回退 `updated_at`）降序、并列按 id 降序排。
-- 元数据与降级：有 `-d`/`--origin`/`--parent` 时库不可读或查询失败 exit 1（不退化为假 0 命中）；无这些条件时库不可读降级纯文件模式（`title=null`、`origin="unknown"`）。`-s` 会话不存在 exit 1（不打印 `No matches`）。
-- 文本：每会话标题行（id、`active <MM-DD HH:MM>`、`origin`、`matches=M (showing K)`、`title=...`）加片段行 `#<seq>  [<kind 或 tool 名>]  <片段>`，然后 `summary candidate_logs=<预筛前候选文件数> matched_sessions=<命中会话总数> returned_sessions=<返回会话数> truncated_by_budget=<bool>`，最后一行是纯命令 `yomi session cat <id> --around <seq> --context 3 --tools [--verbose] [--grep <查询词>]`（`--grep` 规则：查询 ≤200 字节且无控制字符时完整带上，用单引号 shell 安全转义，中文/空格/引号均保留；超长或含控制字符时改带首个控制字符前、≤80 字节的非空前缀；纯控制字符等极端情况才省略 `--grep`。0 命中时无命令行，只输出 `No matches for ... (candidate_logs=...).` 与 `summary ...`）。输出封顶 14,000 字节。
-- 末行命令只回读**第一个**返回会话的**首个**片段附近（`--around <seq> --context 3`）；要看其他返回会话或同会话其他片段，按片段行的 `#<seq>` 自行执行 `yomi session cat <id> --around <seq> --context 3 --tools --grep '<词>'`。
-- JSON：`{"query","candidate_logs","matched_sessions","returned_sessions","truncated_by_budget","sessions":[{"session_id","title","origin","active_at","matches","snippets":[{"seq","kind","tool_name","snippet"}]}]}`（非工具消息 `tool_name=null`）。
-
-## `session cat`（本地只读，无 daemon）
-
-`yomi session cat [SESSION_ID] [-d <DIR>] [--tools] [--verbose] [--tail <N> | --from <F> [--to <T>] | --around <S> [--context <K>]] [--role <KIND>]... [--grep <TEXT>] [--max-bytes <B>] [--item-bytes <I>] [--format <text|json|jsonl>|--json]`
-
-- 窗口（`--tail`/`--from`/`--around` 互斥，默认 `--tail 30`）：`--tail N` 末 N 条（N≥1，从新到旧试装）；`--from F [--to T]` 从 F 到 T（`--to` 需配 `--from`，T 默认 `total`，F>T exit 2，从旧到新试装）；`--around S [--context K]` 中心 S 前后各 K 条（K 默认 3，取值 ≥0 整数，`--context` 需配 `--around`，先试装锚点再左右交替）。窗口超出 `1..=total` 时 0 条、exit 0。
-- 种类：未传 `--role` 默认 `{user,steer,interrupted,assistant}`，`--tools` 加入 `tool`；传了 `--role`（`user|steer|interrupted|assistant|tool`，可重复）严格按集合（`--role tool` 不必加 `--tools`）。assistant 未拿到 `Tool` 结果的调用以 `pending` 挂在所属 assistant 段（选中集合含 `tool` 时渲染与匹配，不占 `seq`；只把 `Role::Tool` 结果算作已应答）。`--verbose` 纳入 `thinking` 匹配与渲染。`--role` 重复传同一值自动去重。
-- `--grep <TEXT>`：非空白子串，只保留命中消息（匹配字段与大小写折叠规则同 `search`，见上节）。超上限字段在命中 `--grep` 且上限 ≥ 命中词字节数时围绕首次命中截取并完整保留命中词（前后有余量时加 `...[+NB]...` 标记）；超上限但未命中 `--grep` 时头 60% 尾 40% 截断（`cap` 放不下标记时纯取头部）；上限放不下命中词时从命中起点截取 `cap` 字节；未超上限原样输出。
-- 预算：`--max-bytes` 默认 12,000（0 不限，其余须 ≥2000），严格保证完整输出 ≤ B（JSON 永远闭合；若 `session_id`/`title` 异常长导致常规信封放不下，回退精简信封：缩短 `session_id`、省略 `title` 与补读命令行）；`--item-bytes` 默认 2,000（`text`/`result` 上限，0 不限，其余须 ≥100），`args` 上限 `min(I,500)`，`thinking` 上限 `min(I/2,800)`，`tool_name`/`call_id` 上限 `min(I,200)`，`pending` 每项 `meta` 最多 8 键（优先保留 `subagent_session_id`）、单值限 200B，被截断字段名记入 JSON `truncated`（`text`/`thinking`/`tool_name`/`args`/`result`/`call_id`/`pending_calls`）。超预算未装入的候选在文本里标 `[omitted seq a..b by max-bytes]`，尾行先写 `end shown=<k> matched=<m>`（有省略时附 ` omitted=<a>..<b>[, ...]`），随后 1～2 行纯 `yomi session cat ... --from <lo> --to <hi> ...` 命令：1 段带原 `--tools`/`--verbose`/去重后 `--role`/按上述规则生成的 `--grep`/非默认预算参数，重放原过滤条件；2 段精简只带 `--from`/`--to` 与 `--tools`，仅按区间翻页（可能混入被原过滤排除的消息）。无省略时末行就是 `end shown=<k> matched=<m>`；空结果首行含 `matched=0 shown=0`、正文一行原因、末行 `end shown=0 matched=0`（极端长 id 回退精简信封时亦无补读命令行）。
-- `--format json` 信封：`session_id,title,total,window{kind,start,end,anchor,context},matched,shown,omitted_ranges,unparsed_lines,truncated_by_budget,content_bytes,jsonl_bytes,max_bytes,messages`。`messages` 元素必有 `seq,kind,ts,text`（tool 的 `text` 恒为 `""`），按需有 `thinking`、`tool:{name,call_id,args,result,is_error}`、`pending_calls:[{call_id,name,args,meta?}]`、`truncated`（`thinking` 截断后为空则不输出）。`omitted_ranges` 是未装入候选的 `seq` 区间列表（0～2 段），用 `--from lo --to hi` 重放可取回。
-- `--format jsonl`：首行 `{"type":"header",...信封除 messages 外字段...}`，中间每条 `{"type":"message",...单条字段...}`，末行 `{"type":"summary","shown","omitted_ranges","truncated_by_budget","content_bytes"}`；每行都是完整 JSON。
-
-## 控制面与旁问（需要 daemon 在线）
-
-下列命令接受 `-s/--session <id>`（省略时取目录最近会话指针），底层经 daemon RPC，参数与旧版一致：
+## 控制面命令（需 daemon 在线；-s 省略时取目录指针）
 
 | 命令 | 说明与退出码 |
 |---|---|
-| `session send <消息> [-s <id>] [--steer]` | 默认排队成新消息（空闲立即起新轮，运行中排在当前轮后）；`--steer` 在下一步模型调用前注入当前轮（不打断执行中的工具，空闲同样起新轮） |
-| `session wait [-s <id>] [--interval <秒>] [--timeout <秒>]` | 轮询至静默（`phase=idle`、无 running 子 agent、无后台 shell）。静默 exit 0；超时 exit 3（`--timeout` 默认不限时，`--interval` 默认 10 秒）；未连通前失败 exit 2（无目录指针、daemon 不在或首查失败）；连通后会话被删 exit 4。静默不含 pending 邮箱 |
+| `session send <消息>... [-s <id>] [--steer]` | 空闲立即起新轮，忙时排队；`--steer` 在下一步模型调用前注入当前轮（不打断执行中工具） |
+| `session wait [-s <id>] [--timeout <秒>]` | 轮询至静默（`idle`、无 running 子 agent 与后台 shell，不含 pending 邮箱；首次静默 1s 后复检）：0 静默；3 超时（默认不限时）；2 会话解析失败（含无指针）、未连通 daemon 或首次查询失败（含会话 ID 不存在）；4 曾查询成功后确认会话被删（期间其它探测故障按忙继续等） |
 | `session cancel [-s <id>]` | 停 agent loop，会话保留 |
-| `session ctx [-s <id>] [值\|reset]` | 查/改上下文窗口覆盖（`512k`、`1m` 等，`reset` 恢复模型默认） |
-| `session mailbox` / `mailbox-remove <mbx_>` / `mailbox-clear [--steer\|--queue]` | 查看、撤回、清空 pending 邮箱（不杀 run） |
-| `session btw <问题>... [-s <id>]` | 旁问：按当前历史快照发一轮无工具请求，只输出到终端、不落会话记录，agent 运行中可用。省略问题从 stdin 读；默认答案 ≤10 行；用目标会话模型与整段模型可见历史（长会话单次输入开销大，已压缩会话只有摘要）；需 daemon 在线 |
+| `session ctx [-s <id>] [值\|reset]` | 查/改上下文窗口覆盖 |
+| `session mailbox [-s <id>]` / `mailbox-remove <ITEM_ID>` / `mailbox-clear [--steer\|--queue]` | 查看、按 id 撤回（id 先由 `session mailbox` 查得）、清空 pending 邮箱 |
+| `session btw <问题>... [-s <id>]` | 用目标会话模型与整段模型可见历史跑单轮旁问（不执行工具但保留工具声明，不落盘；提示词默认 ≤10 行非硬截断，长会话输入开销大，压缩会话只有摘要；问题省略时读 stdin） |
 
-- 新建/驱动群话题与空会话：`yomi channel new-thread --chat <oc_> --text <任务>` 返回 `session_id`/`thread_url`，可接 `session send --steer`/`session wait`；`yomi rpc create_session '{}'` 新建空会话（可选 `working_dir`/`model_key`/`auto_approve_level`）。
-- 群观察模式：`yomi rpc set_channel_watch '{"chat_id":"oc_…","on":true}'`（普通消息与表情镜像进观察者会话，返回 `{on, session_id}`；`on` 省略则查询）；`system_prompt` 可用 `{% if is_watch_mode %}` 分支，`yomi rpc preview_system_prompt '{"chat_id":"oc_…"}'` 预览（见 `yomi doc config`）。
-- 运行态走 `yomi rpc`：`get_session '{"session_id":"sess_…"}'` 看 `phase`；`list_running_sessions` 看在跑会话（后台 shell 在 `background_shells` 字段）；`list_subagents '{"parent_session_id":"sess_…"}'` 看直接子 agent。
-- checkpoint：`yomi rpc get_checkpoints '{"session_id":"sess_…"}'` 列该会话 checkpoint；回滚在 TUI `/rewind`。
-- 规则文件两层（spawn 时原文注入 system prompt，只在用户要求时改；ID 用 `/info` 查）：`<data_dir>/channels/rules/<chat_id>.md`（全群）、`<data_dir>/sessions/rules/<session_id>.md`（单会话）；IM `/rules` 查看生效规则。
-- `yomi rpc route_session '{"source":"<源>","key":"<键>"}'`：外部系统按 `(source, key)` get-or-create 会话，返回 `{"session_id":"sess_…","created":bool}`（`created:true` 仅本次新建，并发首调也只有一方为 `true`）。
-  - 映射经 `get_or_create_session`：有渠道存储时持久化、重启不丢；指向会话被删（手动或 `gc`）时弃旧映射自动建新会话；无渠道存储时退化为内存表（重启即失）。
-  - 经渠道存储新建的会话 `auto_approve_level` 为 `Dangerous`（内存回退为默认审批级），且无渠道绑定（headless）：`session send` 注入的内容会被无人值守执行，调用方须把关内容。
-  - 驱动用 `yomi session send/wait`；核对回执用 `session cat`/`session search`。适合一实体一会话，由 cron/hook 轮询到新事件后按键注入。
+## 运行态、路由 route_session、规则文件与 watch 模式
+
+- 运行态 RPC：`get_session`（`phase`）、`list_running_sessions`、`list_subagents`、`get_checkpoints`（回滚在 TUI `/rewind`）。新建会话：`channel new-thread --chat <oc_> --text <任务>` 或 `rpc create_session '{}'`。
+- 外部路由 `rpc route_session '{"source":"<源>","key":"<键>"}'`：按 `(source,key)` get-or-create 返回 `{session_id,created}`（有渠道存储时持久化、被删自动重建；无渠道存储为内存表）。渠道存储新建会话 `auto_approve_level=Dangerous` 且 headless 无渠道绑定，`session send` 内容会被无人值守执行，调用方须把关内容。
+- 规则文件（spawn 注入 system prompt，只在用户要求时改）：`<data_dir>/channels/rules/<chat_id>.md`、`<data_dir>/sessions/rules/<session_id>.md`。群观察模式：`rpc set_channel_watch '{"chat_id":"oc_…","on":true}'`（`on` 省略为查询），`system_prompt` 可用 `{% if is_watch_mode %}`（见 `yomi doc config`）。

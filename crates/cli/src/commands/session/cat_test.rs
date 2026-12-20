@@ -378,6 +378,7 @@ async fn corrupt_db_with_missing_jsonl_reports_db_error_not_session_not_found() 
             verbose: false,
             format: crate::commands::session::TextJsonFormat::Text,
             json: false,
+            include_self: false,
         },
     )
     .await
@@ -447,7 +448,11 @@ async fn cat_on_disk_control_char_filename_respects_budget() {
 #[tokio::test]
 async fn corrupt_db_with_existing_jsonl_still_reads_transcript() {
     let tmp = TempDir::new().unwrap();
-    std::fs::write(tmp.path().join("yomi.db"), b"not a sqlite database  ").unwrap();
+    std::fs::write(
+        tmp.path().join("yomi.db"),
+        b"not a sqlite database \x00\x01",
+    )
+    .unwrap();
     write_log(
         tmp.path(),
         "sess_jsonl_only",
@@ -458,4 +463,95 @@ async fn corrupt_db_with_existing_jsonl_still_reads_transcript() {
         .await
         .unwrap();
     assert!(out.contains("jsonl survives corrupt db"), "{out}");
+}
+
+#[tokio::test]
+async fn cat_db_open_failure_includes_underlying_reason_and_orphan_rules() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("yomi.db");
+    std::fs::write(
+        &db_path,
+        b"not a sqlite database header at all \x00\x01\x02\x03",
+    )
+    .unwrap();
+
+    if let Err(open_e) = kernel::storage::open_read_only_session_store(tmp.path()).await {
+        let cause = format!("{open_e:#}");
+        let a = args_from(&["yomi", "session", "cat", "sess_missing_jsonl"]);
+        let err = run_with(tmp.path(), "sess_missing_jsonl", WindowSpec::Tail(30), &a)
+            .await
+            .unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(!chain.contains("session not found"), "{chain}");
+        assert!(
+            chain.contains(&cause)
+                || cause
+                    .split(": ")
+                    .next()
+                    .is_some_and(|head| chain.contains(head) && chain.len() > 120),
+            "error must carry underlying open cause ({cause}), got: {chain}"
+        );
+    }
+
+    // Orphan JSONL with readable DB that has no row -> exit 0 and reads content.
+    let tmp2 = TempDir::new().unwrap();
+    let storage = kernel::storage::StorageSet::open(tmp2.path())
+        .await
+        .unwrap();
+    drop(storage);
+    write_log(
+        tmp2.path(),
+        "sess_orphan_only_jsonl",
+        &[Message::user("orphan_body_token")],
+    );
+    let ao = args_from(&["yomi", "session", "cat", "sess_orphan_only_jsonl"]);
+    let out = run_with(
+        tmp2.path(),
+        "sess_orphan_only_jsonl",
+        WindowSpec::Tail(30),
+        &ao,
+    )
+    .await
+    .unwrap();
+    assert!(out.contains("orphan_body_token"), "{out}");
+
+    // Neither file nor db row -> error names session and hints list/search.
+    let err_nf = run_with(
+        tmp2.path(),
+        "sess_definitely_absent",
+        WindowSpec::Tail(30),
+        &ao,
+    )
+    .await
+    .unwrap_err();
+    let m_nf = format!("{err_nf:#}");
+    assert!(
+        m_nf.contains("session not found: sess_definitely_absent"),
+        "{m_nf}"
+    );
+    assert!(m_nf.contains("session list"), "{m_nf}");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cat_unopenable_db_file_permission_includes_open_cause() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let storage = kernel::storage::StorageSet::open(tmp.path()).await.unwrap();
+    drop(storage);
+    let db = tmp.path().join("yomi.db");
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if let Err(open_e) = kernel::storage::open_read_only_session_store(tmp.path()).await {
+        let cause = format!("{open_e:#}");
+        let a = args_from(&["yomi", "session", "cat", "sess_perm_missing"]);
+        let err = run_with(tmp.path(), "sess_perm_missing", WindowSpec::Tail(30), &a)
+            .await
+            .unwrap_err();
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let chain = format!("{err:#}");
+        assert!(!chain.contains("session not found"), "{chain}");
+        assert!(chain.contains(&cause), "expected cause {cause} in {chain}");
+    } else {
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
 }

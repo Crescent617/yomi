@@ -17,6 +17,10 @@ pub mod send;
 pub mod transcript;
 pub mod wait;
 
+#[cfg(test)]
+#[path = "mod_test.rs"]
+mod tests;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum TextJsonFormat {
     Text,
@@ -30,17 +34,40 @@ pub enum OriginArg {
     Cron,
     Ext,
     Subagent,
+    /// No origin filter (includes subagents)
+    All,
 }
 
-impl From<OriginArg> for kernel::storage::SessionOrigin {
-    fn from(o: OriginArg) -> Self {
-        match o {
-            OriginArg::User => Self::User,
-            OriginArg::Channel => Self::Channel,
-            OriginArg::Cron => Self::Cron,
-            OriginArg::Ext => Self::Ext,
-            OriginArg::Subagent => Self::Subagent,
+impl OriginArg {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Channel => "channel",
+            Self::Cron => "cron",
+            Self::Ext => "ext",
+            Self::Subagent => "subagent",
+            Self::All => "all",
         }
+    }
+}
+
+pub(crate) fn origins_query(origins: &[OriginArg]) -> Option<Vec<kernel::storage::SessionOrigin>> {
+    use kernel::storage::SessionOrigin;
+    let mut out = Vec::with_capacity(origins.len());
+    for o in origins {
+        out.push(match o {
+            OriginArg::User => SessionOrigin::User,
+            OriginArg::Channel => SessionOrigin::Channel,
+            OriginArg::Cron => SessionOrigin::Cron,
+            OriginArg::Ext => SessionOrigin::Ext,
+            OriginArg::Subagent => SessionOrigin::Subagent,
+            OriginArg::All => return None,
+        });
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
     }
 }
 
@@ -50,6 +77,35 @@ pub(crate) fn non_blank(s: &str) -> std::result::Result<String, String> {
     } else {
         Ok(s.to_string())
     }
+}
+
+pub(crate) fn session_id_arg(s: &str) -> std::result::Result<String, String> {
+    non_blank(s)?;
+    if s.chars().any(char::is_control) {
+        Err("session id must not contain control characters".to_string())
+    } else {
+        Ok(s.to_string())
+    }
+}
+
+pub(crate) fn flatten_ws(s: &str) -> String {
+    let clean: String = s
+        .chars()
+        .filter(|c| !c.is_control() || c.is_whitespace())
+        .collect();
+    clean.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub(crate) fn head_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    if s.chars().count() <= max_chars {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
 }
 
 pub(crate) fn parse_max_bytes(s: &str) -> std::result::Result<usize, String> {
@@ -106,16 +162,41 @@ pub(crate) fn usage_err(msg: impl Into<String>) -> clap::Error {
     clap::Error::raw(clap::error::ErrorKind::InvalidValue, msg.into())
 }
 
-/// Resolve the working directory used to look up the last-session pointer.
 pub(crate) fn resolve_lookup_dir(global: &GlobalArgs) -> Result<PathBuf> {
     let raw = match &global.dir {
         Some(d) => d.clone(),
         None => std::env::current_dir()?,
     };
-    Ok(raw.canonicalize().unwrap_or(raw))
+    Ok(raw.canonicalize().unwrap_or_else(|_| lexical_abs(&raw)))
 }
 
-/// Resolve session ID from explicit arg or directory's last-session pointer (read-only).
+/// `cwd` must be absolute.
+pub(crate) fn lexical_abs_with(dir: &Path, cwd: &Path) -> PathBuf {
+    let base = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        cwd.join(dir)
+    };
+    let mut out = PathBuf::new();
+    for comp in base.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = out.pop();
+            }
+            c => out.push(c.as_os_str()),
+        }
+    }
+    out
+}
+
+fn lexical_abs(dir: &Path) -> PathBuf {
+    match std::env::current_dir() {
+        Ok(cwd) => lexical_abs_with(dir, &cwd),
+        Err(_) => dir.to_path_buf(),
+    }
+}
+
 pub async fn resolve_session_id(global: &GlobalArgs, session: Option<String>) -> Result<String> {
     if let Some(id) = session {
         return Ok(id);
@@ -134,27 +215,31 @@ pub(crate) async fn resolve_session_id_in(
         Some(id) => Ok(id),
         None => {
             let app_storage = crate::storage::AppStorage::new_read_only(data_dir);
-            let entry = app_storage.load_session(dir).await?.with_context(|| {
-                format!(
-                    "No recent session pointer for directory {}. Pass a session id (positional for `cat`, -s/--session for others) or run `yomi session list -d {}`",
-                    dir.display(),
-                    dir.display()
-                )
-            })?;
+            let entry = app_storage
+                .load_session(dir)
+                .await
+                .with_context(|| {
+                    format!("failed to load session pointer for directory {}", dir.display())
+                })?
+                .with_context(|| {
+                    format!(
+                        "No recent session pointer for directory {}. Pass a session id (positional for `cat`, -s/--session for others) or run `yomi session list -d {}`",
+                        dir.display(),
+                        dir.display()
+                    )
+                })?;
             Ok(entry.session_id)
         }
     }
 }
 
 /// Check session existence per contract; returns metadata if present in db.
-///
-/// When a read-only store handle is supplied, database query errors are surfaced (not
-/// misreported as "session not found") unless the JSONL transcript itself exists.
 pub(crate) async fn ensure_session_exists(
     data_dir: &Path,
     session_id: &str,
     jsonl_exists: bool,
     ro_store: Option<&dyn kernel::storage::SessionStore>,
+    open_err: Option<&str>,
 ) -> Result<Option<SessionInfo>> {
     let not_found = || {
         anyhow::anyhow!(
@@ -183,8 +268,12 @@ pub(crate) async fn ensure_session_exists(
             if !jsonl_exists {
                 let db_path = data_dir.join("yomi.db");
                 if db_path.is_file() {
+                    let cause = open_err
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!(": {s}"))
+                        .unwrap_or_default();
                     anyhow::bail!(
-                        "session database {} exists but cannot be opened read-only",
+                        "session database {} exists but cannot be opened read-only{cause}",
                         db_path.display()
                     );
                 }
@@ -195,9 +284,23 @@ pub(crate) async fn ensure_session_exists(
     }
 }
 
-/// Equivalent string forms of a directory filter: lexical component-normalized and
-/// canonicalized (when it exists on disk). Does not fail if the directory was deleted.
+/// String forms of a directory filter: original components, lexical absolute,
+/// and canonicalized (when present on disk). Never returns an empty vec.
 pub(crate) fn dir_match_variants(dir: &Path) -> Vec<String> {
+    match std::env::current_dir() {
+        Ok(cwd) => dir_match_variants_with(dir, &cwd),
+        Err(_) => {
+            let mut v = dir_match_variants_with(dir, Path::new(""));
+            if v.is_empty() {
+                v.push(".".to_string());
+            }
+            v
+        }
+    }
+}
+
+/// `cwd` must be absolute.
+pub(crate) fn dir_match_variants_with(dir: &Path, cwd: &Path) -> Vec<String> {
     fn push(out: &mut Vec<String>, p: &Path) {
         let s = p.to_string_lossy().to_string();
         if !s.is_empty() && !out.contains(&s) {
@@ -205,13 +308,18 @@ pub(crate) fn dir_match_variants(dir: &Path) -> Vec<String> {
         }
     }
     let mut out: Vec<String> = Vec::new();
-    let lexical: PathBuf = dir.components().collect();
-    push(&mut out, &lexical);
+    let comps: PathBuf = dir.components().collect();
+    push(&mut out, &comps);
+    let abs = lexical_abs_with(dir, cwd);
+    push(&mut out, &abs);
     if let Ok(canon) = dir.canonicalize() {
         push(&mut out, &canon);
     }
+    if let Ok(canon) = abs.canonicalize() {
+        push(&mut out, &canon);
+    }
     if out.is_empty() {
-        push(&mut out, dir);
+        push(&mut out, cwd);
     }
     out
 }

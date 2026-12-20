@@ -44,7 +44,7 @@ const TOPICS: &[Topic] = &[
     Topic {
         name: "sessions",
         aliases: &["session"],
-        summary: "会话：检索/查看/驱动（cat/search/send/ctx/btw/wait/mailbox/cancel）、运行态、规则文件、route_session 外部路由",
+        summary: "会话：检索回读（list/search/cat）、子代理追踪、驱动（btw/send/wait/cancel/ctx/mailbox）、运行态、规则文件与 route_session",
         content: include_str!("../../docs/sessions.md"),
     },
     Topic {

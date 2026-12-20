@@ -1,6 +1,14 @@
 use clap::Parser;
 use std::path::PathBuf;
 
+fn non_empty_dir(s: &str) -> std::result::Result<PathBuf, String> {
+    if s.is_empty() {
+        Err("directory must not be empty".to_string())
+    } else {
+        Ok(PathBuf::from(s))
+    }
+}
+
 /// Global arguments shared across all commands
 #[derive(Parser, Default)]
 pub struct GlobalArgs {
@@ -9,7 +17,7 @@ pub struct GlobalArgs {
     pub config: Option<PathBuf>,
 
     /// Working directory
-    #[arg(short, long, global = true, value_name = "DIR")]
+    #[arg(short, long, global = true, value_name = "DIR", value_parser = non_empty_dir)]
     pub dir: Option<PathBuf>,
 }
 

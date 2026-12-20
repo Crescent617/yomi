@@ -1005,3 +1005,215 @@ async fn test_query_non_ascii_title_and_multi_dir_and_glob_sub_prefix() {
         "GLOB 'sub_*' only excludes literal sub_ prefix"
     );
 }
+
+async fn query_ids(store: &SqliteSessionStore, q: &SessionQuery) -> Vec<String> {
+    let mut ids: Vec<String> = store
+        .query(q)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id.0.to_string())
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn sorted_ids(ids: &[&str]) -> Vec<String> {
+    let mut ids: Vec<String> = ids.iter().map(|s| (*s).to_string()).collect();
+    ids.sort();
+    ids
+}
+
+#[tokio::test]
+async fn test_query_origins_legacy_sub_prefix_and_glob_boundary() {
+    let store = create_test_store().await;
+    let fixtures = [
+        ("sess_origin_user", SessionOrigin::User, Some("/keep"), None),
+        (
+            "subX_no_underscore",
+            SessionOrigin::User,
+            Some("/keep"),
+            None,
+        ),
+        ("sess_origin_cron", SessionOrigin::Cron, Some("/keep"), None),
+        (
+            "sub_legacy_u",
+            SessionOrigin::User,
+            Some("/other"),
+            Some("sess_origin_user"),
+        ),
+        ("sub_legacy_c", SessionOrigin::Cron, Some("/other"), None),
+        ("sub_explicit", SessionOrigin::Subagent, Some("/keep"), None),
+    ];
+    for (id, origin, dir, parent) in fixtures {
+        store
+            .create(NewSession {
+                origin,
+                working_dir: dir.map(str::to_string),
+                parent_id: parent.map(|p| SessionId::from(p.to_string())),
+                ..NewSession::new(SessionId::from(id.to_string()))
+            })
+            .await
+            .unwrap();
+    }
+
+    let only_sub = query_ids(
+        &store,
+        &SessionQuery {
+            origins: Some(vec![SessionOrigin::Subagent]),
+            ..SessionQuery::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        only_sub,
+        sorted_ids(&["sub_explicit", "sub_legacy_u", "sub_legacy_c"])
+    );
+
+    let user_and_sub = query_ids(
+        &store,
+        &SessionQuery {
+            origins: Some(vec![SessionOrigin::User, SessionOrigin::Subagent]),
+            ..SessionQuery::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        user_and_sub,
+        sorted_ids(&[
+            "sess_origin_user",
+            "subX_no_underscore",
+            "sub_legacy_u",
+            "sub_legacy_c",
+            "sub_explicit",
+        ])
+    );
+
+    let non_sub = query_ids(
+        &store,
+        &SessionQuery {
+            origins: Some(vec![
+                SessionOrigin::User,
+                SessionOrigin::Channel,
+                SessionOrigin::Cron,
+                SessionOrigin::Ext,
+            ]),
+            ..SessionQuery::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        non_sub,
+        sorted_ids(&["sess_origin_user", "subX_no_underscore", "sess_origin_cron"])
+    );
+
+    // OR 必须带括号：不能越过 working_dir 过滤泄漏其它目录的 sub_ 行。
+    let sub_in_keep = query_ids(
+        &store,
+        &SessionQuery {
+            origins: Some(vec![SessionOrigin::Subagent]),
+            working_dir: Some(vec!["/keep".into()]),
+            ..SessionQuery::default()
+        },
+    )
+    .await;
+    assert_eq!(sub_in_keep, sorted_ids(&["sub_explicit"]));
+
+    let mixed_in_keep = query_ids(
+        &store,
+        &SessionQuery {
+            origins: Some(vec![SessionOrigin::User, SessionOrigin::Subagent]),
+            working_dir: Some(vec!["/keep".into()]),
+            ..SessionQuery::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        mixed_in_keep,
+        sorted_ids(&["sess_origin_user", "subX_no_underscore", "sub_explicit"])
+    );
+
+    let unfiltered = query_ids(&store, &SessionQuery::default()).await;
+    assert_eq!(
+        unfiltered,
+        sorted_ids(&[
+            "sess_origin_user",
+            "subX_no_underscore",
+            "sess_origin_cron",
+            "sub_legacy_u",
+            "sub_legacy_c",
+            "sub_explicit",
+        ])
+    );
+
+    let children = query_ids(
+        &store,
+        &SessionQuery {
+            parent_id: Some("sess_origin_user".into()),
+            ..SessionQuery::default()
+        },
+    )
+    .await;
+    assert_eq!(children, sorted_ids(&["sub_legacy_u"]));
+}
+
+#[tokio::test]
+async fn test_query_title_literal_spaces_and_like_escapes() {
+    let store = create_test_store().await;
+    let rows = [
+        ("sess_space_padded", " foo "),
+        ("sess_plain_foo", "foo"),
+        ("sess_three_sp", "a   b"),
+        ("sess_single_sp", "a b"),
+        ("sess_bs_inner", r"dir\file"),
+        ("sess_bs_decoy", "dirfile"),
+        ("sess_bs_double", r"a\\b"),
+        ("sess_bs_single", r"a\b"),
+        ("sess_bs_trailing", "end\\"),
+        ("sess_bs_trailing_decoy", "xxend%"),
+        ("sess_pct", "100%"),
+        ("sess_pct_decoy", "1000"),
+        ("sess_under", "进度_check"),
+        ("sess_under_decoy", "进度xcheck"),
+    ];
+    for (id, title) in rows {
+        let sid = SessionId::from(id.to_string());
+        store.create(NewSession::new(sid.clone())).await.unwrap();
+        store.update_title(&sid, title).await.unwrap();
+    }
+
+    for (needle, expected) in [
+        (" foo ", vec!["sess_space_padded"]),
+        (" FOO ", vec!["sess_space_padded"]),
+        ("foo", vec!["sess_plain_foo", "sess_space_padded"]),
+        ("   ", vec!["sess_three_sp"]),
+        (r"dir\file", vec!["sess_bs_inner"]),
+        (r"a\\b", vec!["sess_bs_double"]),
+        ("end\\", vec!["sess_bs_trailing"]),
+        ("100%", vec!["sess_pct"]),
+        ("进度_check", vec!["sess_under"]),
+    ] {
+        let got = query_ids(
+            &store,
+            &SessionQuery {
+                title_like: Some(needle.to_string()),
+                ..SessionQuery::default()
+            },
+        )
+        .await;
+        assert_eq!(got, sorted_ids(&expected), "title_like={needle:?}");
+    }
+
+    let all_ids = sorted_ids(&rows.map(|(id, _)| id));
+    assert_eq!(
+        query_ids(
+            &store,
+            &SessionQuery {
+                title_like: Some(String::new()),
+                ..SessionQuery::default()
+            },
+        )
+        .await,
+        all_ids
+    );
+}

@@ -22,8 +22,7 @@
 //!
 //! # 与 Claude Code 的已知差异（移植 hook 前必读）
 //!
-//! - 无 `transcript_path` 字段（yomi 消息在 sqlite；要历史用
-//!   `yomi session cat "$YOMI_SESSION_ID"`）
+//! - 无 `transcript_path` 字段（查历史用 `yomi session cat "$YOMI_SESSION_ID"`）
 //! - 超时阈值固定 30s（CC 默认 60s；超时先 SIGTERM 3s 宽限再 SIGKILL）：30–60s
 //!   慢 guard 在 CC 超时否决、在此 fail-open 放行——慢 hook 必须自行提速
 //! - 不支持 CC 的 stdout JSON 高级协议（`permissionDecision`）；stdout 丢弃

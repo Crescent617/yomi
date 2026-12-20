@@ -352,3 +352,98 @@ async fn list_budget_parent_20k_and_no_constant_zero_msgs_column() {
         "message_count is constant 0: {jout}"
     );
 }
+
+#[tokio::test]
+async fn list_origin_all_includes_subagents_and_channels() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("d");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir_s = dir.canonicalize().unwrap().to_string_lossy().to_string();
+
+    let storage = kernel::storage::StorageSet::open(tmp.path()).await.unwrap();
+    let store = storage.session_store();
+    let u = SessionId::from("sess_lu_user".to_string());
+    let sub = SessionId::from("sub_lu_child".to_string());
+    let ch = SessionId::from("sess_lu_chan".to_string());
+    store
+        .create(NewSession {
+            working_dir: Some(dir_s.clone()),
+            ..NewSession::new(u.clone())
+        })
+        .await
+        .unwrap();
+    store
+        .create(NewSession {
+            id: sub.clone(),
+            working_dir: Some(dir_s.clone()),
+            parent_id: Some(u.clone()),
+            origin: SessionOrigin::Subagent,
+            ..NewSession::new(sub.clone())
+        })
+        .await
+        .unwrap();
+    store
+        .create(NewSession {
+            working_dir: Some(dir_s.clone()),
+            origin: SessionOrigin::Channel,
+            ..NewSession::new(ch.clone())
+        })
+        .await
+        .unwrap();
+
+    let base = ListArgs {
+        query: None,
+        origin: vec![super::super::OriginArg::All],
+        parent: None,
+        sort: SortBy::Active,
+        limit: 30,
+        offset: 0,
+        format: super::super::TextJsonFormat::Text,
+        json: true,
+    };
+    let out = run_with(tmp.path(), Some(&dir), &base, false)
+        .await
+        .unwrap();
+    for sid in [u.as_str(), sub.as_str(), ch.as_str()] {
+        assert!(out.contains(sid), "expected {sid} in {out}");
+    }
+    assert!(out.contains("\"total_matched\":3"), "{out}");
+
+    let parsed = crate::Args::try_parse_from(["yomi", "session", "list", "--origin", "all"])
+        .expect("clap parses --origin all");
+    let Some(crate::Commands::Session(s)) = parsed.command else {
+        panic!("expected session")
+    };
+    let crate::SessionsCommands::List(l) = s.command else {
+        panic!("expected list")
+    };
+    assert_eq!(l.origin, vec![super::super::OriginArg::All]);
+}
+
+#[tokio::test]
+async fn describe_filters_caps_origin_repeats_and_list_budget_holds() {
+    let tmp = TempDir::new().unwrap();
+    let _storage = kernel::storage::StorageSet::open(tmp.path()).await.unwrap();
+    let args = ListArgs {
+        query: None,
+        origin: vec![OriginArg::User; 3_000],
+        parent: None,
+        sort: SortBy::Active,
+        limit: 30,
+        offset: 0,
+        format: super::super::TextJsonFormat::Text,
+        json: false,
+    };
+    let fd = describe_filters(&args, None);
+    assert!(
+        fd.len() < 1_000,
+        "filter_desc must be bounded: len={}",
+        fd.len()
+    );
+    let out = run_with(tmp.path(), None, &args, false).await.unwrap();
+    assert!(
+        out.len() <= 14_000,
+        "0-row list output must respect budget: {}",
+        out.len()
+    );
+}

@@ -106,7 +106,7 @@ enum SessionsCommands {
         /// Session ID (defaults to current directory's last session)
         #[arg(short, long)]
         session: Option<String>,
-        /// Inject into the current run (takes effect between turns) instead of queueing
+        /// Inject into the current run before its next model call (does not interrupt running tools) instead of queueing
         #[arg(long)]
         steer: bool,
     },
@@ -118,9 +118,14 @@ enum SessionsCommands {
         #[arg(short, long)]
         session: Option<String>,
     },
-    /// Full-text search across session histories (returns seq + cat command)
+    /// Search session histories (seq snippets + cat command; skips self by default)
     Search(commands::session::search::SearchArgs),
     /// Ask an ephemeral side question against a session's context (needs daemon)
+    ///
+    /// Uses the target session's model and full model-visible history in one single-turn
+    /// request that executes no tools (tool declarations kept for cache). Prompt asks for
+    /// <=10 lines (not hard-capped); long sessions cost input tokens; compressed sessions
+    /// only see the summary. Reads stdin when QUESTION is omitted.
     Btw(commands::session::btw::BtwArgs),
     /// Show, set, or reset the session's context-window override
     Ctx {

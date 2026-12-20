@@ -204,14 +204,14 @@ pub fn format_age(ts: DateTime<Utc>) -> String {
     }
 }
 
-/// CLI 会话元数据查询条件
+/// 会话元数据查询条件
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionQuery {
-    /// 标题子串（ASCII 忽略大小写，LIKE 通配符按字面处理）
+    /// 非空子串字面匹配（ASCII 忽略大小写，不 trim）；`None`/空串不过滤，CLI 拒绝空白
     pub title_like: Option<String>,
     /// 工作目录精确匹配（多值取 IN 并集，空 Some(vec![]) 返回空）
     pub working_dir: Option<Vec<String>>,
-    /// 来源过滤（None 不限含 subagent；Some([]) 返回空）
+    /// `None` 不限，`Some([])` 空集；非空列表含 Subagent 并入 `sub_` 前缀 id，不含则排除
     pub origins: Option<Vec<SessionOrigin>>,
     /// 父会话 id 过滤
     pub parent_id: Option<String>,
@@ -220,7 +220,7 @@ pub struct SessionQuery {
 /// Storage for session lifecycle and metadata
 #[async_trait]
 pub trait SessionStore: Send + Sync {
-    /// 按条件查询全部匹配会话元数据
+    /// 不保证返回顺序，由调用方排序
     async fn query(&self, q: &SessionQuery) -> Result<Vec<SessionInfo>>;
 
     /// Create a new session from the given input.

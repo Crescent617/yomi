@@ -1,11 +1,13 @@
 //! `yomi session search <QUERY>` — local full-text search over logical session items.
 
-use super::list::{flatten_ws, head_chars};
 use super::transcript::{
-    build_search_next_cmd, fold_lower, parse_bytes, snippet_for_field, transcript_path,
-    truncate_field, MsgKind, LIST_SEARCH_BUDGET,
+    build_search_next_cmd, fold_lower, is_case_invariant, parse_bytes, snippet_for_field,
+    transcript_path, truncate_field, MsgKind, LIST_SEARCH_BUDGET,
 };
-use super::{limit_100, limit_50, non_blank, usage_err, OriginArg, TextJsonFormat};
+use super::{
+    flatten_ws, head_chars, limit_100, limit_50, non_blank, session_id_arg, usage_err, OriginArg,
+    TextJsonFormat,
+};
 use crate::args::GlobalArgs;
 use anyhow::Result;
 use chrono::{DateTime, Local, Utc};
@@ -25,22 +27,26 @@ pub struct SearchArgs {
     pub query: String,
 
     /// Only search this session id (cannot combine with --origin/--parent)
-    #[arg(short, long, value_parser = non_blank, conflicts_with_all = ["origin", "parent"])]
+    #[arg(short, long, value_parser = session_id_arg, conflicts_with_all = ["origin", "parent"])]
     pub session: Option<String>,
 
-    /// Only sessions of these origins (repeatable)
+    /// Only sessions of these origins (repeatable; 'all' for no origin filter)
     #[arg(long, value_enum)]
     pub origin: Vec<OriginArg>,
+
+    /// Also include the current session (`$YOMI_SESSION_ID`); excluded by default in agent shells
+    #[arg(long)]
+    pub include_self: bool,
 
     /// Only sessions with this parent session id
     #[arg(long, value_parser = non_blank)]
     pub parent: Option<String>,
 
-    /// Max matching sessions to return
+    /// Max matching sessions to return (1..=100)
     #[arg(long, default_value = "10", value_parser = limit_100)]
     pub limit: usize,
 
-    /// Max snippets per session
+    /// Max snippets per session (1..=50)
     #[arg(long, default_value = "3", value_parser = limit_50)]
     pub snippets: usize,
 
@@ -85,7 +91,10 @@ struct PreparedHit {
 
 pub async fn run(global: &GlobalArgs, args: SearchArgs) -> Result<()> {
     let data_dir = crate::utils::data_dir(global)?;
-    match run_with(&data_dir, global.dir.as_deref(), &args).await {
+    let self_id = std::env::var(kernel::utils::env::YOMI_SESSION_ID)
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    match run_with_env(&data_dir, global.dir.as_deref(), &args, self_id.as_deref()).await {
         Ok(out) => {
             print!("{out}");
             std::io::stdout().flush()?;
@@ -96,47 +105,67 @@ pub async fn run(global: &GlobalArgs, args: SearchArgs) -> Result<()> {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn run_with(
     data_dir: &Path,
     dir: Option<&Path>,
     args: &SearchArgs,
 ) -> std::result::Result<String, SearchFail> {
+    run_with_env(data_dir, dir, args, None).await
+}
+
+pub(crate) async fn run_with_env(
+    data_dir: &Path,
+    dir: Option<&Path>,
+    args: &SearchArgs,
+    self_id: Option<&str>,
+) -> std::result::Result<String, SearchFail> {
     let needle_lower = fold_lower(&args.query);
     let dir_variants = dir.map(super::dir_match_variants);
-    let need_meta = dir_variants.is_some() || !args.origin.is_empty() || args.parent.is_some();
-    let ro_store = open_read_only_session_store(data_dir).await.ok();
+    let has_origin_filter = !args.origin.is_empty() && !args.origin.contains(&OriginArg::All);
+    let need_meta = dir_variants.is_some() || has_origin_filter || args.parent.is_some();
+    let (ro_store, open_err) = match open_read_only_session_store(data_dir).await {
+        Ok(s) => (Some(s), None),
+        Err(e) => (None, Some(format!("{e:#}"))),
+    };
+
+    if need_meta && ro_store.is_none() {
+        let cause = open_err
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(": {s}"))
+            .unwrap_or_default();
+        return Err(SearchFail::Runtime(anyhow::anyhow!(
+            "session database unavailable; cannot apply -d/--origin/--parent filters{cause}"
+        )));
+    }
 
     let mut meta_map: HashMap<String, SessionInfo> = HashMap::new();
     let mut filtered_ids: Option<Vec<String>> = None;
 
-    if need_meta {
-        let store = ro_store.as_deref().ok_or_else(|| {
-            SearchFail::Runtime(anyhow::anyhow!(
-                "session database unavailable; cannot apply -d/--origin/--parent filters"
-            ))
-        })?;
-        let q = SessionQuery {
-            title_like: None,
-            working_dir: dir_variants.clone(),
-            origins: if args.origin.is_empty() {
-                None
-            } else {
-                Some(args.origin.iter().copied().map(Into::into).collect())
-            },
-            parent_id: args.parent.clone(),
-        };
-        let rows = store.query(&q).await.map_err(|e| {
-            SearchFail::Runtime(anyhow::anyhow!("session metadata query failed: {e}"))
-        })?;
-        let ids = rows.iter().map(|r| r.id.0.to_string()).collect();
-        for r in rows {
-            meta_map.insert(r.id.0.to_string(), r);
-        }
-        filtered_ids = Some(ids);
-    } else if let Some(store) = &ro_store {
-        if let Ok(all) = store.query(&SessionQuery::default()).await {
-            for r in all {
+    if need_meta && args.session.is_none() {
+        if let Some(store) = ro_store.as_deref() {
+            let q = SessionQuery {
+                title_like: None,
+                working_dir: dir_variants.clone(),
+                origins: super::origins_query(&args.origin),
+                parent_id: args.parent.clone(),
+            };
+            let rows = store.query(&q).await.map_err(|e| {
+                SearchFail::Runtime(anyhow::anyhow!("session metadata query failed: {e}"))
+            })?;
+            let ids = rows.iter().map(|r| r.id.0.to_string()).collect();
+            for r in rows {
                 meta_map.insert(r.id.0.to_string(), r);
+            }
+            filtered_ids = Some(ids);
+        }
+    } else if args.session.is_none() {
+        if let Some(store) = &ro_store {
+            if let Ok(all) = store.query(&SessionQuery::default()).await {
+                for r in all {
+                    meta_map.insert(r.id.0.to_string(), r);
+                }
             }
         }
     }
@@ -146,14 +175,21 @@ pub(crate) async fn run_with(
     if let Some(sid) = &args.session {
         let p = transcript_path(data_dir, sid);
         let jsonl_exists = p.is_file();
-        let info = super::ensure_session_exists(data_dir, sid, jsonl_exists, ro_store.as_deref())
-            .await
-            .map_err(SearchFail::Runtime)?;
-        if let Some(i) = info {
-            meta_map.entry(sid.clone()).or_insert(i);
-        }
+        let info = super::ensure_session_exists(
+            data_dir,
+            sid,
+            jsonl_exists,
+            ro_store.as_deref(),
+            open_err.as_deref(),
+        )
+        .await
+        .map_err(SearchFail::Runtime)?;
         if let Some(variants) = &dir_variants {
-            if let Some(meta_wd) = meta_map.get(sid).and_then(|i| i.working_dir.as_deref()) {
+            if let Some(meta_wd) = info
+                .as_ref()
+                .and_then(|i| i.working_dir.as_deref())
+                .filter(|wd| !wd.is_empty())
+            {
                 if !variants.iter().any(|v| v == meta_wd) {
                     return Err(SearchFail::Usage(usage_err(format!(
                         "session {sid} working_dir ({meta_wd}) does not match -d ({})",
@@ -161,6 +197,9 @@ pub(crate) async fn run_with(
                     ))));
                 }
             }
+        }
+        if let Some(i) = info {
+            meta_map.insert(sid.clone(), i);
         }
         if jsonl_exists {
             candidate_paths.push(p);
@@ -178,6 +217,12 @@ pub(crate) async fn run_with(
             .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "jsonl"))
             .collect();
         candidate_paths.sort();
+    }
+
+    if args.session.is_none() && !args.include_self {
+        if let Some(self_sid) = self_id.filter(|s| !s.trim().is_empty()) {
+            candidate_paths.retain(|p| p.file_stem().and_then(|s| s.to_str()) != Some(self_sid));
+        }
     }
 
     let candidate_logs = candidate_paths.len();
@@ -200,14 +245,14 @@ pub(crate) async fn run_with(
                 }
             }
         }
-        let Ok(raw) = std::fs::read(path) else {
-            if args.session.is_some() {
-                return Err(SearchFail::Runtime(anyhow::anyhow!(
-                    "failed to read {}",
-                    path.display()
-                )));
+        let raw = match std::fs::read(path) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(SearchFail::Runtime(
+                    anyhow::Error::new(e).context(format!("failed to read {}", path.display())),
+                ));
             }
-            continue;
         };
         if !raw_may_contain(&raw, &args.query, &needle_lower) {
             continue;
@@ -478,13 +523,15 @@ fn build_search_output(
             }
             let _ = writeln!(out, "summary candidate_logs={candidate_logs} matched_sessions={matched_sessions} returned_sessions={returned} truncated_by_budget={truncated_by_budget}");
             if returned > 0 {
-                out.push_str(&build_search_next_cmd(
+                if let Some(cmd) = build_search_next_cmd(
                     &selected[0].session_id,
                     selected[0].first_seq,
                     verbose,
                     query,
-                ));
-                out.push('\n');
+                ) {
+                    out.push_str(&cmd);
+                    out.push('\n');
+                }
             }
             out
         }
@@ -493,19 +540,20 @@ fn build_search_output(
 
 /// `rg` prefilter returns basenames that may contain a decoded match; `None` means skip prefilter.
 ///
-/// Unions files matching `query` (`rg -iF`) with files containing a literal `\u` sequence
-/// (so `\uXXXX`-escaped ASCII characters are left for `parse_bytes` + `first_match_field`).
-/// Uses `--null` so unusual filenames (spaces/newlines) never corrupt path splitting.
+/// Unions files matching `query` (`rg -F`, with `-i` unless exact caseless) with files
+/// containing a literal `\u` sequence. Uses `--max-depth 1 --hidden --no-ignore --follow`
+/// to mirror non-recursive `read_dir` + `is_file()` candidates, and `--null` for safe splitting.
 fn rg_prefilter(
     sessions_dir: &Path,
     query: &str,
     candidate_count: usize,
     scoped_session: bool,
 ) -> Option<HashSet<String>> {
+    let exact_caseless = query_has_no_json_escape(query) && is_case_invariant(query);
     if candidate_count <= 64
         || scoped_session
-        || !query.is_ascii()
         || !query_has_no_json_escape(query)
+        || (!query.is_ascii() && !exact_caseless)
     {
         return None;
     }
@@ -521,6 +569,11 @@ fn rg_prefilter(
             "--no-config",
             "-F",
             "--no-messages",
+            "--max-depth",
+            "1",
+            "--hidden",
+            "--no-ignore",
+            "--follow",
             "--glob",
             "*.jsonl",
         ]);
@@ -546,7 +599,7 @@ fn rg_prefilter(
         }
         Some(set)
     };
-    let mut set = run_rg(query, true)?;
+    let mut set = run_rg(query, !exact_caseless)?;
     let u_files = run_rg(r"\u", false)?;
     set.extend(u_files);
     Some(set)
@@ -570,9 +623,12 @@ pub(crate) fn raw_may_contain(raw: &[u8], query: &str, needle_lower: &str) -> bo
     if !qb.is_empty() && qb.len() <= raw.len() && raw.windows(qb.len()).any(|w| w == qb) {
         return true;
     }
-    // External producers may encode non-ASCII characters as \uXXXX; conservatively scan.
+    // External producers may encode characters as \uXXXX; conservatively scan.
     if raw.windows(2).any(|w| w == b"\\u") {
         return true;
+    }
+    if is_case_invariant(query) {
+        return false;
     }
     if raw.is_ascii() {
         let nb = needle_lower.as_bytes();

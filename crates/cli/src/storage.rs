@@ -56,7 +56,7 @@ impl AppStorage {
         })
     }
 
-    /// Create an `AppStorage` handle that never creates directories on read
+    /// No dir creation
     pub fn new_read_only(base_dir: impl AsRef<Path>) -> Self {
         Self {
             base_dir: base_dir.as_ref().join(APP_DATA_DIR),
@@ -128,8 +128,11 @@ impl AppStorage {
             return Ok(None);
         }
 
-        let content = fs::read_to_string(&path).await?;
-        let entry: SessionEntry = serde_json::from_str(&content)?;
+        let content = fs::read_to_string(&path)
+            .await
+            .with_context(|| format!("failed to read session pointer {}", path.display()))?;
+        let entry: SessionEntry = serde_json::from_str(&content)
+            .with_context(|| format!("failed to parse session pointer {}", path.display()))?;
         Ok(Some(entry))
     }
 
