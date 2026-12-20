@@ -33,7 +33,8 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// `Reload` 专用超时：reload 的 channel reconcile 串行做探活
 /// （10s/channel）与停实例 await（5s/channel），多 channel + 平台故障
 /// 时可超通用 `RPC_TIMEOUT`——client 报超时但 daemon 持锁继续落定，
-/// 用户看到「失败」系统实际已生效。与 restart 轮询预算同档放宽。
+/// 用户看到「失败」系统实际已生效。预算取 `RELOAD_CLIENT_TIMEOUT`，
+/// 覆盖配置锁等待、两轮收敛与 MCP 热更最坏耗时。
 const RELOAD_TIMEOUT: Duration = crate::kernel::reload::RELOAD_CLIENT_TIMEOUT;
 /// Heartbeat interval in seconds.
 const HEARTBEAT_INTERVAL_SECS: u64 = 2;

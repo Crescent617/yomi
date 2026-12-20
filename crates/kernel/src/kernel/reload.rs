@@ -23,7 +23,8 @@ pub const RELOAD_RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// 的客户端预算也就形同虚设。
 pub const RELOAD_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// reload RPC 的客户端预算：最坏 = 等锁 + apply + 回滚两次收敛，再留余量。
+/// reload RPC 的客户端预算：最坏 = 等锁 + apply/回滚两轮收敛 + MCP 热更预算
+/// （`mcp` feature 开启时），再留余量。
 /// 客户端比服务端短会让 client 先报失败、daemon 还在锁里落定，所以两者的
 /// 关系用编译期断言钉住。
 pub const RELOAD_CLIENT_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(6);
@@ -55,7 +56,7 @@ impl Kernel {
     /// 从磁盘重读配置并应用（不整机重启）；`mcp` feature 下同时热更插件 MCP。
     ///
     /// 返回 `{ changed, applied }`：`applied` 是这次真正生效的段（MCP 配置变化时含 `"mcp"`）。
-    /// `config.toml` 解析/校验失败则不改动；插件 MCP 单包错误只记入该插件 `config_error`。
+    /// `config.toml` 解析/校验失败则不改动；插件 MCP 包级错误汇入全局 `config_error` 随 diff 应用，单台错误记在各 server `error`，均不阻塞 `config.toml`。
     pub async fn reload_config(&self) -> Result<serde_json::Value> {
         let store = self.config_store.clone();
         let _guard = tokio::time::timeout(RELOAD_LOCK_WAIT, store.reload_lock())

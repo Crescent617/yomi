@@ -36,7 +36,7 @@ KIMI_AGENT_API_KEY = "sk-..."
 
 ## 修改后如何生效
 
-改完配置文件，`yomi daemon reload` 让运行中的 daemon 重读并应用 `config.toml`（并同时热重载插件 `mcp.toml`，见 `docs/MCP.md` 或运行 `yomi doc mcp`），不必重启。按 `config.toml` 锁 → MCP 锁（各 ≤30 秒）顺序读取：`config.toml` 解析/校验失败则整次拒绝，两份运行配置都保持旧值，`last_error` 只记在内存里（`yomi daemon config` 可查），不改写文件；插件单包或单台 `config_error` 只隔离对应范围，不阻塞 `config.toml` 提交。
+改完配置文件，`yomi daemon reload` 让运行中的 daemon 重读并应用 `config.toml`（并同时热重载插件 `mcp.toml`，见 `docs/MCP.md` 或运行 `yomi doc mcp`），不必重启。按 `config.toml` 锁 → MCP 锁（各 ≤30 秒）顺序读取：除 `config.toml` 锁排队超时不记 `last_error` 外，解析/校验失败、命中资源类字段、MCP 等锁超时等失败均整次拒绝并把原因记内存 `last_error`（`yomi daemon config` 可查，不改写文件）；失败时 `config.toml` 内存快照与 MCP 旧连接保持旧值；插件包级与单台 `config_error` 只隔离对应范围，不阻塞 `config.toml` 提交。
 `config.toml` 字段只有两类：
 
 | 分类 | 字段 | reload 行为 |

@@ -1,5 +1,9 @@
 # Code Mode（程序式工具编排）评估与候选设计
 
+> 后续状态（2026-12-20）：yomi 已落地内置 MCP client 与延迟工具机制，`yomi mcp add`
+> 现为生成含 `mcp.toml` 的单服务器扩展包并安装（见 `docs/MCP.md`）。下文「kernel 现状：
+> 无 MCP 支持」「接法二 shim 安装器」等仅作 2026-09-30 决策史料保留，勿作现状依据。
+
 ## 背景
 
 2026-09-30 调研了 pi 的 codemode 与 DSH 的 PTC，并评估 yomi 是否需要、以及

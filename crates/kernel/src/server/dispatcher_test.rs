@@ -743,8 +743,8 @@ async fn test_config_get_set_share_store_path_when_file_missing() {
     shutdown.cancel();
 }
 
-/// review S1：reload 走独立长超时（默认 90s，同 restart 轮询预算
-/// 一档）——channel reconcile 的探活/stop 串行叠加可超通用 RPC
+/// review S1：reload 走独立长超时（RELOAD_CLIENT_TIMEOUT，覆盖配置锁、
+/// 两轮收敛与 MCP 热更）——channel reconcile 的探活/stop 串行叠加可超通用 RPC
 /// 超时（30s），通用超时会报「失败」而 daemon 持锁继续落定。
 /// 用 reload_lock 人为压住服务端 reload，验证 reload 的响应预算
 /// 来自自有字段而非通用超时。

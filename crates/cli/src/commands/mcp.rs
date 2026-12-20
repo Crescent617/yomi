@@ -27,9 +27,9 @@ pub enum McpCommands {
     },
     /// Create and install a minimal extension wrapping one MCP server
     Add {
-        /// Extension name ([a-z][a-z0-9-], <=32); single-server tools use it as namespace
+        /// Extension and server name ([a-z][a-z0-9-], <=32); tool namespace is mcp__<name>
         name: String,
-        /// Namespace summary for `tool_search` (defaults to "MCP server <name>")
+        /// Server summary for extension list and prompt namespace list (defaults to "MCP server <name>")
         #[arg(long)]
         description: Option<String>,
         /// Streamable HTTP MCP URL (omit to pass a stdio command after `--`)

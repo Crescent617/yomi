@@ -1,5 +1,8 @@
 # 设计文档：扩展包（extension packages）—— 安装与生命周期层
 
+> 现行用户契约以 `yomi doc ext-pkg` 与 `docs/MCP.md` 为准；本文保留设计动机与决策记录，
+> 步骤顺序等细节如有出入以后者为准。
+
 取代：无（新增层；不动 `ext.md` 外挂体系的任何运行时语义）。
 动机：pi 的扩展"丢进目录即生效、宿主接管生命周期"，yomi 的五套扩展
 机制（skill / 外挂 tool / hook / 卡片触发器 / snippet 预留）各自自洽但
@@ -91,14 +94,16 @@
 ```
 <源目录>/                      # git 仓库里的一个子目录
 ├── ext.toml                   # 唯一 manifest
+├── mcp.toml                   # 可选：MCP server 声明（见 docs/MCP.md）
 ├── snippets/*.md              # 可选：SP 片段（约定式，文件名排序）
 ├── prompts/dream.txt          # 可选：cron message_file 引用的素材文件
 ├── bin/<可执行文件>            # 可选：进 PATH 的命令（见「bin 与 PATH 层」）
 └── hooks/<point>/<entry>      # 可选：hook 条目（裸文件或 <名>/run 目录）
 ```
 
-`tools/`、`SKILL.md`（skill 资源）、`agents/`（模板）二期再加（2026-10-01
-hrli 拍板：v1 只支持 cron + hooks + snippets + bin）。
+v1 支持 cron + hooks + snippets + bin + `mcp.toml`（`mcp.toml` 于 2026-12 并入扩展包，
+install/remove 成功后自动热更 MCP）；`tools/`、`SKILL.md`（skill 资源）、`agents/`（模板）
+仍不挂载（`tools/` 等 2026-10-01 拍板二期再议）。
 
 ### ext.toml
 
@@ -128,6 +133,7 @@ message_file 同时给或都不给、schedule 无未来触发点（复用
 | 扩展 | `<name>`，全局唯一（extensions/ 槽位）；字母开头 `[a-z0-9-]` ≤32，install/remove 同规则校验 | `memory-system` |
 | cron job | `ext:<扩展名>:<条目名>`（全局唯一，cron 表 name 唯一约束兜底） | `ext:memory-system:dream` |
 | hook 挂载 | 保留包内条目名，与用户 hook 按字典序混排 | `hooks/pre_tool_use/50-guard` |
+| MCP server | 包内 1 台全局名为目录名，多台为 `<目录名>-<短名>`（工具命名见 `docs/MCP.md`） | `files` → `mcp__files__read` |
 | bin 挂载 | 保留包内文件名，进 `<data_dir>/bin/`（PATH 解析，无命名空间） | `bin/recall` |
 | snippet | 不命名空间化，按文件名排序拼接 | `snippets/memory.md` |
 

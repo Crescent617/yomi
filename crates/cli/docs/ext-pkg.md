@@ -27,7 +27,7 @@ yomi extension remove <名>
 └── hooks/<point>/<entry>   # 可选：裸文件或 <名>/run 目录
 ```
 
-子进程 PATH 已前置 `<data_dir>/bin`，cron/snippet 里直接写 bin 命令名；MCP `command` 不经 PATH 之外的相对包目录解析，包内程序写 `${EXT_DIR}/...`（`${EXT_DIR}` 展开为已装插件目录绝对路径）。
+子进程 PATH 已前置 `<data_dir>/bin`，cron/snippet 里直接写 bin 命令名；MCP `command` 不相对包目录解析（裸命令名走 PATH，含路径时按子进程工作目录解析），包内程序写 `${EXT_DIR}/...`（`${EXT_DIR}` 展开为已装插件目录绝对路径）。
 
 ### ext.toml
 
@@ -51,7 +51,7 @@ message_file = "prompts/dream.txt" # 与 message 恰好二选一；内容均 ≤
 
 ### mcp.toml
 
-可选：声明一个或多个 MCP server，安装与卸载后自动热更接入/移除，工具默认 `exposure = "deferred"`（经 `tool_search` 激活）。全局 server 名：包内 1 个为目录名（忽略短名；install 安装时目录名即扩展名），多个为 `<目录名>-<短名>`。字段、`${VAR}`/`${EXT_DIR}`、权限与 `tool_search` 见 `yomi doc mcp`。
+可选：声明一个或多个 MCP server，工具默认 `exposure = "deferred"`（经 `tool_search` 激活），安装/卸载与热更生命周期见下文 install 第 8 步与 `yomi doc mcp`。全局 server 名：包内 1 个为已装目录名（忽略短名；经 install 安装时即扩展名 `ext.name`），多个为 `<目录名>-<短名>`。字段、`${VAR}`/`${EXT_DIR}`、权限与 `tool_search` 见 `yomi doc mcp`。
 
 ```toml
 [servers.main]
@@ -59,26 +59,26 @@ command = "python3"
 args = ["${EXT_DIR}/server.py"]
 ```
 
-预校验（随 `ext.toml` 校验执行，失败即 `invalid package` 拒绝安装）：`mcp.toml` 须解析为常规文件（破损 symlink 或目录拒绝，安装复制时 symlink 物化为普通文件）、≤1MB、合法 TOML，`servers`/`mcp_servers`/`mcpServers` 三键恰好出现其一且为非空表（每项为表），顶层 `enabled` 若写须为 bool。单台字段错误（缺 `command`、坏 `url` 等）不在 install 硬拒，运行时记在该 server 的 `config_error`（`yomi mcp list` 查看），不影响其他 server。也可直接 `yomi mcp add <名> -- <cmd>` 生成单 server 最小包并安装。
+预校验（仅 install 在复制前执行，已装目录读取不跑；失败即拒绝安装、不动目标槽位与现有 MCP 连接，stdout 空、非零退出）：`mcp.toml` 须为跟随 symlink 后的常规文件（破损 symlink 或目录拒绝；合法 symlink 安装复制时物化为普通文件）、≤1 MiB、合法 UTF-8 TOML，`servers`/`mcp_servers`/`mcpServers` 三键恰好出现其一且为非空表（每项为表），顶层 `enabled` 若写须为 bool。单台字段错误（缺 `command`、坏 `url` 等）不在 install 硬拒，运行时记在该 server 的 `config_error`（`yomi mcp list` 查看），不影响其他 server。也可直接 `yomi mcp add <名> -- <cmd>`（或 `--url <URL>`）生成单 server 最小包并安装。
 
-注意：`mcp.toml` 不经 symlink 挂载（与 `hooks/`、`bin/` 不同），而是随包目录整体复制到 `<data_dir>/extensions/<名>/mcp.toml`；运行时直接扫该目录，不查 `ext.lock`（手放目录同样会被扫到）。`yomi extension list` 的 health 哈希包含 `mcp.toml`，手改已装 `mcp.toml` 会把 health 标为 `modified`（不影响运行，重跑 `install` 或 `yomi mcp reload` 收敛）。
+注意：`mcp.toml` 不经 symlink 挂载（与 `hooks/`、`bin/` 不同），而是随包目录整体复制到 `<data_dir>/extensions/<名>/mcp.toml`；运行时直接扫该目录，不查 `ext.lock`（手放目录同样会被扫到）。`mcp.toml` 计入 `yomi extension list` 的 health 哈希：手改已装 `mcp.toml` 不影响包归属与 `remove` 卸载，health 按哈希规则判定（普通 ≤1 MiB 常规文件改动标 `modified`、超 1 MiB 标 `oversized`、读取失败标 `unreadable`、目录哈希未变则仍为 `ok`，详见下文 health 表）。改后跑 `yomi mcp reload` 只更新运行配置、不改 health；恢复 health 须重跑 `install` 覆盖回源内容。
 
 ### init 安装钩子
 
 声明了则每次 install/refresh 在已装目录执行（cwd = 包目录，须幂等）；环境同 yomi 子进程（`YOMI_DATA_DIR`，PATH 前置 `<data_dir>/bin`，无 `YOMI_SESSION_ID`）。脚本放 `scripts/` 勿放 `bin/`（`bin/` 进所有子进程 PATH）。
 
-路径限 `[a-zA-Z0-9._/-]`、含 `/`（不能只写文件名走 PATH 查找）、≤1MB 且带执行位（缺执行位 shell 退出 126）。超时 120s 或非零退出 install 报错，修好重跑收敛。init 持注册表锁执行：脚本内勿调 `extension install/remove`（嵌套调用自锁至 120s 超时），期间其他扩展的 install/remove 也排队等待。
+路径限 `[a-zA-Z0-9._/-]`、含 `/`（不能只写文件名走 PATH 查找）、≤1 MiB 且带执行位（缺执行位 shell 退出 126）。超时 120s 或非零退出 install 报错，修好重跑收敛。init 持注册表锁执行：脚本内勿调 `extension install/remove`（嵌套调用自锁至 120s 超时），期间其他扩展的 install/remove 也排队等待。
 
 ## install 语义
 
 1. 拉取：GitHub `git clone --depth 1`（`@ref` 为 40 位 sha 时全量 clone + checkout），本地目录直接用；子目录源整仓 clone 只取子目录。clone 超时 3 分钟，落盘（含 `.git`）>512MB 或 >5 万文件即拒，失败不污染槽位。
-2. 复制与槽位：单文件 ≤1MB、总 ≤256MB、≤1 万文件（跳过 `.git`；包内 symlink 解析到常规文件则物化，其余丢弃），超限即拒。先复制到 `.<名>.tmp` 再 swap 到 `extensions/<名>`（中断留 `.tmp` 下次清理）。空槽直接装；槽位已占且 `ext.lock` 有同名条目则原位刷新（hash 相同也刷新）；否则拒绝覆盖（手放或无条目残留）。`ext.lock` 损坏时 install 拒绝写入。manifest 与 `mcp.toml` 校验失败即拒绝安装，不改动目标槽位目录与现有 MCP 连接。
+2. 复制与槽位：单文件 ≤1 MiB、总 ≤256MB、≤1 万文件（跳过 `.git`；包内 symlink 解析到常规文件则物化，其余丢弃），超限即拒。先复制到 `.<名>.tmp` 再 swap 到 `extensions/<名>`（中断留 `.tmp` 下次清理）。空槽直接装；槽位已占且 `ext.lock` 有同名条目则原位刷新（hash 相同也刷新）；否则拒绝覆盖（手放或无条目残留）。`ext.lock` 损坏时 install 拒绝写入。manifest 与 `mcp.toml` 预校验均在复制前完成（规则见上文）。
 3. 扫旧挂载：扫 `hooks/`、`bin/` 挂载树（不依赖旧名单），摘除文本目标精确指本包而新包未声明的 symlink（含中断残留）；指向不符不动。
 4. 挂载：空位建 symlink（目标为 `<data_dir>/extensions/<名>/<相对路径>` 直接拼接的文本），已指向本包则跳过；被占用列全部冲突整体拒绝（已建不回滚，重跑收敛）。`.` 开头条目跳过；`bin` 只挂扁平常规文件（子目录跳过并 warn），无执行位仅记 warn 仍挂载。
 5. init：按 `yomi doc ext-pkg init` 执行，失败整体报错。
 6. cron 收养：不存在才创建；已存在且消息、会话模板或 `precheck` 有变化时刷新这三项（消息读自已装目录；`precheck` 删则清空，被改成 shell job 也刷回包内消息），**不动** `schedule`/`max_runs`/`expires_at`（改时机用 `yomi cron update`）。`ext:<名>:` 归扩展。
 7. 注册表：包外 `<data_dir>/extensions/ext.lock`（唯一注册表，无 sqlite 表）原子重写 `[[extensions]]`，记 source/rev、blake3 hash、资源清单、安装时间；不改包内 `ext.toml`，包内同名 `ext.lock` 仅作普通文件不解析。安装/卸载共用进程级锁串行。
-8. MCP 热更：`mcp` feature 下 install/remove 拿到成功报告（`Ok`）后、返回前自动重扫 `<data_dir>/extensions/*/mcp.toml` 并 diff 应用（reload 失败仅记 warn，不回滚安装结果；若 install 在换目录后于挂载/init/cron 失败返回 `Err` 则不触发此步，重跑 install 或手动 `yomi mcp reload` 收敛）。重装时未变 server 不断连（stdio PID 不变）；包内删掉或改名的 server、以及 remove 的包会关闭连接并回收 stdio 进程树。
+8. MCP 热更（`mcp` feature 下）：install/remove 成功返回后自动重扫 `extensions/*/mcp.toml` 并 diff 应用（规则见 `yomi doc mcp`）。热更失败仅记告警、不回滚安装结果，命令仍成功退出；install 在换目录后于挂载/init/cron 阶段失败则不触发本步，重跑 `install` 或 `yomi mcp reload` 收敛。未变 server 不断连（stdio PID 不变），被删/改名的 server 与 remove 的包关闭连接并回收进程。
 
 复制完先写 provisional 条目（资源沿用旧记录、首装为空表），此后失败留下的目录/部分挂载/条目靠重跑 install 原位收敛（报错也会提示重跑 `install`）。
 
@@ -101,7 +101,7 @@ args = ["${EXT_DIR}/server.py"]
 | `modified` | 有条目但 hash 不符（手改过）；直接重跑 `install <来源>` 刷新即可，不必先 remove（避免清掉自定义 cron schedule） |
 | `foreign` | 目录在但无 lock 条目（手放/manifest 损坏/残留）；确认无用后删目录或换名 |
 | `unreadable` | 有条目但读文件失败致 hash 计算失败（非超限）；修权限后重跑 install 或 remove + install |
-| `oversized` | 有条目但单文件 >1MB、总 >256MB 或 >1 万文件，超出上限致 hash 拒绝计算；移走大文件（源仓超限先修源）后重跑 install |
+| `oversized` | 有条目但单文件 >1 MiB、总 >256MB 或 >1 万文件，超出上限致 hash 拒绝计算；移走大文件（源仓超限先修源）后重跑 install |
 
 snippet 规则：
 
