@@ -26,6 +26,9 @@ pub enum McpCommands {
         json: bool,
     },
     /// Create and install a minimal extension wrapping one MCP server
+    ///
+    /// Custom HTTP headers (e.g. Authorization) have no flag: after install, add [servers.main.headers]
+    /// to <data_dir>/extensions/<name>/mcp.toml and run `yomi mcp reload`.
     Add {
         /// Extension and server name ([a-z][a-z0-9-], <=32); tool namespace is mcp__<name>
         name: String,
