@@ -343,6 +343,14 @@ async fn receipt_failure_marks_completed_job_failed_but_not_active_or_clear() {
         Some("cron turn failed: delivery boom")
     );
 
+    // 之后手动重跑成功：成功回执把状态对称恢复回 completed、清掉错误，不改动计次与 next_run_at
+    store.set_last_error(&job.id, None).await.unwrap();
+    let recovered = store.get(&job.id).await.unwrap().unwrap();
+    assert_eq!(recovered.status, CronJobStatus::Completed);
+    assert_eq!(recovered.last_error, None);
+    assert_eq!(recovered.run_count, 1);
+    assert!(recovered.next_run_at.is_none());
+
     // active 周期任务失败只写 last_error，不改 active 状态（避免退出调度）
     let mut periodic = shell_job("periodic-msg");
     periodic.action = CronAction::SendMessage {
@@ -358,6 +366,35 @@ async fn receipt_failure_marks_completed_job_failed_but_not_active_or_clear() {
     assert_eq!(
         store.get(&periodic.id).await.unwrap().unwrap().status,
         CronJobStatus::Active
+    );
+}
+
+#[tokio::test]
+async fn success_receipt_does_not_complete_failed_jobs_below_max_runs() {
+    let store = test_store().await;
+    // 停机错过标记的 failed：run_count=0 < max_runs=1，清错但保持 failed
+    let mut missed = shell_job("missed-one-shot");
+    missed.max_runs = 1;
+    missed.run_count = 0;
+    missed.status = CronJobStatus::Failed;
+    missed.last_error = Some("missed one-shot schedule".into());
+    store.create(&missed).await.unwrap();
+
+    store.set_last_error(&missed.id, None).await.unwrap();
+    let after = store.get(&missed.id).await.unwrap().unwrap();
+    assert_eq!(after.status, CronJobStatus::Failed);
+    assert_eq!(after.last_error, None);
+
+    // 不限次数周期任务（max_runs=0）即使曾被标 failed 也不因回执成功被改成 completed
+    let mut periodic = shell_job("periodic-failed");
+    periodic.max_runs = 0;
+    periodic.run_count = 3;
+    periodic.status = CronJobStatus::Failed;
+    store.create(&periodic).await.unwrap();
+    store.set_last_error(&periodic.id, None).await.unwrap();
+    assert_eq!(
+        store.get(&periodic.id).await.unwrap().unwrap().status,
+        CronJobStatus::Failed
     );
 }
 

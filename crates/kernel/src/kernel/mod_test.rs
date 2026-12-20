@@ -3081,7 +3081,7 @@ async fn stopped_shell_notes_persist_per_session_as_interrupted_markers() {
     let sa_msgs = sa_msgs[1..].to_vec();
     let text = sa_msgs[0].text_content();
     assert!(
-        text.starts_with("[interrupted: daemon shutdown stopped 2 tracked background shell(s)"),
+        text.starts_with("[interrupted: daemon shutdown ended 2 tracked background shell(s)"),
         "{text}"
     );
     assert!(

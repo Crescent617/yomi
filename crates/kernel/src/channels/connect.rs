@@ -941,52 +941,34 @@ fn upsert_channel(text: &str, name: &str, new_block: &str) -> Result<(String, &'
         .and_then(|a| a.get(0))
         .ok_or_else(|| KernelError::Config("channel block missing [[channels]]".into()))?;
 
-    let mut action = "appended";
-    enum ChannelsShape {
-        Missing,
-        EmptyArray,
-        ArrayOfTables,
-        Other,
+    let item = doc
+        .as_table_mut()
+        .entry("channels")
+        .or_insert(toml_edit::Item::ArrayOfTables(
+            toml_edit::ArrayOfTables::new(),
+        ));
+    if item.is_array() && item.as_array().is_some_and(toml_edit::Array::is_empty) {
+        *item = toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new());
     }
-    let shape = match doc.as_table().get("channels") {
-        None => ChannelsShape::Missing,
-        Some(item) if item.as_array_of_tables().is_some() => ChannelsShape::ArrayOfTables,
-        Some(item) if item.as_array().is_some_and(toml_edit::Array::is_empty) => {
-            ChannelsShape::EmptyArray
-        }
-        Some(_) => ChannelsShape::Other,
+    let Some(arr) = item.as_array_of_tables_mut() else {
+        return Err(KernelError::Config(
+            "config 'channels' is not an array of tables".into(),
+        ));
     };
-
-    match shape {
-        ChannelsShape::ArrayOfTables => {
-            let arr = doc
-                .as_table_mut()
-                .get_mut("channels")
-                .and_then(toml_edit::Item::as_array_of_tables_mut)
-                .expect("checked above");
-            let pos = arr
-                .iter()
-                .position(|t| t.get("name").and_then(toml_edit::Item::as_str) == Some(name));
-            if let Some(idx) = pos {
-                let existing = arr.get_mut(idx).expect("index from position");
-                merge_channel_table(existing, new_table);
-                action = "replaced";
-            } else {
-                arr.push(new_table.clone());
-            }
+    let pos = arr
+        .iter()
+        .position(|t| t.get("name").and_then(toml_edit::Item::as_str) == Some(name));
+    let action = match pos {
+        Some(idx) => {
+            let existing = arr.get_mut(idx).expect("index from position");
+            merge_channel_table(existing, new_table);
+            "replaced"
         }
-        ChannelsShape::Missing | ChannelsShape::EmptyArray => {
-            let mut arr = toml_edit::ArrayOfTables::new();
+        None => {
             arr.push(new_table.clone());
-            doc.as_table_mut()
-                .insert("channels", toml_edit::Item::ArrayOfTables(arr));
+            "appended"
         }
-        ChannelsShape::Other => {
-            return Err(KernelError::Config(
-                "config 'channels' is not an array of tables".into(),
-            ));
-        }
-    }
+    };
     renumber_table_positions(&mut doc);
     Ok((doc.to_string(), action))
 }
@@ -1022,35 +1004,31 @@ fn merge_admin_users(existing: &mut toml_edit::Table, new_item: &toml_edit::Item
     }
 }
 
+/// `platform` 内只有 `PlatformConfig` 的凭据键（用户手配项都在 channel 顶层）：以本次下发的
+/// 平台字段为准——删掉新块未带的旧键（如微信重扫省略 `base_url` 时回落默认基址而非沿用旧值），
+/// 写入新键并保留已有行内注释；复用原表/内联表容器保留表头 decor 与内联形式。
 fn merge_platform_item(existing: &mut toml_edit::Table, new_item: &toml_edit::Item) {
     let Some(new_plat) = new_item.as_table_like() else {
         set_item_preserving_decor(existing, "platform", new_item);
         return;
     };
-    let new_type = new_plat.get("type").and_then(toml_edit::Item::as_str);
-    match existing
+    if let Some(old) = existing
         .get_mut("platform")
         .and_then(toml_edit::Item::as_table_like_mut)
     {
-        Some(plat) if plat.get("type").and_then(toml_edit::Item::as_str) == new_type => {
-            for (key, item) in new_plat.iter() {
-                set_item_preserving_decor(plat, key, item);
-            }
+        let stale: Vec<String> = old
+            .iter()
+            .map(|(k, _)| k.to_string())
+            .filter(|k| new_plat.get(k).is_none())
+            .collect();
+        for key in stale {
+            old.remove(&key);
         }
-        // 换平台类型：复用原表/内联表容器以保留表头 decor（与内联形式），只清掉旧平台键
-        Some(old) => {
-            old.clear();
-            for (key, item) in new_plat.iter() {
-                old.insert(key, item.clone());
-            }
+        for (key, item) in new_plat.iter() {
+            set_item_preserving_decor(old, key, item);
         }
-        None => {
-            let mut t = toml_edit::Table::new();
-            for (key, item) in new_plat.iter() {
-                t.insert(key, item.clone());
-            }
-            existing.insert("platform", toml_edit::Item::Table(t));
-        }
+    } else {
+        existing.insert("platform", new_item.clone());
     }
 }
 

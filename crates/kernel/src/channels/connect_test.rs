@@ -162,16 +162,19 @@ fn upsert_adding_platform_subtable_to_middle_channel_does_not_leak_into_next() {
 }
 
 #[test]
-fn upsert_inline_weixin_platform_preserves_base_url_and_account_id() {
-    // 手写内联 platform 的 weixin 通道：同类型合并须保留服务端下发的 base_url/account_id，
-    // 也不能把内联表改写成 [channels.platform] 导致与原内联键冲突。
-    let base = "[[channels]]\nname = \"weixin\"\nenabled = true\nplatform = { type = \"weixin\", bot_token = \"tok_old\", base_url = \"https://ilink.example.com\", account_id = \"bot1\" } # manual\n";
-    let new_block = "[[channels]]\nname = \"weixin\"\nenabled = true\n[channels.platform]\ntype = \"weixin\"\nbot_token = \"tok_new\"\n";
-    let (out, act) = upsert_channel(base, "weixin", new_block).unwrap();
+fn upsert_inline_weixin_platform_replaces_keys_without_stale_base_url() {
+    // 手写内联 platform：新块带新 base_url 时覆盖旧值并保持内联格式与行尾注释；
+    // 新块省略 base_url/account_id 时清掉旧值回落默认（不残留旧基址给新 token 用）。
+    let base = "[[channels]]\nname = \"weixin\"\nenabled = true\nplatform = { type = \"weixin\", bot_token = \"tok_old\", base_url = \"https://old.example.com\", account_id = \"old_bot\" } # manual\n";
+    let with_url = "[[channels]]\nname = \"weixin\"\nenabled = true\n[channels.platform]\ntype = \"weixin\"\nbot_token = \"tok_mid\"\nbase_url = \"https://new.example.com\"\naccount_id = \"mid_bot\"\n";
+    let (out, act) = upsert_channel(base, "weixin", with_url).unwrap();
     assert_eq!(act, "replaced");
     assert!(!out.contains("[channels.platform]"), "{out}");
+    assert!(
+        out.contains("# manual"),
+        "outer item trailing comment kept: {out}"
+    );
     let cfg: crate::config::Config = toml::from_str(&out).unwrap();
-    assert_eq!(cfg.channels.len(), 1);
     let crate::channels::PlatformConfig::Weixin {
         bot_token,
         base_url,
@@ -180,9 +183,33 @@ fn upsert_inline_weixin_platform_preserves_base_url_and_account_id() {
     else {
         panic!("expected weixin channel");
     };
+    assert_eq!(bot_token, "tok_mid");
+    assert_eq!(base_url.as_deref(), Some("https://new.example.com"));
+    assert_eq!(account_id.as_deref(), Some("mid_bot"));
+
+    let omit_optional = "[[channels]]\nname = \"weixin\"\nenabled = true\n[channels.platform]\ntype = \"weixin\"\nbot_token = \"tok_new\"\n";
+    let (out_omit, act_omit) = upsert_channel(base, "weixin", omit_optional).unwrap();
+    assert_eq!(act_omit, "replaced");
+    assert!(!out_omit.contains("[channels.platform]"), "{out_omit}");
+    let cfg_omit: crate::config::Config = toml::from_str(&out_omit).unwrap();
+    assert_eq!(cfg_omit.channels.len(), 1);
+    let crate::channels::PlatformConfig::Weixin {
+        bot_token,
+        base_url,
+        account_id,
+    } = &cfg_omit.channels[0].platform
+    else {
+        panic!("expected weixin channel");
+    };
     assert_eq!(bot_token, "tok_new");
-    assert_eq!(base_url.as_deref(), Some("https://ilink.example.com"));
-    assert_eq!(account_id.as_deref(), Some("bot1"));
+    assert!(
+        base_url.is_none(),
+        "omitted base_url must not reuse old value"
+    );
+    assert!(
+        account_id.is_none(),
+        "omitted account_id must not reuse old value"
+    );
 
     // 异类型替换内联 platform：清掉旧平台专属键且不产生孤立表
     let feishu_block = BLOCK.replace("feishu-bot", "weixin");
@@ -193,6 +220,17 @@ fn upsert_inline_weixin_platform_preserves_base_url_and_account_id() {
     };
     assert_eq!(app_id, "cli_a");
     assert!(!out2.contains("base_url"), "{out2}");
+}
+
+#[test]
+fn upsert_rejects_non_array_channels_field() {
+    for bad in ["channels = \"oops\"\n", "channels = [1, 2]\n"] {
+        let err = upsert_channel(bad, "feishu-bot", BLOCK).unwrap_err();
+        assert!(
+            err.to_string().contains("not an array of tables"),
+            "{bad} -> {err}"
+        );
+    }
 }
 
 #[test]

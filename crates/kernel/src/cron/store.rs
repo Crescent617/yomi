@@ -43,7 +43,9 @@ pub trait CronStore: Send + Sync {
     async fn record_execution_keeping_error(&self, id: &CronJobId) -> Result<(), CronError>;
     /// 只写 `last_error`（不动 `run_count`/`last_run_at`）——供异步回执
     /// 使用：SendMessage 入队即记一次执行，turn 的成败稍后由事件回写。
-    /// 若任务已达 `max_runs` 被标 `completed` 而本次回执失败，则改标 `failed`。
+    /// 若任务已达 `max_runs` 被标 `completed` 而本次回执失败，则改标 `failed`；
+    /// 反之成功回执（`None`）把已达 `max_runs` 且因回执失败转 `failed` 的任务对称
+    /// 恢复为 `completed`（`run_count` 未达 `max_runs` 的 `failed` 如停机错过不在此列）。
     async fn set_last_error(&self, id: &CronJobId, error: Option<String>) -> Result<(), CronError>;
     /// 记一次 precheck 跳过（写 `last_skipped_at`/`last_skip_reason`，不动 `run_count`/`last_error`）。
     async fn record_skip(&self, id: &CronJobId, reason: &str) -> Result<(), CronError>;
@@ -290,10 +292,15 @@ impl CronStore for SqliteCronStore {
         sqlx::query(
             r"UPDATE cron_jobs SET
                 last_error = ?,
-                status = CASE WHEN ? IS NOT NULL AND status = 'completed' THEN 'failed' ELSE status END,
+                status = CASE
+                    WHEN ? IS NOT NULL AND status = 'completed' THEN 'failed'
+                    WHEN ? IS NULL AND status = 'failed' AND max_runs > 0 AND run_count >= max_runs THEN 'completed'
+                    ELSE status
+                END,
                 updated_at = ?
             WHERE id = ?",
         )
+        .bind(error.as_ref())
         .bind(error.as_ref())
         .bind(error.as_ref())
         .bind(Utc::now().to_rfc3339())

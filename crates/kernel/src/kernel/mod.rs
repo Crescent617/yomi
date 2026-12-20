@@ -759,10 +759,10 @@ impl Kernel {
     /// 落盘写不被进程退出截断；只需"立即信号"的场景请直接取消
     /// `shutdown` token。
     pub async fn stop(&self) {
-        // 在取消任何 turn 之前先快照后台 shell：turn 取消会连带杀掉其后台命令并
-        // 触发 BgTaskGuard::drop 把任务移出 tracker（完成 steer 也随 bus 关闭丢失），
-        // 停机中途再取列表会漏掉这批「被 turn 取消连带终止」的任务。
-        let background_shells = self.agent_shared.background_tasks.shell_tasks();
+        // 留痕列表在取消任何 turn 之前快照：turn 取消会连带杀掉其后台命令并把任务
+        // 移出 tracker（完成 steer 也随 bus 关闭丢失），停机中途再取会漏掉这批。
+        // 真正发信号杀进程仍用第③步现取的存活列表，避免对已退出进程组重复发信号。
+        let shells_for_notes = self.agent_shared.background_tasks.shell_tasks();
         // ① 关入口。
         self.intake.cancel();
         // ② 排空在跑 run。
@@ -770,15 +770,16 @@ impl Kernel {
         // ③ 收掉仍登记的后台 shell：run 排空后它们不再有人等，daemon 退出
         // 会让句柄随 runtime 一起丢（只剩 kill_on_drop 收组长），必须显式
         // 按进程组收干净——否则后裔成孤儿、tracker 账目永远挂着。
-        if !background_shells.is_empty() {
+        let live_shells = self.agent_shared.background_tasks.shell_tasks();
+        if !live_shells.is_empty() {
             tracing::info!(
-                count = background_shells.len(),
+                count = live_shells.len(),
                 "terminating tracked background shells on shutdown"
             );
         }
         // 并发收：单个任务最坏要走满宽限期（3s），串行 N 个会把停机拖成
         // 3N 秒，而 release_daemon_guard 排在最后、重启进程在等锁。
-        terminate_shell_tasks(background_shells.clone()).await;
+        terminate_shell_tasks(live_shells).await;
         // run 排空后关闭 MCP 连接
         #[cfg(feature = "mcp")]
         self.mcp_manager.shutdown().await;
@@ -806,7 +807,7 @@ impl Kernel {
         // 全池排空之后再直写中断说明：池内所有 Append/Replace（含 turn 收尾快照、
         // [interrupted: daemon shutdown]）均已落盘，此后无任何 replace 会把它覆盖。
         if let Some(store) = self.agent_shared.message_store.as_deref() {
-            persist_stopped_shell_notes(store, background_shells).await;
+            persist_stopped_shell_notes(store, shells_for_notes).await;
         }
         self.input_bus.shutdown();
         if let Some(ref bus) = self.agent_shared.event_bus {
@@ -2817,7 +2818,7 @@ fn format_stopped_shell_note(tasks: &[crate::agent::BackgroundShellTask]) -> Str
         })
         .collect();
     format!(
-        "[interrupted: daemon shutdown stopped {} tracked background shell(s); check log for final output: {}]",
+        "[interrupted: daemon shutdown ended {} tracked background shell(s) that were running at shutdown; check log for final output: {}]",
         tasks.len(),
         items.join("; ")
     )
