@@ -204,10 +204,6 @@ impl CronTool {
             input.name = Some(name);
         }
         if let Some(schedule_str) = optional_str(args, "schedule") {
-            input.next_run_at = Some(
-                crate::cron::next_run_from_schedule(&schedule_str)
-                    .map_err(|e| KernelError::tool(e.to_string()))?,
-            );
             input.schedule = Some(schedule_str);
         }
         if let Some(status) = args["status"].as_str() {
@@ -449,6 +445,8 @@ fn job_summary(job: &crate::cron::CronJob) -> Value {
         "last_run_at": job.last_run_at,
         "run_count": job.run_count,
         "max_runs": job.max_runs,
+        "last_skipped_at": job.last_skipped_at,
+        "last_skip_reason": job.last_skip_reason,
         "action_preview": crate::utils::strs::truncate_with_suffix(
             preview,
             LIST_PREVIEW_MAX,
@@ -529,7 +527,9 @@ Job names are unique: create with an existing name returns that job unchanged (c
 send_message: omit session_id to start a fresh session per run (inherits creator's working dir/project; sessions are kept; model stays default); pass one to deliver into a fixed session. On update, a string rebinds, null switches to per-run. Job type cannot change after creation.
 update: status accepts only active/paused; other settings update directly; pass null to clear max_runs/expires_at/precheck ('' also clears precheck).
 Shell jobs self-retire by exiting 42 (scheduled runs only, not trigger).
-precheck: optional shell gate before each scheduled trigger; exit 0 proceeds, non-zero/60s timeout/error skips silently; manual trigger bypasses it."
+One-shot jobs (max_runs=1): after daemon downtime, a missed run late by <=15m fires once immediately; late by >15m is marked failed with reason (never silently pushed to next year). Date-pinned one-shots (day and month fixed, year not pinned) whose next fire is >45 days away are rejected on create and on any schedule/max_runs change or resume (including card resume); resuming a paused job recomputes next_run_at from now (does not fire runs missed while paused).
+send_message: counts run on enqueue; async turn failure writes last_error and flips an already-completed job to failed (no auto-retry).
+precheck: optional shell gate before each scheduled trigger; exit 0 proceeds, non-zero/60s timeout/error skips without running (not counted in run_count, last_error untouched; time and reason recorded in last_skipped_at/last_skip_reason); manual trigger bypasses it."
     }
 
     fn schema(&self) -> Value {
@@ -590,7 +590,7 @@ precheck: optional shell gate before each scheduled trigger; exit 0 proceeds, no
                 },
                 "max_runs": {
                     "type": ["integer", "null"],
-                    "description": "Stop after N runs (0 or omitted: unlimited; pass null or 0 on update to clear a limit)"
+                    "description": "Stop after N runs (0 or omitted: unlimited; pass null or 0 on update to clear a limit). 1 = one-shot (see tool desc for downtime misfire and 45-day rules)"
                 },
                 "expires_at": {
                     "type": ["string", "null"],
@@ -598,7 +598,7 @@ precheck: optional shell gate before each scheduled trigger; exit 0 proceeds, no
                 },
                 "precheck": {
                     "type": ["string", "null"],
-                    "description": "Sensor gate shell command before scheduled trigger (60s fixed timeout; cwd = job working_dir or session template cwd, else daemon cwd — use absolute paths): exit 0 proceeds (stdout trimmed and capped to 2048-byte budget, then appended to send_message text), non-zero/timeout/spawn error skips silently"
+                    "description": "Sensor gate shell command before scheduled trigger (60s fixed timeout; cwd = job working_dir or session template cwd, else daemon cwd — use absolute paths): exit 0 proceeds (stdout trimmed and capped to 2048-byte budget, then appended to send_message text), non-zero/timeout/spawn error skips without running (not counted in run_count; time and reason written to last_skipped_at/last_skip_reason)"
                 }
             }
         })

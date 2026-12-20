@@ -175,6 +175,7 @@ pub async fn list(_global: &GlobalArgs, status: Option<String>, limit: usize) ->
         "STATUS",
         "NEXT RUN",
         "LAST RUN",
+        "LAST SKIP",
         "RUNS",
         "LAST ERROR",
         "ACTION",
@@ -187,6 +188,10 @@ pub async fn list(_global: &GlobalArgs, status: Option<String>, limit: usize) ->
             .map_or_else(|| "-".to_string(), fmt_local);
         let last_run = job
             .last_run_at
+            .as_ref()
+            .map_or_else(|| "-".to_string(), fmt_local);
+        let last_skip = job
+            .last_skipped_at
             .as_ref()
             .map_or_else(|| "-".to_string(), fmt_local);
         let last_error = job
@@ -205,6 +210,7 @@ pub async fn list(_global: &GlobalArgs, status: Option<String>, limit: usize) ->
             job.status.as_str().to_string(),
             next_run,
             last_run,
+            last_skip,
             runs,
             last_error,
             {
@@ -264,7 +270,7 @@ pub async fn update(
                 max_runs,
                 expires_at,
                 precheck,
-                next_run_at: None,
+                ..Default::default()
             },
         )
         .await

@@ -906,6 +906,8 @@ async fn update_sessionless_legacy_job_captures_template_without_store() {
     let f = fixture(false, false).await;
     // 未绑定且缺模板的 job 只会来自旧版本或外部写入。
     let job = crate::cron::CronJob {
+        last_skipped_at: None,
+        last_skip_reason: None,
         id: CronJobId::new(),
         name: "legacy".to_string(),
         schedule: "0 9 * * *".to_string(),
@@ -1209,4 +1211,93 @@ async fn trigger_of_gated_job_bypasses_gate_and_says_so() {
         v["note"].as_str().unwrap().contains("bypass"),
         "gated trigger must note the bypass, got {v}"
     );
+}
+
+#[tokio::test]
+async fn one_shot_far_future_date_rejected_on_create_and_update() {
+    let f = fixture(true, true).await;
+    // 动态取 200 天后的本地月日时分，保证距现在远超 45 天且月日固定
+    let target = (chrono::Local::now() + chrono::Duration::days(200))
+        .format("%M %H %d %m *")
+        .to_string();
+
+    let create_err = exec(
+        &f.tool,
+        json!({
+            "action": "create",
+            "name": "far-one-shot",
+            "schedule": target,
+            "type": "shell",
+            "command": "true",
+            "max_runs": 1,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(create_err.to_string().contains("45 days"), "{create_err}");
+    assert!(f
+        .cron_store
+        .get_by_name("far-one-shot")
+        .await
+        .unwrap()
+        .is_none());
+
+    // 先建普通一次性班，再 update 改 schedule 为该远期日期 → 拒绝
+    let near = (chrono::Local::now() + chrono::Duration::hours(2))
+        .format("%M %H %d %m *")
+        .to_string();
+    exec(
+        &f.tool,
+        json!({"action": "create", "name": "near", "schedule": near, "type": "shell", "command": "true", "max_runs": 1}),
+    )
+    .await
+    .unwrap();
+    let near_id = f
+        .cron_store
+        .get_by_name("near")
+        .await
+        .unwrap()
+        .unwrap()
+        .id
+        .0
+        .to_string();
+    let upd_err = exec(
+        &f.tool,
+        json!({"action": "update", "id": near_id, "schedule": target}),
+    )
+    .await
+    .unwrap_err();
+    assert!(upd_err.to_string().contains("45 days"), "{upd_err}");
+
+    // 存量已落库的远期一次性任务（裸 create 落库绕过校验）：只改命令不触发排期校验；恢复 active 才触发。
+    let mut legacy = f.cron_store.get_by_name("near").await.unwrap().unwrap();
+    legacy.id = crate::cron::CronJobId::new();
+    legacy.name = "legacy-far".to_string();
+    legacy.schedule = target.clone();
+    legacy.status = crate::cron::CronJobStatus::Paused;
+    f.cron_store.create(&legacy).await.unwrap();
+    let legacy_id = legacy.id.0.to_string();
+    exec(
+        &f.tool,
+        json!({"action": "update", "id": legacy_id, "command": "echo hi"}),
+    )
+    .await
+    .expect("changing unrelated fields must not be blocked by legacy schedule");
+    let resume_err = exec(
+        &f.tool,
+        json!({"action": "update", "id": legacy_id, "status": "active"}),
+    )
+    .await
+    .unwrap_err();
+    assert!(resume_err.to_string().contains("45 days"), "{resume_err}");
+
+    // 7 字段显式年份的同日期一次性班放行
+    let far_t = chrono::Local::now() + chrono::Duration::days(200);
+    let target7 = format!("0 {} {}", far_t.format("%M %H %d %m *"), far_t.format("%Y"));
+    exec(
+        &f.tool,
+        json!({"action": "create", "name": "far-explicit-year", "schedule": target7, "type": "shell", "command": "true", "max_runs": 1}),
+    )
+    .await
+    .unwrap();
 }

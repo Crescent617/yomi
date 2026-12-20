@@ -8,7 +8,7 @@ use sqlx::sqlite::SqlitePool;
 use tracing::{info, warn};
 
 /// Current schema version - bump this when adding new migrations
-pub const CURRENT_SCHEMA_VERSION: i64 = 33;
+pub const CURRENT_SCHEMA_VERSION: i64 = 34;
 
 /// A single database migration (can contain multiple SQL statements)
 struct Migration {
@@ -457,6 +457,14 @@ const MIGRATIONS: &[Migration] = &[
         version: 33,
         name: "task_owner_session",
         sqls: &["ALTER TABLE tasks ADD COLUMN owner_session_id TEXT;"],
+    },
+    Migration {
+        version: 34,
+        name: "cron_precheck_skip_tracking",
+        sqls: &[
+            "ALTER TABLE cron_jobs ADD COLUMN last_skipped_at TEXT;",
+            "ALTER TABLE cron_jobs ADD COLUMN last_skip_reason TEXT;",
+        ],
     },
 ];
 

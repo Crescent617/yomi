@@ -7,6 +7,8 @@ use sqlx::sqlite::SqlitePoolOptions;
 
 fn make_job(name: &str, session_id: Option<&str>, status: CronJobStatus) -> CronJob {
     CronJob {
+        last_skipped_at: None,
+        last_skip_reason: None,
         id: CronJobId::new(),
         name: name.to_string(),
         schedule: "0 9 * * 1-5".to_string(),

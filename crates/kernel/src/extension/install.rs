@@ -455,7 +455,7 @@ async fn refresh_cron_content(
                 max_runs: None,
                 expires_at: None,
                 precheck: Some(input.precheck.clone().unwrap_or_default()),
-                next_run_at: None,
+                ..Default::default()
             },
         )
         .await

@@ -140,21 +140,20 @@ pub async fn run(global: &GlobalArgs) -> Result<()> {
             Err(e) => checks.push(check(Level::Warn, "channels", format!("query failed: {e}"))),
         }
 
-        match client.list_cron_jobs(None, 100).await {
-            Ok(jobs) => {
-                let active = jobs
-                    .iter()
-                    .filter(|j| j.status == kernel::cron::CronJobStatus::Active)
-                    .count();
-                let failed = jobs
-                    .iter()
-                    .filter(|j| j.status == kernel::cron::CronJobStatus::Failed)
-                    .count();
+        let active_q = client
+            .list_cron_jobs(Some(kernel::cron::CronJobStatus::Active), 1000)
+            .await;
+        let failed_q = client
+            .list_cron_jobs(Some(kernel::cron::CronJobStatus::Failed), 1000)
+            .await;
+        match (active_q, failed_q) {
+            (Ok(active_jobs), Ok(failed_jobs)) => {
+                let active = active_jobs.len();
+                let failed = failed_jobs.len();
                 // "下一次触发"只统计 active job——completed/paused 的
                 // next_run_at 是历史值，会误报 overdue。
-                let next = jobs
+                let next = active_jobs
                     .iter()
-                    .filter(|j| j.status == kernel::cron::CronJobStatus::Active)
                     .filter_map(|j| j.next_run_at)
                     .min()
                     .map_or_else(
@@ -175,7 +174,9 @@ pub async fn run(global: &GlobalArgs) -> Result<()> {
                     format!("{active} active, {failed} failed, {next}"),
                 ));
             }
-            Err(e) => checks.push(check(Level::Warn, "cron", format!("query failed: {e}"))),
+            (Err(e), _) | (_, Err(e)) => {
+                checks.push(check(Level::Warn, "cron", format!("query failed: {e}")));
+            }
         }
 
         // 扩展健康：modified/foreign/unreadable 只在 list 里可见，而装的

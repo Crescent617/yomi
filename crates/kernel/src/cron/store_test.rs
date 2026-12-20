@@ -2,6 +2,8 @@ use super::*;
 
 fn row(max_runs: Option<i64>, expires_at: Option<&str>) -> CronJobRow {
     CronJobRow {
+        last_skipped_at: None,
+        last_skip_reason: None,
         id: "cron_test".to_string(),
         name: "test".to_string(),
         schedule: "0 9 * * *".to_string(),
@@ -63,6 +65,8 @@ async fn test_store() -> SqliteCronStore {
 fn shell_job(name: &str) -> CronJob {
     let now = Utc::now();
     CronJob {
+        last_skipped_at: None,
+        last_skip_reason: None,
         id: CronJobId::new(),
         name: name.to_string(),
         schedule: "0 9 * * *".to_string(),
@@ -300,4 +304,219 @@ async fn set_last_error_writes_without_touching_run_stats() {
     let found = store.get(&job.id).await.unwrap().unwrap();
     assert_eq!(found.run_count, 3);
     assert_eq!(found.last_error.as_deref(), Some("shell failed"));
+}
+
+#[tokio::test]
+async fn receipt_failure_marks_completed_job_failed_but_not_active_or_clear() {
+    let store = test_store().await;
+    let mut job = shell_job("one-shot-msg");
+    job.max_runs = 1;
+    job.next_run_at = Some(Utc::now() + chrono::Duration::hours(1));
+    store.create(&job).await.unwrap();
+
+    // 入队即计次 + complete_job 标 completed（scheduler 路径经 store.update）
+    store.record_execution_keeping_error(&job.id).await.unwrap();
+    store
+        .update(
+            &job.id,
+            &UpdateCronJobInput {
+                status: Some(CronJobStatus::Completed),
+                clear_next_run_at: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let done = store.get(&job.id).await.unwrap().unwrap();
+    assert_eq!(done.status, CronJobStatus::Completed);
+    assert!(done.next_run_at.is_none(), "completed clears next_run_at");
+
+    // 异步失败回执晚到：completed → failed，写 last_error
+    store
+        .set_last_error(&job.id, Some("cron turn failed: delivery boom".into()))
+        .await
+        .unwrap();
+    let failed = store.get(&job.id).await.unwrap().unwrap();
+    assert_eq!(failed.status, CronJobStatus::Failed);
+    assert_eq!(
+        failed.last_error.as_deref(),
+        Some("cron turn failed: delivery boom")
+    );
+
+    // active 周期任务失败只写 last_error，不改 active 状态（避免退出调度）
+    let mut periodic = shell_job("periodic-msg");
+    periodic.action = CronAction::SendMessage {
+        session_id: None,
+        content: "hi".into(),
+        session_template: None,
+    };
+    store.create(&periodic).await.unwrap();
+    store
+        .set_last_error(&periodic.id, Some("cron turn failed".into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get(&periodic.id).await.unwrap().unwrap().status,
+        CronJobStatus::Active
+    );
+}
+
+#[tokio::test]
+async fn record_skip_persists_reason_without_touching_run_stats_or_status() {
+    let store = test_store().await;
+    let mut job = shell_job("gated");
+    job.precheck = Some("exit 1".into());
+    job.next_run_at = Some(Utc::now() + chrono::Duration::minutes(5));
+    store.create(&job).await.unwrap();
+    store.record_execution(&job.id, None).await.unwrap();
+
+    store
+        .record_skip(&job.id, "precheck exited with code Some(1): no new items")
+        .await
+        .unwrap();
+    let found = store.get(&job.id).await.unwrap().unwrap();
+    assert_eq!(found.run_count, 1, "skip does not increment run_count");
+    assert_eq!(found.status, CronJobStatus::Active);
+    assert_eq!(found.last_error, None, "skip does not write last_error");
+    assert!(found.last_skipped_at.is_some());
+    assert_eq!(
+        found.last_skip_reason.as_deref(),
+        Some("precheck exited with code Some(1): no new items")
+    );
+
+    // 后续真正执行也不被旧的 skip 字段干扰
+    store.record_execution(&job.id, None).await.unwrap();
+    let found = store.get(&job.id).await.unwrap().unwrap();
+    assert_eq!(found.run_count, 2);
+    assert!(found.last_skipped_at.is_some());
+}
+
+// ── update 收口的排期校验与 next_run_at 规则（所有入口共用） ───────────
+
+#[tokio::test]
+async fn update_resume_active_recomputes_past_next_run_at() {
+    let store = test_store().await;
+    let mut job = shell_job("paused-one-shot");
+    job.schedule = "0 9 * * *".into();
+    job.max_runs = 1;
+    job.status = CronJobStatus::Paused;
+    job.next_run_at = Some(Utc::now() - chrono::Duration::hours(3));
+    store.create(&job).await.unwrap();
+
+    let ok = store
+        .update(
+            &job.id,
+            &UpdateCronJobInput {
+                status: Some(CronJobStatus::Active),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(ok);
+    let after = store.get(&job.id).await.unwrap().unwrap();
+    assert_eq!(after.status, CronJobStatus::Active);
+    let next = after.next_run_at.expect("resume must set next_run_at");
+    assert!(
+        next > Utc::now(),
+        "resumed next_run_at must be in the future, got {next}"
+    );
+}
+
+#[tokio::test]
+async fn update_already_active_does_not_push_next_run_at() {
+    let store = test_store().await;
+    let mut job = shell_job("active-keep");
+    job.next_run_at = Some(Utc::now() + chrono::Duration::hours(5));
+    let original_next = job.next_run_at;
+    store.create(&job).await.unwrap();
+
+    store
+        .update(
+            &job.id,
+            &UpdateCronJobInput {
+                name: Some("renamed".to_string()),
+                status: Some(CronJobStatus::Active),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let after = store.get(&job.id).await.unwrap().unwrap();
+    assert_eq!(after.name, "renamed");
+    assert_eq!(after.next_run_at, original_next);
+}
+
+#[tokio::test]
+async fn update_schedule_change_recomputes_next_run_at_when_not_given() {
+    let store = test_store().await;
+    let mut job = shell_job("change-sched");
+    job.next_run_at = Some(Utc::now() + chrono::Duration::days(2));
+    store.create(&job).await.unwrap();
+
+    store
+        .update(
+            &job.id,
+            &UpdateCronJobInput {
+                schedule: Some("0 10 * * *".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let after = store.get(&job.id).await.unwrap().unwrap();
+    assert_eq!(after.schedule, "0 10 * * *");
+    let next = after.next_run_at.unwrap();
+    assert!(next > Utc::now() && next != job.next_run_at.unwrap());
+}
+
+#[tokio::test]
+async fn update_resume_rejects_far_one_shot_even_when_caller_bypasses_tool() {
+    let store = test_store().await;
+    // 存量脏数据：模拟历史上被静默推到明年的固定日期一次性班（裸 create 落库，绕过 create_cron_job 校验）
+    let far = (chrono::Local::now() + chrono::Duration::days(200))
+        .format("%M %H %d %m *")
+        .to_string();
+    let mut job = shell_job("legacy-far");
+    job.schedule = far;
+    job.max_runs = 1;
+    job.status = CronJobStatus::Paused;
+    store.create(&job).await.unwrap();
+
+    // 直接 store.update(status=Active)，与卡片 cron_resume 完全同形
+    let err = store
+        .update(
+            &job.id,
+            &UpdateCronJobInput {
+                status: Some(CronJobStatus::Active),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("45 days"), "{err}");
+    let after = store.get(&job.id).await.unwrap().unwrap();
+    assert_eq!(
+        after.status,
+        CronJobStatus::Paused,
+        "rejected resume must not change status"
+    );
+}
+
+#[tokio::test]
+async fn update_missing_job_with_schedule_still_returns_false() {
+    let store = test_store().await;
+    let missing = CronJobId::new();
+    let ok = store
+        .update(
+            &missing,
+            &UpdateCronJobInput {
+                schedule: Some("0 10 * * *".to_string()),
+                status: Some(CronJobStatus::Active),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!ok);
 }

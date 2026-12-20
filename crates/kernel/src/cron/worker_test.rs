@@ -13,6 +13,7 @@ struct MockStore {
     jobs: Mutex<HashMap<String, CronJob>>,
     records: Mutex<Vec<Option<String>>>,
     updates: Mutex<Vec<UpdateCronJobInput>>,
+    skips: Mutex<Vec<(String, String)>>,
 }
 
 #[async_trait::async_trait]
@@ -93,6 +94,14 @@ impl CronStore for MockStore {
         Ok(())
     }
 
+    async fn record_skip(&self, id: &CronJobId, reason: &str) -> Result<(), CronError> {
+        self.skips
+            .lock()
+            .unwrap()
+            .push((id.0.to_string(), reason.to_string()));
+        Ok(())
+    }
+
     async fn record_execution_keeping_error(&self, id: &CronJobId) -> Result<(), CronError> {
         // 与 record_execution 相同的记账，但不写 last_error。
         if let Some(job) = self.jobs.lock().unwrap().get_mut(id.0.as_str()) {
@@ -110,10 +119,16 @@ impl MockStore {
     fn updates(&self) -> Vec<UpdateCronJobInput> {
         self.updates.lock().unwrap().clone()
     }
+
+    fn skips(&self) -> Vec<(String, String)> {
+        self.skips.lock().unwrap().clone()
+    }
 }
 
 fn make_job(id: &str) -> CronJob {
     CronJob {
+        last_skipped_at: None,
+        last_skip_reason: None,
         id: CronJobId::from(id.to_string()),
         name: "test".to_string(),
         schedule: "0 0 9 * * *".to_string(),
@@ -252,7 +267,8 @@ async fn gate_closed_skips_without_calling_executor() {
     let mut job = make_job("j-gate");
     job.precheck = Some("exit 1".to_string());
 
-    let r = CronWorker::execute_gated(&executor, &job, &std::env::temp_dir())
+    let store = Arc::new(MockStore::default());
+    let r = CronWorker::execute_gated(&executor, &job, &std::env::temp_dir(), store.as_ref())
         .await
         .unwrap();
 
@@ -261,6 +277,11 @@ async fn gate_closed_skips_without_calling_executor() {
         executor.calls.lock().unwrap().is_empty(),
         "gate closed must not run the action"
     );
+    let skips = store.skips();
+    assert_eq!(skips.len(), 1);
+    assert_eq!(skips[0].0, "j-gate");
+    assert!(skips[0].1.contains('1'), "skip reason kept: {}", skips[0].1);
+    assert!(store.records().is_empty(), "skip must not record execution");
 }
 
 #[tokio::test]
@@ -274,11 +295,13 @@ async fn gate_open_appends_sensor_stdout_to_message() {
         session_template: None,
     };
 
-    let r = CronWorker::execute_gated(&executor, &job, &std::env::temp_dir())
+    let store = Arc::new(MockStore::default());
+    let r = CronWorker::execute_gated(&executor, &job, &std::env::temp_dir(), store.as_ref())
         .await
         .unwrap();
 
     assert_eq!(r, CronActionOutcome::Done);
+    assert!(store.skips().is_empty());
     let calls = executor.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     let CronAction::SendMessage { content, .. } = &calls[0].action else {
@@ -294,11 +317,13 @@ async fn no_precheck_passes_through_unmodified() {
     let executor = MockExecutor::default();
     let job = make_job("j-plain");
 
-    let r = CronWorker::execute_gated(&executor, &job, &std::env::temp_dir())
+    let store = Arc::new(MockStore::default());
+    let r = CronWorker::execute_gated(&executor, &job, &std::env::temp_dir(), store.as_ref())
         .await
         .unwrap();
 
     assert_eq!(r, CronActionOutcome::Done);
+    assert!(store.skips().is_empty());
     let calls = executor.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].precheck.is_none());

@@ -220,6 +220,7 @@ impl CronScheduler {
     }
 
     /// 辅助函数：计算 job 的 `next_run`，如果缺失/过期则重新计算并回写数据库。
+    /// 一次性任务（`max_runs == 1`）过期错过：宽限窗内补跑一次，超出宽限窗标 `failed`，不静默推到次年。
     async fn compute_next_run(
         job: &CronJob,
         now: DateTime<Utc>,
@@ -229,6 +230,48 @@ impl CronScheduler {
             Some(t) if t > now => Some(t),
             _ => match CronSchedule::parse(&job.schedule) {
                 Ok(schedule) => {
+                    if job.max_runs == 1 {
+                        if let Some(missed_at) = job.next_run_at.filter(|t| *t <= now) {
+                            let late_secs = (now - missed_at).num_seconds();
+                            if late_secs <= crate::cron::ONE_SHOT_MISSED_GRACE_SECS {
+                                tracing::warn!(
+                                    job = %job.id.0,
+                                    scheduled_at = %missed_at,
+                                    "one-shot cron job missed during downtime; firing late within grace window"
+                                );
+                                return Some(missed_at);
+                            }
+                            let next = schedule.next_after(now);
+                            let reason = format!(
+                                "missed one-shot schedule at {} by {late_secs}s while daemon was down (next occurrence would be {}); left unrun",
+                                missed_at.to_rfc3339(),
+                                next.map_or_else(|| "none".to_string(), |t| t.to_rfc3339())
+                            );
+                            let mark = async {
+                                store
+                                    .update(
+                                        &job.id,
+                                        &crate::cron::types::UpdateCronJobInput {
+                                            status: Some(CronJobStatus::Failed),
+                                            clear_next_run_at: true,
+                                            ..Default::default()
+                                        },
+                                    )
+                                    .await?;
+                                store.set_last_error(&job.id, Some(reason.clone())).await
+                            }
+                            .await;
+                            if let Err(e) = mark {
+                                tracing::warn!(
+                                    "Failed to mark missed one-shot job {} failed: {}",
+                                    job.id.0,
+                                    e
+                                );
+                            }
+                            tracing::warn!(job = %job.id.0, "{}", reason);
+                            return None;
+                        }
+                    }
                     let next = schedule.next_after(now);
                     if let Err(e) = store
                         .update(
@@ -351,6 +394,7 @@ impl CronScheduler {
                 job_id,
                 &crate::cron::types::UpdateCronJobInput {
                     status: Some(CronJobStatus::Completed),
+                    clear_next_run_at: true,
                     ..Default::default()
                 },
             )

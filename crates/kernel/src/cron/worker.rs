@@ -85,7 +85,8 @@ impl CronWorker {
 
                     tokio::spawn(async move {
                         let start = std::time::Instant::now();
-                        let result = Self::execute_gated(&*executor, &job, &data_dir).await;
+                        let result =
+                            Self::execute_gated(&*executor, &job, &data_dir, store.as_ref()).await;
                         let elapsed = start.elapsed();
                         let skipped =
                             matches!(result, Ok(CronActionOutcome::Skipped));
@@ -118,13 +119,21 @@ impl CronWorker {
         executor: &dyn CronExecutor,
         job: &CronJob,
         data_dir: &std::path::Path,
+        store: &dyn crate::cron::CronStore,
     ) -> Result<CronActionOutcome, CronError> {
         let Some(precheck) = &job.precheck else {
             return Self::execute(executor, job).await;
         };
         match crate::cron::run_precheck(precheck, job.precheck_working_dir(), data_dir).await {
-            crate::cron::PrecheckOutcome::Skip => {
-                tracing::info!("Cron job {} skipped by precheck gate", job.id.0);
+            crate::cron::PrecheckOutcome::Skip(reason) => {
+                tracing::info!("Cron job {} skipped by precheck gate: {}", job.id.0, reason);
+                if let Err(e) = store.record_skip(&job.id, &reason).await {
+                    tracing::warn!(
+                        "Failed to record precheck skip for cron job {}: {}",
+                        job.id.0,
+                        e
+                    );
+                }
                 Ok(CronActionOutcome::Skipped)
             }
             crate::cron::PrecheckOutcome::Fire(stdout) => {

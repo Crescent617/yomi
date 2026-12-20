@@ -150,6 +150,14 @@ impl crate::cron::CronStore for FailCreateStore {
         self.inner.set_last_error(id, error).await
     }
 
+    async fn record_skip(
+        &self,
+        id: &crate::cron::CronJobId,
+        reason: &str,
+    ) -> Result<(), crate::cron::CronError> {
+        self.inner.record_skip(id, reason).await
+    }
+
     async fn record_execution_keeping_error(
         &self,
         id: &crate::cron::CronJobId,

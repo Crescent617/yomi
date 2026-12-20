@@ -2446,13 +2446,6 @@ impl Kernel {
             .as_ref()
             .ok_or_else(|| crate::types::KernelError::storage("Cron store not configured"))?;
 
-        if let Some(ref schedule_str) = input.schedule {
-            input.next_run_at = Some(
-                crate::cron::next_run_from_schedule(schedule_str)
-                    .map_err(|e| crate::types::KernelError::storage(e.to_string()))?,
-            );
-        }
-
         // Normalize a replacement `SendMessage` action: bound jobs drop the
         // per-run template; unbound jobs make sure they carry one。调用方
         // 自带的模板保留其 working_dir/project，但权限等级一律按当前

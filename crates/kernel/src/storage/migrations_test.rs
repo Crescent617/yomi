@@ -32,6 +32,13 @@ async fn create_test_pool() -> SqlitePool {
 
 // 合成库迁移记录直接置于 v18/v26/v27/v29，仅补建后续迁移涉及的表；
 // v32 访问 projects，而起点版本 > 4 不会重跑 v4，故需补建该表。
+async fn create_legacy_cron_jobs_table(pool: &SqlitePool) {
+    sqlx::query("CREATE TABLE IF NOT EXISTS cron_jobs (id TEXT PRIMARY KEY);")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 async fn create_legacy_projects_table(pool: &SqlitePool) {
     sqlx::query(
         r"CREATE TABLE projects (
@@ -165,6 +172,7 @@ async fn migration_28_defaults_existing_sessions_to_user() {
         .await
         .unwrap();
     create_legacy_projects_table(&pool).await;
+    create_legacy_cron_jobs_table(&pool).await;
 
     run_migrations(&pool).await.unwrap();
 
@@ -245,6 +253,7 @@ async fn migration_27_collapses_doc_comment_keys_by_document() {
         .unwrap();
     }
     create_legacy_projects_table(&pool).await;
+    create_legacy_cron_jobs_table(&pool).await;
 
     run_migrations(&pool).await.unwrap();
 
@@ -383,6 +392,7 @@ async fn migration_19_dedupes_cron_job_names() {
         .unwrap();
     }
     create_legacy_projects_table(&pool).await;
+    create_legacy_cron_jobs_table(&pool).await;
 
     run_migrations(&pool).await.unwrap();
 
@@ -449,6 +459,7 @@ async fn migration_30_adds_the_task_ledger_without_touching_other_tables() {
         .await
         .unwrap();
     create_legacy_projects_table(&pool).await;
+    create_legacy_cron_jobs_table(&pool).await;
 
     run_migrations(&pool).await.unwrap();
 
@@ -482,7 +493,7 @@ async fn migration_31_adds_creator_session_id_preserving_existing_tasks() {
     let pool = create_test_pool().await;
     run_migrations(&pool).await.unwrap();
 
-    // 回到 v30：去掉 v31/v32/v33 的列与迁移记录，插一条存量任务再升级。
+    // 回到 v30：去掉 v31 及以后的新增列与迁移记录，插一条存量任务再升级。
     sqlx::query("ALTER TABLE tasks DROP COLUMN creator_session_id")
         .execute(&pool)
         .await
@@ -492,6 +503,14 @@ async fn migration_31_adds_creator_session_id_preserving_existing_tasks() {
         .await
         .unwrap();
     sqlx::query("ALTER TABLE projects DROP COLUMN instruction")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE cron_jobs DROP COLUMN last_skipped_at")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE cron_jobs DROP COLUMN last_skip_reason")
         .execute(&pool)
         .await
         .unwrap();
@@ -530,6 +549,14 @@ async fn migration_33_adds_owner_session_id_preserving_existing_tasks() {
 
     // 回到 v32：去掉 v33 的列与迁移记录，插两条存量任务（有/无 creator）再升级。
     sqlx::query("ALTER TABLE tasks DROP COLUMN owner_session_id")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE cron_jobs DROP COLUMN last_skipped_at")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE cron_jobs DROP COLUMN last_skip_reason")
         .execute(&pool)
         .await
         .unwrap();
@@ -610,6 +637,14 @@ async fn migration_32_adds_project_instruction_preserving_existing_projects() {
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query("ALTER TABLE cron_jobs DROP COLUMN last_skipped_at")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE cron_jobs DROP COLUMN last_skip_reason")
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM _schema_migrations WHERE version >= 32")
         .execute(&pool)
         .await
@@ -631,4 +666,45 @@ async fn migration_32_adds_project_instruction_preserving_existing_projects() {
             .await
             .unwrap();
     assert_eq!(instruction, "", "存量项目指令默认为空串");
+}
+
+#[tokio::test]
+async fn migration_34_adds_cron_skip_columns_preserving_existing_jobs() {
+    let pool = create_test_pool().await;
+    run_migrations(&pool).await.unwrap();
+
+    sqlx::query("ALTER TABLE cron_jobs DROP COLUMN last_skipped_at")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE cron_jobs DROP COLUMN last_skip_reason")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM _schema_migrations WHERE version >= 34")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO cron_jobs (id, name, schedule, action, status, created_at, updated_at, run_count) \
+         VALUES ('cron_old34', '存量班', '0 9 * * *', '{\"type\":\"shell\",\"command\":\"true\"}', 'active', '2026-12-20T00:00:00Z', '2026-12-20T00:00:00Z', 3)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    run_migrations(&pool).await.unwrap();
+
+    assert_eq!(
+        get_current_version(&pool).await.unwrap(),
+        CURRENT_SCHEMA_VERSION
+    );
+    let (run_count, skipped_at, skip_reason): (i64, Option<String>, Option<String>) =
+        sqlx::query_as("SELECT run_count, last_skipped_at, last_skip_reason FROM cron_jobs WHERE id = 'cron_old34'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(run_count, 3);
+    assert!(skipped_at.is_none());
+    assert!(skip_reason.is_none());
 }

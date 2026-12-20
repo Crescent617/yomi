@@ -234,6 +234,8 @@ mod tests {
     #[test]
     fn test_cron_job_serde() {
         let job = CronJob {
+            last_skipped_at: None,
+            last_skip_reason: None,
             id: CronJobId::new(),
             name: "Test Job".to_string(),
             schedule: "0 0 9 * * *".to_string(),
@@ -492,6 +494,10 @@ mod tests {
         async fn record_execution_keeping_error(&self, id: &CronJobId) -> Result<(), CronError> {
             self.inner.record_execution_keeping_error(id).await
         }
+
+        async fn record_skip(&self, id: &CronJobId, reason: &str) -> Result<(), CronError> {
+            self.inner.record_skip(id, reason).await
+        }
     }
 
     #[tokio::test]
@@ -701,19 +707,21 @@ mod tests {
     #[tokio::test]
     async fn precheck_nonzero_exit_skips() {
         let dir = std::env::temp_dir();
-        assert_eq!(
-            super::super::run_precheck("exit 1", None, &dir).await,
-            super::super::PrecheckOutcome::Skip
-        );
+        match super::super::run_precheck("exit 1", None, &dir).await {
+            super::super::PrecheckOutcome::Skip(reason) => {
+                assert!(reason.contains('1'), "{reason}")
+            }
+            other => panic!("expected Skip, got {other:?}"),
+        }
     }
 
     #[tokio::test]
     async fn precheck_missing_command_skips_fail_closed() {
         let dir = std::env::temp_dir();
-        assert_eq!(
-            super::super::run_precheck("definitely-not-a-command-xyz", None, &dir).await,
-            super::super::PrecheckOutcome::Skip
-        );
+        match super::super::run_precheck("definitely-not-a-command-xyz", None, &dir).await {
+            super::super::PrecheckOutcome::Skip(reason) => assert!(!reason.is_empty()),
+            other => panic!("expected Skip, got {other:?}"),
+        }
     }
 
     #[test]
@@ -753,7 +761,12 @@ mod tests {
             std::time::Duration::from_millis(200),
         )
         .await;
-        assert_eq!(out, super::super::PrecheckOutcome::Skip);
+        match out {
+            super::super::PrecheckOutcome::Skip(reason) => {
+                assert!(reason.contains("timed out"), "{reason}")
+            }
+            other => panic!("expected Skip, got {other:?}"),
+        }
     }
 }
 
@@ -795,4 +808,59 @@ fn receipt_outcome_maps_stop_reasons() {
         receipt_outcome(&StopReason::Cancelled { operation: None }),
         ReceiptOutcome::Ignore
     );
+}
+
+use super::{validate_one_shot_schedule_at, CronSchedule, ONE_SHOT_MISSED_GRACE_SECS};
+use chrono::TimeZone;
+
+fn local_utc(y: i32, m: u32, d: u32, h: u32, min: u32) -> chrono::DateTime<chrono::Utc> {
+    chrono::Local
+        .from_local_datetime(
+            &chrono::NaiveDate::from_ymd_opt(y, m, d)
+                .unwrap()
+                .and_hms_opt(h, min, 0)
+                .unwrap(),
+        )
+        .single()
+        .expect("unambiguous local time")
+        .with_timezone(&chrono::Utc)
+}
+
+#[test]
+fn one_shot_date_validation_blocks_silent_next_year_jump() {
+    // 今年 9 月 2 日 09:18（本地）
+    let before = local_utc(2026, 9, 2, 9, 0);
+    assert!(validate_one_shot_schedule_at("18 9 2 9 *", 1, before).is_ok());
+
+    // 9 月 3 日再建：今年日期已过，next_after 跳到 2027 年 → 拒绝
+    let after = local_utc(2026, 9, 3, 9, 20);
+    let err = validate_one_shot_schedule_at("18 9 2 9 *", 1, after).unwrap_err();
+    assert!(err.to_string().contains("45 days"), "{err}");
+
+    // 跨年元旦提醒：12 天后才到，虽跨年份但在 45 天内 → 放行
+    let dec20 = local_utc(2026, 12, 20, 10, 0);
+    assert!(validate_one_shot_schedule_at("0 9 1 1 *", 1, dec20).is_ok());
+
+    // 周期任务（max_runs != 1）同日历排期不受限
+    assert!(validate_one_shot_schedule_at("18 9 2 9 *", 0, after).is_ok());
+    assert!(validate_one_shot_schedule_at("18 9 2 9 *", 3, after).is_ok());
+
+    // 7 字段显式写年份 → 放行远期一次性
+    assert!(validate_one_shot_schedule_at("0 18 9 2 9 * 2027", 1, after).is_ok());
+
+    // 非日期固定的每日任务 max_runs=1：明早 9 点触发合法，不误杀
+    assert!(validate_one_shot_schedule_at("0 9 * * *", 1, dec20).is_ok());
+
+    // 6 字段带前导秒的日期排期同样识别
+    let sched6 = CronSchedule::parse("0 18 9 2 9 *").unwrap();
+    assert!(sched6.is_date_specific_without_year());
+    assert!(validate_one_shot_schedule_at("0 18 9 2 9 *", 1, after).is_err());
+
+    // 步进日 `*/2` 属于周期日而非固定日期，不误杀
+    let step_dom = CronSchedule::parse("0 0 9 */2 9 *").unwrap();
+    assert!(!step_dom.is_date_specific_without_year());
+    assert!(validate_one_shot_schedule_at("0 0 9 */2 9 *", 1, after).is_ok());
+
+    // 常量自洽：宽限窗小于 45 天上限
+    const _: () = assert!(ONE_SHOT_MISSED_GRACE_SECS < 45 * 24 * 3600);
 }

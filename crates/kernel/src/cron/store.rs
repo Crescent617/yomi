@@ -21,7 +21,9 @@ pub trait CronStore: Send + Sync {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<CronJob>, CronError>;
-    /// 更新任务（部分更新）
+    /// 更新任务（部分更新）。排期与恢复规则统一在本入口生效（RPC、工具、卡片、扩展共用）：
+    /// 改排期/改 max_runs/恢复 active 时校验一次性日期排期；改排期或非 active → active
+    /// 恢复且未显式给 `next_run_at` 时按当前时间重算 `next_run_at`。
     async fn update(&self, id: &CronJobId, input: &UpdateCronJobInput) -> Result<bool, CronError>;
     /// 删除任务
     async fn delete(&self, id: &CronJobId) -> Result<bool, CronError>;
@@ -41,7 +43,10 @@ pub trait CronStore: Send + Sync {
     async fn record_execution_keeping_error(&self, id: &CronJobId) -> Result<(), CronError>;
     /// 只写 `last_error`（不动 `run_count`/`last_run_at`）——供异步回执
     /// 使用：SendMessage 入队即记一次执行，turn 的成败稍后由事件回写。
+    /// 若任务已达 `max_runs` 被标 `completed` 而本次回执失败，则改标 `failed`。
     async fn set_last_error(&self, id: &CronJobId, error: Option<String>) -> Result<(), CronError>;
+    /// 记一次 precheck 跳过（写 `last_skipped_at`/`last_skip_reason`，不动 `run_count`/`last_error`）。
+    async fn record_skip(&self, id: &CronJobId, reason: &str) -> Result<(), CronError>;
 }
 
 pub struct SqliteCronStore {
@@ -64,8 +69,8 @@ impl CronStore for SqliteCronStore {
             r"INSERT INTO cron_jobs (
                 id, name, schedule, action, status, created_at, updated_at,
                 next_run_at, last_run_at, run_count, max_runs, expires_at, last_error,
-                precheck
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                precheck, last_skipped_at, last_skip_reason
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&*job.id.0)
         .bind(&job.name)
@@ -81,6 +86,8 @@ impl CronStore for SqliteCronStore {
         .bind(job.expires_at.to_rfc3339())
         .bind(job.last_error.as_ref())
         .bind(job.precheck.as_ref())
+        .bind(job.last_skipped_at.map(|t| t.to_rfc3339()))
+        .bind(job.last_skip_reason.as_ref())
         .execute(&self.pool)
         .await
         .map_err(|e| map_name_conflict(e, &job.name))?;
@@ -135,6 +142,30 @@ impl CronStore for SqliteCronStore {
     }
 
     async fn update(&self, id: &CronJobId, input: &UpdateCronJobInput) -> Result<bool, CronError> {
+        let mut next_run_at = input.next_run_at;
+        if input.schedule.is_some()
+            || input.max_runs.is_some()
+            || input.status == Some(CronJobStatus::Active)
+        {
+            let row: Option<(String, i64, String)> =
+                sqlx::query_as("SELECT schedule, max_runs, status FROM cron_jobs WHERE id = ?")
+                    .bind(&*id.0)
+                    .fetch_optional(&self.pool)
+                    .await?;
+            if let Some((cur_schedule, cur_max_runs, cur_status)) = row {
+                let schedule = input.schedule.as_deref().unwrap_or(&cur_schedule);
+                let max_runs = input
+                    .max_runs
+                    .unwrap_or_else(|| u32::try_from(cur_max_runs).unwrap_or(0));
+                crate::cron::validate_one_shot_schedule(schedule, max_runs)?;
+                let resuming =
+                    input.status == Some(CronJobStatus::Active) && cur_status != "active";
+                if input.next_run_at.is_none() && (input.schedule.is_some() || resuming) {
+                    next_run_at = Some(crate::cron::next_run_from_schedule(schedule)?);
+                }
+            }
+        }
+
         // 使用参数化查询，避免 SQL 注入。
         // max_runs = 0 / expires_at = 零时间戳即“不限制/永不过期”，直接落库。
         // precheck 三态：None = 不变；空白串 = 清除（落 NULL，归一在 Rust 侧做，
@@ -149,7 +180,7 @@ impl CronStore for SqliteCronStore {
                 status = COALESCE(?, status),
                 max_runs = COALESCE(?, max_runs),
                 expires_at = COALESCE(?, expires_at),
-                next_run_at = COALESCE(?, next_run_at),
+                next_run_at = CASE WHEN ? THEN NULL ELSE COALESCE(?, next_run_at) END,
                 precheck = CASE WHEN ? THEN ? ELSE precheck END,
                 updated_at = ?
             WHERE id = ?",
@@ -165,7 +196,8 @@ impl CronStore for SqliteCronStore {
         .bind(input.status.map(|s| s.as_str().to_string()))
         .bind(input.max_runs.map(i64::from))
         .bind(input.expires_at.map(|t| t.to_rfc3339()))
-        .bind(input.next_run_at.map(|t| t.to_rfc3339()))
+        .bind(input.clear_next_run_at)
+        .bind(next_run_at.map(|t| t.to_rfc3339()))
         .bind(input.precheck.is_some())
         .bind(precheck)
         .bind(Utc::now().to_rfc3339())
@@ -255,12 +287,37 @@ impl CronStore for SqliteCronStore {
     }
 
     async fn set_last_error(&self, id: &CronJobId, error: Option<String>) -> Result<(), CronError> {
-        sqlx::query("UPDATE cron_jobs SET last_error = ?, updated_at = ? WHERE id = ?")
-            .bind(error.as_ref())
-            .bind(Utc::now().to_rfc3339())
-            .bind(&*id.0)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            r"UPDATE cron_jobs SET
+                last_error = ?,
+                status = CASE WHEN ? IS NOT NULL AND status = 'completed' THEN 'failed' ELSE status END,
+                updated_at = ?
+            WHERE id = ?",
+        )
+        .bind(error.as_ref())
+        .bind(error.as_ref())
+        .bind(Utc::now().to_rfc3339())
+        .bind(&*id.0)
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    async fn record_skip(&self, id: &CronJobId, reason: &str) -> Result<(), CronError> {
+        sqlx::query(
+            r"UPDATE cron_jobs SET
+                last_skipped_at = ?,
+                last_skip_reason = ?,
+                updated_at = ?
+            WHERE id = ?",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(reason)
+        .bind(Utc::now().to_rfc3339())
+        .bind(&*id.0)
+        .execute(&self.pool)
+        .await?;
 
         Ok(())
     }
@@ -282,6 +339,8 @@ struct CronJobRow {
     expires_at: Option<String>,
     last_error: Option<String>,
     precheck: Option<String>,
+    last_skipped_at: Option<String>,
+    last_skip_reason: Option<String>,
 }
 
 impl From<CronJobRow> for CronJob {
@@ -328,6 +387,8 @@ impl From<CronJobRow> for CronJob {
                 .unwrap_or(NEVER_EXPIRES),
             last_error,
             precheck: row.precheck,
+            last_skipped_at: row.last_skipped_at.and_then(|s| parse_datetime(&s)),
+            last_skip_reason: row.last_skip_reason,
         }
     }
 }

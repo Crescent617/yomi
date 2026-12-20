@@ -1438,6 +1438,8 @@ export interface CronJob {
   /** zero timestamp = never expires */
   expires_at: string;
   last_error: string | null;
+  last_skipped_at?: string | null;
+  last_skip_reason?: string | null;
 }
 
 /** Whether an `expires_at` value is the never-expires sentinel (zero time). */

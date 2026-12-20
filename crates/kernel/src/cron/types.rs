@@ -119,10 +119,16 @@ pub struct CronJob {
     /// 最近错误信息
     pub last_error: Option<String>,
     /// 传感器前置闸门：每次调度触发前先执行的 shell 命令。exit 0 放行
-    /// （stdout 追加进消息体）；非 0 / 超时 / 无法执行一律静默跳过本次
-    /// 触发（不计 `run_count`、不写 `last_error`），按 schedule 等待下次。
-    /// None = 无闸门，总是触发。
+    /// （stdout 追加进消息体）；非 0 / 超时 / 无法执行跳过本次触发
+    /// （不计 `run_count`、不写 `last_error`，记 `last_skipped_at` 与
+    /// `last_skip_reason`），按 schedule 等待下次。None = 无闸门，总是触发。
     pub precheck: Option<String>,
+    /// 最近一次 precheck 跳过时间（跳过不计执行次数）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_skipped_at: Option<DateTime<Utc>>,
+    /// 最近一次 precheck 跳过原因。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_skip_reason: Option<String>,
 }
 
 impl CronJob {
@@ -191,9 +197,12 @@ pub struct UpdateCronJobInput {
     pub expires_at: Option<DateTime<Utc>>,
     /// `None` = 不变；`Some("")` = 清除闸门；`Some(cmd)` = 设置闸门
     pub precheck: Option<String>,
-    /// 用于 scheduler 内部更新 `next_run_at`
+    /// 用于 scheduler 内部更新 `next_run_at`（`None` = 不变）
     #[serde(skip)]
     pub next_run_at: Option<DateTime<Utc>>,
+    /// 置空 `next_run_at`（scheduler 内部完成任务或标记错过排期时用）
+    #[serde(skip)]
+    pub clear_next_run_at: bool,
 }
 
 /// Cron 表达式封装
@@ -244,6 +253,20 @@ impl CronSchedule {
 
     pub fn source(&self) -> &str {
         &self.source
+    }
+
+    /// 日、月字段都是具体值且未显式指定年份（如 `18 9 2 9 *` = 今年 9 月 2 日）。
+    pub fn is_date_specific_without_year(&self) -> bool {
+        let fields: Vec<&str> = self.source.split_whitespace().collect();
+        let (dom, month, year) = match fields.as_slice() {
+            [_, _, dom, month, _] => (*dom, *month, None),
+            [_, _, _, dom, month, _] => (*dom, *month, None),
+            [_, _, _, dom, month, _, year] => (*dom, *month, Some(*year)),
+            _ => return false,
+        };
+        // 具体日期写法定为「日、月都不是通配/步进表达式」，避免 `*/2` 这类周期日被当成一次性日期。
+        let pinned = |f: &str| !f.contains('*') && !f.contains('?') && !f.contains('/');
+        pinned(dom) && pinned(month) && year.is_none()
     }
 }
 
