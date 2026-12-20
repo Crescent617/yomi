@@ -36,8 +36,9 @@ pub(super) async fn handle_doc_comment_added(
     config: &ChannelConfig,
     store: &Arc<dyn ChannelStore>,
     adapter: &Arc<dyn PlatformAdapter>,
-    dispatch_tx: &mpsc::Sender<(ChannelMessage, super::hub_gate::Gate, bool)>,
+    dispatch_tx: &mpsc::Sender<super::hub::DispatchItem>,
     notice: DocCommentNotice,
+    dedup_hint: Option<crate::channels::dedup::DedupHint>,
 ) {
     // Feature toggle first: disabled means zero platform API calls and no
     // session — just a debug line per event.
@@ -187,7 +188,7 @@ pub(super) async fn handle_doc_comment_added(
         }),
     };
     if dispatch_tx
-        .send((msg, super::hub_gate::Gate::Allow, false))
+        .send((msg, super::hub_gate::Gate::Allow, false, dedup_hint))
         .await
         .is_err()
     {

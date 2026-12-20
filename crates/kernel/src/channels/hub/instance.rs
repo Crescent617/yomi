@@ -8,7 +8,8 @@ use super::{
     send_gate_reaction, ChannelCommand, ChannelEvent, ChannelHub, Gate, REBUILD_PROBE_TIMEOUT,
     STATUS_CONNECTING, STATUS_ERROR, STATUS_IDLE, STOP_AWAIT_TIMEOUT,
 };
-use crate::channels::{ChannelConfig, ChannelMessage, PlatformAdapter};
+use crate::channels::dedup::should_skip_duplicate;
+use crate::channels::{ChannelConfig, PlatformAdapter};
 use crate::kernel::Kernel;
 use crate::types::Result;
 use dashmap::DashMap;
@@ -32,6 +33,9 @@ struct PreparedInstance {
     /// 把 receiver 停掉——否则它带着平台连接活下来、没登记进实例表，回滚再
     /// 起同名频道就成了同一 token 双 poller。
     cancel_on_drop: CancelOnDrop,
+    /// 同名实例共享的判重表：随 `PreparedInstance` 持强引用跨过蓝停绿起的
+    /// 切换窗口，避免蓝三环退出后表被回收、绿激活时拿到新空表而重处理蓝已处理的消息。
+    event_dedup: Arc<crate::channels::dedup::EventDedup>,
 }
 
 /// 只做一件事：被丢弃时取消它守着的 token（`disarm` 之后不再取消）。
@@ -163,7 +167,7 @@ impl ChannelHub {
             }
         }
 
-        let adapter = self.make_adapter(&name, &config.platform, resume_pending)?;
+        let adapter = self.make_adapter(&config.platform, resume_pending)?;
         adapter.set_raw_subscriber_count(self.raw_event_subscribers());
         let status = Arc::new(AtomicU8::new(STATUS_CONNECTING));
 
@@ -201,6 +205,7 @@ impl ChannelHub {
             recv_handle,
             kernel,
             cancel_on_drop: CancelOnDrop::new(token),
+            event_dedup: self.shared_event_dedup(&name),
         })
     }
 
@@ -214,6 +219,7 @@ impl ChannelHub {
             recv_handle,
             kernel,
             cancel_on_drop,
+            event_dedup,
         } = prepared;
         // 转正：取消令牌随实例走，守卫不再负责取消。
         cancel_on_drop.disarm();
@@ -224,6 +230,8 @@ impl ChannelHub {
         let store = Arc::clone(&self.store);
 
         let adapter_gate = Arc::clone(&adapter);
+        let event_dedup_gate = Arc::clone(&event_dedup);
+        let event_dedup_dispatch = event_dedup;
         let name_gate = name.clone();
         let config_gate = LiveChannelConfig {
             instances: Arc::clone(&self.instances),
@@ -235,7 +243,7 @@ impl ChannelHub {
 
         // Gated messages awaiting serial dispatch (session routing,
         // history backfill, receipts) — bounded like the incoming queue.
-        let (dispatch_tx, dispatch_rx) = mpsc::channel::<(ChannelMessage, Gate, bool)>(256);
+        let (dispatch_tx, dispatch_rx) = mpsc::channel::<super::DispatchItem>(256);
         let adapter_dispatch = Arc::clone(&adapter);
         let name_dispatch = name.clone();
         let config_dispatch = LiveChannelConfig {
@@ -276,6 +284,14 @@ impl ChannelHub {
                                 event: event.clone(),
                             });
                         }
+                        // 非 Message 事件在下方各分支移交（tokio::spawn）前判重；
+                        // Message 留到 dispatch 出队后判重，队列尾被丢弃时不留键。
+                        let non_message_hint =
+                            if matches!(event, ChannelEvent::Message(_)) {
+                                None
+                            } else {
+                                adapter_gate.event_dedup_hint(&event)
+                            };
                         let msg = match event {
                             ChannelEvent::Message(msg) => msg,
                             // Raw passthrough frames feed WS subscribers only.
@@ -334,6 +350,10 @@ impl ChannelHub {
                                 continue;
                             }
                             ChannelEvent::CardAction(action) => {
+                                if should_skip_duplicate(&event_dedup_gate, non_message_hint) {
+                                    info!(channel = %name_gate, "duplicate card action, skipped");
+                                    continue;
+                                }
                                 let (name, config, store, adapter, kernel_weak, ask_reg) = (
                                     name_gate.clone(),
                                     config_gate.get(),
@@ -441,7 +461,8 @@ impl ChannelHub {
                             // Doc comments: policy + content fetch run
                             // off-loop (spawned); the accepted trigger
                             // enters the serial dispatch path like any
-                            // chat message.
+                            // chat message. 判重留到 dispatch 出队：本臂不回写蓝队列则
+                            // 不记键，切换窗口内的绿重投才不会被空键拦死。
                             ChannelEvent::DocCommentAdded(notice) => {
                                 let (name, config, store, adapter, dispatch) = (
                                     name_gate.clone(),
@@ -452,8 +473,15 @@ impl ChannelHub {
                                 );
                                 tokio::spawn(async move {
                                     crate::channels::comment::handle_doc_comment_added(
-                                        &name, &config, &store, &adapter, &dispatch, notice,
-                                    ).await;
+                                        &name,
+                                        &config,
+                                        &store,
+                                        &adapter,
+                                        &dispatch,
+                                        notice,
+                                        non_message_hint,
+                                    )
+                                    .await;
                                 });
                                 continue;
                             }
@@ -463,6 +491,10 @@ impl ChannelHub {
                             // costs one platform GET, so it runs off-loop
                             // like doc comments.
                             ChannelEvent::MessageReaction(notice) => {
+                                if should_skip_duplicate(&event_dedup_gate, non_message_hint) {
+                                    info!(channel = %name_gate, "duplicate reaction event, skipped");
+                                    continue;
+                                }
                                 let (name, config, store, adapter, kernel_w) = (
                                     name_gate.clone(),
                                     config_gate.get(),
@@ -503,7 +535,7 @@ impl ChannelHub {
                         // serial, in arrival order, behind the gate. The
                         // gate-time watch snapshot travels along so the
                         // tee below never races a queued `/watch` toggle.
-                        if dispatch_tx.send((msg, gate, watch_on)).await.is_err() {
+                        if dispatch_tx.send((msg, gate, watch_on, None)).await.is_err() {
                             break;
                         }
                     }
@@ -528,11 +560,19 @@ impl ChannelHub {
                         info!(channel = %name_dispatch, "dispatch loop cancelled");
                         break;
                     }
-                    Some((msg, gate, watch_on)) = dispatch_rx.recv() => {
+                    Some((msg, gate, watch_on, extra_hint)) = dispatch_rx.recv() => {
                         let Some(coord) = kernel_dispatch.upgrade() else {
                             warn!("kernel gone, stopping dispatch loop");
                             break;
                         };
+                        // 出队后才记键：此后本臂内联执行 handler 到完成、不经过取消
+                        // select，已记键的事件一定被本实例消费，对端重投才可安全抑制。
+                        // gate 的 ack 表情在判重之前，蓝绿重投时可能多发一次（可接受取舍）。
+                        let msg_hint = extra_hint.or_else(|| adapter_dispatch.message_dedup_hint(&msg));
+                        if should_skip_duplicate(&event_dedup_dispatch, msg_hint) {
+                            info!(channel = %name_dispatch, "duplicate message delivery, skipped");
+                            continue;
+                        }
                         // 热更视图：每条消息取当前 channel 配置（gate 参数
                         // 改动随 reload 即时生效，无需重启实例）。
                         let config = config_dispatch.get();

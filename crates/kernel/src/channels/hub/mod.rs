@@ -33,6 +33,13 @@ pub(crate) use instance::LiveChannelConfig;
 mod stress_tests;
 
 use crate::channels::delivery_pool::{DeliveryJob, DeliveryPool};
+
+pub(crate) type DispatchItem = (
+    crate::channels::ChannelMessage,
+    Gate,
+    bool,
+    Option<crate::channels::dedup::DedupHint>,
+);
 use crate::channels::hub_command::{parse_channel_command, ChannelCommand};
 use crate::channels::hub_context::{
     advance_history_cursor, prepare_trigger, record_passive_receipt, TriggerKind,
@@ -116,10 +123,9 @@ pub struct ChannelHub {
     /// Shared with adapters so raw JSON is cloned only when raw WS
     /// subscribers exist.
     raw_event_subscribers: crate::channels::RawEventCounter,
-    /// 各飞书逻辑通道实例的去重表弱引用索引。
-    #[cfg(feature = "feishu")]
-    feishu_dedups: std::sync::Mutex<
-        std::collections::HashMap<String, std::sync::Weak<crate::channels::feishu::FeishuDedup>>,
+    /// 入站事件判重表的弱引用索引（按逻辑通道名共享给同名蓝绿实例）。
+    event_dedups: std::sync::Mutex<
+        std::collections::HashMap<String, std::sync::Weak<crate::channels::dedup::EventDedup>>,
     >,
     #[cfg(test)]
     adapter_factory: std::sync::Mutex<Option<AdapterFactory>>,
@@ -134,8 +140,7 @@ impl ChannelHub {
             ask: Arc::new(AskCardRegistry::new()),
             event_tx: tokio::sync::broadcast::channel(1024).0,
             raw_event_subscribers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            #[cfg(feature = "feishu")]
-            feishu_dedups: std::sync::Mutex::new(std::collections::HashMap::new()),
+            event_dedups: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
             adapter_factory: std::sync::Mutex::new(None),
         }
@@ -268,12 +273,11 @@ impl ChannelHub {
     }
 
     /// adapter 构造收口：测试可注入工厂（重建探活需要就绪信号可控的
-    /// mock——真 adapter 的 `await_ready` 依赖真实网络），生产走
-    /// [`Self::build_adapter`]。
+    /// mock——真 adapter 的 `await_ready` 依赖真实网络），生产恒走
+    /// [`build_adapter`]。
     #[allow(clippy::unused_self)] // 测试分支要读浅拷贝的 `adapter_factory`
     fn make_adapter(
         &self,
-        name: &str,
         platform: &crate::channels::PlatformConfig,
         resume_pending: bool,
     ) -> std::result::Result<Arc<dyn PlatformAdapter>, crate::channels::ChannelError> {
@@ -281,74 +285,18 @@ impl ChannelHub {
         if let Some(factory) = self.adapter_factory.lock().unwrap().clone() {
             return factory(platform, resume_pending);
         }
-        self.build_adapter(name, platform, resume_pending)
+        build_adapter(platform, resume_pending)
     }
 
-    #[allow(clippy::unused_self)] // 非 feishu 构建不读实例去重表
-    fn build_adapter(
-        &self,
-        name: &str,
-        platform: &crate::channels::PlatformConfig,
-        resume_pending: bool,
-    ) -> std::result::Result<Arc<dyn PlatformAdapter>, crate::channels::ChannelError> {
-        #[cfg(not(feature = "feishu"))]
-        let _ = name;
-        #[cfg(not(feature = "telegram"))]
-        let _ = resume_pending;
-        match platform {
-            #[cfg(feature = "telegram")]
-            crate::channels::PlatformConfig::Telegram { token } => Ok(Arc::new(
-                // 蓝绿重建的接班 receiver 续传在途消息（服务端确认位点即
-                // 旧实例处理位点），不能像冷启动那样 skip_backlog 确认丢弃。
-                crate::channels::telegram::TelegramAdapter::new(token.clone(), resume_pending),
-            )),
-            #[cfg(feature = "feishu")]
-            crate::channels::PlatformConfig::Feishu { app_id, app_secret } => {
-                let adapter: Arc<dyn PlatformAdapter> =
-                    self.build_feishu_adapter(name, app_id, app_secret);
-                Ok(adapter)
-            }
-            #[cfg(feature = "weixin")]
-            crate::channels::PlatformConfig::Weixin {
-                bot_token,
-                base_url,
-                ..
-            } => Ok(Arc::new(crate::channels::weixin::WeixinAdapter::new(
-                bot_token.clone(),
-                base_url.as_deref(),
-            )?)),
-            // Config may name a platform this binary was built without — the
-            // feature and the platform share one name, so `{0}` serves both.
-            #[allow(unreachable_patterns)]
-            _ => Err(crate::channels::ChannelError::Config(format!(
-                "platform '{}' is not compiled in this build (kernel feature `{0}`)",
-                platform.name()
-            ))),
-        }
-    }
-
-    #[cfg(feature = "feishu")]
-    fn build_feishu_adapter(
-        &self,
-        name: &str,
-        app_id: &str,
-        app_secret: &str,
-    ) -> Arc<crate::channels::feishu::FeishuAdapter> {
-        Arc::new(
-            crate::channels::feishu::FeishuAdapter::new(app_id.to_string(), app_secret.to_string())
-                .with_dedup(self.shared_feishu_dedup(name)),
-        )
-    }
-
-    #[cfg(feature = "feishu")]
-    fn shared_feishu_dedup(&self, name: &str) -> Arc<crate::channels::feishu::FeishuDedup> {
-        let mut tables = self.feishu_dedups.lock().unwrap();
-        // 回收无存活实例的弱引用，索引规模随存活通道有界。
+    /// 同名逻辑通道的蓝绿实例共享同一张判重表（`PreparedInstance` 持强引用
+    /// 跨过蓝停绿起的切换窗口）；全部实例退出后表可回收。
+    fn shared_event_dedup(&self, name: &str) -> Arc<crate::channels::dedup::EventDedup> {
+        let mut tables = self.event_dedups.lock().unwrap_or_else(|e| e.into_inner());
         tables.retain(|_, weak| weak.strong_count() > 0);
         if let Some(dedup) = tables.get(name).and_then(std::sync::Weak::upgrade) {
             return dedup;
         }
-        let dedup = Arc::new(crate::channels::feishu::FeishuDedup::new());
+        let dedup = Arc::new(crate::channels::dedup::EventDedup::new());
         tables.insert(name.to_string(), Arc::downgrade(&dedup));
         dedup
     }
@@ -739,6 +687,42 @@ async fn routing_for(
             error!(error = %e, "failed to look up routing for session");
             None
         }
+    }
+}
+
+fn build_adapter(
+    platform: &crate::channels::PlatformConfig,
+    resume_pending: bool,
+) -> std::result::Result<Arc<dyn PlatformAdapter>, crate::channels::ChannelError> {
+    #[cfg(not(feature = "telegram"))]
+    let _ = resume_pending;
+    match platform {
+        #[cfg(feature = "telegram")]
+        crate::channels::PlatformConfig::Telegram { token } => Ok(Arc::new(
+            // 蓝绿重建的接班 receiver 续传在途消息（服务端确认位点即
+            // 旧实例处理位点），不能像冷启动那样 skip_backlog 确认丢弃。
+            crate::channels::telegram::TelegramAdapter::new(token.clone(), resume_pending),
+        )),
+        #[cfg(feature = "feishu")]
+        crate::channels::PlatformConfig::Feishu { app_id, app_secret } => Ok(Arc::new(
+            crate::channels::feishu::FeishuAdapter::new(app_id.clone(), app_secret.clone()),
+        )),
+        #[cfg(feature = "weixin")]
+        crate::channels::PlatformConfig::Weixin {
+            bot_token,
+            base_url,
+            ..
+        } => Ok(Arc::new(crate::channels::weixin::WeixinAdapter::new(
+            bot_token.clone(),
+            base_url.as_deref(),
+        )?)),
+        // Config may name a platform this binary was built without — the
+        // feature and the platform share one name, so `{0}` serves both.
+        #[allow(unreachable_patterns)]
+        _ => Err(crate::channels::ChannelError::Config(format!(
+            "platform '{}' is not compiled in this build (kernel feature `{0}`)",
+            platform.name()
+        ))),
     }
 }
 

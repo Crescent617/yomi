@@ -28,6 +28,7 @@ pub(crate) mod header;
 // 目录分组（2026-08-22）：源文件按职责落子目录，模块路径经再导出
 // 与旧平铺完全一致（`crate::channels::X` 零变化）。
 pub(crate) mod cards;
+pub(crate) mod dedup;
 pub(crate) mod platform;
 pub(crate) mod render;
 
@@ -815,6 +816,9 @@ pub struct CardAction {
     /// hold credentials a user typed — never log its values, only
     /// [`input_keys`].
     pub inputs: Option<serde_json::Value>,
+    /// 平台回调信封 `header.event_id`（飞书卡片回调去重用；内部传递，不上 wire）。
+    #[serde(skip)]
+    pub event_id: Option<String>,
 }
 
 /// 手写 `Debug`：`inputs` 可能装着用户填的凭证（表单密码框）、`token`
@@ -829,6 +833,7 @@ impl std::fmt::Debug for CardAction {
             .field("token", &self.token.is_some())
             .field("value", &self.value)
             .field("inputs", &self.inputs.as_ref().map(input_keys))
+            .field("event_id", &self.event_id)
             .finish()
     }
 }
@@ -1212,6 +1217,17 @@ pub trait PlatformAdapter: Send + Sync {
     /// [`ChannelEvent::Raw`] clone platform payloads only when it is > 0.
     /// Default no-op so test mocks need no plumbing.
     fn set_raw_subscriber_count(&self, _count: RawEventCounter) {}
+
+    /// 消息判重键：hub 在 dispatch 出队后、处理前原子判重（默认不去重）。
+    /// 不在 adapter 入队前抑制副本，避免队列丢弃连带丢掉对端可用副本。
+    fn message_dedup_hint(&self, _msg: &ChannelMessage) -> Option<dedup::DedupHint> {
+        None
+    }
+
+    /// 非消息平台事件的判重键：hub 在 gate 移交处理前原子判重（默认不去重）。
+    fn event_dedup_hint(&self, _event: &ChannelEvent) -> Option<dedup::DedupHint> {
+        None
+    }
 
     /// 蓝绿重建探活：等待 adapter 首次连接就绪（或明确失败）并报告
     /// 结果。凭据类错误常在 receiver 里无限重试、永不上浮——reconcile

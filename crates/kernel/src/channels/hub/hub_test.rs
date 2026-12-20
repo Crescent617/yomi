@@ -362,6 +362,7 @@ async fn settings_card_cfg_ctx_callback_and_reset_all() {
         .unwrap();
 
     let action = |value: serde_json::Value| crate::channels::CardAction {
+        event_id: None,
         operator_open_id: "admin-1".to_string(),
         operator_union_id: None,
         chat_id: Some("oc_1".to_string()),
@@ -406,7 +407,7 @@ async fn settings_card_cfg_ctx_callback_and_reset_all() {
         &kernel,
         &store,
         &adapter,
-        crate::channels::CardAction {
+        crate::channels::CardAction { event_id: None,
             operator_open_id: "user-1".to_string(),
             operator_union_id: None,
             chat_id: Some("oc_1".to_string()),
@@ -546,6 +547,7 @@ async fn settings_card_thread_scope() {
     );
 
     let action = |value: serde_json::Value| crate::channels::CardAction {
+        event_id: None,
         operator_open_id: "admin-1".to_string(),
         operator_union_id: None,
         chat_id: Some("oc_1".to_string()),
@@ -777,6 +779,7 @@ async fn settings_card_stale_scope_key_does_not_fork_thread() {
         .await
         .insert("omt_b".to_string(), "om_root_b".to_string());
     let card_action = |value: serde_json::Value| crate::channels::CardAction {
+        event_id: None,
         operator_open_id: "admin-1".to_string(),
         operator_union_id: None,
         chat_id: Some("oc_1".to_string()),
@@ -974,6 +977,7 @@ async fn settings_card_cfg_watch_callback() {
         .unwrap();
 
     let action = |value: serde_json::Value| crate::channels::CardAction {
+        event_id: None,
         operator_open_id: "admin-1".to_string(),
         operator_union_id: None,
         chat_id: Some("oc_cfgw".to_string()),
@@ -1103,7 +1107,7 @@ async fn settings_card_cfg_watch_callback() {
         &kernel,
         &store,
         &adapter,
-        crate::channels::CardAction {
+        crate::channels::CardAction { event_id: None,
             operator_open_id: "user-1".to_string(),
             operator_union_id: None,
             chat_id: Some("oc_cfgw".to_string()),
@@ -6887,6 +6891,7 @@ async fn settings_card_thread_clear_semantics() {
         ..Default::default()
     };
     let action = |value: serde_json::Value| crate::channels::CardAction {
+        event_id: None,
         operator_open_id: "admin-1".to_string(),
         operator_union_id: None,
         chat_id: Some("oc_1".to_string()),
@@ -11972,7 +11977,7 @@ async fn mailbox_command_show_retract_clear_and_card_actions() {
         &config,
         &kernel,
         &adapter,
-        crate::channels::CardAction {
+        crate::channels::CardAction { event_id: None,
             operator_open_id: "ou_admin".to_string(),
             operator_union_id: None,
             chat_id: Some("oc_1".to_string()),
@@ -12002,6 +12007,7 @@ async fn mailbox_command_show_retract_clear_and_card_actions() {
         &kernel,
         &adapter,
         crate::channels::CardAction {
+            event_id: None,
             operator_open_id: "ou_admin".to_string(),
             operator_union_id: None,
             chat_id: Some("oc_1".to_string()),
@@ -13578,36 +13584,696 @@ async fn deliver_reply_task_notice_flushes_new_message_freezes_card_without_done
     assert!(cards[1].1.contains("final answer"), "回复以新消息发出");
 }
 
-#[cfg(feature = "feishu")]
 #[tokio::test]
-async fn feishu_dedup_shared_by_channel_name_and_isolated_across_names() {
+async fn event_dedup_shared_by_channel_name_and_isolated_across_names() {
     let (_pool, store) = create_test_pool().await;
     let hub = ChannelHub::new(store);
 
-    // 蓝绿窗口内新旧同名实例并存，共享同一张表。
-    let blue = hub.build_feishu_adapter("bot_a", "app_a", "secret_a");
-    let green = hub.build_feishu_adapter("bot_a", "app_a", "secret_a");
-    assert!(Arc::ptr_eq(&blue.dedup, &green.dedup));
+    let blue = hub.shared_event_dedup("bot_a");
+    let green = hub.shared_event_dedup("bot_a");
+    assert!(Arc::ptr_eq(&blue, &green));
 
-    // 绿实例探活失败被丢弃后，旧实例仍在，下次重建仍与旧实例共享。
     drop(green);
-    let retry_green = hub.build_feishu_adapter("bot_a", "app_a", "secret_a2");
-    assert!(Arc::ptr_eq(&blue.dedup, &retry_green.dedup));
+    let retry_green = hub.shared_event_dedup("bot_a");
+    assert!(Arc::ptr_eq(&blue, &retry_green));
 
-    // 切换成功后旧实例退出，接班实例继续持有该表供下次重建复用。
     drop(blue);
-    let next_green = hub.build_feishu_adapter("bot_a", "app_a", "secret_a3");
-    assert!(Arc::ptr_eq(&retry_green.dedup, &next_green.dedup));
+    let next_green = hub.shared_event_dedup("bot_a");
+    assert!(Arc::ptr_eq(&retry_green, &next_green));
 
-    // 不同通道实例名（含不同 app_id 账号）不共享。
-    let other_bot = hub.build_feishu_adapter("bot_b", "app_b", "secret_b");
-    assert!(!Arc::ptr_eq(&retry_green.dedup, &other_bot.dedup));
+    let other_bot = hub.shared_event_dedup("bot_b");
+    assert!(!Arc::ptr_eq(&retry_green, &other_bot));
 
-    // 全部实例退出后 Weak 失效，同名重启得到新表，hub 不滞留旧表。
-    let stale = Arc::downgrade(&next_green.dedup);
+    let stale = Arc::downgrade(&next_green);
     drop((retry_green, next_green));
     assert!(stale.upgrade().is_none());
-    let restarted = hub.build_feishu_adapter("bot_a", "app_a", "secret_a");
+    let restarted = hub.shared_event_dedup("bot_a");
     assert!(stale.upgrade().is_none());
-    assert_eq!(Arc::strong_count(&restarted.dedup), 1);
+    assert_eq!(Arc::strong_count(&restarted), 1);
+}
+
+fn dedup_help_event(tag: &str) -> ChannelEvent {
+    ChannelEvent::Message(ChannelMessage {
+        external_chat_id: format!("chat_{tag}"),
+        external_user_id: "ou_test".into(),
+        external_message_id: Some(format!("om_{tag}")),
+        is_mention: true,
+        raw_text: Some("/help".into()),
+        content: vec![ContentBlock::Text {
+            text: "/help".into(),
+        }],
+        image_keys: Vec::new(),
+        thread_id: None,
+        root_id: None,
+        parent_id: None,
+        is_group: false,
+        create_time: None,
+        doc_comment: None,
+    })
+}
+
+/// 可控生命周期 mock：按 watch 信号分波向 `incoming` 投事件（即使 gate 尚未
+/// spawn 也会在探活期先缓冲），`send_message` 记录 `chat_id` 用于精确断言处理次数。
+struct HandoffMockAdapter {
+    waves: tokio::sync::Mutex<Vec<(tokio::sync::watch::Receiver<usize>, Vec<ChannelEvent>)>>,
+    ready: bool,
+    wait_pushed: bool,
+    pushed_tx: tokio::sync::watch::Sender<usize>,
+    reply_log: Arc<std::sync::Mutex<Vec<String>>>,
+    replies_tx: tokio::sync::watch::Sender<usize>,
+    block_chat: Option<String>,
+    cancel_slot: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    blocked_entered_tx: tokio::sync::watch::Sender<bool>,
+    release_rx: tokio::sync::watch::Receiver<bool>,
+    comment_fetch_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    comment_fetch_entered_tx: tokio::sync::watch::Sender<usize>,
+}
+
+struct HandoffMockHandle {
+    wave_senders: Vec<tokio::sync::watch::Sender<usize>>,
+    cancel_slot: Arc<std::sync::Mutex<Option<CancellationToken>>>,
+    blocked_entered_rx: tokio::sync::watch::Receiver<bool>,
+    release_tx: tokio::sync::watch::Sender<bool>,
+    comment_fetch_entered_rx: tokio::sync::watch::Receiver<usize>,
+}
+
+impl HandoffMockHandle {
+    fn receiver_cancelled(&self) -> bool {
+        self.cancel_slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+    }
+}
+
+fn handoff_mock(
+    waves: Vec<Vec<ChannelEvent>>,
+    initial_signals: &[usize],
+    ready: bool,
+    wait_pushed: bool,
+    block_chat: Option<String>,
+    shared_reply_log: Arc<std::sync::Mutex<Vec<String>>>,
+    shared_replies_tx: tokio::sync::watch::Sender<usize>,
+) -> (Arc<HandoffMockAdapter>, HandoffMockHandle) {
+    let (pushed_tx, _pushed_rx) = tokio::sync::watch::channel(0usize);
+    let (blocked_entered_tx, blocked_entered_rx) = tokio::sync::watch::channel(false);
+    let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+    let (comment_fetch_entered_tx, comment_fetch_entered_rx) = tokio::sync::watch::channel(0usize);
+
+    let mut wave_rxs = Vec::new();
+    let mut wave_senders = Vec::new();
+    for (i, _) in waves.iter().enumerate() {
+        let init = initial_signals.get(i).copied().unwrap_or(0);
+        let (tx, rx) = tokio::sync::watch::channel(init);
+        wave_senders.push(tx);
+        wave_rxs.push(rx);
+    }
+    let script = wave_rxs.into_iter().zip(waves).collect();
+    let cancel_slot = Arc::new(std::sync::Mutex::new(None));
+
+    let adapter = Arc::new(HandoffMockAdapter {
+        waves: tokio::sync::Mutex::new(script),
+        ready,
+        wait_pushed,
+        pushed_tx,
+        reply_log: shared_reply_log,
+        replies_tx: shared_replies_tx,
+        block_chat,
+        cancel_slot: Arc::clone(&cancel_slot),
+        blocked_entered_tx,
+        release_rx,
+        comment_fetch_rx: None,
+        comment_fetch_entered_tx,
+    });
+    let handle = HandoffMockHandle {
+        wave_senders,
+        cancel_slot,
+        blocked_entered_rx,
+        release_tx,
+        comment_fetch_entered_rx,
+    };
+    (adapter, handle)
+}
+
+#[async_trait::async_trait]
+impl PlatformAdapter for HandoffMockAdapter {
+    async fn run_receiver(
+        &self,
+        incoming: mpsc::Sender<ChannelEvent>,
+        cancel: CancellationToken,
+    ) -> std::result::Result<(), crate::channels::ChannelError> {
+        let waves = std::mem::take(&mut *self.waves.lock().await);
+        *self.cancel_slot.lock().unwrap() = Some(cancel.clone());
+        for (wave_idx, (mut rx, events)) in waves.into_iter().enumerate() {
+            tokio::select! {
+                () = cancel.cancelled() => return Ok(()),
+                res = rx.wait_for(|n| *n >= 1) => {
+                    if res.is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            for event in events {
+                if incoming.send(event).await.is_err() {
+                    return Ok(());
+                }
+            }
+            self.pushed_tx.send_replace(wave_idx + 1);
+        }
+        cancel.cancelled().await;
+        Ok(())
+    }
+
+    async fn await_ready(&self, _timeout: std::time::Duration) -> bool {
+        if self.wait_pushed {
+            let mut rx = self.pushed_tx.subscribe();
+            if tokio::time::timeout(std::time::Duration::from_secs(2), rx.wait_for(|n| *n >= 1))
+                .await
+                .is_err()
+            {
+                return false;
+            }
+        }
+        self.ready
+    }
+
+    fn message_dedup_hint(
+        &self,
+        msg: &ChannelMessage,
+    ) -> Option<crate::channels::dedup::DedupHint> {
+        msg.external_message_id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .map(|id| crate::channels::dedup::DedupHint {
+                key: format!("message:{id}"),
+                ttl: None,
+            })
+    }
+
+    fn event_dedup_hint(&self, event: &ChannelEvent) -> Option<crate::channels::dedup::DedupHint> {
+        match event {
+            ChannelEvent::Message(msg) => self.message_dedup_hint(msg),
+            ChannelEvent::DocCommentAdded(n) if !n.comment_id.is_empty() => {
+                Some(crate::channels::dedup::DedupHint {
+                    key: format!(
+                        "doc_comment:{}:{}",
+                        n.comment_id,
+                        n.reply_id.as_deref().unwrap_or("")
+                    ),
+                    ttl: None,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    async fn fetch_doc_comment(
+        &self,
+        _file_token: &str,
+        _file_type: &str,
+        comment_id: &str,
+    ) -> std::result::Result<Option<crate::channels::DocCommentDetail>, crate::channels::ChannelError>
+    {
+        self.comment_fetch_entered_tx.send_modify(|n| *n += 1);
+        if let Some(mut rx) = self.comment_fetch_rx.clone() {
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx.wait_for(|v| *v))
+                .await
+                .expect("comment fetch gate released in time")
+                .expect("comment fetch gate sender alive");
+        }
+        Ok(Some(crate::channels::DocCommentDetail {
+            is_whole: Some(false),
+            quote: None,
+            replies: vec![crate::channels::DocCommentReplyLite {
+                reply_id: comment_reply_id(comment_id),
+                user_id: "ou_commenter".into(),
+                create_time: 1_700_000_000,
+                text: "/help".into(),
+                is_from_bot: false,
+            }],
+        }))
+    }
+
+    async fn reply_doc_comment(
+        &self,
+        _file_token: &str,
+        _file_type: &str,
+        comment_id: &str,
+        _text: &str,
+    ) -> std::result::Result<Option<String>, crate::channels::ChannelError> {
+        self.reply_log
+            .lock()
+            .unwrap()
+            .push(format!("doc:{comment_id}"));
+        self.replies_tx.send_modify(|n| *n += 1);
+        Ok(Some("cm_reply".into()))
+    }
+
+    async fn send_message(
+        &self,
+        external_chat_id: &str,
+        _blocks: Vec<ContentBlock>,
+        _reply_msg_id: Option<&str>,
+    ) -> std::result::Result<Option<String>, crate::channels::ChannelError> {
+        self.reply_log
+            .lock()
+            .unwrap()
+            .push(external_chat_id.to_string());
+        self.replies_tx.send_modify(|n| *n += 1);
+        if self.block_chat.as_deref() == Some(external_chat_id) {
+            self.blocked_entered_tx.send_replace(true);
+            let mut rx = self.release_rx.clone();
+            let _ = rx.wait_for(|v| *v).await;
+        }
+        Ok(Some("om_reply".into()))
+    }
+}
+
+async fn build_handoff_test_kernel() -> (tempfile::TempDir, Arc<Kernel>) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let content = format!("data_dir = \"{}\"\n", tmp.path().display());
+    let kernel = build_reload_test_kernel(tmp.path(), &content).await;
+    (tmp, kernel)
+}
+
+fn factory_from_queue(queue: Vec<Arc<HandoffMockAdapter>>) -> AdapterFactory {
+    let q = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(
+        queue,
+    )));
+    Arc::new(move |_, _| {
+        let next =
+            q.lock().unwrap().pop_front().ok_or_else(|| {
+                crate::channels::ChannelError::Config("factory queue empty".into())
+            })?;
+        let a: Arc<dyn PlatformAdapter> = next;
+        Ok(a)
+    })
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // env_test_lock 须持到 kernel.stop()
+async fn handoff_dedup_blue_unconsumed_queue_tail_not_lost_and_processed_once() {
+    let _env_guard = crate::config::env_test_lock();
+    let _data_env = crate::config::EnvGuard::remove("YOMI_DATA_DIR");
+    let _log_env = crate::config::EnvGuard::remove("YOMI_LOG_DIR");
+    let (_tmp, kernel) = build_handoff_test_kernel().await;
+    let (_pool, store) = create_test_pool().await;
+    let hub = Arc::new(ChannelHub::new(store));
+
+    // 蓝：先投 m0（其回复在 mock send_message 里挂住 dispatch 循环），再投 m1..m4。
+    let blue_m0 = vec![dedup_help_event("m0")];
+    let blue_rest: Vec<ChannelEvent> = (1..=4)
+        .map(|i| dedup_help_event(&format!("m{i}")))
+        .collect();
+    let reply_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (replies_tx, mut replies_rx) = tokio::sync::watch::channel(0usize);
+    let (blue_adapter, mut blue_h) = handoff_mock(
+        vec![blue_m0, blue_rest],
+        &[0, 0],
+        true,
+        false,
+        Some("chat_m0".into()),
+        Arc::clone(&reply_log),
+        replies_tx.clone(),
+    );
+    // 绿：探活一开始就把 m0..m4 副本全部缓冲进绿 incoming（gate 未启动无人消费）。
+    let green_all: Vec<ChannelEvent> = (0..=4)
+        .map(|i| dedup_help_event(&format!("m{i}")))
+        .collect();
+    let (green_adapter, _green_h) = handoff_mock(
+        vec![green_all],
+        &[1],
+        true,
+        true,
+        None,
+        Arc::clone(&reply_log),
+        replies_tx,
+    );
+
+    hub.set_adapter_factory(factory_from_queue(vec![blue_adapter, green_adapter]));
+
+    let config = reconcile_test_channel("mock", false);
+    let intake = CancellationToken::new();
+    hub.reconcile(
+        &intake,
+        std::slice::from_ref(&config),
+        Arc::downgrade(&kernel),
+    )
+    .await
+    .expect("blue start");
+
+    blue_h.wave_senders[0].send_replace(1);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        blue_h.blocked_entered_rx.wait_for(|v| *v).await.unwrap();
+    })
+    .await
+    .expect("blue dispatch entered m0 handler");
+    blue_h.wave_senders[1].send_replace(1);
+
+    // 触发蓝绿重建（绿探活会把 m0..m4 副本塞入绿缓冲，就绪后切换）。
+    let mut rotated = config.clone();
+    rotated.platform = PlatformConfig::Feishu {
+        app_id: "rotated".into(),
+        app_secret: "rotated-secret".into(),
+    };
+    let hub_task = Arc::clone(&hub);
+    let intake_task = intake.clone();
+    let kernel_weak = Arc::downgrade(&kernel);
+    let reconcile_task = tokio::spawn(async move {
+        hub_task
+            .reconcile(&intake_task, std::slice::from_ref(&rotated), kernel_weak)
+            .await
+    });
+
+    // 等 stop_instance 已取消蓝实例 token，再放行 m0：蓝 dispatch 处理完 m0 后
+    // 按 biased cancel 直接退出，绝不消费蓝队列里的 m1..m4。
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !blue_h.receiver_cancelled() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("blue instance cancel token cancelled by switch");
+    blue_h.release_tx.send_replace(true);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), reconcile_task)
+        .await
+        .expect("reconcile finished in time")
+        .expect("reconcile task did not panic")
+        .expect("reconcile succeeded");
+
+    // 绿的队列里有 m0..m4 副本：m0 已被蓝处理过应由 hub 判重拦下，m1..m4 由绿接管。
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        replies_rx.wait_for(|n| *n >= 5).await.unwrap();
+    })
+    .await
+    .expect("all five distinct messages handled");
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let mut got = reply_log.lock().unwrap().clone();
+    got.sort();
+    let mut want: Vec<String> = (0..=4).map(|i| format!("chat_m{i}")).collect();
+    want.sort();
+    assert_eq!(got, want, "each message handled exactly once, none lost");
+
+    hub.stop_instance("mock").await;
+    intake.cancel();
+    kernel.stop().await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // env_test_lock 须持到 kernel.stop()
+async fn handoff_dedup_failed_green_probe_buffer_does_not_block_blue_copies() {
+    let _env_guard = crate::config::env_test_lock();
+    let _data_env = crate::config::EnvGuard::remove("YOMI_DATA_DIR");
+    let _log_env = crate::config::EnvGuard::remove("YOMI_LOG_DIR");
+    let (_tmp, kernel) = build_handoff_test_kernel().await;
+    let (_pool, store) = create_test_pool().await;
+    let hub = Arc::new(ChannelHub::new(store));
+
+    // 蓝：初始不投任何消息，等绿探活失败丢弃绿缓冲后再投自己的副本（及一份重投副本）。
+    let blue_wave1: Vec<ChannelEvent> = (1..=4)
+        .map(|i| dedup_help_event(&format!("b{i}")))
+        .collect();
+    let blue_wave2 = blue_wave1.clone();
+    let reply_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (replies_tx, mut replies_rx) = tokio::sync::watch::channel(0usize);
+    let (blue_adapter, blue_h) = handoff_mock(
+        vec![blue_wave1, blue_wave2],
+        &[0, 0],
+        true,
+        false,
+        None,
+        Arc::clone(&reply_log),
+        replies_tx.clone(),
+    );
+    // 绿：探活期立即把 b1..b4 缓冲进绿 incoming，随后探活返回失败被丢弃。
+    let green_wave1: Vec<ChannelEvent> = (1..=4)
+        .map(|i| dedup_help_event(&format!("b{i}")))
+        .collect();
+    let (green_adapter, _green_h) = handoff_mock(
+        vec![green_wave1],
+        &[1],
+        false,
+        true,
+        None,
+        Arc::clone(&reply_log),
+        replies_tx,
+    );
+
+    hub.set_adapter_factory(factory_from_queue(vec![blue_adapter, green_adapter]));
+
+    let config = reconcile_test_channel("mock", false);
+    let intake = CancellationToken::new();
+    hub.reconcile(
+        &intake,
+        std::slice::from_ref(&config),
+        Arc::downgrade(&kernel),
+    )
+    .await
+    .expect("blue start");
+
+    let mut rotated = config.clone();
+    rotated.platform = PlatformConfig::Feishu {
+        app_id: "bad".into(),
+        app_secret: "bad-secret".into(),
+    };
+    let err = hub
+        .reconcile(
+            &intake,
+            std::slice::from_ref(&rotated),
+            Arc::downgrade(&kernel),
+        )
+        .await
+        .expect_err("green probe failure must fail rebuild");
+    assert!(err.to_string().contains("old connection kept"), "{err}");
+    assert!(
+        !blue_h.receiver_cancelled(),
+        "blue instance still alive after failed green probe"
+    );
+
+    // 蓝现在才收到自己的副本：绿探活缓冲被丢弃绝不能把蓝的去重键污染成已消费。
+    blue_h.wave_senders[0].send_replace(1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        replies_rx.wait_for(|n| *n >= 4).await.unwrap();
+    })
+    .await
+    .expect("blue processed its four messages after green probe failure");
+
+    // 再投一份完全相同的副本：hub 判重生效，不产生第二次处理。
+    blue_h.wave_senders[1].send_replace(1);
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    let mut got = reply_log.lock().unwrap().clone();
+    got.sort();
+    let mut want: Vec<String> = (1..=4).map(|i| format!("chat_b{i}")).collect();
+    want.sort();
+    assert_eq!(
+        got, want,
+        "blue handled each message once, redelivery deduped"
+    );
+
+    hub.stop_instance("mock").await;
+    intake.cancel();
+    kernel.stop().await;
+}
+
+fn comment_reply_id(comment_id: &str) -> String {
+    format!("r_{comment_id}")
+}
+
+fn dedup_comment_event(tag: &str) -> ChannelEvent {
+    let comment_id = format!("cmt_{tag}");
+    ChannelEvent::DocCommentAdded(crate::channels::DocCommentNotice {
+        file_token: format!("doc_tok_{tag}"),
+        file_type: "docx".into(),
+        reply_id: Some(comment_reply_id(&comment_id)),
+        comment_id,
+        commenter_open_id: "ou_commenter".into(),
+        is_mentioned: true,
+        notice_type: "add_comment".into(),
+        create_time: Some(1_700_000_000_000),
+    })
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // env_test_lock 须持到 kernel.stop()
+async fn handoff_dedup_doc_comment_unconsumed_on_blue_not_lost_and_processed_once() {
+    let _env_guard = crate::config::env_test_lock();
+    let _data_env = crate::config::EnvGuard::remove("YOMI_DATA_DIR");
+    let _log_env = crate::config::EnvGuard::remove("YOMI_LOG_DIR");
+    let (_tmp, kernel) = build_handoff_test_kernel().await;
+    let (_pool, store) = create_test_pool().await;
+    let hub = Arc::new(ChannelHub::new(store));
+
+    // 蓝 gate 收下评论后，spawn 出的拉取任务卡在 fetch_doc_comment：尚未写入蓝 dispatch 队列。
+    let (fetch_gate_tx, fetch_gate_rx) = tokio::sync::watch::channel(false);
+    let reply_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (replies_tx, mut replies_rx) = tokio::sync::watch::channel(0usize);
+    let (mut blue_adapter, mut blue_h) = handoff_mock(
+        vec![vec![dedup_comment_event("c1")]],
+        &[0],
+        true,
+        false,
+        None,
+        Arc::clone(&reply_log),
+        replies_tx.clone(),
+    );
+    Arc::get_mut(&mut blue_adapter).unwrap().comment_fetch_rx = Some(fetch_gate_rx);
+    let (green_adapter, _green_h) = handoff_mock(
+        vec![vec![dedup_comment_event("c1")]],
+        &[1],
+        true,
+        true,
+        None,
+        Arc::clone(&reply_log),
+        replies_tx,
+    );
+
+    hub.set_adapter_factory(factory_from_queue(vec![blue_adapter, green_adapter]));
+
+    let config = reconcile_test_channel("mock", false);
+    let intake = CancellationToken::new();
+    hub.reconcile(
+        &intake,
+        std::slice::from_ref(&config),
+        Arc::downgrade(&kernel),
+    )
+    .await
+    .expect("blue start");
+
+    blue_h.wave_senders[0].send_replace(1);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        blue_h
+            .comment_fetch_entered_rx
+            .wait_for(|n| *n >= 1)
+            .await
+            .unwrap();
+    })
+    .await
+    .expect("blue comment task entered fetch (gate passed, nothing in blue dispatch yet)");
+
+    let mut rotated = config.clone();
+    rotated.platform = PlatformConfig::Feishu {
+        app_id: "rotated".into(),
+        app_secret: "rotated-secret".into(),
+    };
+    let hub_task = Arc::clone(&hub);
+    let intake_task = intake.clone();
+    let kernel_weak = Arc::downgrade(&kernel);
+    let reconcile_task = tokio::spawn(async move {
+        hub_task
+            .reconcile(&intake_task, std::slice::from_ref(&rotated), kernel_weak)
+            .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !blue_h.receiver_cancelled() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("blue instance cancelled by switch");
+    // 蓝停绿起窗口中放行蓝拉取任务：蓝已退出消费，其产物不得影响绿处理。
+    fetch_gate_tx.send_replace(true);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), reconcile_task)
+        .await
+        .expect("reconcile finished in time")
+        .expect("reconcile task did not panic")
+        .expect("reconcile succeeded");
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        replies_rx.wait_for(|n| *n >= 1).await.unwrap();
+    })
+    .await
+    .expect("green handled the redelivered comment");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    assert_eq!(
+        *reply_log.lock().unwrap(),
+        vec!["doc:cmt_c1".to_string()],
+        "comment handled exactly once (not dropped by premature gate mark, not duplicated)"
+    );
+
+    hub.stop_instance("mock").await;
+    intake.cancel();
+    kernel.stop().await;
+}
+
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // env_test_lock 须持到 kernel.stop()
+async fn handoff_dedup_doc_comment_consumed_on_blue_suppresses_green_redelivery() {
+    let _env_guard = crate::config::env_test_lock();
+    let _data_env = crate::config::EnvGuard::remove("YOMI_DATA_DIR");
+    let _log_env = crate::config::EnvGuard::remove("YOMI_LOG_DIR");
+    let (_tmp, kernel) = build_handoff_test_kernel().await;
+    let (_pool, store) = create_test_pool().await;
+    let hub = Arc::new(ChannelHub::new(store));
+
+    let reply_log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (replies_tx, mut replies_rx) = tokio::sync::watch::channel(0usize);
+    let (blue_adapter, blue_h) = handoff_mock(
+        vec![vec![dedup_comment_event("c1")]],
+        &[0],
+        true,
+        false,
+        None,
+        Arc::clone(&reply_log),
+        replies_tx.clone(),
+    );
+    let (green_adapter, _green_h) = handoff_mock(
+        vec![vec![dedup_comment_event("c1")]],
+        &[1],
+        true,
+        true,
+        None,
+        Arc::clone(&reply_log),
+        replies_tx,
+    );
+
+    hub.set_adapter_factory(factory_from_queue(vec![blue_adapter, green_adapter]));
+
+    let config = reconcile_test_channel("mock", false);
+    let intake = CancellationToken::new();
+    hub.reconcile(
+        &intake,
+        std::slice::from_ref(&config),
+        Arc::downgrade(&kernel),
+    )
+    .await
+    .expect("blue start");
+
+    // 蓝 dispatch 已出队消费并回复评论后，绿再重投同一评论：应被出队判重拦下。
+    blue_h.wave_senders[0].send_replace(1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        replies_rx.wait_for(|n| *n >= 1).await.unwrap();
+    })
+    .await
+    .expect("blue handled the comment");
+
+    let mut rotated = config.clone();
+    rotated.platform = PlatformConfig::Feishu {
+        app_id: "rotated".into(),
+        app_secret: "rotated-secret".into(),
+    };
+    hub.reconcile(
+        &intake,
+        std::slice::from_ref(&rotated),
+        Arc::downgrade(&kernel),
+    )
+    .await
+    .expect("switch to green");
+
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert_eq!(
+        *reply_log.lock().unwrap(),
+        vec!["doc:cmt_c1".to_string()],
+        "redelivered comment after consumption must be deduped via DispatchItem hint"
+    );
+
+    hub.stop_instance("mock").await;
+    intake.cancel();
+    kernel.stop().await;
 }

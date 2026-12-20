@@ -42,6 +42,7 @@ impl PlatformAdapter for MockAdapter {
 
 fn action(value: serde_json::Value) -> CardAction {
     CardAction {
+        event_id: None,
         operator_open_id: "ou_op".to_string(),
         operator_union_id: Some("on_op".to_string()),
         chat_id: Some("oc_chat".to_string()),

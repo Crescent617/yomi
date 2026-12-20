@@ -259,11 +259,6 @@ impl FeishuAdapter {
             .as_str()
             .ok_or_else(|| api_err("missing message_id", ""))?
             .to_string();
-        // 首次见到即原子占位，并发重投只有一个实例放行。
-        let Some(reservation) = self.dedup.reserve(format!("message:{msg_id}"), None) else {
-            info!(chat_id, msg_id, "duplicate event delivery, skipped");
-            return Ok(None);
-        };
         let user_id = sender["sender_id"]["open_id"].as_str().unwrap_or("unknown");
         let content_str = message["content"]
             .as_str()
@@ -469,19 +464,16 @@ impl FeishuAdapter {
             return Err(ChannelError::Platform("incoming closed".to_string()));
         }
 
-        reservation.commit();
-
         Ok(Some(msg_id))
     }
 
     /// Parse a `drive.notice.comment_add_v1` event and forward it as a
     /// [`ChannelEvent::DocCommentAdded`]. Ids only — the comment content is
-    /// fetched by the hub post-policy (deferred, like image keys). The only
-    /// adapter-side filter beyond dedup is the self-authored check (the
-    /// bot's own comment replies must not retrigger it); it needs the bot
-    /// identity, which is adapter domain knowledge, and only costs the
-    /// (cached) bot-info call for mention events — non-mention events are
-    /// forwarded untouched and filtered by the hub's policy instead.
+    /// fetched by the hub post-policy (deferred, like image keys). The
+    /// adapter-side self-authored filter (the bot's own comment replies
+    /// must not retrigger it) needs the bot identity; only the (cached)
+    /// bot-info call for mention events is spent here, non-mention events
+    /// are forwarded untouched and filtered by the hub's policy instead.
     pub(crate) async fn forward_doc_comment_event(
         &self,
         msg: &serde_json::Value,
@@ -491,15 +483,6 @@ impl FeishuAdapter {
         let meta = &event["notice_meta"];
         let comment_id = event["comment_id"].as_str().unwrap_or_default();
         let reply_id = event["reply_id"].as_str().unwrap_or_default();
-        // 原子占位去重，失败或忽略时不保留占位。
-        let dedup_key = format!("doc_comment:{comment_id}:{reply_id}");
-        let Some(reservation) = self.dedup.reserve(dedup_key, None) else {
-            info!(
-                comment_id,
-                reply_id, "duplicate comment event delivery, skipped"
-            );
-            return Ok(None);
-        };
         let commenter = meta["from_user_id"]["open_id"].as_str().unwrap_or_default();
         let file_token = meta["file_token"].as_str().unwrap_or_default();
         let file_type = meta["file_type"].as_str().unwrap_or_default();
@@ -544,7 +527,6 @@ impl FeishuAdapter {
         {
             return Err(ChannelError::Platform("incoming closed".to_string()));
         }
-        reservation.commit();
         Ok(None)
     }
 
@@ -561,20 +543,6 @@ impl FeishuAdapter {
         incoming: &mpsc::Sender<ChannelEvent>,
     ) -> Result<Option<String>, ChannelError> {
         let event = &msg["event"];
-        // 优先事件 id，缺失时用 reaction 自然键。
-        let dedup_key = match msg["header"]["event_id"].as_str() {
-            Some(event_id) if !event_id.is_empty() => format!("reaction:{event_id}"),
-            _ => format!(
-                "reaction:{}:{}:{}",
-                event["message_id"].as_str().unwrap_or_default(),
-                event["user_id"]["open_id"].as_str().unwrap_or_default(),
-                event["action_time"].as_str().unwrap_or_default()
-            ),
-        };
-        let Some(reservation) = self.dedup.reserve(dedup_key.clone(), None) else {
-            info!(dedup_key, "duplicate reaction event delivery, skipped");
-            return Ok(None);
-        };
         if event["operator_type"].as_str() != Some("user") {
             debug!(
                 operator_type = event["operator_type"].as_str().unwrap_or(""),
@@ -610,7 +578,6 @@ impl FeishuAdapter {
         {
             return Err(ChannelError::Platform("incoming closed".to_string()));
         }
-        reservation.commit();
         Ok(None)
     }
 
@@ -745,6 +712,10 @@ impl FeishuAdapter {
             token: body["token"].as_str().map(str::to_string),
             value,
             inputs: raw.is_object().then(|| raw.clone()),
+            event_id: payload["header"]["event_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_string),
         };
         if action.operator_open_id.is_empty() || action.value.is_null() {
             // 不带回调原文：表单值可能装着用户填的凭证（密码框），
@@ -757,14 +728,6 @@ impl FeishuAdapter {
             );
             return Ok(());
         }
-        let (dedup_key, ttl) = card_dedup_key(payload, body, &action);
-        let Some(reservation) = self.dedup.reserve(dedup_key, ttl) else {
-            info!(
-                message_id = ?action.message_id,
-                "duplicate card action delivery, skipped"
-            );
-            return Ok(());
-        };
         info!(
             operator = %action.operator_open_id,
             action = action.value["action"].as_str().unwrap_or_default(),
@@ -778,36 +741,78 @@ impl FeishuAdapter {
         {
             return Err(ChannelError::Platform("incoming closed".to_string()));
         }
-        reservation.commit();
         Ok(())
     }
 }
 
 const CARD_FALLBACK_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// 卡片去重键：`event_id` 优先，缺失走短窗口。
-pub(crate) fn card_dedup_key(
-    payload: &serde_json::Value,
-    body: &serde_json::Value,
-    action: &CardAction,
-) -> (String, Option<std::time::Duration>) {
-    if let Some(event_id) = payload["header"]["event_id"]
-        .as_str()
+/// 消息判重键（hub 在 dispatch 消费点判重）。
+pub(crate) fn message_dedup_hint(
+    msg: &crate::channels::ChannelMessage,
+) -> Option<crate::channels::dedup::DedupHint> {
+    msg.external_message_id
+        .as_deref()
         .filter(|id| !id.is_empty())
-    {
-        return (format!("card_event:{event_id}"), None);
+        .map(|id| crate::channels::dedup::DedupHint {
+            key: format!("message:{id}"),
+            ttl: None,
+        })
+}
+
+/// 非消息事件判重键（hub 在 gate 移交处理前判重）。
+pub(crate) fn event_dedup_hint(event: &ChannelEvent) -> Option<crate::channels::dedup::DedupHint> {
+    use crate::channels::dedup::DedupHint;
+    match event {
+        ChannelEvent::Message(m) => message_dedup_hint(m),
+        ChannelEvent::DocCommentAdded(n) if !n.comment_id.is_empty() => Some(DedupHint {
+            key: format!(
+                "doc_comment:{}:{}",
+                n.comment_id,
+                n.reply_id.as_deref().unwrap_or("")
+            ),
+            ttl: None,
+        }),
+        ChannelEvent::MessageReaction(n)
+            if !n.message_id.is_empty()
+                && !n.operator_open_id.is_empty()
+                && !n.emoji_type.is_empty() =>
+        {
+            n.action_time.map(|t| DedupHint {
+                key: format!(
+                    "reaction:{}:{}:{}:{t}",
+                    n.message_id, n.operator_open_id, n.emoji_type
+                ),
+                ttl: None,
+            })
+        }
+        ChannelEvent::CardAction(a) => Some(card_dedup_hint(a)),
+        _ => None,
     }
-    // token 是改卡凭证，非每次点击的唯一 id。
-    // 缺 event_id 时按 (消息 id, 操作者 id, action) 去重 5 秒。
-    // 局限：无 event_id 时，5 秒内相同点击只放行一次。
+}
+
+/// 卡片判重键：`event_id` 优先，缺失按 (消息, 群, 操作者, action) 哈希去重 5 秒
+/// （`token` 是改卡凭证非点击 id，不作键；无 `event_id` 时 5 秒内相同点击只放行一次）。
+fn card_dedup_hint(action: &CardAction) -> crate::channels::dedup::DedupHint {
+    use crate::channels::dedup::DedupHint;
+    if let Some(event_id) = action.event_id.as_deref().filter(|id| !id.is_empty()) {
+        return DedupHint {
+            key: format!("card_event:{event_id}"),
+            ttl: None,
+        };
+    }
     let material = serde_json::json!([
         action.message_id.as_deref(),
+        action.chat_id.as_deref(),
         action.operator_open_id.as_str(),
-        &body["action"],
+        action.inputs,
     ]);
-    // 哈希定长，且不在缓存键里明文保存表单值。
+    // 哈希定长，不在缓存键里明文保存表单值。
     let digest = blake3::hash(material.to_string().as_bytes()).to_hex();
-    (format!("card_fallback:{digest}"), Some(CARD_FALLBACK_TTL))
+    DedupHint {
+        key: format!("card_fallback:{digest}"),
+        ttl: Some(CARD_FALLBACK_TTL),
+    }
 }
 
 pub(crate) fn build_ping(service_id: i32) -> Vec<u8> {

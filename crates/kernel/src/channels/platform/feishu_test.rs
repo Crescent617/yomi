@@ -376,14 +376,6 @@ fn plain_adapter() -> super::FeishuAdapter {
     super::FeishuAdapter::new("app".to_string(), "secret".to_string())
 }
 
-fn drained_count<T>(rx: &mut tokio::sync::mpsc::Receiver<T>) -> usize {
-    let mut count = 0;
-    while rx.try_recv().is_ok() {
-        count += 1;
-    }
-    count
-}
-
 // ── Request-construction tests ──────────────────────────────────────
 
 #[tokio::test]
@@ -2093,7 +2085,7 @@ async fn app_reaction_event_is_dropped() {
 }
 
 #[tokio::test]
-async fn duplicate_reaction_delivery_is_dropped() {
+async fn duplicate_reaction_delivery_forwarded_with_matching_hint() {
     let stub = StubFeishu::start().await;
     let adapter = stub_adapter(&stub.base_url);
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
@@ -2107,8 +2099,12 @@ async fn duplicate_reaction_delivery_is_dropped() {
         .await
         .unwrap();
 
-    assert!(rx.try_recv().is_ok(), "first delivery forwarded");
-    assert!(rx.try_recv().is_err(), "redelivery deduped by event_id");
+    let e1 = rx.try_recv().expect("first delivery forwarded");
+    let e2 = rx
+        .try_recv()
+        .expect("redelivery also forwarded for hub to judge");
+    assert!(adapter.event_dedup_hint(&e1).is_some());
+    assert_eq!(adapter.event_dedup_hint(&e1), adapter.event_dedup_hint(&e2));
 }
 
 #[tokio::test]
@@ -2172,7 +2168,7 @@ async fn doc_comment_event_is_forwarded() {
 }
 
 #[tokio::test]
-async fn doc_comment_event_redelivery_is_deduplicated() {
+async fn doc_comment_redelivery_forwarded_with_matching_hint() {
     let stub = StubFeishu::start().await;
     let adapter = stub_adapter(&stub.base_url);
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
@@ -2181,8 +2177,12 @@ async fn doc_comment_event_redelivery_is_deduplicated() {
     adapter.parse_event_json(&event, &tx).await.unwrap();
     adapter.parse_event_json(&event, &tx).await.unwrap();
 
-    assert!(rx.try_recv().is_ok(), "first delivery forwarded");
-    assert!(rx.try_recv().is_err(), "redelivery deduplicated");
+    let e1 = rx.try_recv().expect("first delivery forwarded");
+    let e2 = rx
+        .try_recv()
+        .expect("redelivery also forwarded for hub to judge");
+    assert!(adapter.event_dedup_hint(&e1).is_some());
+    assert_eq!(adapter.event_dedup_hint(&e1), adapter.event_dedup_hint(&e2));
 }
 
 #[tokio::test]
@@ -2751,11 +2751,9 @@ async fn card_action_without_operator_is_ignored() {
 }
 
 #[tokio::test]
-async fn card_action_event_id_dedups_across_instances_but_not_distinct_clicks() {
-    let dedup = Arc::new(super::FeishuDedup::new());
-    let first = plain_adapter().with_dedup(Arc::clone(&dedup));
-    let second = plain_adapter().with_dedup(dedup);
-    let isolated = plain_adapter();
+async fn card_action_event_id_keys_and_adapter_forwards_copies() {
+    let first = plain_adapter();
+    let second = plain_adapter();
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let payload = json!({
         "schema": "2.0",
@@ -2770,103 +2768,84 @@ async fn card_action_event_id_dedups_across_instances_but_not_distinct_clicks() 
 
     first.forward_card_action(&payload, &tx).await.unwrap();
     second.forward_card_action(&payload, &tx).await.unwrap();
-    assert_eq!(drained_count(&mut rx), 1, "same event_id forwarded once");
+    let ev1 = rx.try_recv().expect("first copy forwarded");
+    let ev2 = rx
+        .try_recv()
+        .expect("second copy also forwarded for hub to judge");
+    let h1 = first.event_dedup_hint(&ev1).unwrap();
+    let h2 = second.event_dedup_hint(&ev2).unwrap();
+    assert_eq!(h1, h2, "same event_id yields identical dedup hint");
+    assert!(h1.key.contains("evt_card_1"));
+    assert_eq!(h1.ttl, None, "event_id key does not expire by ttl");
 
-    isolated.forward_card_action(&payload, &tx).await.unwrap();
-    assert_eq!(drained_count(&mut rx), 1, "other channel table unaffected");
-
-    // 同按钮再次真实点击：event_id 不同、token 也可不同，均放行。
     let mut second_click = payload.clone();
     second_click["header"]["event_id"] = json!("evt_card_2");
     second_click["event"]["token"] = json!("c-update-token-2");
     first.forward_card_action(&second_click, &tx).await.unwrap();
-    assert_eq!(drained_count(&mut rx), 1, "new event_id is a new click");
+    let ev3 = rx.try_recv().unwrap();
+    let h3 = first.event_dedup_hint(&ev3).unwrap();
+    assert_ne!(h1.key, h3.key, "new event_id is a distinct click");
 }
 
-#[tokio::test]
-async fn card_action_without_event_id_uses_short_window_composite_key() {
-    let adapter = plain_adapter();
-    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    let payload = json!({
-        "schema": "2.0",
-        "header": { "event_type": "card.action.trigger" },
-        "event": {
-            "operator": { "open_id": "ou_admin" },
-            "context": { "open_message_id": "om_card", "open_chat_id": "oc_chat" },
-            "action": { "tag": "button", "value": { "action": "approve", "id": 3 } },
-            "token": "c-update-token-1"
-        }
-    });
+#[test]
+fn card_action_without_event_id_fallback_key_rules() {
+    use crate::channels::ChannelEvent;
+    let base = crate::channels::CardAction {
+        event_id: None,
+        operator_open_id: "ou_admin".to_string(),
+        operator_union_id: None,
+        chat_id: Some("oc_chat".to_string()),
+        message_id: Some("om_card".to_string()),
+        token: Some("tok_a".to_string()),
+        value: json!({ "action": "approve", "id": 3 }),
+        inputs: Some(json!({ "tag": "button", "value": { "action": "approve", "id": 3 } })),
+    };
+    let key_of = |a: &crate::channels::CardAction| {
+        crate::channels::feishu_events::event_dedup_hint(&ChannelEvent::CardAction(a.clone()))
+            .unwrap()
+    };
+    let h0 = key_of(&base);
+    assert_eq!(h0.ttl, Some(std::time::Duration::from_secs(5)));
+    assert!(h0.key.starts_with("card_fallback:"));
 
-    adapter.forward_card_action(&payload, &tx).await.unwrap();
-    adapter.forward_card_action(&payload, &tx).await.unwrap();
-
-    // event.token 是改卡凭证而非点击 id：仅 token 变化仍算同一兜底键。
-    let mut token_only = payload.clone();
-    token_only["event"]["token"] = json!("c-update-token-other");
-    adapter.forward_card_action(&token_only, &tx).await.unwrap();
-    assert_eq!(drained_count(&mut rx), 1, "duplicate in window blocked");
-
-    let mut other_action = payload.clone();
-    other_action["event"]["action"]["value"]["action"] = json!("deny");
-    adapter
-        .forward_card_action(&other_action, &tx)
-        .await
-        .unwrap();
-
-    let mut other_message = payload.clone();
-    other_message["event"]["context"]["open_message_id"] = json!("om_card_2");
-    adapter
-        .forward_card_action(&other_message, &tx)
-        .await
-        .unwrap();
-
-    let mut other_operator = payload.clone();
-    other_operator["event"]["operator"]["open_id"] = json!("ou_other");
-    adapter
-        .forward_card_action(&other_operator, &tx)
-        .await
-        .unwrap();
-
+    let mut token_only = base.clone();
+    token_only.token = Some("tok_b".to_string());
     assert_eq!(
-        drained_count(&mut rx),
-        3,
-        "distinct action/message/user pass"
+        key_of(&token_only),
+        h0,
+        "card update token is not part of key"
     );
+    assert!(
+        !h0.key.contains("approve"),
+        "form values never in plaintext key"
+    );
+
+    let mut other_action = base.clone();
+    other_action.inputs = Some(json!({ "tag": "button", "value": { "action": "deny" } }));
+    assert_ne!(key_of(&other_action), h0);
+
+    let mut other_message = base.clone();
+    other_message.message_id = Some("om_card_2".to_string());
+    assert_ne!(key_of(&other_message), h0);
+
+    let mut other_chat = base.clone();
+    other_chat.chat_id = Some("oc_other".to_string());
+    assert_ne!(key_of(&other_chat), h0);
+
+    let mut other_operator = base.clone();
+    other_operator.operator_open_id = "ou_other".to_string();
+    assert_ne!(key_of(&other_operator), h0);
 }
 
-// ── Receive path: redelivery dedup ─────────────────────────────────
-
 #[tokio::test]
-async fn redelivered_message_is_deduplicated() {
+async fn redelivered_message_forwarded_to_hub_and_keyed_by_message_id() {
     let stub = StubFeishu::start().await;
     let adapter = stub_adapter(&stub.base_url);
-    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
-    let event = receive_event("text", &json!({ "text": "hello" }));
-
-    let first = adapter.parse_event_json(&event, &tx).await.unwrap();
-    assert_eq!(first.as_deref(), Some("om_1"));
-    let msg = expect_message(rx.try_recv().expect("first delivery forwarded"));
-    assert_eq!(msg.raw_text.as_deref(), Some("hello"));
-
-    // A redelivery (lost ACK, reconnect replay) is dropped instead of
-    // triggering the agent a second time.
-    let dup = adapter.parse_event_json(&event, &tx).await.unwrap();
-    assert_eq!(dup, None);
-    assert!(rx.try_recv().is_err(), "redelivery must not be forwarded");
-}
-
-#[tokio::test]
-async fn shared_dedup_across_instances_forwards_message_once() {
-    let stub = StubFeishu::start().await;
-    let dedup = Arc::new(super::FeishuDedup::new());
-    let first = stub_adapter(&stub.base_url).with_dedup(Arc::clone(&dedup));
-    let second = stub_adapter(&stub.base_url).with_dedup(dedup);
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     let event = receive_event("text", &json!({ "text": "hello" }));
 
     assert_eq!(
-        first
+        adapter
             .parse_event_json(&event, &tx)
             .await
             .unwrap()
@@ -2874,161 +2853,92 @@ async fn shared_dedup_across_instances_forwards_message_once() {
         Some("om_1")
     );
     assert_eq!(
-        second.parse_event_json(&event, &tx).await.unwrap(),
-        None,
-        "second instance must see the shared message_id"
-    );
-    assert!(rx.try_recv().is_ok(), "first delivery forwarded");
-    assert!(rx.try_recv().is_err(), "cross-instance duplicate dropped");
-}
-
-#[tokio::test]
-async fn failed_delivery_withdraws_shared_reservation() {
-    let stub = StubFeishu::start().await;
-    let dedup = Arc::new(super::FeishuDedup::new());
-    let first = stub_adapter(&stub.base_url).with_dedup(Arc::clone(&dedup));
-    let second = stub_adapter(&stub.base_url).with_dedup(dedup);
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-    let event = receive_event("text", &json!({ "text": "retry" }));
-    let mut broken = event.clone();
-    broken["event"]["message"]["content"] = json!("not json");
-
-    assert!(first.parse_event_json(&broken, &tx).await.is_err());
-    assert_eq!(
-        second
+        adapter
             .parse_event_json(&event, &tx)
             .await
             .unwrap()
             .as_deref(),
-        Some("om_1"),
-        "failed attempt must not poison shared dedup"
+        Some("om_1")
     );
-    assert_eq!(drained_count(&mut rx), 1);
+    let m1 = expect_message(rx.try_recv().expect("first copy queued"));
+    let m2 = expect_message(rx.try_recv().expect("redelivery copy also queued"));
+    assert_eq!(m1.raw_text.as_deref(), Some("hello"));
+    let h1 = adapter.message_dedup_hint(&m1).unwrap();
+    assert_eq!(Some(h1), adapter.message_dedup_hint(&m2));
+
+    let mut other = event.clone();
+    other["event"]["message"]["message_id"] = json!("om_2");
+    adapter.parse_event_json(&other, &tx).await.unwrap();
+    let m3 = expect_message(rx.try_recv().unwrap());
+    assert_ne!(
+        adapter.message_dedup_hint(&m1),
+        adapter.message_dedup_hint(&m3)
+    );
+
+    // 解析失败在 adapter 阶段就报错且不入队，天然不污染判重表。
+    let mut broken = event.clone();
+    broken["event"]["message"]["content"] = json!("not json");
+    assert!(adapter.parse_event_json(&broken, &tx).await.is_err());
+    assert!(rx.try_recv().is_err());
 }
 
 #[tokio::test]
-async fn concurrent_shared_dedup_forwards_message_once() {
+async fn comment_and_reaction_dedup_hints_use_stable_identity() {
+    use crate::channels::ChannelEvent;
     let stub = StubFeishu::start().await;
-    let dedup = Arc::new(super::FeishuDedup::new());
-    let adapters = [
-        Arc::new(stub_adapter(&stub.base_url).with_dedup(Arc::clone(&dedup))),
-        Arc::new(stub_adapter(&stub.base_url).with_dedup(dedup)),
-    ];
-    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
-    let event = receive_event("text", &json!({ "text": "concurrent" }));
+    let adapter = stub_adapter(&stub.base_url);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
 
-    let handles: Vec<_> = (0..16)
-        .map(|i| {
-            let adapter = Arc::clone(&adapters[i % 2]);
-            let tx = tx.clone();
-            let event = event.clone();
-            tokio::spawn(async move { adapter.parse_event_json(&event, &tx).await.unwrap() })
+    let c1 = doc_comment_event(false, "ou_commenter");
+    adapter.parse_event_json(&c1, &tx).await.unwrap();
+    adapter.parse_event_json(&c1, &tx).await.unwrap();
+    let e1 = rx.try_recv().unwrap();
+    let e2 = rx.try_recv().unwrap();
+    assert!(matches!(e1, ChannelEvent::DocCommentAdded(_)));
+    assert_eq!(adapter.event_dedup_hint(&e1), adapter.event_dedup_hint(&e2));
+
+    let reaction_payload = |emoji: &str, action_time: &str| {
+        json!({
+            "header": { "event_type": "im.message.reaction.created_v1" },
+            "event": {
+                "operator_type": "user",
+                "message_id": "om_r1",
+                "user_id": { "open_id": "ou_u1" },
+                "action_time": action_time,
+                "reaction_type": { "emoji_type": emoji }
+            }
         })
-        .collect();
-    let mut forwarded = 0;
-    for handle in handles {
-        if handle.await.unwrap().is_some() {
-            forwarded += 1;
-        }
-    }
-    assert_eq!(forwarded, 1, "only one concurrent delivery may pass");
-    assert_eq!(drained_count(&mut rx), 1);
-}
-
-#[tokio::test]
-async fn distinct_ids_and_isolated_tables_do_not_block_each_other() {
-    let stub = StubFeishu::start().await;
-    let dedup = Arc::new(super::FeishuDedup::new());
-    let first = stub_adapter(&stub.base_url).with_dedup(Arc::clone(&dedup));
-    let second = stub_adapter(&stub.base_url).with_dedup(dedup);
-    let isolated = stub_adapter(&stub.base_url);
-    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-
-    let event_1 = receive_event("text", &json!({ "text": "one" }));
-    let mut event_2 = event_1.clone();
-    event_2["event"]["message"]["message_id"] = json!("om_2");
-    assert!(first
-        .parse_event_json(&event_1, &tx)
-        .await
-        .unwrap()
-        .is_some());
-    assert!(second
-        .parse_event_json(&event_2, &tx)
-        .await
-        .unwrap()
-        .is_some());
-    assert!(
-        isolated
-            .parse_event_json(&event_1, &tx)
-            .await
-            .unwrap()
-            .is_some(),
-        "a separate channel table must not share message ids"
-    );
-    assert_eq!(drained_count(&mut rx), 3);
-}
-
-#[test]
-fn dedup_cache_is_bounded_lru_and_rolls_back_uncommitted() {
-    let dedup = super::FeishuDedup::with_capacity(std::num::NonZeroUsize::new(3).unwrap());
-    for key in ["om_0", "om_1", "om_2"] {
-        dedup.reserve(key.to_string(), None).unwrap().commit();
-    }
-    assert_eq!(dedup.len(), 3);
-
-    dedup.reserve("om_3".to_string(), None).unwrap().commit();
-    assert_eq!(dedup.len(), 3, "capacity stays bounded");
-    assert!(
-        dedup.reserve("om_2".to_string(), None).is_none(),
-        "recently used entry retained"
-    );
-    assert!(dedup.reserve("om_1".to_string(), None).is_none());
-    assert!(
-        dedup.reserve("om_0".to_string(), None).is_some(),
-        "evicted oldest entry can be reserved again"
-    );
-
-    let pending = dedup.reserve("om_retry".to_string(), None).unwrap();
-    assert!(dedup.reserve("om_retry".to_string(), None).is_none());
-    drop(pending);
-    assert!(
-        dedup.reserve("om_retry".to_string(), None).is_some(),
-        "uncommitted reservation is withdrawn on drop"
-    );
-}
-
-#[test]
-fn card_fallback_key_expires_after_five_seconds() {
-    let payload = json!({
-        "header": { "event_type": "card.action.trigger" },
-        "event": {
-            "operator": { "open_id": "ou_admin" },
-            "context": { "open_message_id": "om_card" },
-            "action": { "value": { "action": "approve", "id": 3 } }
-        }
-    });
-    let action = crate::channels::CardAction {
-        operator_open_id: "ou_admin".to_string(),
-        operator_union_id: None,
-        chat_id: None,
-        message_id: Some("om_card".to_string()),
-        token: None,
-        value: json!({ "action": "approve", "id": 3 }),
-        inputs: None,
     };
-    let (key, ttl) =
-        crate::channels::feishu_events::card_dedup_key(&payload, &payload["event"], &action);
-    assert_eq!(ttl, Some(std::time::Duration::from_secs(5)));
+    for r in [
+        reaction_payload("THUMBSUP", "1700000000000"),
+        reaction_payload("THUMBSUP", "1700000000000"),
+    ] {
+        adapter.parse_event_json(&r, &tx).await.unwrap();
+    }
+    let r1 = rx.try_recv().unwrap();
+    let r2 = rx.try_recv().unwrap();
+    let hr1 = adapter.event_dedup_hint(&r1).unwrap();
+    assert_eq!(Some(hr1), adapter.event_dedup_hint(&r2));
 
-    let dedup = super::FeishuDedup::new();
-    let start = std::time::Instant::now();
-    dedup.reserve_at(key.clone(), ttl, start).unwrap().commit();
-    assert!(dedup
-        .reserve_at(key.clone(), ttl, start + std::time::Duration::from_secs(4))
-        .is_none());
-    assert!(dedup
-        .reserve_at(key, ttl, start + std::time::Duration::from_secs(5))
-        .is_some());
+    adapter
+        .parse_event_json(&reaction_payload("HEART", "1700000000000"), &tx)
+        .await
+        .unwrap();
+    let r3 = rx.try_recv().unwrap();
+    assert_ne!(
+        adapter.event_dedup_hint(&r1),
+        adapter.event_dedup_hint(&r3),
+        "different emoji at same timestamp must not collide"
+    );
+
+    // action_time 缺失时不给键，宁可不去重也不误拦不同事件。
+    let no_time = crate::channels::ChannelEvent::MessageReaction(crate::channels::ReactionNotice {
+        message_id: "om_r1".into(),
+        emoji_type: "THUMBSUP".into(),
+        operator_open_id: "ou_u1".into(),
+        action_time: None,
+    });
+    assert!(adapter.event_dedup_hint(&no_time).is_none());
 }
 
 // ── e2e against the real Feishu ws gateway ─────────────────────────

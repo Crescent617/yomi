@@ -169,10 +169,10 @@ async fn handle_with_store(
     store: &Arc<dyn crate::channels::ChannelStore>,
     adapter: &Arc<CommentMockAdapter>,
     notice: DocCommentNotice,
-) -> mpsc::Receiver<(ChannelMessage, super::super::hub_gate::Gate, bool)> {
+) -> mpsc::Receiver<super::super::hub::DispatchItem> {
     let (tx, rx) = mpsc::channel(1);
     let adapter: Arc<dyn PlatformAdapter> = adapter.clone();
-    handle_doc_comment_added("feishu", config, store, &adapter, &tx, notice).await;
+    handle_doc_comment_added("feishu", config, store, &adapter, &tx, notice, None).await;
     rx
 }
 
@@ -180,7 +180,7 @@ async fn handle(
     config: &ChannelConfig,
     adapter: &Arc<CommentMockAdapter>,
     notice: DocCommentNotice,
-) -> mpsc::Receiver<(ChannelMessage, super::super::hub_gate::Gate, bool)> {
+) -> mpsc::Receiver<super::super::hub::DispatchItem> {
     handle_with_store(config, &test_store().await, adapter, notice).await
 }
 
@@ -286,7 +286,7 @@ async fn retries_fetch_until_triggering_reply_is_visible() {
         q.push_back(Some(fresh));
     }
     let mut rx = handle(&config, &adapter, notice()).await;
-    let (msg, _gate, _watch) = rx.try_recv().expect("trigger dispatched");
+    let (msg, ..) = rx.try_recv().expect("trigger dispatched");
 
     let ContentBlock::Text { text } = msg.content.last().expect("meta block") else {
         panic!("expected text block");
@@ -311,7 +311,7 @@ async fn retries_fetch_until_is_whole_is_visible() {
         q.push_back(Some(fresh));
     }
     let mut rx = handle(&config, &adapter, notice()).await;
-    let (msg, _gate, _watch) = rx.try_recv().expect("trigger dispatched");
+    let (msg, ..) = rx.try_recv().expect("trigger dispatched");
 
     assert_eq!(*adapter.fetch_calls.lock().await, 2, "one retry for meta");
     assert_eq!(
@@ -336,7 +336,7 @@ async fn is_whole_staying_unknown_defaults_to_partial_target() {
     detail.is_whole = None;
     let adapter = Arc::new(CommentMockAdapter::new(Some(detail)));
     let mut rx = handle(&config, &adapter, notice()).await;
-    let (msg, _gate, _watch) = rx.try_recv().expect("trigger dispatched");
+    let (msg, ..) = rx.try_recv().expect("trigger dispatched");
 
     assert_eq!(
         msg.doc_comment
@@ -361,7 +361,7 @@ async fn whole_comment_targets_new_whole_comment() {
     detail.quote = None;
     let adapter = Arc::new(CommentMockAdapter::new(Some(detail)));
     let mut rx = handle(&config, &adapter, notice()).await;
-    let (msg, _gate, _watch) = rx.try_recv().expect("trigger dispatched");
+    let (msg, ..) = rx.try_recv().expect("trigger dispatched");
 
     // The delivery target carries the sentinel (answer as a new whole
     // comment) while the meta header keeps the real comment id.
@@ -420,7 +420,7 @@ async fn thread_history_excludes_bot_and_triggering_reply() {
     };
     let adapter = Arc::new(CommentMockAdapter::new(Some(detail)));
     let mut rx = handle(&config, &adapter, notice()).await;
-    let (msg, _gate, _watch) = rx.try_recv().expect("trigger dispatched");
+    let (msg, ..) = rx.try_recv().expect("trigger dispatched");
 
     assert_eq!(msg.content.len(), 2, "history block + meta block");
     let ContentBlock::Text { text: history } = &msg.content[0] else {
@@ -451,13 +451,13 @@ async fn thread_history_cursor_dedups_across_triggers() {
     };
     let adapter = Arc::new(CommentMockAdapter::new(Some(detail())));
     let mut rx = handle_with_store(&config, &store, &adapter, notice()).await;
-    let (msg, _, _) = rx.try_recv().unwrap();
+    let (msg, ..) = rx.try_recv().unwrap();
     assert_eq!(msg.content.len(), 2, "first trigger injects history");
 
     // Second trigger (same thread, nothing new): cursor covers r_0.
     *adapter.detail.lock().await = Some(detail());
     let mut rx = handle_with_store(&config, &store, &adapter, notice()).await;
-    let (msg, _, _) = rx.try_recv().unwrap();
+    let (msg, ..) = rx.try_recv().unwrap();
     assert_eq!(msg.content.len(), 1, "second trigger injects no history");
 }
 
@@ -489,7 +489,7 @@ async fn command_trigger_skips_history_and_leaves_cursor_alone() {
         }));
     }
     let mut rx = handle_with_store(&config, &store, &adapter, notice()).await;
-    let (msg, _, _) = rx.try_recv().unwrap();
+    let (msg, ..) = rx.try_recv().unwrap();
     assert_eq!(msg.content.len(), 1, "command trigger injects no history");
 
     // The cursor was not advanced by the command: a following normal
@@ -498,7 +498,7 @@ async fn command_trigger_skips_history_and_leaves_cursor_alone() {
     let mut n = notice();
     n.reply_id = Some("r_3".to_string());
     let mut rx = handle_with_store(&config, &store, &adapter, n).await;
-    let (msg, _, _) = rx.try_recv().unwrap();
+    let (msg, ..) = rx.try_recv().unwrap();
     assert_eq!(msg.content.len(), 2, "history injected again");
     let ContentBlock::Text { text: history } = &msg.content[0] else {
         panic!("expected history block");
@@ -520,7 +520,7 @@ async fn accepted_comment_builds_meta_message() {
         ("r_2", "@bot 这段改写一下"),
     ]))));
     let mut rx = handle(&config, &adapter, notice()).await;
-    let (msg, _gate, _watch) = rx.try_recv().expect("trigger dispatched");
+    let (msg, ..) = rx.try_recv().expect("trigger dispatched");
 
     assert!(msg.is_mention);
     assert_eq!(msg.external_user_id, "ou_commenter");
@@ -553,7 +553,7 @@ async fn fetch_failure_injects_bare_meta_with_note() {
     let adapter = Arc::new(CommentMockAdapter::new(None));
     *adapter.fetch_error.lock().await = true;
     let mut rx = handle(&config, &adapter, notice()).await;
-    let (msg, _gate, _watch) = rx.try_recv().expect("bare trigger dispatched");
+    let (msg, ..) = rx.try_recv().expect("bare trigger dispatched");
 
     assert!(msg.raw_text.is_none(), "no text → no title input");
     let ContentBlock::Text { text } = &msg.content[0] else {
@@ -613,4 +613,33 @@ fn chunk_text_edge_cases() {
     // Exactly at the cap: one chunk.
     let exact = "x".repeat(10);
     assert_eq!(chunk_text(&exact, 10), vec![exact]);
+}
+
+#[tokio::test]
+async fn accepted_comment_carries_dedup_hint_into_dispatch_item() {
+    let config = feishu_config();
+    let adapter = Arc::new(CommentMockAdapter::new(Some(detail_with_replies(vec![(
+        "r_1", "hi",
+    )]))));
+    let store: Arc<dyn ChannelStore> = test_store().await;
+    let adapter_dyn: Arc<dyn PlatformAdapter> = adapter;
+    let (tx, mut rx) = mpsc::channel(1);
+    let hint = crate::channels::dedup::DedupHint {
+        key: "doc_comment:c_1:r_1".to_string(),
+        ttl: None,
+    };
+    handle_doc_comment_added(
+        "feishu",
+        &config,
+        &store,
+        &adapter_dyn,
+        &tx,
+        notice(),
+        Some(hint.clone()),
+    )
+    .await;
+    let (msg, _gate, _watch, got_hint) = rx.try_recv().expect("comment dispatched");
+    assert!(msg.doc_comment.is_some());
+    assert!(msg.external_message_id.is_none());
+    assert_eq!(got_hint, Some(hint));
 }

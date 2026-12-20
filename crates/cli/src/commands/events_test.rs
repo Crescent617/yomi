@@ -6,6 +6,7 @@ fn channel_event_ndjson_redacts_card_action_token() {
         channel: "bot".to_string(),
         platform: "feishu".to_string(),
         event: kernel::channels::ChannelEvent::CardAction(kernel::channels::CardAction {
+            event_id: None,
             operator_open_id: "ou_1".to_string(),
             operator_union_id: None,
             chat_id: Some("oc_1".to_string()),

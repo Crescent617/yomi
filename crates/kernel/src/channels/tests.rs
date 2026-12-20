@@ -475,6 +475,7 @@ fn known_event_names_covers_registered_features() {
 #[test]
 fn card_action_ext_prefix_bypasses_user_gate() {
     let action = |value: serde_json::Value| CardAction {
+        event_id: None,
         operator_open_id: "ou_1".to_string(),
         operator_union_id: None,
         chat_id: None,
@@ -504,6 +505,7 @@ fn card_action_ext_prefix_bypasses_user_gate() {
 fn card_action_debug_redacts_secrets() {
     // inputs 可能装着用户填的凭证、token 是改卡授权：Debug 只露有无与键名。
     let action = CardAction {
+        event_id: None,
         operator_open_id: "ou_1".to_string(),
         operator_union_id: None,
         chat_id: None,

@@ -54,7 +54,7 @@ yomi rpc get_session '{"session_id":"sess_…"}'   # 调用（参数也可管道
 
 ## 通道事件格式
 
-`subscribe_channel_events`：`channel` 省略或 `null` 收全部，字符串精确匹配 `[[channels]].name`；`raw` 默认 `false`（只决定是否附加 raw 帧，6 类已解析事件照收）。名单/@ 门禁前广播（被拦的也推），不透传机器人聊天消息与 reaction 回声（bot 自发 @ 评论回复也滤掉）；raw 帧只给 WS 订阅者，不进 hub 分发。
+`subscribe_channel_events`：`channel` 省略或 `null` 收全部，字符串精确匹配 `[[channels]].name`；`raw` 默认 `false`（只决定是否附加 raw 帧，6 类已解析事件照收）。名单/@ 门禁与 hub 判重前广播（被拦的也推；平台重投或重复到达的副本也会下发，内置 hub 的消费判重不影响本订阅，订阅方据此驱动副作用须自行幂等或按业务标识去重，注意 `card_action` 推送字段不含 `event_id`），不透传机器人聊天消息与 reaction 回声（bot 自发 @ 评论回复也滤掉）；raw 帧只给 WS 订阅者，不进 hub 分发。
 
 下表列出 6 类已解析 `event.type`（除 `message` 外均为飞书；`event` 内为 `"type"` 加平铺字段）：所有列出字段的键都存在，标「可空」的 `Option` 字段值为 `null`（不省略键），Vec 字段为数组，其余列出字段非 null。
 
