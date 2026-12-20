@@ -15,12 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.26] - 2026-12-20
+
 ### Added
 
 - 新增 `yomi mcp add <名> -- <命令>` 与 `yomi mcp add <名> --url <URL>`（可选 `--description`、`--env`），生成并安装单服务器扩展包。
 - 扩展包内 `mcp.toml` 支持 `${EXT_DIR}` 变量（展开为插件目录绝对路径），相对路径的 `cwd` 按插件目录解析。
 - 扩展包内 `mcp.toml` 支持包级 `enabled`（默认 `true`），设为 `false` 时停用该包全部服务器。
 - 扩展包可放多个 MCP 服务器：包内 1 个时全局名为扩展目录名，多个时为 `<目录名>-<短名>`。
+- 插件与 `yomi mcp add` 声明的 MCP 工具默认 `exposure = "deferred"`，由模型经 `tool_search` 激活后调用；在 `mcp.toml` 中设 `exposure = "direct"` 可直接列入工具列表。
 
 ### Changed
 
