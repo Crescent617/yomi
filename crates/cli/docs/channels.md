@@ -46,7 +46,7 @@ allowed_users = ["o9cq…@im.wechat"]
 - `disabled_events`（飞书 `"reaction"`/`"doc_comment"`/`"welcome"`）：仅停内核消费（零平台 API 调用），不影响 WS 广播。
 - `wake_on_reaction`（默认 `false`）：关闭时普通会话只把运行中收到的表情 steer 进当前轮、空闲丢弃；开启后空闲会话收到已映射消息的表情也 steer 起新轮并公开回复；`/watch` 会话不受影响（始终攒批静默镜像）。
 
-生效走 `yomi daemon reload`（daemon 启动时无通道，新增通道须 `daemon restart`，`reload` 整份拒）。同名 `[[channels]]` 已存在时 `channel connect` **原位合并**：更新凭据与 `enabled` 等本次字段，`admin_users` 取并集，手写 `allowed_users`、`observability` 与注释保留（`platform` 子表以本次下发的平台字段为准：新块未带的旧可选键如 `base_url` 会清掉回落默认，已有行内注释、表头与内联写法保留）；备份在 `config.toml.bak`（含明文凭据，unix 0600，仅一份、再连覆盖）。
+生效走 `yomi daemon reload`（daemon 启动时无通道，新增通道须 `daemon restart`，`reload` 整份拒）。同名 `[[channels]]` 已存在时 `channel connect` **原位合并**：更新凭据与 `enabled` 等本次字段（`enabled` 恒置 `true`），`observability` 等非名单手配字段与注释保留，`platform` 子表以本次下发字段为准（新块未带的旧可选键如 `base_url` 会清掉回落默认，表头与行内注释保留）。同身份（`platform.type` 相同，飞书还须 `app_id` 相同）时 `admin_users` 取并集、名单沿用保留；换平台类型或飞书换 `app_id` 时 `allowed_users`/`allowed_chats`/`chat_users`/`blocked_users`/`blocked_chats` 重置为空默认、`admin_users` 用新块值（新块未下发则清空，如 weixin 块不写 `admin_users`；空 `admin_users` 全拒，防旧应用 `open_id` 拦新 owner）。备份在 `config.toml.bak`（含明文凭据，unix 0600，仅一份、再连覆盖）。
 
 ## 飞书用法
 

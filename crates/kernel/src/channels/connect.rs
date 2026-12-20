@@ -8,7 +8,7 @@
 //! - **weixin**：腾讯 iLink 扫码（`weixin_login`）。取码 → 轮询状态 →
 //!   `confirmed` 下发 bot token；风控时可能要求手机上输四位验证码。
 //!
-//! 两条都收敛到同一件事：把一段 `[[channels]]` 块写进配置（同名原位替换、
+//! 两条都收敛到同一件事：把一段 `[[channels]]` 块写进配置（同名原位合并、
 //! 写前备份），再由 daemon 重启/reconcile 让新通道上线。凭据只在内存流转，
 //! 不写日志。
 
@@ -811,31 +811,10 @@ pub fn feishu_channel_block(
     )
 }
 
-/// 把连接拿到的凭据写入 config.toml 的 `[[channels]]` 块（同名原位替换，其余
-/// 内容与注释逐字节保留，写前留 `config.toml.bak` 备份）。**注意它替
-/// 换的是整块**：用户在该通道下手写的字段（名单、`observability` 等）不会
-/// 保留——重扫是覆盖语义，不是合并。返回替换/追加动作。
-pub fn apply_credentials(
-    config_path: &std::path::Path,
-    channel_name: &str,
-    platform_type: &str,
-    app_id: &str,
-    app_secret: &str,
-    admin_open_id: Option<&str>,
-) -> Result<&'static str> {
-    let block = render_channel_block(
-        channel_name,
-        platform_type,
-        app_id,
-        app_secret,
-        admin_open_id,
-    );
-    apply_platform_block(config_path, channel_name, &block)
-}
-
-/// 把一段已渲染好的 `[[channels]]` 块写进配置（同名原位合并凭据与本次字段，
-/// 保留白名单等其余键、子表与注释；`platform.type` 变更时整段替换 platform
-/// 子表；`admin_users` 取并集），写前留 `<配置文件名>.bak` 备份。
+/// 把已渲染的 `[[channels]]` 块原位合并进配置：更新本次下发字段（含 `enabled`），保留其余顶层键与注释；
+/// `platform` 子表以新块字段为准删未下发旧键。同身份（`platform.type` 相同，飞书还须 `app_id` 相同）下
+/// `admin_users` 取并集、名单沿用；换身份时名单清空、`admin_users` 用新块值（新块未下发则清空）。写前留 `<文件名>.bak`，
+/// 返回 `"replaced"`（同名合并）或 `"appended"`（新增）。
 pub fn apply_platform_block(
     config_path: &std::path::Path,
     channel_name: &str,
@@ -878,7 +857,7 @@ fn backup_path(config_path: &std::path::Path) -> std::path::PathBuf {
     config_path.with_file_name(name)
 }
 
-// ── [[channels]] 文本级 upsert（移植自 feishu-bind，逐字节保留其他内容）──
+// ── [[channels]] 合并写入（toml_edit 保留注释与排版）──
 
 /// 写含 secret 的私有文件：unix 下 0600（备份含 `app_secret` 明文，不能落
 /// umask 默认的 0644）；Windows 无 unix mode 语义，按用户目录默认 ACL
@@ -926,8 +905,8 @@ fn render_channel_block(
     out
 }
 
-/// 返回 (新文本, 动作)。动作 ∈ {"replaced", "appended"}。
-/// 同名块只合并本次字段，保留手写白名单等其余键、子表与注释。
+/// 同名原位合并、无同名追加（支持 `[[channels]]` 与内联表数组 `channels = [...]`），
+/// 返回 `(新文本, "replaced" | "appended")`。
 fn upsert_channel(text: &str, name: &str, new_block: &str) -> Result<(String, &'static str)> {
     let mut doc = text
         .parse::<toml_edit::DocumentMut>()
@@ -950,43 +929,149 @@ fn upsert_channel(text: &str, name: &str, new_block: &str) -> Result<(String, &'
     if item.is_array() && item.as_array().is_some_and(toml_edit::Array::is_empty) {
         *item = toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new());
     }
-    let Some(arr) = item.as_array_of_tables_mut() else {
-        return Err(KernelError::Config(
-            "config 'channels' is not an array of tables".into(),
-        ));
-    };
-    let pos = arr
-        .iter()
-        .position(|t| t.get("name").and_then(toml_edit::Item::as_str) == Some(name));
-    let action = match pos {
-        Some(idx) => {
-            let existing = arr.get_mut(idx).expect("index from position");
-            merge_channel_table(existing, new_table);
-            "replaced"
+    if let Some(arr) = item.as_array_of_tables_mut() {
+        let pos = arr
+            .iter()
+            .position(|t| t.get("name").and_then(toml_edit::Item::as_str) == Some(name));
+        let action = match pos {
+            Some(idx) => {
+                let existing = arr.get_mut(idx).expect("index from position");
+                merge_channel_table(existing, new_table, false);
+                "replaced"
+            }
+            None => {
+                arr.push(new_table.clone());
+                "appended"
+            }
+        };
+        renumber_table_positions(&mut doc);
+        return Ok((doc.to_string(), action));
+    }
+    if let Some(arr) = item.as_array_mut() {
+        if !arr.iter().all(|v| v.as_inline_table().is_some()) {
+            return Err(KernelError::Config(
+                "config 'channels' is not an array of tables (contains non-table elements)".into(),
+            ));
         }
-        None => {
-            arr.push(new_table.clone());
-            "appended"
-        }
-    };
-    renumber_table_positions(&mut doc);
-    Ok((doc.to_string(), action))
+        let pos = arr.iter().position(|v| {
+            v.as_inline_table()
+                .and_then(|t| t.get("name"))
+                .and_then(toml_edit::Value::as_str)
+                == Some(name)
+        });
+        let action = match pos {
+            Some(idx) => {
+                let inline = arr
+                    .get_mut(idx)
+                    .and_then(toml_edit::Value::as_inline_table_mut)
+                    .expect("index from inline position");
+                merge_channel_table(inline, new_table, true);
+                "replaced"
+            }
+            None => {
+                let inline = table_to_inline(new_table);
+                arr.push(toml_edit::Value::InlineTable(inline));
+                "appended"
+            }
+        };
+        renumber_table_positions(&mut doc);
+        return Ok((doc.to_string(), action));
+    }
+    Err(KernelError::Config(
+        "config 'channels' is not an array of tables".into(),
+    ))
 }
 
-fn merge_channel_table(existing: &mut toml_edit::Table, new_table: &toml_edit::Table) {
+fn table_to_inline(table: &toml_edit::Table) -> toml_edit::InlineTable {
+    let mut out = toml_edit::InlineTable::new();
+    for (key, item) in table {
+        let val = match item {
+            toml_edit::Item::Value(v) => v.clone(),
+            toml_edit::Item::Table(t) => toml_edit::Value::InlineTable(table_to_inline(t)),
+            _ => continue,
+        };
+        out.insert(key, val);
+    }
+    out
+}
+
+const ACL_LIST_KEYS: [&str; 5] = [
+    "allowed_users",
+    "allowed_chats",
+    "chat_users",
+    "blocked_users",
+    "blocked_chats",
+];
+
+fn same_channel_identity(
+    existing: &dyn toml_edit::TableLike,
+    new_table: &dyn toml_edit::TableLike,
+) -> bool {
+    let (Some(old_p), Some(new_p)) = (
+        existing
+            .get("platform")
+            .and_then(toml_edit::Item::as_table_like),
+        new_table
+            .get("platform")
+            .and_then(toml_edit::Item::as_table_like),
+    ) else {
+        return false;
+    };
+    let (Some(old_ty), Some(new_ty)) = (
+        old_p.get("type").and_then(toml_edit::Item::as_str),
+        new_p.get("type").and_then(toml_edit::Item::as_str),
+    ) else {
+        return false;
+    };
+    if old_ty.is_empty() || old_ty != new_ty {
+        return false;
+    }
+    if new_ty == "feishu" {
+        let (Some(a), Some(b)) = (
+            old_p.get("app_id").and_then(toml_edit::Item::as_str),
+            new_p.get("app_id").and_then(toml_edit::Item::as_str),
+        ) else {
+            return false;
+        };
+        return !a.is_empty() && a == b;
+    }
+    true
+}
+
+fn merge_channel_table(
+    existing: &mut dyn toml_edit::TableLike,
+    new_table: &dyn toml_edit::TableLike,
+    inline_channel: bool,
+) {
+    let same_identity = same_channel_identity(existing, new_table);
+    if !same_identity {
+        for key in ACL_LIST_KEYS {
+            existing.remove(key);
+        }
+    }
     for (key, item) in new_table.iter() {
         match key {
             "name" => {}
-            "admin_users" => merge_admin_users(existing, item),
-            "platform" => merge_platform_item(existing, item),
-            _ => set_item_preserving_decor(existing, key, item),
+            "admin_users" if same_identity => merge_admin_users(existing, item, inline_channel),
+            "admin_users" => {
+                set_item_preserving_decor(existing, "admin_users", item, inline_channel);
+            }
+            "platform" => merge_platform_item(existing, item, inline_channel),
+            _ => set_item_preserving_decor(existing, key, item, inline_channel),
         }
+    }
+    if !same_identity && new_table.get("admin_users").is_none() {
+        existing.remove("admin_users");
     }
 }
 
-fn merge_admin_users(existing: &mut toml_edit::Table, new_item: &toml_edit::Item) {
+fn merge_admin_users(
+    existing: &mut dyn toml_edit::TableLike,
+    new_item: &toml_edit::Item,
+    inline_channel: bool,
+) {
     let Some(new_arr) = new_item.as_array() else {
-        set_item_preserving_decor(existing, "admin_users", new_item);
+        set_item_preserving_decor(existing, "admin_users", new_item, inline_channel);
         return;
     };
     if let Some(arr) = existing
@@ -1000,18 +1085,24 @@ fn merge_admin_users(existing: &mut toml_edit::Table, new_item: &toml_edit::Item
             }
         }
     } else {
-        existing.insert("admin_users", new_item.clone());
+        insert_item(existing, "admin_users", new_item.clone(), inline_channel);
     }
 }
 
-/// `platform` 内只有 `PlatformConfig` 的凭据键（用户手配项都在 channel 顶层）：以本次下发的
-/// 平台字段为准——删掉新块未带的旧键（如微信重扫省略 `base_url` 时回落默认基址而非沿用旧值），
-/// 写入新键并保留已有行内注释；复用原表/内联表容器保留表头 decor 与内联形式。
-fn merge_platform_item(existing: &mut toml_edit::Table, new_item: &toml_edit::Item) {
+/// `platform` 子表以本次下发字段为准：删掉新块未带的旧键（如 `base_url` 省略时回落默认
+/// 基址），写入新键并保留已有行内注释；复用原表/内联表容器保留表头与内联形式。
+fn merge_platform_item(
+    existing: &mut dyn toml_edit::TableLike,
+    new_item: &toml_edit::Item,
+    inline_channel: bool,
+) {
     let Some(new_plat) = new_item.as_table_like() else {
-        set_item_preserving_decor(existing, "platform", new_item);
+        set_item_preserving_decor(existing, "platform", new_item, inline_channel);
         return;
     };
+    let old_inline = existing
+        .get("platform")
+        .is_some_and(|p| p.as_inline_table().is_some());
     if let Some(old) = existing
         .get_mut("platform")
         .and_then(toml_edit::Item::as_table_like_mut)
@@ -1025,16 +1116,15 @@ fn merge_platform_item(existing: &mut toml_edit::Table, new_item: &toml_edit::It
             old.remove(&key);
         }
         for (key, item) in new_plat.iter() {
-            set_item_preserving_decor(old, key, item);
+            set_item_preserving_decor(old, key, item, old_inline);
         }
     } else {
-        existing.insert("platform", new_item.clone());
+        insert_item(existing, "platform", new_item.clone(), inline_channel);
     }
 }
 
-/// `toml_edit` 编码时按 `Table::position` 全局排序输出所有表；clone/新建的子表带着源文档或默认的
-/// position，不重排会被排到别的 `[[channels]]` 后面（例如 A 通道多出 B 的 platform）。
-/// 按文档结构顺序（先父表后子表）统一重编号一次，调用方无需各自维护位置。
+/// `toml_edit` 编码按 `Table::position` 全局排序输出表；按文档顺序（先父后子）重编号，
+/// 防 clone/新建子表带旧 position 错位到其他 `[[channels]]` 后面。
 fn renumber_table_positions(doc: &mut toml_edit::DocumentMut) {
     fn table(t: &mut toml_edit::Table, next: &mut isize) {
         t.set_position(Some(*next));
@@ -1062,6 +1152,7 @@ fn set_item_preserving_decor(
     table: &mut dyn toml_edit::TableLike,
     key: &str,
     item: &toml_edit::Item,
+    inline_table: bool,
 ) {
     if let Some(existing) = table.get_mut(key) {
         if let (Some(old_v), Some(new_v)) = (existing.as_value(), item.as_value()) {
@@ -1071,7 +1162,31 @@ fn set_item_preserving_decor(
             return;
         }
     }
-    table.insert(key, item.clone());
+    insert_item(table, key, item.clone(), inline_table);
+}
+
+// InlineTable 内子表用内联值存放，避免 TableLike::insert 对 Item::Table 的 unwrap panic。
+fn insert_item(
+    table: &mut dyn toml_edit::TableLike,
+    key: &str,
+    item: toml_edit::Item,
+    inline_table: bool,
+) {
+    let item = if inline_table {
+        match item {
+            toml_edit::Item::Table(t) => {
+                toml_edit::Item::Value(toml_edit::Value::InlineTable(table_to_inline(&t)))
+            }
+            other => other,
+        }
+    } else {
+        item
+    };
+    if let Some(slot) = table.get_mut(key) {
+        *slot = item;
+    } else {
+        table.entry(key).or_insert(item);
+    }
 }
 
 async fn http_call(

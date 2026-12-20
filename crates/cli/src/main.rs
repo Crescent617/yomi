@@ -231,12 +231,12 @@ enum ConfigCommands {
     Show,
     /// Get a configuration value
     Get {
-        /// The configuration key to get (e.g., provider, `model.api_key`)
+        /// The configuration key to get (e.g., `agent.default_model`, `models.0.max_tokens`)
         key: String,
     },
-    /// Set a configuration value
+    /// Set a configuration value in place (preserves comments and formatting)
     Set {
-        /// The configuration key to set (e.g., provider, `model.api_key`)
+        /// The configuration key to set (dot path; arrays by numeric index, e.g., `env.SEARXNG_URL`, `models.0.max_tokens`)
         key: String,
         /// The value to set
         value: String,

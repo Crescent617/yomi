@@ -1,4 +1,4 @@
-//! `channel_bind` 的单测：`[[channels]]` 文本 upsert、平台解析、结果状态映射。
+//! `channel_bind` 的单测：`[[channels]]` 合并 upsert、平台解析、结果状态映射。
 //! HTTP 交互（真取码/真轮询）要人扫码，这里只覆盖纯逻辑。
 
 use super::*;
@@ -45,7 +45,7 @@ fn feishu_state() -> FlowState {
     }
 }
 
-// ── 文本 upsert ────────────────────────────────────────────────────
+// ── 合并 upsert ────────────────────────────────────────────────────
 
 #[test]
 fn upsert_appends_to_empty() {
@@ -69,41 +69,260 @@ fn upsert_replaces_same_name_preserving_rest() {
 
 #[test]
 fn upsert_preserves_manual_fields_and_comments_in_channel() {
-    let cfg = "# head\n[[channels]]\nname = \"feishu-bot\"\nenabled = true\nallowed_users = [\"ou_a\", \"ou_b\"] # keep users\n# why this user is here\nreply_in_thread = true\n\n[channels.platform]\ntype = \"feishu\"\napp_id = \"cli_old\" # app comment\napp_secret = \"sec_old\"\n\n[channels.observability]\nenabled = true\n\n[tasks]\nx = 1\n";
+    let cfg = "# head\n[[channels]]\nname = \"feishu-bot\"\nenabled = false\nallowed_users = [\"ou_a\", \"ou_b\"] # keep users\n# why this user is here\nreply_in_thread = true\nobservability = false # keep obs\nadmin_users = [\"ou_admin0\"]\nallowed_chats = [\"oc_1\"] # keep chats\nchat_users = { oc_1 = [\"ou_a\"] } # keep chat users\n\n[channels.platform]\ntype = \"feishu\"\napp_id = \"cli_a\" # app comment\napp_secret = \"sec_old\"\nbase_url = \"https://stale.example.com\"\n\n[tasks]\nx = 1\n";
+    toml::from_str::<crate::config::Config>(cfg).unwrap();
     let (out, act) = upsert_channel(cfg, "feishu-bot", BLOCK).unwrap();
     assert_eq!(act, "replaced");
     assert!(out.contains("allowed_users = [\"ou_a\", \"ou_b\"] # keep users"));
     assert!(out.contains("# why this user is here"));
     assert!(out.contains("reply_in_thread = true"));
+    assert!(out.contains("observability = false # keep obs"));
+    assert!(out.contains("allowed_chats = [\"oc_1\"] # keep chats"));
+    assert!(out.contains("chat_users = { oc_1 = [\"ou_a\"] } # keep chat users"));
     assert!(out.contains("app_id = \"cli_a\" # app comment"));
     assert!(out.contains("app_secret = \"sec_a\""));
-    assert!(out.contains("[channels.observability]\nenabled = true"));
+    assert!(!out.contains("https://stale.example.com"));
     assert!(out.contains("[tasks]\nx = 1"));
-    // admin_users 并集：不丢已有 admin，补入新 admin
-    let cfg2 = cfg.replace(
-        "enabled = true\nallowed_users",
-        "admin_users = [\"ou_admin0\"]\nenabled = true\nallowed_users",
+
+    // 同 app_id 重扫：admin_users 并集，其余名单与手配项保留，platform 旧可选键清除
+    let parsed: crate::config::Config = toml::from_str(&out).unwrap();
+    let ch = &parsed.channels[0];
+    assert!(ch.enabled);
+    assert!(!ch.observability);
+    assert_eq!(ch.allowed_users, vec!["ou_a", "ou_b"]);
+    assert_eq!(ch.allowed_chats, vec!["oc_1"]);
+    assert!(ch.chat_users.contains_key("oc_1"));
+    assert_eq!(ch.admin_users.len(), 2);
+    assert!(ch.admin_users.contains(&"ou_admin0".to_string()));
+    assert!(ch.admin_users.contains(&"ou_x".to_string()));
+    let v: toml::Value = toml::from_str(&out).unwrap();
+    assert!(!v["channels"][0]["platform"]
+        .as_table()
+        .unwrap()
+        .contains_key("base_url"));
+    let crate::channels::PlatformConfig::Feishu { app_id, app_secret } = &ch.platform else {
+        panic!("expected feishu channel");
+    };
+    assert_eq!((app_id.as_str(), app_secret.as_str()), ("cli_a", "sec_a"));
+}
+
+#[test]
+fn upsert_feishu_app_id_change_resets_acl_lists() {
+    // 换 app_id 重置名单防旧 open_id 拦新 owner
+    let cfg = "[[channels]]\nname = \"feishu-bot\"\nenabled = false\nobservability = false # keep obs\nreply_in_thread = true\nallowed_users = [\"ou_old\"]\nallowed_chats = [\"oc_old\"]\nchat_users = { oc_old = [\"ou_old\"] }\nblocked_users = [\"ou_blk\"]\nblocked_chats = [\"oc_blk\"]\nadmin_users = [\"ou_old_owner\", \"ou_admin0\"] # old admins\n\n[channels.platform]\ntype = \"feishu\"\napp_id = \"cli_old\"\napp_secret = \"sec_old\"\n";
+    toml::from_str::<crate::config::Config>(cfg).unwrap();
+    let block = feishu_channel_block("feishu-bot", "cli_new", "sec_new", Some("ou_new_owner"));
+    let (out, act) = upsert_channel(cfg, "feishu-bot", &block).unwrap();
+    assert_eq!(act, "replaced");
+    assert!(!out.contains("ou_old_owner") && !out.contains("ou_admin0"));
+    assert!(
+        out.contains("admin_users = [\"ou_new_owner\"] # old admins"),
+        "admin line decor kept: {out}"
     );
-    let (out2, _) = upsert_channel(&cfg2, "feishu-bot", BLOCK).unwrap();
-    assert!(out2.contains("ou_admin0") && out2.contains("ou_x"));
-    let v: toml::Value = toml::from_str(&out2).unwrap();
-    assert_eq!(v["channels"][0]["admin_users"].as_array().unwrap().len(), 2);
+
+    let parsed: crate::config::Config = toml::from_str(&out).unwrap();
+    let ch = &parsed.channels[0];
+    assert!(ch.enabled);
+    assert!(!ch.observability);
+    assert!(ch.reply_in_thread);
+    assert!(ch.allowed_users.is_empty());
+    assert!(ch.allowed_chats.is_empty());
+    assert!(ch.chat_users.is_empty());
+    assert!(ch.blocked_users.is_empty());
+    assert!(ch.blocked_chats.is_empty());
+    assert_eq!(ch.admin_users, vec!["ou_new_owner"]);
+    let crate::channels::PlatformConfig::Feishu { app_id, app_secret } = &ch.platform else {
+        panic!("expected feishu channel");
+    };
+    assert_eq!(
+        (app_id.as_str(), app_secret.as_str()),
+        ("cli_new", "sec_new")
+    );
+
+    // 新块未带 admin_users 时移除旧 admin_users
+    let no_admin = feishu_channel_block("feishu-bot", "cli_new2", "sec_new2", None);
+    let (out2, _) = upsert_channel(cfg, "feishu-bot", &no_admin).unwrap();
+    let parsed2: crate::config::Config = toml::from_str(&out2).unwrap();
+    assert!(parsed2.channels[0].admin_users.is_empty());
+    assert!(!out2.contains("admin_users"));
 }
 
 #[test]
 fn upsert_platform_type_change_replaces_platform_subtable_only() {
-    let cfg = "[[channels]]\nname = \"bot\"\nenabled = false\nallowed_users = [\"ou_a\"]\n\n[channels.platform]\ntype = \"telegram\"\ntoken = \"tg-token\"\n";
-    let block = "[[channels]]\nname = \"bot\"\nenabled = true\n\n[channels.platform]\ntype = \"feishu\"\napp_id = \"cli_a\"\napp_secret = \"sec_a\"\n";
-    let (out, act) = upsert_channel(cfg, "bot", block).unwrap();
+    let cfg = "[[channels]]\nname = \"bot\"\nenabled = false\nallowed_users = [\"ou_a\"]\nadmin_users = [\"111\"]\n\n[channels.platform]\ntype = \"telegram\"\n# old bot token comment\ntoken = \"tg-token\"\n";
+    toml::from_str::<crate::config::Config>(cfg).unwrap();
+    let block = BLOCK.replace("feishu-bot", "bot");
+    let (out, act) = upsert_channel(cfg, "bot", &block).unwrap();
     assert_eq!(act, "replaced");
-    assert!(out.contains("allowed_users = [\"ou_a\"]"));
     assert!(!out.contains("tg-token"));
+    assert!(
+        !out.contains("old bot token comment"),
+        "stale key comment leaked: {out}"
+    );
     let v: toml::Value = toml::from_str(&out).unwrap();
     assert_eq!(v["channels"][0]["enabled"].as_bool(), Some(true));
-    assert_eq!(
-        v["channels"][0]["platform"]["type"].as_str(),
-        Some("feishu")
+    let plat = v["channels"][0]["platform"].as_table().unwrap();
+    assert!(
+        !plat.contains_key("token"),
+        "stale platform key kept: {out}"
     );
+    assert!(
+        !plat.contains_key("bot_token"),
+        "unexpected key kept: {out}"
+    );
+    assert_eq!(plat["type"].as_str(), Some("feishu"));
+    assert_eq!(plat["app_id"].as_str(), Some("cli_a"));
+    assert_eq!(plat["app_secret"].as_str(), Some("sec_a"));
+
+    // telegram → feishu 属换身份：名单重置，admin_users 取新块值
+    let cfg_parsed: crate::config::Config = toml::from_str(&out).unwrap();
+    let ch = &cfg_parsed.channels[0];
+    assert!(ch.allowed_users.is_empty(), "换平台类型须重置名单: {out}");
+    assert_eq!(ch.admin_users, vec!["ou_x"]);
+    let crate::channels::PlatformConfig::Feishu { app_id, app_secret } = &ch.platform else {
+        panic!("expected feishu platform");
+    };
+    assert_eq!((app_id.as_str(), app_secret.as_str()), ("cli_a", "sec_a"));
+}
+
+#[test]
+fn upsert_platform_type_change_from_feishu_to_telegram() {
+    let cfg = "[[channels]]\nname = \"bot\"\nenabled = true\nallowed_users = [\"ou_a\"]\nallowed_chats = [\"oc_a\"]\nadmin_users = [\"ou_admin\"]\n\n[channels.platform]\ntype = \"feishu\"\napp_id = \"cli_old\"\napp_secret = \"sec_old\"\n";
+    toml::from_str::<crate::config::Config>(cfg).unwrap();
+    let block = "[[channels]]\nname = \"bot\"\nenabled = true\nadmin_users = [\"222\"]\n\n[channels.platform]\ntype = \"telegram\"\ntoken = \"tg_new\"\n";
+    let (out, act) = upsert_channel(cfg, "bot", block).unwrap();
+    assert_eq!(act, "replaced");
+    let v: toml::Value = toml::from_str(&out).unwrap();
+    let plat = v["channels"][0]["platform"].as_table().unwrap();
+    assert!(!plat.contains_key("app_id"), "stale app_id kept: {out}");
+    assert!(
+        !plat.contains_key("app_secret"),
+        "stale app_secret kept: {out}"
+    );
+    assert_eq!(plat["token"].as_str(), Some("tg_new"));
+
+    let parsed: crate::config::Config = toml::from_str(&out).unwrap();
+    let ch = &parsed.channels[0];
+    assert!(ch.allowed_users.is_empty() && ch.allowed_chats.is_empty());
+    assert_eq!(ch.admin_users, vec!["222"]);
+    let crate::channels::PlatformConfig::Telegram { token } = &ch.platform else {
+        panic!("expected telegram platform");
+    };
+    assert_eq!(token, "tg_new");
+}
+
+#[test]
+fn upsert_inline_channel_array_same_name_merges_in_place() {
+    let cfg = "channels = [\n  { name = \"feishu-bot\", enabled = false, allowed_users = [\"ou_a\"], # keep inline users\n    observability = false, platform = { type = \"feishu\", app_id =  \"cli_a\", app_secret = \"sec_old\", base_url = \"https://old.example.com\" } },\n] # chan\n";
+    toml::from_str::<crate::config::Config>(cfg).unwrap();
+    let block = BLOCK.replace("sec_a", "sec_new");
+    let (out, act) = upsert_channel(cfg, "feishu-bot", &block).unwrap();
+    assert_eq!(act, "replaced");
+    assert!(
+        out.starts_with("channels = ["),
+        "inline array shape kept: {out}"
+    );
+    assert!(!out.contains("[[channels]]"), "{out}");
+    assert!(!out.contains("[channels.platform]"), "{out}");
+    assert!(
+        out.contains("# keep inline users"),
+        "inner comment kept: {out}"
+    );
+    assert!(out.contains("# chan"), "outer trailing comment kept: {out}");
+    assert!(
+        out.contains("app_id =  \"cli_a\""),
+        "value decor kept: {out}"
+    );
+    assert!(
+        !out.contains("https://old.example.com"),
+        "stale platform key removed: {out}"
+    );
+
+    let parsed: crate::config::Config = toml::from_str(&out).unwrap();
+    assert_eq!(
+        parsed.channels.len(),
+        1,
+        "no duplicate channel appended: {out}"
+    );
+    let ch = &parsed.channels[0];
+    assert_eq!(ch.name, "feishu-bot");
+    assert_eq!(ch.allowed_users, vec!["ou_a"]);
+    assert!(!ch.observability);
+    assert!(ch.enabled);
+    let crate::channels::PlatformConfig::Feishu { app_id, app_secret } = &ch.platform else {
+        panic!("expected feishu channel");
+    };
+    assert_eq!((app_id.as_str(), app_secret.as_str()), ("cli_a", "sec_new"));
+}
+
+#[test]
+fn upsert_inline_channel_array_appends_new_channel() {
+    let cfg = "channels = [{ name = \"other\", enabled = true, platform = { type = \"feishu\", app_id = \"cli_o\", app_secret = \"sec_o\" } }]\n";
+    toml::from_str::<crate::config::Config>(cfg).unwrap();
+    let (out, act) = upsert_channel(cfg, "feishu-bot", BLOCK).unwrap();
+    assert_eq!(act, "appended");
+    assert!(out.starts_with("channels = ["), "{out}");
+    assert!(!out.contains("[[channels]]"), "{out}");
+
+    let parsed: crate::config::Config = toml::from_str(&out).unwrap();
+    assert_eq!(parsed.channels.len(), 2);
+    assert_eq!(parsed.channels[0].name, "other");
+    assert_eq!(parsed.channels[1].name, "feishu-bot");
+    let crate::channels::PlatformConfig::Feishu { app_id, .. } = &parsed.channels[1].platform
+    else {
+        panic!("expected feishu channel 1");
+    };
+    assert_eq!(app_id, "cli_a");
+}
+
+#[test]
+fn upsert_inline_channel_array_adds_missing_platform_and_keys() {
+    let cfg = "channels = [{ name = \"feishu-bot\" }]\n";
+    let (out, act) = upsert_channel(cfg, "feishu-bot", BLOCK).unwrap();
+    assert_eq!(act, "replaced");
+    let parsed: crate::config::Config = toml::from_str(&out).unwrap();
+    assert_eq!(parsed.channels.len(), 1);
+    assert!(parsed.channels[0].enabled);
+    let crate::channels::PlatformConfig::Feishu { app_id, app_secret } =
+        &parsed.channels[0].platform
+    else {
+        panic!("expected feishu channel");
+    };
+    assert_eq!((app_id.as_str(), app_secret.as_str()), ("cli_a", "sec_a"));
+
+    let partial = "channels = [{ name = \"feishu-bot\", enabled = true, platform = { type = \"feishu\", app_id = \"cli_a\" } }]\n";
+    let (out2, act2) = upsert_channel(partial, "feishu-bot", BLOCK).unwrap();
+    assert_eq!(act2, "replaced");
+    assert!(
+        out2.contains("platform = {"),
+        "inline platform form kept: {out2}"
+    );
+    let parsed2: crate::config::Config = toml::from_str(&out2).unwrap();
+    let crate::channels::PlatformConfig::Feishu { app_secret, .. } = &parsed2.channels[0].platform
+    else {
+        panic!("expected feishu channel");
+    };
+    assert_eq!(app_secret, "sec_a");
+}
+
+#[test]
+fn same_channel_identity_handles_missing_or_non_table_platform() {
+    let new_doc: toml_edit::DocumentMut = BLOCK.parse().unwrap();
+    let new_table = new_doc["channels"][0].as_table_like().unwrap();
+    let old_no_plat: toml_edit::DocumentMut =
+        "[[channels]]\nname = \"feishu-bot\"\n".parse().unwrap();
+    assert!(!same_channel_identity(
+        old_no_plat["channels"][0].as_table_like().unwrap(),
+        new_table
+    ));
+    let old_str_plat: toml_edit::DocumentMut =
+        "[[channels]]\nname = \"feishu-bot\"\nplatform = \"oops\"\n"
+            .parse()
+            .unwrap();
+    assert!(!same_channel_identity(
+        old_str_plat["channels"][0].as_table_like().unwrap(),
+        new_table
+    ));
 }
 
 #[test]
@@ -224,7 +443,11 @@ fn upsert_inline_weixin_platform_replaces_keys_without_stale_base_url() {
 
 #[test]
 fn upsert_rejects_non_array_channels_field() {
-    for bad in ["channels = \"oops\"\n", "channels = [1, 2]\n"] {
+    for bad in [
+        "channels = \"oops\"\n",
+        "channels = [1, 2]\n",
+        "channels = [{ name = \"a\" }, 1]\n",
+    ] {
         let err = upsert_channel(bad, "feishu-bot", BLOCK).unwrap_err();
         assert!(
             err.to_string().contains("not an array of tables"),
@@ -235,9 +458,13 @@ fn upsert_rejects_non_array_channels_field() {
 
 #[test]
 fn upsert_handles_empty_channels_array_field() {
-    let cfg = "channels = []\n[agent]\ndefault_model = \"m\"\n";
+    let cfg = "# before channels\nchannels = []\n[agent]\ndefault_model = \"m\"\n";
     let (out, act) = upsert_channel(cfg, "feishu-bot", BLOCK).unwrap();
     assert_eq!(act, "appended");
+    assert!(
+        out.contains("# before channels"),
+        "key leading comment kept: {out}"
+    );
     let parsed: crate::config::Config = toml::from_str(&out).unwrap();
     assert_eq!(parsed.channels.len(), 1);
     assert_eq!(parsed.agent.default_model, "m");
@@ -441,19 +668,16 @@ async fn cancel_drops_the_session() {
 // ── 落盘 ───────────────────────────────────────────────────────────
 
 #[test]
-fn apply_credentials_writes_and_replaces() {
+fn apply_platform_block_writes_and_merges() {
     let dir = std::env::temp_dir().join(format!("bind-test-{}", ulid::Ulid::new()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");
     std::fs::write(&path, "[agent]\ndefault_model = \"m\"\n").unwrap();
 
-    let act = apply_credentials(
+    let act = apply_platform_block(
         &path,
         "feishu-bot",
-        "feishu",
-        "cli_x",
-        "sec_x",
-        Some("ou_owner"),
+        &feishu_channel_block("feishu-bot", "cli_x", "sec_x", Some("ou_owner")),
     )
     .unwrap();
     assert_eq!(act, "appended");
@@ -463,12 +687,24 @@ fn apply_credentials_writes_and_replaces() {
     assert!(text.contains("admin_users = [\"ou_owner\"]"));
     assert!(text.contains("default_model = \"m\""));
 
-    let act = apply_credentials(&path, "feishu-bot", "feishu", "cli_y", "sec_y", None).unwrap();
+    // 同 app_id 重扫：手配名单保留，admin_users 并集
+    let text = text.replace(
+        "enabled = true",
+        "enabled = true\nallowed_users = [\"ou_allow\"]",
+    );
+    std::fs::write(&path, text).unwrap();
+    let act = apply_platform_block(
+        &path,
+        "feishu-bot",
+        &feishu_channel_block("feishu-bot", "cli_x", "sec_x2", Some("ou_owner2")),
+    )
+    .unwrap();
     assert_eq!(act, "replaced");
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("cli_y") && !text.contains("cli_x"));
-    // 本次绑定未涉及的手配字段保留不丢
-    assert!(text.contains("admin_users = [\"ou_owner\"]"));
+    assert!(text.contains("sec_x2") && !text.contains("sec_x\""));
+    assert!(text.contains("allowed_users = [\"ou_allow\"]"));
+    let cfg: crate::config::Config = toml::from_str(&text).unwrap();
+    assert_eq!(cfg.channels[0].admin_users.len(), 2);
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -505,13 +741,18 @@ fn weixin_credentials_land_as_a_weixin_channel() {
 }
 
 #[test]
-fn apply_credentials_backs_up_existing_config() {
+fn apply_platform_block_backs_up_existing_config() {
     let dir = std::env::temp_dir().join(format!("bind-test-{}", ulid::Ulid::new()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");
     std::fs::write(&path, "[agent]\ndefault_model = \"m\"\n").unwrap();
 
-    apply_credentials(&path, "feishu-bot", "feishu", "cli_x", "sec_x", None).unwrap();
+    apply_platform_block(
+        &path,
+        "feishu-bot",
+        &feishu_channel_block("feishu-bot", "cli_x", "sec_x", None),
+    )
+    .unwrap();
     let backup = std::fs::read_to_string(dir.join("config.toml.bak")).unwrap();
     assert_eq!(backup, "[agent]\ndefault_model = \"m\"\n");
 
@@ -527,7 +768,12 @@ fn backup_file_is_private() {
     let path = dir.join("config.toml");
     std::fs::write(&path, "[agent]\ndefault_model = \"m\"\n").unwrap();
 
-    apply_credentials(&path, "feishu-bot", "feishu", "cli_x", "sec_x", None).unwrap();
+    apply_platform_block(
+        &path,
+        "feishu-bot",
+        &feishu_channel_block("feishu-bot", "cli_x", "sec_x", None),
+    )
+    .unwrap();
     let mode = std::fs::metadata(dir.join("config.toml.bak"))
         .unwrap()
         .permissions()
@@ -543,7 +789,7 @@ fn backup_file_is_private() {
 
 #[cfg(unix)]
 #[test]
-fn apply_credentials_read_failure_does_not_clobber() {
+fn apply_platform_block_read_failure_does_not_clobber() {
     use std::os::unix::fs::PermissionsExt;
     let dir = std::env::temp_dir().join(format!("bind-test-{}", ulid::Ulid::new()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -559,7 +805,12 @@ fn apply_credentials_read_failure_does_not_clobber() {
         return;
     }
 
-    let err = apply_credentials(&path, "feishu-bot", "feishu", "cli_x", "sec_x", None).unwrap_err();
+    let err = apply_platform_block(
+        &path,
+        "feishu-bot",
+        &feishu_channel_block("feishu-bot", "cli_x", "sec_x", None),
+    )
+    .unwrap_err();
     assert!(err.to_string().contains("read config"), "unexpected: {err}");
 
     // 恢复原权限后确认内容未被覆盖

@@ -33,7 +33,7 @@ pub fn load_config(config_path: Option<&PathBuf>) -> Result<Config> {
     Ok(config)
 }
 
-/// Get a value from a JSON Value using dot notation (e.g., "`model.api_key`")
+/// Get a value from a JSON value by dot path (e.g., "`agent.default_model`", "`models.0.max_tokens`").
 pub fn get_nested_value<'a>(
     value: &'a serde_json::Value,
     key: &str,
@@ -41,14 +41,17 @@ pub fn get_nested_value<'a>(
     let mut current = value;
 
     for part in key.split('.') {
-        current = current.get(part)?;
+        current = match current {
+            serde_json::Value::Array(arr) => part.parse::<usize>().ok().and_then(|i| arr.get(i))?,
+            _ => current.get(part)?,
+        };
     }
 
     Some(current)
 }
 
-/// Set a value in a TOML document using dot notation (e.g., "`model.api_key`",
-/// "`models.0.max_tokens`"). Preserves comments and formatting of untouched parts.
+/// Set a value in a TOML document by dot path (e.g., "`agent.max_iterations`",
+/// "`models.0.max_tokens`"), preserving decor/comments of existing entries.
 pub fn set_nested_value(doc: &mut toml_edit::DocumentMut, key: &str, value: &str) -> Result<()> {
     let parts: Vec<&str> = key.split('.').collect();
     if parts.iter().any(|p| p.is_empty()) {
@@ -84,6 +87,11 @@ fn set_item_path(
         let table = aot
             .get_mut(idx)
             .ok_or_else(|| anyhow::anyhow!("Array index {idx} out of bounds (len {len})"))?;
+        if rest.is_empty() {
+            anyhow::bail!(
+                "Cannot replace [[table]] element without a field (got index {idx}); specify a field after the index"
+            );
+        }
         return set_table_like_path(table, rest, value);
     }
     if let Some(arr) = item.as_array_mut() {
@@ -104,9 +112,11 @@ fn set_item_path(
         let elem = arr
             .get_mut(idx)
             .ok_or_else(|| anyhow::anyhow!("Array index {idx} out of bounds (len {len})"))?;
-        let inline = elem
-            .as_inline_table_mut()
-            .ok_or_else(|| anyhow::anyhow!("Array element {idx} is not an inline table"))?;
+        let inline = elem.as_inline_table_mut().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Array element {idx} is not a table (cannot set nested key in non-table element)"
+            )
+        })?;
         return set_table_like_path(inline, rest, value);
     }
     if item.is_none() {

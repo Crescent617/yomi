@@ -30,8 +30,9 @@ struct ConnectArgs {
     /// Platform to connect: feishu | weixin
     #[arg(value_name = "PLATFORM")]
     platform: String,
-    /// Channel name written into the config (default: `<platform>-bot`; an
-    /// existing block with the same name is replaced in place)
+    /// Channel name written into the config (default: `<platform>-bot`); an
+    /// existing block with the same name is merged in place (ACL lists reset
+    /// if platform type or Feishu `app_id` changes)
     #[arg(long)]
     name: Option<String>,
     /// Feishu only: which accounts domain to use (feishu | lark)

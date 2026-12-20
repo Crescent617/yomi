@@ -69,7 +69,7 @@
 
 `yomi channel connect weixin`：取码 → 终端出二维码（`--qr-png` 另存 PNG，方便
 在聊天窗口里贴图扫）→ 长轮询 → `confirmed` 后把凭据写进配置（走 `channel
-connect` 的文本级 upsert，同名块原位替换，写前留 `config.toml.bak`）。
+connect` 的原位合并写入，同名块按字段合并，写前留 `config.toml.bak`）。
 
 风控相关状态也有处理：状态字符串包含 `need_verifycode` 时要输手机上的四位
 数字（`--verify-code`，终端里会提示输入）；`verify_code_blocked` 与 `expired`

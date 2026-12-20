@@ -14,7 +14,7 @@
 | `yomi config schema` | 打印 JSON Schema（代码生成） |
 | `yomi daemon config` | 盘上与运行中差异、须重启项、reload/解析失败原因 |
 
-- key 以 `.` 分隔；数组（如 `[[models]]`）不能按键索引，直接编辑文件。
+- key 以 `.` 分隔；`config set` 与 `config get` 的数组均用数字下标（如 `models.0.max_tokens`），下标须已存在（越界、非数字或负下标报错，set 不改文件），新增数组元素仍需直接编辑文件；set 的值依次按 bool、整数、浮点解析，其余作字符串，写盘前整份校验。
 - `yomi daemon reload` 应用盘上配置（不重启不断会话，同时重读 `mcp.toml`，两侧内存配置快照同成同败，见下文「延迟工具加载与 MCP」）：`config.toml` 命中资源类则整份拒绝并点名（值类也不生效），内存与文件均不改：
   - **值类（其余字段）**：新工作单元用新快照（在跑轮不换）。`[[channels]]`：非 `platform` 字段就地换（不断连）；删除/停用直接停，新增/启用探活启动；`platform`（凭据）变更蓝绿重建（先探活再切，失败留旧连接）。启动时无 `channels` 则新增须重启。
   - **资源类（须 `yomi daemon restart`）**：`data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、`skill_folders`、`skill_scan_depth`、`max_checkpoints`。

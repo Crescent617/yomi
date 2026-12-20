@@ -253,9 +253,12 @@ cron 主动投递）；没有卡片与表情回应，运行进度只用「正在
 文字会先单独发一条。语音只取微信自带的转写文字，没有转写就留一行说明——
 语音本体不下载，也不出站语音。
 
-`yomi channel connect` 写配置是**整块替换**：同名通道块里手写的字段
-（`allowed_users`、`observability`、`enabled = false` 等）会被覆盖掉，写前的
-原文件留在 `config.toml.bak`（含凭据明文，权限 0600；只有一份，再连一次会覆盖），需要的话从那里找回。
+`yomi channel connect` 对同名 `[[channels]]` **原位合并**：更新本次下发字段（`enabled` 恒写 `true`，原
+`enabled = false` 会被打开），`observability` 等非名单手配字段与注释保留；`platform` 以本次下发字段为准
+（新块未带的旧可选键如 `base_url` 会清掉回落默认）。同身份（`platform.type` 相同，飞书还须 `app_id`
+相同）时 `admin_users` 取并集、`allowed_users` 等名单沿用；换平台类型或飞书换 `app_id` 时五类名单
+（`allowed_users`/`allowed_chats`/`chat_users`/`blocked_users`/`blocked_chats`）重置为空默认、`admin_users`
+采用新块值（新块未下发则清空，如 weixin；空 `admin_users` 全拒，防旧应用 `open_id` 拦新 owner）。写前原文件留在 `config.toml.bak`（含凭据明文，权限 0600；只有一份，再连一次会覆盖）。
 
 | 字段 | 说明 | 默认值 |
 |---|---|---|
