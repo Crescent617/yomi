@@ -450,6 +450,8 @@ async fn cron_fire_per_run_spawns_fresh_session_and_clamps_level() {
     let kernel = crate::build_kernel(&config, false, None).await.unwrap();
 
     let make_job = |action| CronJob {
+        last_skipped_at: None,
+        last_skip_reason: None,
         id: crate::types::CronJobId::new(),
         name: "fire-test".to_string(),
         schedule: "0 9 * * *".to_string(),
@@ -2988,4 +2990,115 @@ async fn task_notice_turn_skips_task_ledger_and_ignores_cancel_task() {
         .all(|l| l.kind != crate::storage::LogKind::TurnEnded));
     assert!(!after.running);
     kernel.stop().await;
+}
+
+#[tokio::test]
+async fn stopped_shell_notes_persist_per_session_as_interrupted_markers() {
+    use crate::storage::MessageStore;
+    use std::sync::Mutex;
+
+    struct MemStore(Mutex<Vec<(String, crate::types::Message)>>);
+    #[async_trait::async_trait]
+    impl MessageStore for MemStore {
+        async fn append(
+            &self,
+            sid: &str,
+            msgs: &[crate::types::Message],
+        ) -> crate::types::Result<()> {
+            let mut v = self.0.lock().unwrap();
+            for m in msgs {
+                v.push((sid.to_string(), m.clone()));
+            }
+            Ok(())
+        }
+        async fn get(&self, sid: &str) -> crate::types::Result<Vec<crate::types::Message>> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(s, _)| s == sid)
+                .map(|(_, m)| m.clone())
+                .collect())
+        }
+        async fn get_inlined(&self, sid: &str) -> crate::types::Result<Vec<crate::types::Message>> {
+            self.get(sid).await
+        }
+        async fn replace(&self, _: &str, _: &[crate::types::Message]) -> crate::types::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mk = |sid: &str, task_id: &str, cmd: &str| crate::agent::BackgroundShellTask {
+        task_id: task_id.to_string(),
+        session_id: crate::types::SessionId::from(sid.to_string()),
+        pid: 4321,
+        command: cmd.to_string(),
+        output_path: format!("/tmp/{task_id}.log"),
+        started_at: chrono::Utc::now(),
+    };
+
+    let store = MemStore(Mutex::new(Vec::new()));
+    // 停机现场：sess_a 文件里已有 agent 自己落盘的 [interrupted: daemon shutdown] 标记
+    let mut prior_marker = crate::types::Message::user("[interrupted: daemon shutdown]");
+    prior_marker.metadata = Some(std::collections::HashMap::from([(
+        crate::types::INTERRUPTED_META_KEY.to_string(),
+        "true".to_string(),
+    )]));
+    store.append("sess_a", &[prior_marker]).await.unwrap();
+    super::persist_stopped_shell_notes(
+        &store,
+        vec![
+            mk("sess_b", "sh_2", "sleep 30 && echo done"),
+            mk("sess_a", "sh_1", "echo line1\necho line2"),
+            mk("sess_a", "sh_3", "python3 long.py"),
+        ],
+    )
+    .await;
+    super::persist_stopped_shell_notes(&store, Vec::new()).await;
+
+    let rows = store.0.lock().unwrap();
+    assert_eq!(
+        rows.len(),
+        3,
+        "prior marker kept + one note per affected session, empty input no-op"
+    );
+    drop(rows);
+
+    let sa_msgs = store.get("sess_a").await.unwrap();
+    assert_eq!(
+        sa_msgs.len(),
+        2,
+        "prior shutdown marker preserved alongside note"
+    );
+    assert_eq!(sa_msgs[0].text_content(), "[interrupted: daemon shutdown]");
+    let sa_msgs = sa_msgs[1..].to_vec();
+    let text = sa_msgs[0].text_content();
+    assert!(
+        text.starts_with("[interrupted: daemon shutdown stopped 2 tracked background shell(s)"),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(']') && !text.contains('\n'),
+        "single-line divider format: {text}"
+    );
+    assert!(
+        text.contains("sh_1")
+            && text.contains("/tmp/sh_1.log")
+            && text.contains("sh_3")
+            && text.contains("/tmp/sh_3.log"),
+        "{text}"
+    );
+    assert!(
+        text.contains("echo line1 echo line2"),
+        "newlines flattened: {text}"
+    );
+
+    // 转换后会话视图：映射为 Interrupted（GUI 分割线），而非普通 User 气泡
+    let view = crate::types::SessionMessage::from_storage(sa_msgs.clone());
+    assert_eq!(view.len(), 1);
+    assert!(
+        matches!(view[0], crate::types::SessionMessage::Interrupted(_)),
+        "got {view:?}"
+    );
 }

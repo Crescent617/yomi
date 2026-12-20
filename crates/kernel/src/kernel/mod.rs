@@ -759,6 +759,10 @@ impl Kernel {
     /// 落盘写不被进程退出截断；只需"立即信号"的场景请直接取消
     /// `shutdown` token。
     pub async fn stop(&self) {
+        // 在取消任何 turn 之前先快照后台 shell：turn 取消会连带杀掉其后台命令并
+        // 触发 BgTaskGuard::drop 把任务移出 tracker（完成 steer 也随 bus 关闭丢失），
+        // 停机中途再取列表会漏掉这批「被 turn 取消连带终止」的任务。
+        let background_shells = self.agent_shared.background_tasks.shell_tasks();
         // ① 关入口。
         self.intake.cancel();
         // ② 排空在跑 run。
@@ -766,7 +770,6 @@ impl Kernel {
         // ③ 收掉仍登记的后台 shell：run 排空后它们不再有人等，daemon 退出
         // 会让句柄随 runtime 一起丢（只剩 kill_on_drop 收组长），必须显式
         // 按进程组收干净——否则后裔成孤儿、tracker 账目永远挂着。
-        let background_shells = self.agent_shared.background_tasks.shell_tasks();
         if !background_shells.is_empty() {
             tracing::info!(
                 count = background_shells.len(),
@@ -775,7 +778,7 @@ impl Kernel {
         }
         // 并发收：单个任务最坏要走满宽限期（3s），串行 N 个会把停机拖成
         // 3N 秒，而 release_daemon_guard 排在最后、重启进程在等锁。
-        terminate_shell_tasks(background_shells).await;
+        terminate_shell_tasks(background_shells.clone()).await;
         // run 排空后关闭 MCP 连接
         #[cfg(feature = "mcp")]
         self.mcp_manager.shutdown().await;
@@ -799,6 +802,11 @@ impl Kernel {
             {
                 tracing::warn!("persist pool drain timed out on shutdown; tail writes may be lost");
             }
+        }
+        // 全池排空之后再直写中断说明：池内所有 Append/Replace（含 turn 收尾快照、
+        // [interrupted: daemon shutdown]）均已落盘，此后无任何 replace 会把它覆盖。
+        if let Some(store) = self.agent_shared.message_store.as_deref() {
+            persist_stopped_shell_notes(store, background_shells).await;
         }
         self.input_bus.shutdown();
         if let Some(ref bus) = self.agent_shared.event_bus {
@@ -2755,6 +2763,65 @@ fn agent_state_phase(state: AgentState) -> &'static str {
 /// 并发按进程组收掉一批后台 shell：单个最坏走满宽限期（3s），串行 N 个会
 /// 拖成 3N 秒。进程恰在「列出来」与「终止」之间退出的，`kill` 报 ESRCH，
 /// 属正常，只记 debug。
+/// 停机收掉后台 shell 后按会话落一条中断说明（`interrupted` 元数据：模型可见、
+/// GUI 渲染分割线、不作为新轮次起点、不唤醒模型）。调用方须保证在
+/// `persist_pool.wait_all_idle()` 之后调用，避免被池内后续全量 `replace` 覆盖。
+/// 直写失败只告警，不拖住停机（与 `mark_interrupted` 的 shutdown 直写同款）。
+async fn persist_stopped_shell_notes(
+    store: &dyn crate::storage::MessageStore,
+    tasks: Vec<crate::agent::BackgroundShellTask>,
+) {
+    if tasks.is_empty() {
+        return;
+    }
+    let mut by_session: std::collections::BTreeMap<String, Vec<crate::agent::BackgroundShellTask>> =
+        std::collections::BTreeMap::new();
+    for task in tasks {
+        by_session
+            .entry(task.session_id.0.to_string())
+            .or_default()
+            .push(task);
+    }
+
+    let write_all = async {
+        for (sid, session_tasks) in by_session {
+            let mut msg = crate::types::Message::user(format_stopped_shell_note(&session_tasks));
+            msg.metadata = Some(std::collections::HashMap::from([(
+                crate::types::INTERRUPTED_META_KEY.to_string(),
+                "true".to_string(),
+            )]));
+            if let Err(e) = store.append(&sid, &[msg]).await {
+                tracing::warn!(session = %sid, "failed to persist shutdown shell note: {e}");
+            }
+        }
+    };
+    if tokio::time::timeout(std::time::Duration::from_secs(10), write_all)
+        .await
+        .is_err()
+    {
+        tracing::warn!("timed out persisting shutdown background shell notes");
+    }
+}
+
+fn format_stopped_shell_note(tasks: &[crate::agent::BackgroundShellTask]) -> String {
+    let items: Vec<String> = tasks
+        .iter()
+        .map(|t| {
+            let cmd = t.command.split_whitespace().collect::<Vec<_>>().join(" ");
+            let cmd = crate::utils::strs::truncate_with_suffix(&cmd, 80, "...");
+            format!(
+                "task {} (pid {}, cmd \"{}\") log={}",
+                t.task_id, t.pid, cmd, t.output_path
+            )
+        })
+        .collect();
+    format!(
+        "[interrupted: daemon shutdown stopped {} tracked background shell(s); check log for final output: {}]",
+        tasks.len(),
+        items.join("; ")
+    )
+}
+
 async fn terminate_shell_tasks(tasks: Vec<crate::agent::BackgroundShellTask>) {
     let mut handles = Vec::with_capacity(tasks.len());
     for task in tasks {
