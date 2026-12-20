@@ -259,6 +259,56 @@ fn collects_result_and_usage_after_echo() {
 }
 
 #[test]
+fn repeated_token_usage_for_same_message_counted_once() {
+    let mut s = state("p");
+    // Usage emitted before our own user-message echo belongs to an earlier run.
+    s.on_event(&Event::Model(ModelEvent::TokenUsage {
+        message_id: MessageId::from("earlier"),
+        prompt_tokens: 999,
+        completion_tokens: 999,
+        total_tokens: 1998,
+        context_window: 1000,
+    }));
+    s.on_event(&user_message("p"));
+    // Providers may emit partial then final usage chunks for one response.
+    s.on_event(&Event::Model(ModelEvent::TokenUsage {
+        message_id: MessageId::from("m3"),
+        prompt_tokens: 10,
+        completion_tokens: 1,
+        total_tokens: 11,
+        context_window: 1000,
+    }));
+    s.on_event(&Event::Model(ModelEvent::TokenUsage {
+        message_id: MessageId::from("m3"),
+        prompt_tokens: 10,
+        completion_tokens: 5,
+        total_tokens: 15,
+        context_window: 1000,
+    }));
+    s.on_event(&model_end("final"));
+    s.on_event(&Event::Model(ModelEvent::TokenUsage {
+        message_id: MessageId::from("m4"),
+        prompt_tokens: 20,
+        completion_tokens: 5,
+        total_tokens: 25,
+        context_window: 1000,
+    }));
+    let Step::Done(outcome) = s.on_event(&stopped(StopReason::Completed {
+        finish_reason: None,
+    })) else {
+        panic!("expected Done");
+    };
+    assert_eq!(
+        outcome.usage,
+        Usage {
+            prompt_tokens: 30,
+            completion_tokens: 10,
+            total_tokens: 40,
+        }
+    );
+}
+
+#[test]
 fn empty_final_text_keeps_previous() {
     let mut s = state("p");
     s.on_event(&user_message("p"));

@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- 修复 `yomi run` 输出的 token 用量把同一条回复多次上报的用量事件重复累加、导致统计值偏大的问题。
+
 ## [0.13.25] - 2026-12-20
 
 ### Added

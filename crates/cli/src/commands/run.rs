@@ -24,8 +24,9 @@ use kernel::client::KernelApi;
 use kernel::event::{AgentEvent, AgentStatus, Event, ModelEvent, StopReason, ToolEvent, UserEvent};
 use kernel::permission::Level;
 use kernel::tools::AskUserResponse;
-use kernel::types::{ContentBlock, SessionId};
+use kernel::types::{ContentBlock, MessageId, SessionId};
 use kernel::utils::strs;
+use std::collections::HashMap;
 use std::io::Write as _;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -202,7 +203,9 @@ struct RunState {
     result_text: String,
     /// Assistant messages seen (one per model turn).
     num_turns: usize,
-    usage: Usage,
+    /// Last reported usage per assistant message; providers may emit several
+    /// TokenUsage events per response and the final one is complete.
+    usage_by_message: HashMap<MessageId, Usage>,
 }
 
 impl RunState {
@@ -213,16 +216,22 @@ impl RunState {
             armed: false,
             result_text: String::new(),
             num_turns: 0,
-            usage: Usage::default(),
+            usage_by_message: HashMap::new(),
         }
     }
 
     fn finish(&self, status: RunStatus, error: Option<String>) -> RunOutcome {
+        let mut usage = Usage::default();
+        for u in self.usage_by_message.values() {
+            usage.prompt_tokens += u.prompt_tokens;
+            usage.completion_tokens += u.completion_tokens;
+            usage.total_tokens += u.total_tokens;
+        }
         RunOutcome {
             status,
             result_text: self.result_text.clone(),
             num_turns: self.num_turns,
-            usage: self.usage,
+            usage,
             error,
         }
     }
@@ -275,14 +284,20 @@ impl RunState {
                 Step::Continue(vec![])
             }
             Event::Model(ModelEvent::TokenUsage {
+                message_id,
                 prompt_tokens,
                 completion_tokens,
                 total_tokens,
                 ..
             }) if self.armed => {
-                self.usage.prompt_tokens += u64::from(*prompt_tokens);
-                self.usage.completion_tokens += u64::from(*completion_tokens);
-                self.usage.total_tokens += u64::from(*total_tokens);
+                self.usage_by_message.insert(
+                    message_id.clone(),
+                    Usage {
+                        prompt_tokens: u64::from(*prompt_tokens),
+                        completion_tokens: u64::from(*completion_tokens),
+                        total_tokens: u64::from(*total_tokens),
+                    },
+                );
                 Step::Continue(vec![])
             }
             // Headless: never leave a request hanging on the kernel's
