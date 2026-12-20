@@ -521,15 +521,16 @@ impl Tool for CronTool {
 
     fn desc(&self) -> &'static str {
         r"Manage cron jobs: scheduled jobs that send a message to a session (waking its agent) or run a shell command.
-Actions: list (summaries, page via limit/offset until a page comes back short), get (full detail by id or name), create, update, delete, trigger (run once now).
-Schedule: cron expression in LOCAL timezone: 5 fields ('0 9 * * 1-5'), 6 with leading seconds, or 7 with leading seconds and year; day-of-week 0/7=Sun … 6=Sat, mon/tue/... accepted.
+Actions: list (summaries, page via limit/offset until short), get (full detail by id or name), create, update, delete, trigger (run once now).
+Schedule: local timezone, 5 fields ('0 9 * * 1-5'), 6 with leading seconds, or 7 with leading seconds and year; day-of-week 0/7=Sun … 6=Sat, mon/tue/... accepted.
 Job names are unique: create with an existing name returns that job unchanged (created=false); use update to modify it.
-send_message: omit session_id to start a fresh session per run (inherits creator's working dir/project; sessions are kept; model stays default); pass one to deliver into a fixed session. On update, a string rebinds, null switches to per-run. Job type cannot change after creation.
-update: status accepts only active/paused; other settings update directly; pass null to clear max_runs/expires_at/precheck ('' also clears precheck).
-Shell jobs self-retire by exiting 42 (scheduled runs only, not trigger).
-One-shot jobs (max_runs=1): after daemon downtime, a missed run late by <=15m fires once immediately; late by >15m is marked failed with reason (never silently pushed to next year). Date-pinned one-shots (day and month fixed, year not pinned) whose next fire is >45 days away are rejected on create and on any schedule/max_runs change or resume (including card resume); resuming a paused job recomputes next_run_at from now (does not fire runs missed while paused).
-send_message: counts run on enqueue; async turn failure writes last_error and flips an already-completed job to failed (no auto-retry).
-precheck: optional shell gate before each scheduled trigger; exit 0 proceeds, non-zero/60s timeout/error skips without running (not counted in run_count, last_error untouched; time and reason recorded in last_skipped_at/last_skip_reason); manual trigger bypasses it."
+update: status accepts only active/paused; other settings update directly; pass null to clear max_runs/expires_at/precheck ('' also clears precheck). Resuming a non-active job to active recomputes next_run_at from now or the new schedule with no catch-up for runs missed while paused, clears last_error, and resets run_count to 0 when max_runs > 0 and run_count >= max_runs.
+send_message: omit session_id for a fresh session per run (inherits creator working_dir/project; kept; default model), or pass one for a fixed session; update rebinds on string and switches to per-run on null. Job type is immutable. Each run clears last_error before the action, then run_count increments on enqueue. Enqueue failure records its error with no async receipt; enqueue success keeps any failure receipt that already arrived. Receipts: a failure receipt writes last_error and flips completed to failed only when max_runs > 0 and run_count >= max_runs. A success receipt clears last_error, except a failed job not meeting that max_runs condition keeps its reason and stays failed; a failed job meeting it also flips back to completed. Concurrent runs of the same job apply receipts in arrival order, last write wins. No auto-retry.
+Shell jobs: failure/timeout writes last_error when the run finishes and success clears it. A scheduled shell run failing on its last run ends failed with next_run_at cleared, not completed. Exit 42 self-retires as completed (scheduled runs only, not trigger).
+Manual trigger: runs now and bypasses precheck. It does not change run_count, last_run_at, status, or last_error, but a send_message trigger's async receipt still follows the receipt rules above.
+One-shot missed runs (max_runs=1, checked after daemon downtime at startup load): a never-started run late by <=15m fires once immediately; late by >15m is marked failed with last_error and next_run_at cleared, not deferred to a later cycle. Runs interrupted mid-execution by shutdown are marked failed, not re-run.
+45-day rule: date-pinned one-shots (day and month contain none of * ? / , - and no explicit 4-digit year, including @yearly/@annually) whose next fire is >45 days away are rejected on create, when schedule or max_runs is passed on update, or when status=active is passed, even same-value or already active. Exempt with a 7-field 4-digit year, e.g. '0 18 9 2 9 * 2027'.
+precheck: shell gate before each scheduled trigger (timeout and stdout budget in schema). Exit 0 proceeds. Non-zero exit, timeout, or exec failure skips without running and without changing run_count or last_error, recording last_skipped_at and last_skip_reason. Non-zero exit reason carries exit/signal code plus stderr summary within a 200-byte budget (omitted when stderr is empty); timeout/exec failure carries its reason text. A max_runs=1 job skipped by precheck ends as completed with next_run_at cleared (reason kept in last_skip_reason)."
     }
 
     fn schema(&self) -> Value {
@@ -544,7 +545,7 @@ precheck: optional shell gate before each scheduled trigger; exit 0 proceeds, no
                 },
                 "id": {
                     "type": "string",
-                    "description": "Job id. Required for get/update/delete/trigger"
+                    "description": "Job id. Required for update/delete/trigger; get accepts id or name"
                 },
                 "status": {
                     "type": "string",
@@ -561,11 +562,11 @@ precheck: optional shell gate before each scheduled trigger; exit 0 proceeds, no
                 },
                 "name": {
                     "type": "string",
-                    "description": "Job name. Required for create; also works as get lookup. Names are unique — reusing one returns the existing job unchanged (created=false)"
+                    "description": "Job name. Required for create; for update sets new name; for get alternative lookup (uniqueness rule in tool desc)"
                 },
                 "schedule": {
                     "type": "string",
-                    "description": "Cron expression in local timezone: 5 fields ('0 9 * * 1-5'), 6 with leading seconds ('0 0 9 * * 1-5'), or 7 with year. Day-of-week: 0/7=Sunday … 6=Saturday. Required for create"
+                    "description": "Cron expression in local timezone, e.g. '0 9 * * 1-5' (5/6/7-field format and DOW rules in tool desc). Required for create"
                 },
                 "type": {
                     "type": "string",
@@ -578,7 +579,7 @@ precheck: optional shell gate before each scheduled trigger; exit 0 proceeds, no
                 },
                 "session_id": {
                     "type": ["string", "null"],
-                    "description": "Target session for send_message. Omit on create so every run starts a fresh independent session, or pass a session id (e.g. the current conversation) to deliver every run to that same session; fresh sessions follow the caller's working directory and project. On update: a string rebinds; null switches to fresh-session-per-run."
+                    "description": "Target session for send_message (binding, inheritance, and update rules in tool desc)"
                 },
                 "command": {
                     "type": "string",
@@ -590,7 +591,7 @@ precheck: optional shell gate before each scheduled trigger; exit 0 proceeds, no
                 },
                 "max_runs": {
                     "type": ["integer", "null"],
-                    "description": "Stop after N runs (0 or omitted: unlimited; pass null or 0 on update to clear a limit). 1 = one-shot (see tool desc for downtime misfire and 45-day rules)"
+                    "description": "Stop after N runs (0 or omitted: unlimited; pass null or 0 on update to clear a limit). 1 = one-shot (see tool desc for missed-run and 45-day rules)"
                 },
                 "expires_at": {
                     "type": ["string", "null"],
@@ -598,7 +599,7 @@ precheck: optional shell gate before each scheduled trigger; exit 0 proceeds, no
                 },
                 "precheck": {
                     "type": ["string", "null"],
-                    "description": "Sensor gate shell command before scheduled trigger (60s fixed timeout; cwd = job working_dir or session template cwd, else daemon cwd — use absolute paths): exit 0 proceeds (stdout trimmed and capped to 2048-byte budget, then appended to send_message text), non-zero/timeout/spawn error skips without running (not counted in run_count; time and reason written to last_skipped_at/last_skip_reason)"
+                    "description": "Sensor gate shell command before scheduled trigger (60s fixed timeout; cwd = job working_dir or session template cwd, else daemon cwd — use absolute paths). exit 0 non-empty stdout is trimmed and capped to 2048-byte budget, then appended to send_message text; skip behavior is in tool desc"
                 }
             }
         })

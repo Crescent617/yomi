@@ -17,21 +17,19 @@ pub use types::{
 pub use worker::CronWorker;
 
 /// cron `SendMessage` 异步回执的判定结果（纯函数，供事件侧 watcher 使用）：
-/// turn 终态 → 该写什么。
+/// turn 终态 → 该写什么。停机打断（`Shutdown`）也按失败回执处理。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReceiptOutcome {
-    /// 失败类终态：写这条错误到 job 的 `last_error`；若任务已达 `max_runs`
-    /// 被标 `completed` 则一并改标 `failed`。
+    /// 失败回执：写 `last_error`，跑满 `max_runs`（`>0`）的 `completed` 改标 `failed`。
     Error(String),
-    /// 正常完成：清掉 `last_error`（上一轮失败已解除）。清错职责归回执
-    /// 而非入队记账，避免两者反序覆盖。
+    /// 正常完成：跑满 `max_runs`（`>0`）的 `failed` 恢复 `completed`；仍保持 `failed` 的保留原因，其余清错。
     Clear,
     /// 用户主动取消：既不写也不清（错误反映"最近一次失败"，取消不是失败）。
     Ignore,
 }
 
 /// turn 终态 → 回执判定。`Stopped` 每 turn 至多发一次（`last_stop_reason`
-/// 消费即 take），映射见 [`crate::event::StopReason`]。
+/// 消费即 take），映射见 [`crate::event::StopReason`]。停机打断算失败回执。
 pub fn receipt_outcome(reason: &crate::event::StopReason) -> ReceiptOutcome {
     use crate::event::StopReason;
     match reason {
@@ -180,39 +178,37 @@ pub enum CronActionOutcome {
     Done,
     /// Shell job 以 `SHELL_COMPLETE_EXIT_CODE` 退出——任务自我完成，不再调度。
     SelfComplete,
-    /// precheck 闸门关闭——本次触发被跳过：不记录执行（`run_count` 不增、
-    /// `last_error` 不动），跳过原因已写 `last_skipped_at`/`last_skip_reason`，
-    /// 按 schedule 正常等待下次。
+    /// precheck 未放行：不计 `run_count`、不动 `last_error`，由 worker 记跳过原因。
+    /// 周期班按 schedule 等下次；`max_runs == 1` 班转 `completed` 终结。
     Skipped,
 }
 
 /// precheck 闸门命令的固定超时（不设 knob；与 hook 30s 同为固定值的哲学）。
 pub const PRECHECK_TIMEOUT_SECS: u64 = 60;
 
-/// 一次性任务（`max_runs == 1`）重启错过排期后允许补跑的最大迟到秒数（15 分钟）。
+/// 启动时一次性任务（`max_runs == 1`）过期后允许补跑的最大迟到秒数。
 pub const ONE_SHOT_MISSED_GRACE_SECS: i64 = 15 * 60;
 
-/// 日期固定且无显式年份的一次性排期，创建/更新时允许的最近触发最大提前天数（45 天）。
+/// 无年份固定日月一次性排期允许的最大提前天数。
 pub const ONE_SHOT_MAX_AHEAD_DAYS: i64 = 45;
 
 /// precheck stdout 追加进消息体的最大字节数。
 pub const MAX_SENSOR_STDOUT: usize = 2048;
+
+/// precheck 非零退出 stderr 摘要的最大字节数（含省略号后缀）。
+const PRECHECK_STDERR_MAX_BYTES: usize = 200;
 
 /// precheck 闸门的判定结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrecheckOutcome {
     /// exit 0——放行；附带 stdout（trim 后，可能为空）。
     Fire(String),
-    /// 非 0 退出 / 超时 / 无法执行——fail closed，本次不触发；携带跳过原因。
+    /// 非 0 退出 / 超时 / 无法执行：fail closed，本次不触发。
     Skip(String),
 }
 
-/// 执行 precheck 闸门命令（与 cron shell job 同款加固环境）。
-///
-/// 契约：exit 0 = 放行（[`PrecheckOutcome::Fire`]，stdout 供调用方注入
-/// 消息体，agent 不必重跑检查）；其他任何情况 = 跳过本次触发
-/// （[`PrecheckOutcome::Skip`]，fail closed 不唤醒模型、不写 `last_error`，
-/// 原因由调用方记入 `last_skipped_at`/`last_skip_reason` 与日志）。
+/// 执行 precheck 闸门（与 cron shell job 同款环境）：exit 0 放行（Fire 带 trim 后
+/// stdout）；其余 fail closed 跳过（不唤醒模型，调用方据 Skip 原因记跳过留痕）。
 pub async fn run_precheck(
     command: &str,
     working_dir: Option<&str>,
@@ -245,7 +241,11 @@ async fn run_precheck_with_timeout(
             let code = output.status.code();
             let code_label = code.map_or_else(|| "signal".to_string(), |c| c.to_string());
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let stderr = crate::utils::strs::truncate_with_suffix(stderr.trim(), 200, "...");
+            let stderr = crate::utils::strs::truncate_with_suffix(
+                stderr.trim(),
+                PRECHECK_STDERR_MAX_BYTES,
+                "...",
+            );
             tracing::info!("cron precheck gate closed (exit {code_label}): {command}");
             if stderr.is_empty() {
                 PrecheckOutcome::Skip(format!("precheck exited with code {code_label}"))
@@ -357,10 +357,8 @@ pub fn next_run_from_schedule(schedule: &str) -> Result<chrono::DateTime<chrono:
         .ok_or_else(|| CronError::InvalidSchedule("schedule has no upcoming fire time".into()))
 }
 
-/// 一次性任务（`max_runs == 1`）且日/月具体、年份未写死时，防止「今年日期已过」
-/// 把下次触发静默推到明年（或很远以后）：下次触发距今超过
-/// [`ONE_SHOT_MAX_AHEAD_DAYS`] 天直接拒绝。跨年元旦提醒（45 天内）与周期任务不受影响；
-/// 确需更远的未来日期用 7 字段 cron 显式写年份。
+/// 无年份固定日月（`max_runs == 1`）下次触发超 `ONE_SHOT_MAX_AHEAD_DAYS` 天则拒绝，
+/// 防今年日期已过被推到明年。
 pub fn validate_one_shot_schedule(schedule: &str, max_runs: u32) -> Result<(), CronError> {
     validate_one_shot_schedule_at(schedule, max_runs, chrono::Utc::now())
 }
@@ -382,7 +380,7 @@ pub(crate) fn validate_one_shot_schedule_at(
         .ok_or_else(|| CronError::InvalidSchedule("schedule has no upcoming fire time".into()))?;
     if next - now > chrono::Duration::days(ONE_SHOT_MAX_AHEAD_DAYS) {
         return Err(CronError::InvalidSchedule(format!(
-            "one-shot date schedule '{}' would next fire at {} (over {ONE_SHOT_MAX_AHEAD_DAYS} days away; intended date may have passed). Use a future date, a 7-field cron with explicit year, or max_runs > 1 for recurring jobs",
+            "one-shot date schedule '{}' would next fire at {} (over {ONE_SHOT_MAX_AHEAD_DAYS} days away; intended date may have passed). Use a future date, a 7-field cron with a 4-digit year, or set max_runs to 0 (unlimited) or >1",
             parsed.source(),
             next.to_rfc3339()
         )));

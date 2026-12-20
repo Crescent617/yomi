@@ -158,11 +158,41 @@ impl crate::cron::CronStore for FailCreateStore {
         self.inner.record_skip(id, reason).await
     }
 
-    async fn record_execution_keeping_error(
+    async fn complete_job(
         &self,
         id: &crate::cron::CronJobId,
     ) -> Result<(), crate::cron::CronError> {
-        self.inner.record_execution_keeping_error(id).await
+        self.inner.complete_job(id).await
+    }
+
+    async fn fail_job(
+        &self,
+        id: &crate::cron::CronJobId,
+        reason: &str,
+    ) -> Result<(), crate::cron::CronError> {
+        self.inner.fail_job(id, reason).await
+    }
+
+    async fn mark_started(
+        &self,
+        id: &crate::cron::CronJobId,
+    ) -> Result<(), crate::cron::CronError> {
+        self.inner.mark_started(id).await
+    }
+
+    async fn record_enqueue(
+        &self,
+        id: &crate::cron::CronJobId,
+        error: Option<String>,
+    ) -> Result<(), crate::cron::CronError> {
+        self.inner.record_enqueue(id, error).await
+    }
+
+    async fn complete_skipped_one_shot(
+        &self,
+        id: &crate::cron::CronJobId,
+    ) -> Result<bool, crate::cron::CronError> {
+        self.inner.complete_skipped_one_shot(id).await
     }
 }
 

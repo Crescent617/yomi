@@ -65,8 +65,8 @@ pub struct CronSessionTemplate {
 pub enum CronJobStatus {
     Active,
     Paused,
-    Completed, // 达到 max_runs 或过期
-    Failed,    // 连续失败超过阈值（预留）
+    Completed, // 达 max_runs、过期、退出码 42 或一次性预检跳过
+    Failed,    // 执行失败或一次性错过/中断
 }
 
 impl std::str::FromStr for CronJobStatus {
@@ -108,7 +108,7 @@ pub struct CronJob {
     pub updated_at: DateTime<Utc>,
     /// 下次应该执行的时间（由 scheduler 维护）
     pub next_run_at: Option<DateTime<Utc>>,
-    /// 最后一次执行时间
+    /// 最近开跑时间（开跑先写领取标记，shell 记账刷新；手动 trigger 不写）
     pub last_run_at: Option<DateTime<Utc>>,
     /// 执行次数统计
     pub run_count: u32,
@@ -118,12 +118,10 @@ pub struct CronJob {
     pub expires_at: DateTime<Utc>,
     /// 最近错误信息
     pub last_error: Option<String>,
-    /// 传感器前置闸门：每次调度触发前先执行的 shell 命令。exit 0 放行
-    /// （stdout 追加进消息体）；非 0 / 超时 / 无法执行跳过本次触发
-    /// （不计 `run_count`、不写 `last_error`，记 `last_skipped_at` 与
-    /// `last_skip_reason`），按 schedule 等待下次。None = 无闸门，总是触发。
+    /// 调度前 shell 闸门：exit 0 放行（stdout 追加进消息），其余跳过本次
+    /// （`max_runs == 1` 班跳过即转 `completed`）；None 无闸门。
     pub precheck: Option<String>,
-    /// 最近一次 precheck 跳过时间（跳过不计执行次数）。
+    /// 最近一次 precheck 跳过时间。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_skipped_at: Option<DateTime<Utc>>,
     /// 最近一次 precheck 跳过原因。
@@ -255,18 +253,30 @@ impl CronSchedule {
         &self.source
     }
 
-    /// 日、月字段都是具体值且未显式指定年份（如 `18 9 2 9 *` = 今年 9 月 2 日）。
+    /// 日、月不含 `*`、`?`、`/`、`,`、`-` 且无 4 位数字年份（含 `@yearly`/`@annually`）。
     pub fn is_date_specific_without_year(&self) -> bool {
-        let fields: Vec<&str> = self.source.split_whitespace().collect();
+        let lower = self.source.to_ascii_lowercase();
+        let expanded = match lower.as_str() {
+            "@yearly" | "@annually" => "0 0 1 1 *",
+            _ => self.source.as_str(),
+        };
+        let fields: Vec<&str> = expanded.split_whitespace().collect();
         let (dom, month, year) = match fields.as_slice() {
             [_, _, dom, month, _] => (*dom, *month, None),
             [_, _, _, dom, month, _] => (*dom, *month, None),
             [_, _, _, dom, month, _, year] => (*dom, *month, Some(*year)),
             _ => return false,
         };
-        // 具体日期写法定为「日、月都不是通配/步进表达式」，避免 `*/2` 这类周期日被当成一次性日期。
-        let pinned = |f: &str| !f.contains('*') && !f.contains('?') && !f.contains('/');
-        pinned(dom) && pinned(month) && year.is_none()
+        let pinned = |f: &str| {
+            !f.contains('*')
+                && !f.contains('?')
+                && !f.contains('/')
+                && !f.contains(',')
+                && !f.contains('-')
+        };
+        let explicit_year =
+            year.is_some_and(|y| y.len() == 4 && y.bytes().all(|b| b.is_ascii_digit()));
+        pinned(dom) && pinned(month) && !explicit_year
     }
 }
 
@@ -329,3 +339,7 @@ pub fn render_template(template: &str) -> String {
         .replace("{{date}}", &now.format("%Y-%m-%d").to_string())
         .replace("{{time}}", &now.format("%H:%M:%S").to_string())
 }
+
+#[cfg(test)]
+#[path = "types_test.rs"]
+mod tests;

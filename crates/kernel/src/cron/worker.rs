@@ -113,8 +113,8 @@ impl CronWorker {
     }
 
     /// precheck 闸门 → 放行才执行 action。闸门关闭返回
-    /// [`CronActionOutcome::Skipped`]（本次不算一次执行）；放行时把
-    /// 传感器 stdout 追加进 `send_message` 的消息体（agent 不必重跑检查）。
+    /// [`CronActionOutcome::Skipped`]（本次不算一次执行）；放行时先落
+    /// `last_run_at` 已领取标记，把传感器 stdout 追加进 `send_message` 消息体。
     async fn execute_gated(
         executor: &dyn CronExecutor,
         job: &CronJob,
@@ -122,6 +122,7 @@ impl CronWorker {
         store: &dyn crate::cron::CronStore,
     ) -> Result<CronActionOutcome, CronError> {
         let Some(precheck) = &job.precheck else {
+            store.mark_started(&job.id).await?;
             return Self::execute(executor, job).await;
         };
         match crate::cron::run_precheck(precheck, job.precheck_working_dir(), data_dir).await {
@@ -137,6 +138,7 @@ impl CronWorker {
                 Ok(CronActionOutcome::Skipped)
             }
             crate::cron::PrecheckOutcome::Fire(stdout) => {
+                store.mark_started(&job.id).await?;
                 let mut job = job.clone();
                 if !stdout.is_empty() {
                     if let crate::cron::CronAction::SendMessage { content, .. } = &mut job.action {
@@ -162,9 +164,10 @@ impl CronWorker {
         }
     }
 
-    /// 记录执行结果并把任务交还调度器。`SelfComplete` 直接完成任务
-    /// （不再入队），`Skipped`（precheck 闸门关闭）不算一次执行——
-    /// 不写执行记录，其余结果走 `job_finished` 按既有规则重新调度。
+    /// 记录执行结果并把任务交还调度器。`SelfComplete` 直接完成任务；
+    /// `Skipped` 不记账（周期班重排，`max_runs == 1` 班按 DB 守卫转 `completed`
+    /// 清 `next_run_at` 终结）；shell 走 `record_execution`，`send_message` 走
+    /// `record_enqueue` 保留先到回执写入的错误；记账写库失败只清内存不重排。
     async fn finalize(
         store: Arc<dyn CronStore>,
         scheduler: Option<Arc<CronScheduler>>,
@@ -183,24 +186,29 @@ impl CronWorker {
             }
         };
 
-        // 记录执行结果（只更新 run_count / last_run_at / last_error，
-        // next_run_at 由 scheduler 统一管理）。闸门跳过的触发不是一次
-        // 执行：run_count 不增（max_runs 只计真正放行的运行）、
-        // last_run_at/last_error 不动。
-        //
-        // SendMessage 的成功记账不碰 last_error：成败由异步回执稍后写
-        // （成功清错也归回执），这里若顺手清旧错，可能与回执刚落的新
-        // 错误反序覆盖。Shell/Internal 无异步阶段，照旧由这里写。
-        if !skipped {
-            let recorded = match (&job.action, error) {
-                (crate::cron::CronAction::SendMessage { .. }, None) => {
-                    store.record_execution_keeping_error(&job.id).await
-                }
-                (_, error) => store.record_execution(&job.id, error).await,
-            };
-            if let Err(e) = recorded {
-                tracing::error!("Failed to record cron execution: {}", e);
+        let write_res = if skipped {
+            // 一次性班无下一周期，precheck 跳过即 completed 终结（带 DB 守卫防覆盖并发 Paused）
+            if job.max_runs == 1 {
+                store.complete_skipped_one_shot(&job.id).await.map(|_| ())
+            } else {
+                Ok(())
             }
+        } else if matches!(
+            job.action,
+            crate::cron::types::CronAction::SendMessage { .. }
+        ) {
+            // 旧错已在 mark_started 清掉：入队成功传 None 保留先到回执写入的新错，入队失败传 Some
+            store.record_enqueue(&job.id, error).await
+        } else {
+            store.record_execution(&job.id, error).await
+        };
+
+        if let Err(e) = write_res {
+            tracing::error!("Failed to record cron execution for {}: {}", job.id.0, e);
+            if let Some(ref sched) = scheduler {
+                sched.abandon_job(&job.id).await;
+            }
+            return;
         }
 
         if let Some(ref sched) = scheduler {

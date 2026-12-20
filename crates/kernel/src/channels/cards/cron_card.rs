@@ -362,6 +362,28 @@ async fn apply_action(
     }
 }
 
+fn refresh_failure_notice(changed_db: bool, err: &str) -> String {
+    if changed_db {
+        format!("操作已生效，但卡片刷新失败：{err}，请点 Refresh 查看最新状态")
+    } else {
+        format!("卡片刷新失败：{err}，请点 Refresh 查看最新状态")
+    }
+}
+
+/// 向已通过作用域校验的非空 `chat_id` 发送操作反馈（不依赖事件自带的 `action.chat_id`）。
+async fn send_cron_action_notice(adapter: &Arc<dyn PlatformAdapter>, chat_id: &str, text: String) {
+    if let Err(e) = adapter
+        .send_message(
+            chat_id,
+            vec![crate::types::ContentBlock::Text { text }],
+            None,
+        )
+        .await
+    {
+        warn!(error = %e, "cron card action notice send failed");
+    }
+}
+
 async fn handle_card_action_inner(
     _channel_name: &str,
     config: &ChannelConfig,
@@ -389,25 +411,46 @@ async fn handle_card_action_inner(
         }
     }
     if let Some(deny) = crate::channels::approval::check_admin(config, &action.operator_open_id) {
-        crate::channels::approval::send_action_denial(adapter, action, deny).await;
+        send_cron_action_notice(adapter, chat_id, deny).await;
         return Ok(());
     }
     let Some(cron_store) = kernel.cron_store() else {
         return Ok(());
     };
-    let outcome = apply_action(&cron_store, value).await?;
+    // 只有 apply_action 失败才是「操作未生效」；提交后的读库/刷新失败单独提示，
+    // 避免 DB 已改却误报未生效、外层重复发提示。文案仅在确实改库时说「已生效」。
+    let outcome = match apply_action(&cron_store, value).await {
+        Ok(o) => o,
+        Err(e) => {
+            send_cron_action_notice(adapter, chat_id, format!("操作未生效：{e}")).await;
+            return Err(e);
+        }
+    };
     if outcome.scheduler_dirty {
         notify_scheduler(kernel);
     }
     if let Some(message_id) = &action.message_id {
-        let jobs = read_jobs(&cron_store, scope.session_id.as_deref()).await?;
+        let jobs = match read_jobs(&cron_store, scope.session_id.as_deref()).await {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                warn!(error = %e, "cron card post-commit reload failed");
+                let msg = refresh_failure_notice(outcome.scheduler_dirty, &e.to_string());
+                send_cron_action_notice(adapter, chat_id, msg).await;
+                return Ok(());
+            }
+        };
         let confirming = outcome
             .confirming
             .as_ref()
             .map(|(id, name)| (id.as_str(), name.as_str()));
-        adapter
+        if let Err(e) = adapter
             .update_card(message_id, &cron_card(&scope, &jobs, confirming))
-            .await?;
+            .await
+        {
+            warn!(error = %e, "cron card update_card failed");
+            let msg = refresh_failure_notice(outcome.scheduler_dirty, &e.to_string());
+            send_cron_action_notice(adapter, chat_id, msg).await;
+        }
     }
     Ok(())
 }

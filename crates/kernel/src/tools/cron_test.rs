@@ -1301,3 +1301,110 @@ async fn one_shot_far_future_date_rejected_on_create_and_update() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn cron_desc_and_schema_state_rules_once_without_stale_phrases() {
+    let f = fixture(false, false).await;
+    let desc = f.tool.desc();
+    assert_eq!(
+        desc.matches("send_message:").count(),
+        1,
+        "send_message: must have exactly one section"
+    );
+    for needed in [
+        "after daemon downtime at startup load",
+        "not deferred to a later cycle",
+        "interrupted mid-execution by shutdown are marked failed, not re-run",
+        "0 18 9 2 9 * 2027",
+        "* ? / , -",
+        "@yearly/@annually",
+        "even same-value or already active",
+        "resets run_count to 0",
+        "200-byte budget",
+        "A max_runs=1 job skipped by precheck ends as completed with next_run_at cleared",
+        "Manual trigger: runs now and bypasses precheck",
+        "does not change run_count, last_run_at, status, or last_error",
+        "not meeting that max_runs condition keeps its reason",
+        "apply receipts in arrival order, last write wins",
+    ] {
+        let in_desc = desc.contains(needed);
+        let in_schema = f.tool.schema().to_string().contains(needed);
+        assert!(in_desc || in_schema, "desc/schema missing '{needed}'");
+    }
+
+    let schema = f.tool.schema();
+    let props = &schema["properties"];
+    let precheck_desc = props["precheck"]["description"].as_str().unwrap();
+    assert!(precheck_desc.contains("60s fixed timeout"));
+    assert!(precheck_desc.contains("non-empty stdout is trimmed and capped to 2048-byte budget"));
+    let id_desc = props["id"]["description"].as_str().unwrap();
+    assert_eq!(
+        id_desc,
+        "Job id. Required for update/delete/trigger; get accepts id or name"
+    );
+    let schema_text = props
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(|v| v["description"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let combined = format!("{desc}\n{schema_text}");
+    for once in ["created=false", "rebinds", "60s"] {
+        assert_eq!(
+            combined.matches(once).count(),
+            1,
+            "'{once}' must appear exactly once across desc+schema: {combined}"
+        );
+    }
+    assert!(
+        !desc.contains("60s"),
+        "60s timeout stated once in schema only"
+    );
+}
+
+#[tokio::test]
+async fn skip_fields_serialization_matches_list_and_get_contract() {
+    let f = fixture(false, false).await;
+    let out = exec(
+        &f.tool,
+        json!({"action": "create", "name": "sk", "schedule": "0 9 * * *", "type": "shell", "command": "true"}),
+    )
+    .await
+    .unwrap();
+    let v: Value = serde_json::from_str(&output_text(&out)).unwrap();
+    let id = CronJobId::from(v["job_id"].as_str().unwrap());
+
+    // 未跳过：list 摘要恒带两键（值 null）、无 last_error 键；get 省略两键、last_error 为 null
+    let list_out = exec(&f.tool, json!({"action": "list"})).await.unwrap();
+    let list_v: Value = serde_json::from_str(&output_text(&list_out)).unwrap();
+    let row = &list_v[0];
+    assert!(row.get("last_skipped_at").is_some_and(Value::is_null));
+    assert!(row.get("last_skip_reason").is_some_and(Value::is_null));
+    assert!(row.get("last_error").is_none());
+
+    let get_out = exec(&f.tool, json!({"action": "get", "id": id.0}))
+        .await
+        .unwrap();
+    let get_v: Value = serde_json::from_str(&output_text(&get_out)).unwrap();
+    let obj = get_v.as_object().unwrap();
+    assert!(!obj.contains_key("last_skipped_at"));
+    assert!(!obj.contains_key("last_skip_reason"));
+    assert!(obj.get("last_error").is_some_and(Value::is_null));
+
+    f.cron_store
+        .record_skip(&id, "precheck exited with code 1")
+        .await
+        .unwrap();
+
+    // 跳过后：两处都带原因键
+    let get_out = exec(&f.tool, json!({"action": "get", "id": id.0}))
+        .await
+        .unwrap();
+    let get_v: Value = serde_json::from_str(&output_text(&get_out)).unwrap();
+    assert_eq!(
+        get_v["last_skip_reason"],
+        json!("precheck exited with code 1")
+    );
+    assert!(get_v["last_skipped_at"].is_string());
+}

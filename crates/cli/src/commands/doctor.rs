@@ -23,6 +23,9 @@ impl Level {
     }
 }
 
+/// 单次 cron 状态查询上限（无分页；超出时 active/failed 计数为下限）。
+const CRON_CHECK_LIMIT: usize = 1000;
+
 struct Check {
     level: Level,
     label: String,
@@ -140,38 +143,20 @@ pub async fn run(global: &GlobalArgs) -> Result<()> {
             Err(e) => checks.push(check(Level::Warn, "channels", format!("query failed: {e}"))),
         }
 
+        // 无分页，只取最新前 CRON_CHECK_LIMIT 条：超出时计数是下限
         let active_q = client
-            .list_cron_jobs(Some(kernel::cron::CronJobStatus::Active), 1000)
+            .list_cron_jobs(Some(kernel::cron::CronJobStatus::Active), CRON_CHECK_LIMIT)
             .await;
         let failed_q = client
-            .list_cron_jobs(Some(kernel::cron::CronJobStatus::Failed), 1000)
+            .list_cron_jobs(Some(kernel::cron::CronJobStatus::Failed), CRON_CHECK_LIMIT)
             .await;
         match (active_q, failed_q) {
             (Ok(active_jobs), Ok(failed_jobs)) => {
-                let active = active_jobs.len();
-                let failed = failed_jobs.len();
-                // "下一次触发"只统计 active job——completed/paused 的
-                // next_run_at 是历史值，会误报 overdue。
-                let next = active_jobs
-                    .iter()
-                    .filter_map(|j| j.next_run_at)
-                    .min()
-                    .map_or_else(
-                        || "none scheduled".to_string(),
-                        |t| {
-                            let mins = (t - chrono::Utc::now()).num_minutes();
-                            if mins < 0 {
-                                "overdue".to_string()
-                            } else {
-                                format!("next in {mins}m")
-                            }
-                        },
-                    );
-                let level = if failed > 0 { Level::Warn } else { Level::Ok };
-                checks.push(check(
-                    level,
-                    "cron",
-                    format!("{active} active, {failed} failed, {next}"),
+                checks.push(cron_check(
+                    &active_jobs,
+                    &failed_jobs,
+                    chrono::Utc::now(),
+                    CRON_CHECK_LIMIT,
                 ));
             }
             (Err(e), _) | (_, Err(e)) => {
@@ -354,3 +339,49 @@ fn fancy_report(checks: &[Check], worst: &Level) {
         println!("{badge}");
     }
 }
+
+/// 汇总 cron 检查项（`active_jobs`/`failed_jobs` 已按状态过滤；达到 `limit` 时计数标为下限）。
+fn cron_check(
+    active_jobs: &[kernel::cron::CronJob],
+    failed_jobs: &[kernel::cron::CronJob],
+    now: chrono::DateTime<chrono::Utc>,
+    limit: usize,
+) -> Check {
+    let active = active_jobs.len();
+    let failed = failed_jobs.len();
+    let active_str = if limit > 0 && active == limit {
+        format!("{active}+")
+    } else {
+        active.to_string()
+    };
+    let failed_str = if limit > 0 && failed == limit {
+        format!("{failed}+")
+    } else {
+        failed.to_string()
+    };
+    // "下一次触发"只统计 active job——completed/paused 的 next_run_at 是历史值。
+    let next = active_jobs
+        .iter()
+        .filter_map(|j| j.next_run_at)
+        .min()
+        .map_or_else(
+            || "none scheduled".to_string(),
+            |t| {
+                if t < now {
+                    "overdue".to_string()
+                } else {
+                    format!("next in {}m", (t - now).num_minutes())
+                }
+            },
+        );
+    let level = if failed > 0 { Level::Warn } else { Level::Ok };
+    check(
+        level,
+        "cron",
+        format!("{active_str} active, {failed_str} failed, {next}"),
+    )
+}
+
+#[cfg(test)]
+#[path = "doctor_test.rs"]
+mod tests;

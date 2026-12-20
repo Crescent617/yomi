@@ -312,3 +312,310 @@ fn scoped_card_says_so_and_carries_its_scope_in_buttons() {
     assert!(empty.contains("本会话暂无定时任务"), "{empty}");
     assert!(empty.contains("/cron --all"), "{empty}");
 }
+
+// ── handle_card_action 失败反馈 ───────────────────────────────────────
+
+#[derive(Default)]
+struct RecordingAdapter {
+    sent_messages: std::sync::Mutex<Vec<(String, String)>>,
+    updated_cards: std::sync::Mutex<Vec<String>>,
+    fail_update_card: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl crate::channels::PlatformAdapter for RecordingAdapter {
+    async fn await_ready(&self, _timeout: std::time::Duration) -> bool {
+        true
+    }
+
+    async fn run_receiver(
+        &self,
+        _incoming: tokio::sync::mpsc::Sender<crate::channels::ChannelEvent>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<(), crate::channels::ChannelError> {
+        cancel.cancelled().await;
+        Ok(())
+    }
+
+    async fn send_message(
+        &self,
+        external_chat_id: &str,
+        blocks: Vec<ContentBlock>,
+        _reply_msg_id: Option<&str>,
+    ) -> Result<Option<String>, crate::channels::ChannelError> {
+        let text = blocks
+            .into_iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.sent_messages
+            .lock()
+            .unwrap()
+            .push((external_chat_id.to_string(), text));
+        Ok(None)
+    }
+
+    async fn update_card(
+        &self,
+        message_id: &str,
+        _card_json: &str,
+    ) -> Result<(), crate::channels::ChannelError> {
+        if self
+            .fail_update_card
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(crate::channels::ChannelError::Platform(
+                "injected update_card failure".into(),
+            ));
+        }
+        self.updated_cards
+            .lock()
+            .unwrap()
+            .push(message_id.to_string());
+        Ok(())
+    }
+}
+
+fn card_action(action_name: &str, job_id: &str) -> CardAction {
+    CardAction {
+        operator_open_id: "ou_admin".to_string(),
+        operator_union_id: None,
+        chat_id: Some("chat-1".to_string()),
+        message_id: Some("om_msg_1".to_string()),
+        token: None,
+        value: serde_json::json!({
+            "action": action_name,
+            "scope": "chat-1",
+            "id": job_id,
+        }),
+        inputs: None,
+        event_id: None,
+    }
+}
+
+#[tokio::test]
+async fn card_resume_rejected_by_45_day_rule_sends_reason_to_chat() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut kconfig = crate::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        ..crate::config::Config::default()
+    };
+    kconfig.finalize();
+    let kernel = crate::build_kernel(&kconfig, true, None).await.unwrap();
+    let store = kernel.cron_store().expect("cron enabled");
+
+    // 远期固定日期一次性暂停班：点 ▶️ 恢复触发 45 天拒绝
+    let far = (chrono::Local::now() + chrono::Duration::days(200))
+        .format("%M %H %d %m *")
+        .to_string();
+    let mut far_job = make_job("远期提醒", Some("sess_a"), CronJobStatus::Paused);
+    far_job.schedule = far;
+    far_job.max_runs = 1;
+    far_job.next_run_at = None;
+    store.create(&far_job).await.unwrap();
+
+    let config = crate::channels::ChannelConfig {
+        admin_users: vec!["ou_admin".to_string()],
+        ..crate::channels::ChannelConfig::default()
+    };
+    let concrete = Arc::new(RecordingAdapter::default());
+    let adapter: Arc<dyn crate::channels::PlatformAdapter> = concrete.clone();
+
+    handle_card_action(
+        "test",
+        &config,
+        &kernel,
+        &adapter,
+        card_action("cron_resume", &far_job.id.0),
+    )
+    .await;
+
+    {
+        let sent = concrete.sent_messages.lock().unwrap();
+        assert_eq!(sent.len(), 1, "expected one denial message, got {sent:?}");
+        assert_eq!(sent[0].0, "chat-1");
+        assert!(sent[0].1.contains("操作未生效"), "{}", sent[0].1);
+        assert!(sent[0].1.contains("45 days"), "{}", sent[0].1);
+    }
+    assert!(concrete.updated_cards.lock().unwrap().is_empty());
+    assert_eq!(
+        store.get(&far_job.id).await.unwrap().unwrap().status,
+        CronJobStatus::Paused,
+        "rejected resume must keep status paused"
+    );
+
+    // 正常动作（暂停一个普通 active 任务）不发失败提示，且原地刷新卡片
+    let normal = make_job("日常", Some("sess_a"), CronJobStatus::Active);
+    store.create(&normal).await.unwrap();
+    handle_card_action(
+        "test",
+        &config,
+        &kernel,
+        &adapter,
+        card_action("cron_pause", &normal.id.0),
+    )
+    .await;
+    assert_eq!(
+        concrete.sent_messages.lock().unwrap().len(),
+        1,
+        "success action must not send denial message"
+    );
+    assert_eq!(concrete.updated_cards.lock().unwrap().len(), 1);
+
+    kernel.stop().await;
+}
+
+#[tokio::test]
+async fn card_pause_update_card_failure_reports_already_applied_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut kconfig = crate::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        ..crate::config::Config::default()
+    };
+    kconfig.finalize();
+    let kernel = crate::build_kernel(&kconfig, true, None).await.unwrap();
+    let store = kernel.cron_store().expect("cron enabled");
+
+    let job = make_job("日常", Some("sess_a"), CronJobStatus::Active);
+    store.create(&job).await.unwrap();
+
+    let config = crate::channels::ChannelConfig {
+        admin_users: vec!["ou_admin".to_string()],
+        ..crate::channels::ChannelConfig::default()
+    };
+    let concrete = Arc::new(RecordingAdapter::default());
+    concrete
+        .fail_update_card
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let adapter: Arc<dyn crate::channels::PlatformAdapter> = concrete.clone();
+
+    handle_card_action(
+        "test",
+        &config,
+        &kernel,
+        &adapter,
+        card_action("cron_pause", &job.id.0),
+    )
+    .await;
+
+    assert_eq!(
+        store.get(&job.id).await.unwrap().unwrap().status,
+        CronJobStatus::Paused,
+        "DB change committed before card refresh"
+    );
+    {
+        let sent = concrete.sent_messages.lock().unwrap();
+        assert_eq!(
+            sent.len(),
+            1,
+            "exactly one post-commit notice, got {sent:?}"
+        );
+        assert!(sent[0].1.contains("操作已生效"), "{}", sent[0].1);
+        assert!(!sent[0].1.contains("操作未生效"), "{}", sent[0].1);
+    }
+    assert!(concrete.updated_cards.lock().unwrap().is_empty());
+
+    // 非 admin 点击：权限拒绝只发 1 条 denial、不改库（外层不重复发）。
+    let mut non_admin = card_action("cron_pause", &job.id.0);
+    non_admin.operator_open_id = "ou_stranger".to_string();
+    let job2 = make_job("日常2", Some("sess_a"), CronJobStatus::Active);
+    store.create(&job2).await.unwrap();
+    handle_card_action("test", &config, &kernel, &adapter, non_admin).await;
+    assert_eq!(
+        store.get(&job2.id).await.unwrap().unwrap().status,
+        CronJobStatus::Active
+    );
+    assert_eq!(concrete.sent_messages.lock().unwrap().len(), 2);
+
+    kernel.stop().await;
+}
+
+#[tokio::test]
+async fn card_action_notice_falls_back_to_scope_chat_and_non_mutating_refresh_text() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut kconfig = crate::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        ..crate::config::Config::default()
+    };
+    kconfig.finalize();
+    let kernel = crate::build_kernel(&kconfig, true, None).await.unwrap();
+    let store = kernel.cron_store().expect("cron enabled");
+
+    let far = (chrono::Local::now() + chrono::Duration::days(200))
+        .format("%M %H %d %m *")
+        .to_string();
+    let mut far_job = make_job("远期提醒", Some("sess_a"), CronJobStatus::Paused);
+    far_job.schedule = far;
+    far_job.max_runs = 1;
+    far_job.next_run_at = None;
+    store.create(&far_job).await.unwrap();
+
+    let normal = make_job("日常", Some("sess_a"), CronJobStatus::Active);
+    store.create(&normal).await.unwrap();
+
+    let config = crate::channels::ChannelConfig {
+        admin_users: vec!["ou_admin".to_string()],
+        ..crate::channels::ChannelConfig::default()
+    };
+    let concrete = Arc::new(RecordingAdapter::default());
+    let adapter: Arc<dyn crate::channels::PlatformAdapter> = concrete.clone();
+
+    // 1) action.chat_id 缺失（事件未带 open_chat_id）：投递目标回落到已校验的 scope.chat_id
+    let mut a1 = card_action("cron_resume", &far_job.id.0);
+    a1.chat_id = None;
+    handle_card_action("test", &config, &kernel, &adapter, a1).await;
+
+    let mut a2 = card_action("cron_pause", &normal.id.0);
+    a2.operator_open_id = "ou_stranger".to_string();
+    a2.chat_id = None;
+    handle_card_action("test", &config, &kernel, &adapter, a2).await;
+
+    {
+        let sent = concrete.sent_messages.lock().unwrap();
+        assert_eq!(
+            sent.len(),
+            2,
+            "both notices delivered via scope chat: {sent:?}"
+        );
+        assert!(sent.iter().all(|(c, _)| c == "chat-1"), "{sent:?}");
+        assert!(sent[0].1.contains("45 days"), "{}", sent[0].1);
+    }
+    assert_eq!(
+        store.get(&normal.id).await.unwrap().unwrap().status,
+        CronJobStatus::Active
+    );
+
+    // 2) cron_del_ask 不改库，刷新卡片失败只提示「卡片刷新失败」，不误报「操作已生效」
+    concrete
+        .fail_update_card
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    handle_card_action(
+        "test",
+        &config,
+        &kernel,
+        &adapter,
+        card_action("cron_del_ask", &normal.id.0),
+    )
+    .await;
+
+    assert!(
+        store.get(&normal.id).await.unwrap().is_some(),
+        "del_ask must not delete row"
+    );
+    {
+        let sent = concrete.sent_messages.lock().unwrap();
+        assert_eq!(
+            sent.len(),
+            3,
+            "exactly one extra refresh-failure notice: {sent:?}"
+        );
+        assert!(sent[2].1.contains("卡片刷新失败"), "{}", sent[2].1);
+        assert!(!sent[2].1.contains("操作已生效"), "{}", sent[2].1);
+        assert!(!sent[2].1.contains("操作未生效"), "{}", sent[2].1);
+    }
+
+    kernel.stop().await;
+}

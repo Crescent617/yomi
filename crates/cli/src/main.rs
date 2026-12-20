@@ -537,14 +537,15 @@ enum CronCommands {
         /// Working directory: --command runs there; with --message and no --session, per-run sessions start there
         #[arg(long)]
         work_dir: Option<String>,
-        /// Stop after N runs (default: unlimited)
+        /// Stop after N runs (default: unlimited; 1 = one-shot, see `yomi doc cron` for rules)
         #[arg(long)]
         max_runs: Option<u32>,
         /// Expire at this time, RFC 3339 (default: never)
         #[arg(long)]
         expires_at: Option<String>,
         /// Sensor gate before scheduled runs (60s timeout): exit 0 proceeds
-        /// (message jobs append stdout); non-zero/timeout/error skips silently
+        /// (message jobs append stdout); non-zero/timeout/error skips without running
+        /// (records last skip time and reason; `max_runs=1` job then completes)
         #[arg(long)]
         precheck: Option<String>,
     },

@@ -3,7 +3,7 @@ use crate::cron::types::{CronError, CronJob, CronJobId, CronJobStatus, CronSched
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 /// 轻量级 cron 调度引擎
@@ -26,6 +26,9 @@ pub struct CronScheduler {
     /// `job_finished` / `complete_job` 直接改了队列后唤醒调度循环重新评估。
     /// 没有它，循环在队列空转时只等 reload，重入队的任务会停摆到下次外部变更。
     queue_wake: tokio::sync::Notify,
+    /// 串行化 `load_jobs` / `job_finished` / `complete_job` / `abandon_job` 的队列读写，
+    /// 防旧快照把刚跑完重排的任务盖回过期时间或重复入队。锁顺序：本锁 → `running`/`queue`/`jobs`。
+    lifecycle_lock: Mutex<()>,
 }
 
 impl CronScheduler {
@@ -39,6 +42,7 @@ impl CronScheduler {
             running: Arc::new(RwLock::new(HashSet::new())),
             reload_tx,
             queue_wake: tokio::sync::Notify::new(),
+            lifecycle_lock: Mutex::new(()),
         }
     }
 
@@ -47,7 +51,7 @@ impl CronScheduler {
         // 先订阅再加载，避免加载期间的 reload 信号丢失
         let mut reload_rx = self.reload_tx.subscribe();
 
-        if let Err(e) = self.load_jobs().await {
+        if let Err(e) = self.load_jobs(true).await {
             tracing::error!("Failed to load cron jobs: {e}");
         }
 
@@ -85,7 +89,7 @@ impl CronScheduler {
                 _ = reload_rx.changed() => {
                     let _ = reload_rx.borrow_and_update();
                     tracing::debug!("Cron scheduler reloading jobs");
-                    if let Err(e) = self.load_jobs().await {
+                    if let Err(e) = self.load_jobs(false).await {
                         tracing::error!("Failed to reload cron jobs: {e}");
                     }
                 }
@@ -104,11 +108,8 @@ impl CronScheduler {
     /// 任务执行完成后，重新将任务加入调度队列。
     /// 从数据库读取最新状态，检查 `run_count` / `expires_at` / `status`，决定是否继续调度。
     pub async fn job_finished(&self, job_id: &CronJobId) {
-        let mut running = self.running.write().await;
-        running.remove(job_id);
-        drop(running);
-
-        // 移除旧的 queue entry，避免重复
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.running.write().await.remove(job_id);
         self.remove_job(job_id).await;
 
         let now = Utc::now();
@@ -116,36 +117,37 @@ impl CronScheduler {
             Ok(Some(j)) => j,
             Ok(None) => {
                 tracing::warn!("Cron job {} not found in store after execution", job_id.0);
+                self.jobs.write().await.remove(job_id);
+                self.queue_wake.notify_one();
                 return;
             }
             Err(e) => {
                 tracing::error!("Failed to reload cron job {}: {}", job_id.0, e);
+                self.jobs.write().await.remove(job_id);
+                self.queue_wake.notify_one();
                 return;
             }
         };
 
         // 非 active 状态直接丢弃，不重新入队
         if !matches!(job.status, CronJobStatus::Active) {
+            self.jobs.write().await.remove(job_id);
+            self.queue_wake.notify_one();
             return;
         }
 
-        // 过期
-        if job.has_expiry() && now >= job.expires_at {
-            self.complete_job(job_id).await;
-            return;
-        }
-
-        // 已达最大执行次数
-        if job.has_max_runs() && job.run_count >= job.max_runs {
-            self.complete_job(job_id).await;
+        // 过期或已达最大执行次数
+        if (job.has_expiry() && now >= job.expires_at)
+            || (job.has_max_runs() && job.run_count >= job.max_runs)
+        {
+            self.complete_job_inner(job_id).await;
             return;
         }
 
         // 重新计算 next_run 并更新数据库 + 缓存
         match CronSchedule::parse(&job.schedule) {
             Ok(schedule) => {
-                let next = schedule.next_after(now);
-                if let Some(next) = next {
+                if let Some(next) = schedule.next_after(now) {
                     if let Err(e) = self
                         .store
                         .update(
@@ -160,110 +162,150 @@ impl CronScheduler {
                         tracing::warn!("Failed to update next_run_at for job {}: {}", job_id.0, e);
                     }
 
-                    let mut queue = self.queue.write().await;
-                    let mut jobs = self.jobs.write().await;
-                    // A concurrent load_jobs may have reloaded the job (seeing
-                    // the next_run_at just persisted) and queued it already —
-                    // never queue a job twice; both copies would be collected
-                    // in one fire pass and the job would run twice.
-                    if !queue.values().any(|ids| ids.contains(job_id)) {
+                    // 持 lifecycle_lock 期间无并发 load_jobs/job_finished 插队：先清掉
+                    // 本 job 全部旧 entry（含 load_jobs 可能留下的旧时间戳）再无条件写入 next。
+                    {
+                        let mut queue = self.queue.write().await;
+                        queue.retain(|_, ids| {
+                            ids.retain(|id| id != job_id);
+                            !ids.is_empty()
+                        });
                         queue.entry(next).or_default().push(job_id.clone());
                     }
-                    if let Some(j) = jobs.get_mut(job_id) {
-                        j.next_run_at = Some(next);
-                    } else {
-                        // load_jobs 可能已清空缓存，直接插入完整 job 保持 queue/jobs 一致
-                        let mut job = job;
-                        job.next_run_at = Some(next);
-                        jobs.insert(job_id.clone(), job);
+                    let mut job = job;
+                    job.next_run_at = Some(next);
+                    self.jobs.write().await.insert(job_id.clone(), job);
+                } else {
+                    // 排期已无未来时点（如 7 字段年份已跑完）：清 DB 与缓存的 next_run_at，
+                    // 防后续无关 reload 把旧过去时间重新入队反复触发（COALESCE 需 clear 标志）。
+                    if let Err(e) = self
+                        .store
+                        .update(
+                            job_id,
+                            &crate::cron::types::UpdateCronJobInput {
+                                clear_next_run_at: true,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    {
+                        tracing::warn!(
+                            "Failed to clear next_run_at for exhausted job {}: {}",
+                            job_id.0,
+                            e
+                        );
                     }
+                    self.jobs.write().await.remove(job_id);
                 }
             }
-            // Parse failure used to silently drop the requeue: the job stays
-            // active in the DB but vanishes from the queue until the next
-            // full reload. Log it.
             Err(e) => {
                 tracing::warn!(
                     "Invalid schedule for cron job {}, skipping requeue: {}",
                     job_id.0,
                     e
                 );
+                if let Err(ue) = self
+                    .store
+                    .update(
+                        job_id,
+                        &crate::cron::types::UpdateCronJobInput {
+                            clear_next_run_at: true,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        "Failed to clear next_run_at for invalid job {}: {}",
+                        job_id.0,
+                        ue
+                    );
+                }
+                self.jobs.write().await.remove(job_id);
             }
         }
 
-        // 队列已变化：唤醒调度循环重新评估（循环可能正睡在空队列上）。
         self.queue_wake.notify_one();
     }
 
-    /// 从数据库加载所有 active 任务，计算 `next_run_at`
-    async fn load_jobs(&self) -> Result<(), CronError> {
+    /// 从数据库加载所有 active 任务，计算 `next_run_at`；错过判定与跑满收敛仅启动加载执行。
+    pub(crate) async fn load_jobs(&self, startup: bool) -> Result<(), CronError> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
         let active_jobs = self.store.list_active().await?;
         let now = Utc::now();
 
-        let mut queue = self.queue.write().await;
-        let mut jobs = self.jobs.write().await;
-
-        queue.clear();
-        jobs.clear();
+        // 先在本地构建，避免循环内 DB await 期间长时间占锁；lifecycle_lock 保证换入时不与
+        // 并发 job_finished 交错，本地快照即最新重排结果。
+        let mut new_queue: BTreeMap<DateTime<Utc>, Vec<CronJobId>> = BTreeMap::new();
+        let mut new_jobs: HashMap<CronJobId, CronJob> = HashMap::new();
 
         for mut job in active_jobs {
-            let next_run = Self::compute_next_run(&job, now, &self.store).await;
+            // 启动时收敛已记账跑满但未及收尾的行（如崩溃在 complete_job 前）；运行期 reload
+            // 不做，防把刚 resume 重置前的旧快照行误收敛。
+            if startup && job.has_max_runs() && job.run_count >= job.max_runs {
+                if let Err(e) = self.store.complete_job(&job.id).await {
+                    tracing::warn!("Failed to complete finished cron job {}: {}", job.id.0, e);
+                }
+                continue;
+            }
+            let next_run = Self::compute_next_run(&job, now, &self.store, startup).await;
             if let Some(next) = next_run {
                 job.next_run_at = Some(next);
-                queue.entry(next).or_default().push(job.id.clone());
-                jobs.insert(job.id.clone(), job);
+                new_queue.entry(next).or_default().push(job.id.clone());
+                new_jobs.insert(job.id.clone(), job);
             }
         }
 
-        tracing::info!("Loaded {} active cron jobs", jobs.len());
+        let loaded = new_jobs.len();
+        {
+            let mut queue = self.queue.write().await;
+            let mut jobs = self.jobs.write().await;
+            *queue = new_queue;
+            *jobs = new_jobs;
+        }
+        self.queue_wake.notify_one();
+        tracing::info!("Loaded {loaded} active cron jobs");
         Ok(())
     }
 
-    /// 辅助函数：计算 job 的 `next_run`，如果缺失/过期则重新计算并回写数据库。
-    /// 一次性任务（`max_runs == 1`）过期错过：宽限窗内补跑一次，超出宽限窗标 `failed`，不静默推到次年。
+    /// 计算 `next_run`：启动加载时一次性班未开跑按宽限补跑、超窗标 `failed`；
+    /// 运行期 reload 不重排逾期班，原样入队交给 `fire_due_jobs`。
     async fn compute_next_run(
         job: &CronJob,
         now: DateTime<Utc>,
         store: &Arc<dyn CronStore>,
+        startup: bool,
     ) -> Option<DateTime<Utc>> {
-        match job.next_run_at {
-            Some(t) if t > now => Some(t),
-            _ => match CronSchedule::parse(&job.schedule) {
-                Ok(schedule) => {
-                    if job.max_runs == 1 {
-                        if let Some(missed_at) = job.next_run_at.filter(|t| *t <= now) {
-                            let late_secs = (now - missed_at).num_seconds();
-                            if late_secs <= crate::cron::ONE_SHOT_MISSED_GRACE_SECS {
-                                tracing::warn!(
-                                    job = %job.id.0,
-                                    scheduled_at = %missed_at,
-                                    "one-shot cron job missed during downtime; firing late within grace window"
-                                );
-                                return Some(missed_at);
-                            }
-                            let next = schedule.next_after(now);
+        if let Some(t) = job.next_run_at {
+            if t > now {
+                return Some(t);
+            }
+            if !startup {
+                // 运行期 reload 对逾期班原样入队交 fire_due_jobs，但不重排「已无下一时点」
+                // 或排期非法的行（否则年份耗尽的排期会在每次无关 reload 后重复触发）。
+                return match CronSchedule::parse(&job.schedule) {
+                    Ok(schedule) if schedule.next_after(now).is_some() => Some(t),
+                    Ok(_) => None,
+                    Err(e) => {
+                        tracing::error!("Invalid schedule for job {}: {}", job.id.0, e);
+                        None
+                    }
+                };
+            }
+        }
+        match CronSchedule::parse(&job.schedule) {
+            Ok(schedule) => {
+                if startup && job.max_runs == 1 {
+                    if let Some(missed_at) = job.next_run_at.filter(|t| *t <= now) {
+                        // 本次排期已开跑但被停机打断：标失败不重跑，防双份副作用
+                        if let Some(started_at) = job.last_run_at.filter(|t| *t >= missed_at) {
                             let reason = format!(
-                                "missed one-shot schedule at {} by {late_secs}s while daemon was down (next occurrence would be {}); left unrun",
-                                missed_at.to_rfc3339(),
-                                next.map_or_else(|| "none".to_string(), |t| t.to_rfc3339())
+                                "one-shot run started at {} was interrupted by daemon shutdown; not re-run",
+                                started_at.to_rfc3339()
                             );
-                            let mark = async {
-                                store
-                                    .update(
-                                        &job.id,
-                                        &crate::cron::types::UpdateCronJobInput {
-                                            status: Some(CronJobStatus::Failed),
-                                            clear_next_run_at: true,
-                                            ..Default::default()
-                                        },
-                                    )
-                                    .await?;
-                                store.set_last_error(&job.id, Some(reason.clone())).await
-                            }
-                            .await;
-                            if let Err(e) = mark {
+                            if let Err(e) = store.fail_job(&job.id, &reason).await {
                                 tracing::warn!(
-                                    "Failed to mark missed one-shot job {} failed: {}",
+                                    "Failed to mark interrupted one-shot job {} failed: {}",
                                     job.id.0,
                                     e
                                 );
@@ -271,32 +313,54 @@ impl CronScheduler {
                             tracing::warn!(job = %job.id.0, "{}", reason);
                             return None;
                         }
+                        let late_secs = (now - missed_at).num_seconds();
+                        if late_secs <= crate::cron::ONE_SHOT_MISSED_GRACE_SECS {
+                            tracing::warn!(
+                                job = %job.id.0,
+                                scheduled_at = %missed_at,
+                                "one-shot cron job missed during downtime; firing late within grace window"
+                            );
+                            return Some(missed_at);
+                        }
+                        let reason = format!(
+                            "missed one-shot schedule at {} by {late_secs}s while daemon was down; left unrun",
+                            missed_at.to_rfc3339()
+                        );
+                        if let Err(e) = store.fail_job(&job.id, &reason).await {
+                            tracing::warn!(
+                                "Failed to mark missed one-shot job {} failed: {}",
+                                job.id.0,
+                                e
+                            );
+                        }
+                        tracing::warn!(job = %job.id.0, "{}", reason);
+                        return None;
                     }
-                    let next = schedule.next_after(now);
-                    if let Err(e) = store
-                        .update(
-                            &job.id,
-                            &crate::cron::types::UpdateCronJobInput {
-                                next_run_at: next,
-                                ..Default::default()
-                            },
-                        )
-                        .await
-                    {
-                        tracing::warn!("Failed to update next_run_at for job {}: {}", job.id.0, e);
-                    }
-                    next
                 }
-                Err(e) => {
-                    tracing::error!("Invalid schedule for job {}: {}", job.id.0, e);
-                    None
+                let next = schedule.next_after(now);
+                if let Err(e) = store
+                    .update(
+                        &job.id,
+                        &crate::cron::types::UpdateCronJobInput {
+                            next_run_at: next,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                {
+                    tracing::warn!("Failed to update next_run_at for job {}: {}", job.id.0, e);
                 }
-            },
+                next
+            }
+            Err(e) => {
+                tracing::error!("Invalid schedule for job {}: {}", job.id.0, e);
+                None
+            }
         }
     }
 
     /// 触发所有到期的任务
-    async fn fire_due_jobs(&self) -> Result<(), CronError> {
+    pub(crate) async fn fire_due_jobs(&self) -> Result<(), CronError> {
         let now = Utc::now();
         let mut due_jobs = Vec::new();
         let mut stale = Vec::new();
@@ -385,26 +449,29 @@ impl CronScheduler {
         Ok(())
     }
 
-    /// 将任务标记为完成，从队列和缓存中移除并更新数据库
+    /// 将任务标记为完成，清 `running`、从队列和缓存移除并更新数据库
     pub(crate) async fn complete_job(&self, job_id: &CronJobId) {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.complete_job_inner(job_id).await;
+    }
+
+    async fn complete_job_inner(&self, job_id: &CronJobId) {
+        self.running.write().await.remove(job_id);
         self.remove_job(job_id).await;
-        if let Err(e) = self
-            .store
-            .update(
-                job_id,
-                &crate::cron::types::UpdateCronJobInput {
-                    status: Some(CronJobStatus::Completed),
-                    clear_next_run_at: true,
-                    ..Default::default()
-                },
-            )
-            .await
-        {
-            tracing::warn!("Failed to mark cron job {} as completed: {}", job_id.0, e);
+        if let Err(e) = self.store.complete_job(job_id).await {
+            tracing::warn!("Failed to complete cron job {}: {}", job_id.0, e);
         }
-        let mut jobs = self.jobs.write().await;
-        jobs.remove(job_id);
-        drop(jobs);
+        self.jobs.write().await.remove(job_id);
+        self.queue_wake.notify_one();
+    }
+
+    /// 执行记账写库失败后的内存清理：移出 `running`/队列/缓存，不改 DB 状态也不重排
+    /// （避免一次性班计数未落库却被按周期重排并绕过启动期校验）。
+    pub(crate) async fn abandon_job(&self, job_id: &CronJobId) {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        self.running.write().await.remove(job_id);
+        self.remove_job(job_id).await;
+        self.jobs.write().await.remove(job_id);
         self.queue_wake.notify_one();
     }
 

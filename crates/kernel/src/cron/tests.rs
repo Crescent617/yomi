@@ -491,12 +491,32 @@ mod tests {
             self.inner.set_last_error(id, error).await
         }
 
-        async fn record_execution_keeping_error(&self, id: &CronJobId) -> Result<(), CronError> {
-            self.inner.record_execution_keeping_error(id).await
-        }
-
         async fn record_skip(&self, id: &CronJobId, reason: &str) -> Result<(), CronError> {
             self.inner.record_skip(id, reason).await
+        }
+
+        async fn complete_job(&self, id: &CronJobId) -> Result<(), CronError> {
+            self.inner.complete_job(id).await
+        }
+
+        async fn fail_job(&self, id: &CronJobId, reason: &str) -> Result<(), CronError> {
+            self.inner.fail_job(id, reason).await
+        }
+
+        async fn mark_started(&self, id: &CronJobId) -> Result<(), CronError> {
+            self.inner.mark_started(id).await
+        }
+
+        async fn record_enqueue(
+            &self,
+            id: &CronJobId,
+            error: Option<String>,
+        ) -> Result<(), CronError> {
+            self.inner.record_enqueue(id, error).await
+        }
+
+        async fn complete_skipped_one_shot(&self, id: &CronJobId) -> Result<bool, CronError> {
+            self.inner.complete_skipped_one_shot(id).await
         }
     }
 
@@ -784,7 +804,7 @@ fn receipt_outcome_maps_stop_reasons() {
     );
     assert!(matches!(
         receipt_outcome(&StopReason::Shutdown),
-        ReceiptOutcome::Error(_)
+        ReceiptOutcome::Error(ref e) if e == "cron turn interrupted by daemon shutdown"
     ));
     assert_eq!(
         receipt_outcome(&StopReason::MaxIterations { reached: 40 }),
@@ -860,6 +880,80 @@ fn one_shot_date_validation_blocks_silent_next_year_jump() {
     let step_dom = CronSchedule::parse("0 0 9 */2 9 *").unwrap();
     assert!(!step_dom.is_date_specific_without_year());
     assert!(validate_one_shot_schedule_at("0 0 9 */2 9 *", 1, after).is_ok());
+
+    // 7 字段第 7 列写 `*` 或 `*/2` 不算显式年份：仍受 45 天约束
+    for expr in ["0 18 9 2 9 * *", "0 18 9 2 9 * */2"] {
+        let s = CronSchedule::parse(expr).unwrap();
+        assert!(
+            s.is_date_specific_without_year(),
+            "{expr} must be date-pinned"
+        );
+        assert!(
+            validate_one_shot_schedule_at(expr, 1, after).is_err(),
+            "{expr} without 4-digit year must be rejected when >45d away"
+        );
+    }
+    // 日字段 `?`（croner 视同 `*`）也不算日固定
+    assert!(!CronSchedule::parse("0 9 ? 9 *")
+        .unwrap()
+        .is_date_specific_without_year());
+
+    // 逗号列表、区间不算日固定，豁免 45 天限制
+    for expr in ["0 9 1-5 9 *", "0 9 1,15 9 *"] {
+        let s = CronSchedule::parse(expr).unwrap();
+        assert!(!s.is_date_specific_without_year(), "{expr} not pinned");
+        assert!(
+            validate_one_shot_schedule_at(expr, 1, after).is_ok(),
+            "{expr}"
+        );
+    }
+
+    // @yearly / @annually（大小写不敏感）等价 0 0 1 1 *，纳入 45 天校验
+    for expr in ["@yearly", "@annually", "@YEARLY", "@Annually"] {
+        let s = CronSchedule::parse(expr).unwrap();
+        assert!(
+            s.is_date_specific_without_year(),
+            "{expr} must be date-pinned"
+        );
+        assert!(
+            validate_one_shot_schedule_at(expr, 1, after).is_err(),
+            "{expr}"
+        );
+        assert!(
+            validate_one_shot_schedule_at(expr, 1, dec20).is_ok(),
+            "{expr}"
+        );
+    }
+
+    // 其他昵称不是固定日月：不受 45 天限制
+    for expr in ["@monthly", "@weekly", "@daily"] {
+        let s = CronSchedule::parse(expr).unwrap();
+        assert!(!s.is_date_specific_without_year(), "{expr}");
+        assert!(
+            validate_one_shot_schedule_at(expr, 1, after).is_ok(),
+            "{expr}"
+        );
+    }
+
+    // 显式 4 位 ASCII 数字年份豁免；非 4 位或含非数字字符不豁免
+    for expr in ["0 18 9 2 9 * 2027", "0 0 9 2 9 * 2027"] {
+        let s = CronSchedule::parse(expr).unwrap();
+        assert!(!s.is_date_specific_without_year(), "{expr}");
+        assert!(
+            validate_one_shot_schedule_at(expr, 1, after).is_ok(),
+            "{expr}"
+        );
+    }
+    for expr in [
+        "0 18 9 2 9 * 27",
+        "0 18 9 2 9 * 202*",
+        "0 18 9 2 9 * 2027-2030",
+    ] {
+        assert!(
+            validate_one_shot_schedule_at(expr, 1, after).is_err(),
+            "{expr} must be rejected (parse or 45-day rule)"
+        );
+    }
 
     // 常量自洽：宽限窗小于 45 天上限
     const _: () = assert!(ONE_SHOT_MISSED_GRACE_SECS < 45 * 24 * 3600);

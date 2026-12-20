@@ -226,11 +226,12 @@ impl KernelServer {
         });
     }
 
-    /// cron `SendMessage` 的异步回执：入队即按成功记账，turn 的真实
-    /// 终态异步到达——盯事件总线上带来源标记（[`crate::types::InputOrigin`]）
-    /// 的 `AgentStatus::Stopped`，按 job 身份直接对账：失败类终态写回
-    /// 该 job 的 `last_error`、完成清错、用户取消不动。无登记表、无
-    /// 时序假设：别的来源的 turn（用户消息等）结构性不可达本路径。
+    /// cron `SendMessage` 的异步回执：入队只计次（开跑前已清旧错），turn 的
+    /// 真实终态异步到达——盯事件总线上带来源标记（[`crate::types::InputOrigin`]）
+    /// 的 `AgentStatus::Stopped`，按 job 身份对账：失败类终态写回该 job 的
+    /// `last_error`、完成按跑满规则清错或恢复、用户取消不动。别的来源的 turn
+    /// （用户消息等）结构性不可达本路径。同一 job 多轮并发时回执按到达先后
+    /// 生效、后到覆盖先到（不做轮次序号对账）。
     /// 已知留白：排队中被撤回（mailbox remove/clear/steer 提升）的
     /// cron 消息不产生终态事件，该 job 的 `last_error` 滞留到下一次
     /// 运行——撤回是显式人工干预，可接受。
