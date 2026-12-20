@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.25] - 2026-12-20
+
 ### Added
 
 - `yomi cron create` 与 `yomi cron update` 新增预检选项 `--precheck`（默认不启用）：调度触发前先跑该命令，跳过触发时记录最近跳过时间与原因（非零退出含退出码与错误输出摘要，超时或启动失败写对应原因），不影响执行次数与原有错误记录。
