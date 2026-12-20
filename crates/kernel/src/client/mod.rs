@@ -412,6 +412,11 @@ pub trait KernelApi: Send + Sync {
     async fn extension_install(&self, source: String) -> Result<crate::extension::InstallReport>;
     async fn extension_list(&self) -> Result<Vec<crate::extension::ExtensionInfo>>;
     async fn extension_remove(&self, name: String) -> Result<crate::extension::RemoveReport>;
+    /// 同端点、同凭据的独立新连接客户端（不共享底层 socket 的请求队列），供长耗时调用使用。
+    /// 非远端实现（本地内嵌/测试 mock）默认返回 `None`，调用方回退共享实例。
+    fn dedicated_client(&self) -> Option<RemoteKernel> {
+        None
+    }
     // ── MCP ──────────────────────────────────────────────────────────
     async fn mcp_list(&self) -> Result<crate::wire::mcp::McpListResult>;
     async fn mcp_test(&self, name: String) -> Result<crate::wire::mcp::McpServerTestReport>;

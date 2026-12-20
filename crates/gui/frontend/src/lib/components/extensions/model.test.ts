@@ -172,4 +172,22 @@ describe("removeNotice", () => {
     expect(notice).toContain("bin/x");
     expect(notice).toContain("manually");
   });
+
+  it("surfaces mcp_reload_warning even when removal itself is clean", () => {
+    const notice = removeNotice({
+      ...base,
+      mcp_reload_warning: "run `yomi mcp reload`",
+    });
+    expect(notice).toContain("yomi mcp reload");
+  });
+
+  it("combines mcp_reload_warning with leftover mount problems", () => {
+    const notice = removeNotice({
+      ...base,
+      mounts_left: ["bin/x"],
+      mcp_reload_warning: "MCP hot reload did not complete",
+    });
+    expect(notice).toContain("bin/x");
+    expect(notice).toContain("MCP hot reload did not complete");
+  });
 });

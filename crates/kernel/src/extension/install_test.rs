@@ -1298,3 +1298,39 @@ async fn refresh_untouched_when_cron_identical() {
     .unwrap();
     assert_eq!(report.cron[0].status, CronAdoptStatus::Untouched);
 }
+
+#[test]
+fn report_mcp_reload_warning_is_additive_on_wire() {
+    let install_old = serde_json::json!({
+        "name": "demo",
+        "version": "0.1.0",
+        "content_hash": "abcd",
+        "cron": [],
+        "hooks": [],
+        "bins": [],
+        "snippets": []
+    });
+    let mut ir: super::InstallReport = serde_json::from_value(install_old).unwrap();
+    assert_eq!(ir.mcp_reload_warning, None);
+    let ser = serde_json::to_value(&ir).unwrap();
+    assert!(ser.get("mcp_reload_warning").is_none());
+    ir.mcp_reload_warning = Some("run `yomi mcp reload`".to_string());
+    let roundtrip: super::InstallReport =
+        serde_json::from_value(serde_json::to_value(&ir).unwrap()).unwrap();
+    assert_eq!(
+        roundtrip.mcp_reload_warning.as_deref(),
+        Some("run `yomi mcp reload`")
+    );
+
+    let remove_old = serde_json::json!({
+        "name": "demo",
+        "cron_removed": [],
+        "mounts_left": [],
+        "mounts_removed": [],
+        "ext_dir_removed": true
+    });
+    let rr: super::RemoveReport = serde_json::from_value(remove_old).unwrap();
+    assert_eq!(rr.mcp_reload_warning, None);
+    let ser = serde_json::to_value(&rr).unwrap();
+    assert!(ser.get("mcp_reload_warning").is_none());
+}

@@ -78,7 +78,7 @@ args = ["${EXT_DIR}/server.py"]
 5. init：按 `yomi doc ext-pkg init` 执行，失败整体报错。
 6. cron 收养：不存在才创建；已存在且消息、会话模板或 `precheck` 有变化时刷新这三项（消息读自已装目录；`precheck` 删则清空，被改成 shell job 也刷回包内消息），**不动** `schedule`/`max_runs`/`expires_at`（改时机用 `yomi cron update`）。`ext:<名>:` 归扩展。
 7. 注册表：包外 `<data_dir>/extensions/ext.lock`（唯一注册表，无 sqlite 表）原子重写 `[[extensions]]`，记 source/rev、blake3 hash、资源清单、安装时间；不改包内 `ext.toml`，包内同名 `ext.lock` 仅作普通文件不解析。安装/卸载共用进程级锁串行。
-8. MCP 热更（`mcp` feature 下）：install/remove 成功返回后自动重扫 `extensions/*/mcp.toml` 并 diff 应用（规则见 `yomi doc mcp`）。热更失败仅记告警、不回滚安装结果，命令仍成功退出；install 在换目录后于挂载/init/cron 阶段失败则不触发本步，重跑 `install` 或 `yomi mcp reload` 收敛。未变 server 不断连（stdio PID 不变），被删/改名的 server 与 remove 的包关闭连接并回收进程。
+8. MCP 热更（`mcp` feature 下）：install/remove 成功返回后自动重扫 `extensions/*/mcp.toml` 并 diff 应用（规则见 `yomi doc mcp`）。热更最长等锁 240 秒，超时未完成仅记告警、不回滚安装结果，命令仍成功退出，报告含可选 `mcp_reload_warning` 且 CLI 在 stderr 打印 `Warning:`，按提示执行 `yomi mcp reload` 即可收敛；install 在换目录后于挂载/init/cron 阶段失败则不触发本步，重跑 `install` 或 `yomi mcp reload` 收敛。未变 server 不断连（stdio PID 不变），被删/改名的 server 与 remove 的包关闭连接并回收进程。
 
 复制完先写 provisional 条目（资源沿用旧记录、首装为空表），此后失败留下的目录/部分挂载/条目靠重跑 install 原位收敛（报错也会提示重跑 `install`）。
 

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -29,6 +29,8 @@ use crate::wire::mcp::{
 };
 
 const MCP_RELOAD_LOCK_WAIT: Duration = Duration::from_secs(30);
+/// install/remove 落盘后内部热更的等锁预算：覆盖最长持锁方（如 mcp reconnect 批 180s）。
+const EXT_CHANGE_MCP_RELOAD_LOCK_WAIT: Duration = Duration::from_secs(240);
 const MCP_PRECONNECT_BATCH_TIMEOUT: Duration = Duration::from_secs(90);
 const RECONNECT_BATCH_TIMEOUT: Duration = Duration::from_mins(3);
 const MIN_CLOSE_TIMEOUT_SECS: u64 = 1;
@@ -42,6 +44,13 @@ pub(crate) const MCP_RECONNECT_SERVER_WORST_SECS: u64 =
     MCP_RELOAD_LOCK_WAIT.as_secs() + RECONNECT_BATCH_TIMEOUT.as_secs();
 pub(crate) const MCP_RELOAD_SERVER_WORST_SECS: u64 =
     MCP_RELOAD_LOCK_WAIT.as_secs() + MCP_CLOSE_WORST_SECS + MCP_PRECONNECT_BATCH_TIMEOUT.as_secs();
+pub(crate) const MCP_EXT_CHANGE_SERVER_WORST_SECS: u64 = EXT_CHANGE_MCP_RELOAD_LOCK_WAIT.as_secs()
+    + MCP_CLOSE_WORST_SECS
+    + MCP_PRECONNECT_BATCH_TIMEOUT.as_secs();
+const _: () = assert!(
+    EXT_CHANGE_MCP_RELOAD_LOCK_WAIT.as_secs() >= RECONNECT_BATCH_TIMEOUT.as_secs(),
+    "extension hot-reload lock wait must cover the longest lock holder (mcp reconnect batch)"
+);
 pub(crate) const MCP_TEST_SERVER_WORST_SECS: u64 = (TEST_STARTUP_MAX_SECS + TEST_OPEN_MARGIN_SECS)
     + LIST_FETCH_DEADLINE_SECS
     + MCP_CLOSE_WORST_SECS;
@@ -178,6 +187,7 @@ pub struct McpManager {
     all_conns: StdMutex<HashMap<u64, Weak<Connection>>>,
     runtimes: StdMutex<HashMap<String, Arc<ServerRuntime>>>,
     reload_lock: tokio::sync::Mutex<()>,
+    ext_change_lock_wait_ms: AtomicU64,
     #[cfg(test)]
     pub(in crate::mcp) initial_batch_done: AtomicBool,
     changes: Arc<CatalogChangeBus>,
@@ -284,6 +294,9 @@ impl McpManager {
                 all_conns: StdMutex::new(HashMap::new()),
                 runtimes: StdMutex::new(runtimes),
                 reload_lock: tokio::sync::Mutex::new(()),
+                ext_change_lock_wait_ms: AtomicU64::new(
+                    EXT_CHANGE_MCP_RELOAD_LOCK_WAIT.as_millis() as u64,
+                ),
                 #[cfg(test)]
                 initial_batch_done: AtomicBool::new(false),
                 changes: Arc::new(CatalogChangeBus::new()),
@@ -812,6 +825,31 @@ impl McpManager {
 
     pub async fn reload(&self) -> Result<McpListResult, String> {
         self.reload_with_lock_wait(MCP_RELOAD_LOCK_WAIT).await
+    }
+
+    /// install/remove 后的内部热更：比手动 `mcp reload` 更长的等锁预算，避开长预连/重连持锁窗口。
+    pub async fn reload_after_extension_change(&self) -> Result<McpListResult, String> {
+        let wait_ms = self
+            .ext_change_lock_wait_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        self.reload_with_lock_wait(Duration::from_millis(wait_ms))
+            .await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ext_change_lock_wait(&self) -> Duration {
+        Duration::from_millis(
+            self.ext_change_lock_wait_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ext_change_lock_wait(&self, wait: Duration) {
+        self.ext_change_lock_wait_ms.store(
+            u64::try_from(wait.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     async fn reload_with_lock_wait(&self, wait: Duration) -> Result<McpListResult, String> {

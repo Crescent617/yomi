@@ -508,3 +508,138 @@ async fn extension_install_and_remove_drive_plugin_mcp_lifecycle() {
         .await
         .expect("kernel.stop timed out");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn extension_lifecycle_mcp_hot_reload_waits_and_surfaces_timeout() {
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let mut config = crate::config::Config {
+        data_dir: data_dir.clone(),
+        ..Default::default()
+    };
+    config.finalize();
+    let config_path = tmp.path().join("config.toml");
+    let kernel = crate::build_kernel(&config, true, Some(&config_path))
+        .await
+        .unwrap();
+    let mgr = kernel.mcp_manager.clone();
+
+    let write_pkg = |name: &str| -> std::path::PathBuf {
+        let dir = tmp.path().join(format!("pkg-{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("ext.toml"),
+            format!("[ext]\nname = \"{name}\"\nversion = \"0.1.0\"\ndescription = \"demo\"\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("mcp.toml"),
+            "[servers.main]\ncommand = \"/nonexistent/bin\"\ndisabled = true\n",
+        )
+        .unwrap();
+        dir
+    };
+
+    // 默认等锁预算须覆盖最长持锁方（如 mcp reconnect 批超时 180s），否则长操作后热更仍会放弃。
+    assert!(
+        mgr.ext_change_lock_wait() >= Duration::from_secs(180),
+        "ext-change lock wait {:?} too short",
+        mgr.ext_change_lock_wait()
+    );
+
+    // 1. 无锁竞争：热更成功，无告警。
+    let p1 = write_pkg("hrdemo1");
+    let r1 = tokio::time::timeout(
+        Duration::from_secs(10),
+        kernel.extension_install(p1.to_string_lossy().to_string()),
+    )
+    .await
+    .expect("install hrdemo1 must not block")
+    .expect("install hrdemo1");
+    assert!(
+        r1.mcp_reload_warning.is_none(),
+        "{:?}",
+        r1.mcp_reload_warning
+    );
+    assert!(mgr
+        .list_result()
+        .servers
+        .iter()
+        .any(|s| s.name == "hrdemo1"));
+
+    // 2. 锁被占用且超出内部热更预算：包变更照常落盘、退出成功，但报告带可行动告警；
+    //    释放锁后手动 mcp reload 可收敛到磁盘状态。
+    let orig_wait = mgr.ext_change_lock_wait();
+    mgr.set_ext_change_lock_wait(Duration::from_millis(50));
+    let held = mgr.begin_reload().await.unwrap();
+    let p2 = write_pkg("hrdemo2");
+    let r2 = tokio::time::timeout(
+        Duration::from_secs(10),
+        kernel.extension_install(p2.to_string_lossy().to_string()),
+    )
+    .await
+    .expect("install hrdemo2 must time out lock wait, not hang")
+    .expect("install hrdemo2");
+    assert!(data_dir.join("extensions/hrdemo2").is_dir());
+    let warn2 = r2
+        .mcp_reload_warning
+        .expect("install hot-reload timeout must surface warning");
+    assert!(warn2.contains("yomi mcp reload"), "{warn2}");
+    assert!(!mgr
+        .list_result()
+        .servers
+        .iter()
+        .any(|s| s.name == "hrdemo2"));
+
+    let r_rm = tokio::time::timeout(
+        Duration::from_secs(10),
+        kernel.extension_remove("hrdemo1".to_string()),
+    )
+    .await
+    .expect("remove hrdemo1 must time out lock wait, not hang")
+    .expect("remove hrdemo1");
+    assert!(r_rm.ext_dir_removed);
+    assert!(r_rm.mcp_reload_warning.is_some());
+    assert!(mgr
+        .list_result()
+        .servers
+        .iter()
+        .any(|s| s.name == "hrdemo1"));
+    drop(held);
+
+    mgr.set_ext_change_lock_wait(orig_wait);
+    mgr.reload().await.expect("manual mcp reload converges");
+    let after_manual = mgr.list_result();
+    assert!(after_manual.servers.iter().any(|s| s.name == "hrdemo2"));
+    assert!(!after_manual.servers.iter().any(|s| s.name == "hrdemo1"));
+
+    // 3. 锁在预算内释放：热更等到锁并完成，无告警。
+    let held2 = mgr.begin_reload().await.unwrap();
+    let release_task = async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        drop(held2);
+    };
+    let install_task = {
+        let p3 = write_pkg("hrdemo3");
+        kernel.extension_install(p3.to_string_lossy().to_string())
+    };
+    let ((), r3) = tokio::join!(release_task, install_task);
+    let r3 = r3.expect("install hrdemo3");
+    assert!(
+        r3.mcp_reload_warning.is_none(),
+        "{:?}",
+        r3.mcp_reload_warning
+    );
+    assert!(mgr
+        .list_result()
+        .servers
+        .iter()
+        .any(|s| s.name == "hrdemo3"));
+
+    tokio::time::timeout(Duration::from_mins(1), kernel.stop())
+        .await
+        .expect("kernel.stop timed out");
+}

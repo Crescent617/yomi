@@ -30,6 +30,9 @@ pub struct InstallReport {
     pub init: Option<InitReport>,
     /// 包内 snippet 文件名（约定式资源，不物化）。
     pub snippets: Vec<String>,
+    /// 安装已落盘但 MCP 热更未完成时的告警（含手动 `yomi mcp reload` 指引）；None 表示已热更。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_reload_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -88,6 +91,9 @@ pub struct RemoveReport {
     pub mounts_removed: Vec<String>,
     /// `extensions/<名>` 是否已删除（清单缺失/foreign 时留下不删）。
     pub ext_dir_removed: bool,
+    /// 卸载已落盘但 MCP 热更未完成时的告警（含手动 `yomi mcp reload` 指引）；None 表示已热更。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_reload_warning: Option<String>,
 }
 
 /// 收编 + 挂载 + 收养 cron。统一 copy：把 `source`（取货后的包根目录，
@@ -291,6 +297,7 @@ pub async fn install(
         bins,
         init,
         snippets,
+        mcp_reload_warning: None,
     })
 }
 
@@ -683,6 +690,7 @@ async fn remove_inner(
         mounts_left,
         mounts_removed,
         ext_dir_removed,
+        mcp_reload_warning: None,
     })
 }
 

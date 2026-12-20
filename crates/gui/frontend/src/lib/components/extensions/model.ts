@@ -112,9 +112,10 @@ export function relativeTime(
 }
 
 /**
- * Warn about a partial removal the GUI would otherwise hide: mounts left
- * behind (slot content changed by hand) or a package folder not deleted
- * (no ownership record). Returns null when the removal was clean.
+ * Warn about removal issues the GUI would otherwise hide: mounts left
+ * behind (slot content changed by hand), a package folder not deleted
+ * (no ownership record), or an unfinished MCP hot reload.
+ * Returns null when the removal was clean.
  */
 export function removeNotice(report: RemoveReport): string | null {
   const parts: string[] = [];
@@ -127,6 +128,9 @@ export function removeNotice(report: RemoveReport): string | null {
     parts.push(
       "Package folder kept (no ownership record) — remove it manually.",
     );
+  }
+  if (report.mcp_reload_warning) {
+    parts.push(report.mcp_reload_warning);
   }
   return parts.length > 0 ? parts.join(" ") : null;
 }

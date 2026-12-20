@@ -40,7 +40,7 @@ MCP server 只由插件目录里的 `<data_dir>/extensions/<目录名>/mcp.toml`
 ### 安装与卸载联动
 
 - `yomi extension install` 预校验包内 `mcp.toml`（仅 install 执行的文件与格式检查，已装目录的 `list`/`remove` 不跑，也不受 `mcp` feature 开关影响）：存在时须为常规文件（跟随 symlink 判目标，破损 symlink 或目录拒绝）、≤1 MiB、合法 UTF-8 TOML，`servers`/`mcp_servers`/`mcpServers` 三键恰好出现其一且值为非空表（每项值为表，严于运行时对空表的跳过），顶层 `enabled` 若写须为 bool，否则拒绝安装、不改动目标槽位目录与现有 MCP 连接（失败 stdout 为空、退出非零）。单台字段级错误不在 install 硬拒，留给运行时记该台 `config_error`。已装后手改 `mcp.toml`（无论改成什么）不影响包归属识别与 `extension remove` 卸载；运行时按上文规则产生包级 `config_error` 或按跳过规则处理，health 按目录哈希规则变化（见 `yomi doc ext-pkg` 或扩展包文档）。
-- `yomi extension install` 与 `yomi extension remove` 成功后自动热更 MCP：热更失败仅记 daemon 告警日志，不回滚安装结果，命令仍按成功退出。注意 install 若在复制换目录之后于挂载/init/cron 阶段失败，不触发自动热更，修好重跑 `install` 或手动 `yomi mcp reload` 收敛（diff 规则同上）。
+- `yomi extension install` 与 `yomi extension remove` 成功后自动热更 MCP（仅 `mcp` feature 开启时）：热更最长等锁 240 秒（覆盖重连等长持锁窗口），等锁超时未完成时不回滚安装结果、命令仍成功退出，同时记 daemon 告警日志，并在 RPC 报告的可选字段 `mcp_reload_warning` 返回说明（未超时则省略该字段），CLI 在 stderr 打印 `Warning: ...` 提示执行 `yomi mcp reload`（手动 reload 会按磁盘最新状态重新扫描收敛）。注意 install 若在复制换目录之后于挂载/init/cron 阶段失败，不触发自动热更，修好重跑 `install` 或手动 `yomi mcp reload` 收敛（diff 规则同上）。
 - 不经 install 直接手放/手改 `<data_dir>/extensions/<目录名>/` 后，须执行 `yomi mcp reload` 或 `yomi daemon reload` 生效（运行期无文件监听）。
 
 ### `yomi daemon reload`
@@ -183,16 +183,18 @@ Windows 注意：`command` 不经 shell 且按 `.exe` 解析，`npx` 这类 `.cm
 
 - `mcp add` 参数：`<name>` 须匹配 `[a-z][a-z0-9-]` 且 ≤32 字符；`--url`（trim 后须以 `http://` 或 `https://` 开头，写入 trim 后值）与 `-- <cmd>`（首元素非空白，按原值写入）恰好二选一；`--env KEY=VALUE` 可重复、仅限 stdio（按首个 `=` 拆分，key 非空且不 trim，value 可空或含 `=`，重复 key 后者覆盖前者）；`--description` trim 后非空白、安装时校验 ≤256 字符（写入 `ext.description` 的 trim 后值）。生成的包版本为 `0.1.0`，`--description` 缺省为 `MCP server <name>`，server 未写 `exposure`/`level` 走默认 `"deferred"`/`"caution"`。
 
-- JSON 字段：`mcp list --json` 顶层为 `enabled`、`path`、`servers`、`config_error`；`servers` 每项含 `name`、`namespace`、`description`、`exposure`、`level`、`state`、`tool_count`、`skipped_tool_count`、`error`、`transport` 等（单台 `config_error` 在 `error`，不含工具声明数组）。`mcp test --json` 含 `ok`、`server_name`、`protocol_version`、`latency_ms`、`tool_count`、`tools`、`skipped_tools`、`error`、`stderr_tail` 等（`tools` 项含 `name`/`tool_name`/`description`）。
+- JSON 字段：文本首行为 `MCP dir: <扩展目录>`；`mcp list --json` 顶层为 `enabled`（恒 `true`）、`path`（`extensions` 目录路径）、`servers`、`config_error`；`servers` 每项含 `name`、`namespace`、`description`、`exposure`、`level`、`state`、`tool_count`、`skipped_tool_count`、`error`、`transport` 等（单台 `config_error` 在 `error`，不含工具声明数组）。`mcp test --json` 含 `ok`、`server_name`、`protocol_version`、`latency_ms`、`tool_count`、`tools`、`skipped_tools`、`error`、`stderr_tail` 等（`tools` 项含 `name`/`tool_name`/`description`）。
 - 边界：`mcp test` 拒绝为 `config_error` server 建连（给 `ok=false` 报告），但允许探测 `disabled = true`（含包级 `enabled = false` 转成的 `disabled`，纳入停机跟踪）；运行期预连、懒连与调用严格拦截 `disabled`。`reconnect` 空白名由后端拒绝（CLI 不单独预检，`" "` 也非零且不触发全量）；不带名不加 `--all` 参数解析报错非零。
 - 超时预算：客户端 RPC 超时均大于服务端最坏耗时之和，正常等待不会先被客户端超时打断；超时后 daemon 后台可能仍在收尾，重试前先 `yomi mcp list`。预算构成（服务端最坏约值，客户端预算）：
   - `mcp test`：约 108 秒（建连上限 55 秒含握手钳 `1..=45` 秒与 10 秒余量，拉目录 30 秒，关闭约 23 秒为 15+8 秒），客户端 120 秒。
   - `mcp reload`：约 143 秒（等锁 30 + 关闭约 23 + 预连批 90 秒），客户端 300 秒。
   - `yomi mcp reconnect`（含 `--all`）：约 210 秒（等锁 30 + 批次 180 秒，批次内已含关闭），客户端 300 秒。
   - `yomi daemon reload`：服务端合计约 293 秒（配置锁 30 + 通道应用/回滚各 60 + MCP 热更约 143 秒），客户端 360 秒。
-  - `extension install` / `extension remove`（含 `yomi mcp add` 内嵌的 install）：单次服务端最坏约 443 秒（clone 180 + init 120 + MCP reload 约 143，remove 无 clone/init 更短），另加 60 秒本地 IO 余量预算，客户端统一 600 秒。若因其他慢 install 持有注册表锁排队导致超时，重试前先查 `yomi extension list` 与 `yomi mcp list` 确认后台状态。
+  - `extension install` / `extension remove`（含 `yomi mcp add` 内嵌的 install）：单次服务端最坏约 653 秒（clone 180 + init 120 + MCP 热更约 353＝等锁 240 + 关闭约 23 + 预连批 90，remove 无 clone/init 更短），另加 60 秒本地 IO 余量预算，客户端统一 900 秒（15 分钟）。若因其他慢 install 持有注册表锁排队导致超时，重试前先查 `yomi extension list` 与 `yomi mcp list` 确认后台状态。
 
-- feature 门控：`mcp` 是 `kernel` crate 的 Cargo feature（默认开；`cli` crate 无 `[features]` 段，`cargo build -p cli --no-default-features` 不会关闭它，须在依赖配置中关闭 `kernel` 的 `mcp` feature）。关闭后 `mcp list`/`test`/`reconnect`/`reload` 仍保留并返回 `mcp feature disabled` 配置错误，CLI 非零退出且无 stdout 成功结果。
+- feature 门控：`mcp` 是 `kernel` crate 的 Cargo feature（默认开；`cli` crate 无 `[features]` 段，`cargo build -p cli --no-default-features` 不会关闭它，须在依赖配置中关闭 `kernel` 的 `mcp` feature）。关闭后 `mcp list`/`test`/`reconnect`/`reload` 仍保留并返回 `mcp feature disabled` 配置错误，CLI 非零退出且无 stdout 成功结果。`mcp add` 只走扩展安装：在无 `mcp` feature 的 daemon 上仍会安装扩展包并提示 `yomi mcp list`，但不加载 MCP server、不产生 `mcp_reload_warning` 告警，随后执行 `yomi mcp list` 报 `mcp feature disabled`。
+
+- 版本混跑：wire 协议版本保持 36 不变。v0.13.25 CLI（同为 wire 36）连接新版 daemon 时：`mcp list` 文本首行标签仍显示 `MCP config:`（路径已是扩展目录）；`mcp reload` 遇到包级全局 `config_error` 仍报 `previous configuration kept`（实际正常包已生效，不是保留旧配置）；`extension install`/`remove` 客户端仍在 30 秒超时断开（daemon 后台继续执行）且不显示热更告警（旧客户端忽略报告新增的 `mcp_reload_warning` 字段，不报错；v0.13.25 尚无 `mcp add` 子命令）。升级 daemon 后请同步升级 CLI 并重启 GUI。
 
 ## 本版未实现的范围
 

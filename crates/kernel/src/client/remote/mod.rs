@@ -149,6 +149,16 @@ impl RemoteKernel {
         }
     }
 
+    /// 同端点、同已解析 auth token 的独立新客户端（独立底层连接，懒连接，drop 即断开）。
+    /// 用于长耗时调用（如扩展 install/remove 的同步 MCP 热更），避免占用共享连接的请求队列。
+    pub fn dedicated_client(&self) -> Self {
+        let mut next = Self::new(self.addr.clone());
+        next.auth_token = self.auth_token.clone();
+        next.restart_instance_timeout = self.restart_instance_timeout;
+        next.reload_timeout = self.reload_timeout;
+        next
+    }
+
     /// Connect immediately and return a ready kernel.
     ///
     /// Uses the socket auth token from `YOMI_SOCKET_AUTH`, if set.

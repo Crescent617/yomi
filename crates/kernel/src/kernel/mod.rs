@@ -2624,9 +2624,10 @@ impl Kernel {
             self.notify_cron_scheduler();
         }
         #[cfg(feature = "mcp")]
-        if let Err(e) = self.mcp_manager.reload().await {
-            tracing::warn!(error = %e, "MCP reload after extension install failed");
-        }
+        let report = crate::extension::InstallReport {
+            mcp_reload_warning: self.reload_mcp_after_extension_change().await,
+            ..report
+        };
         Ok(report)
     }
 
@@ -2707,10 +2708,26 @@ impl Kernel {
             self.notify_cron_scheduler();
         }
         #[cfg(feature = "mcp")]
-        if let Err(e) = self.mcp_manager.reload().await {
-            tracing::warn!(error = %e, "MCP reload after extension remove failed");
-        }
+        let report = crate::extension::RemoveReport {
+            mcp_reload_warning: self.reload_mcp_after_extension_change().await,
+            ..report
+        };
         Ok(report)
+    }
+
+    /// install/remove 落盘后的 MCP 热更：等锁预算长于手动 `mcp reload`，超时未完成时
+    /// 返回告警放进 RPC 报告（包变更已落盘，返回 Err 会让调用方误以为安装/卸载失败）。
+    #[cfg(feature = "mcp")]
+    async fn reload_mcp_after_extension_change(&self) -> Option<String> {
+        match self.mcp_manager.reload_after_extension_change().await {
+            Ok(_) => None,
+            Err(e) => {
+                tracing::warn!(error = %e, "MCP reload after extension change failed");
+                Some(format!(
+                    "MCP hot reload did not complete ({e}); run `yomi mcp reload` to apply MCP changes"
+                ))
+            }
+        }
     }
 
     /// 调试/验收：预览某工作目录（缺省 daemon 默认 workspace）下新

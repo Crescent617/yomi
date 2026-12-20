@@ -79,9 +79,18 @@ serde 不做二次映射），CLI 的 `row["name"]` 改成 `row.name`、`health`
 `invokeCmd` 包装与 TS 接口（`ExtensionInfo` / `InstallReport` /
 `RemoveReport` / `ConfiguredResources`）。
 
-**超时**：`invokeCmd` 默认 30s。GitHub 源 `git clone` 上限 3 分钟，
-`install_extension` 必须单独放宽（`withTimeout` 传 ~240000ms），否则慢
-网必现假超时。本地源无此问题，但统一用同一放宽值即可。
+**超时与连接**：`invokeCmd` 默认 30s，不适用于 install/remove。二者在
+GUI Rust 命令内通过当前内核 `KernelApi` 的 `dedicated_client()` 从共享
+`RemoteKernel` 派生同 `addr`、同已解析 `auth_token` 的独立 `RemoteKernel`
+（非 `RemoteKernel` 实现回退共享实例；独立实例返回即 drop 断开）：daemon
+在同一连接上串行处理请求，长 install/remove（含 MCP 热更）若走共享连接
+会阻塞同连接其他 RPC，同时必须沿用当前连接目标以兼容 `connect_remote`
+的非默认地址与凭据。前端 `installExtension`/`removeExtension` 直接
+`invoke`，不叠 JS `withTimeout`；超时统一由 Rust `RemoteKernel` 的
+`EXTENSION_LIFECYCLE_TIMEOUT`（900s）兜底，避免前端先超时误报失败而后台
+仍在落盘。安装报告若带 `mcp_reload_warning`，安装结果弹窗显示 warning
+色块，行内 Reinstall 将其赋给面板 `notice`（在 `load()` 清空之后赋值）；
+卸载经 `removeNotice` 拼入提示条。
 
 ## 面板布局
 

@@ -25,11 +25,11 @@ use tokio::sync::{broadcast, mpsc};
 
 const MCP_TEST_TIMEOUT: Duration = Duration::from_mins(2);
 const MCP_LIFECYCLE_CLIENT_TIMEOUT: Duration = Duration::from_mins(5);
-/// 单次 install（clone 3min + init 2min + MCP reload 最坏预算 + 60s IO 余量）须小于此值。
-const EXTENSION_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// 单次 install（clone 3min + init 2min + MCP 热更最坏预算 + 60s IO 余量）须小于此值。
+const EXTENSION_LIFECYCLE_TIMEOUT: Duration = Duration::from_mins(15);
 
 #[cfg(feature = "mcp")]
-const EXT_MCP_RELOAD_WORST_SECS: u64 = crate::mcp::MCP_RELOAD_SERVER_WORST_SECS;
+const EXT_MCP_RELOAD_WORST_SECS: u64 = crate::mcp::MCP_EXT_CHANGE_SERVER_WORST_SECS;
 #[cfg(not(feature = "mcp"))]
 const EXT_MCP_RELOAD_WORST_SECS: u64 = 0;
 
@@ -56,6 +56,10 @@ const _: () = assert!(
 
 #[async_trait]
 impl KernelApi for RemoteKernel {
+    fn dedicated_client(&self) -> Option<RemoteKernel> {
+        Some(RemoteKernel::dedicated_client(self))
+    }
+
     async fn stop(&self) {
         // Remote kernel lifecycle is managed server-side.
         // Just drop any local connection resources.

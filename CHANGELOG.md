@@ -25,6 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - MCP 服务器改由扩展目录内的 `mcp.toml`（默认 `~/.yomi/extensions/<目录名>/mcp.toml`）声明，`yomi extension install` 与 `yomi extension remove` 会自动热加载。
+- `yomi extension install` 与 `yomi extension remove` 后的 MCP 热加载最多等待其他 MCP 操作 240 秒，超时未能开始时命令仍成功退出并提示运行 `yomi mcp reload`。
+- `yomi extension install`、`yomi extension remove`（含 `yomi mcp add`）的热加载告警写入 stderr，图形界面在安装结果弹窗与扩展面板提示条中显示。
+- `yomi mcp list` 文本首行改为 `MCP dir:`，显示 `extensions` 目录（默认 `~/.yomi/extensions`）。
+- `yomi mcp list --json` 的 `path` 为 `extensions` 目录（默认 `~/.yomi/extensions`），`enabled` 恒为 `true`。
+- `yomi extension install` 与 `yomi extension remove`（含 `yomi mcp add`）的客户端超时从 30 秒延长到 900 秒（15 分钟），避免慢安装或自动热加载被客户端提前断开。
+- 使用 v0.13.25 CLI 连接新版 daemon 时，`yomi mcp list` 首行标签仍显示 `MCP config:`。
+- 使用 v0.13.25 CLI 连接新版 daemon 时，`yomi mcp reload` 遇到扩展包 `mcp.toml` 解析失败仍提示保留旧配置（实际其他正常包已生效）。
+- 使用 v0.13.25 CLI 连接新版 daemon 时，`yomi extension install` 与 `yomi extension remove` 仍在 30 秒客户端超时断开且不显示热加载告警；升级后请换用新版 CLI 并重启图形界面。
 - `yomi daemon reload` 不再因单个扩展包 `mcp.toml` 写坏而整次拒绝，只隔离该包并应用其余配置，退出码仍为 0，错误在 `yomi mcp list` 查看。
 - `yomi mcp reload` 遇到坏扩展包时照常应用其他正常包，并在打印列表后以非零退出码退出。
 - `yomi daemon reload` 的 MCP 生效提示改为 `MCP reloaded`。

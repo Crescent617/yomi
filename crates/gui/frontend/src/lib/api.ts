@@ -1547,6 +1547,7 @@ export interface InstallReport {
   bins: MountReport[];
   init?: InitReport | null;
   snippets: string[];
+  mcp_reload_warning?: string | null;
 }
 
 export interface RemoveReport {
@@ -1555,6 +1556,7 @@ export interface RemoveReport {
   mounts_left: string[];
   mounts_removed: string[];
   ext_dir_removed: boolean;
+  mcp_reload_warning?: string | null;
 }
 
 export async function listExtensions(): Promise<ExtensionInfo[]> {
@@ -1563,16 +1565,17 @@ export async function listExtensions(): Promise<ExtensionInfo[]> {
 
 /**
  * Install or update a package. `source` is a GitHub shorthand/URL
- * (`owner/repo[/subdir][@ref]`) or a local directory path. Clone can take
- * up to 3 minutes, so use a longer timeout than the default.
+ * (`owner/repo[/subdir][@ref]`) or a local directory path.
+ * Timeout is owned by the Rust `RemoteKernel` (`EXTENSION_LIFECYCLE_TIMEOUT`,
+ * 900s) so the UI never reports a premature failure while the daemon is still
+ * installing or hot-reloading MCP.
  */
 export async function installExtension(source: string): Promise<InstallReport> {
-  const promise = invoke<InstallReport>("install_extension", { source });
-  return withTimeout(promise, 240_000, "install_extension");
+  return invoke("install_extension", { source });
 }
 
 export async function removeExtension(name: string): Promise<RemoveReport> {
-  return invokeCmd("remove_extension", { name });
+  return invoke("remove_extension", { name });
 }
 
 // ── Tasks（任务账本；与 `yomi task` 同一份数据）──────────────────────────

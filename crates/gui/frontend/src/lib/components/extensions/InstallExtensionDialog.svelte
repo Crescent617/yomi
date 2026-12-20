@@ -74,6 +74,15 @@
         <span>Installed <b>{report.name}</b> v{report.version}</span>
       </div>
 
+      {#if report.mcp_reload_warning}
+        <div
+          class="flex items-start gap-2 rounded-md border border-warning/20 bg-warning/10 px-3 py-2 text-sm text-warning"
+        >
+          <AlertCircle class="mt-0.5 size-4 shrink-0" />
+          <span>{report.mcp_reload_warning}</span>
+        </div>
+      {/if}
+
       <ul class="space-y-1 font-mono text-xs text-muted-foreground">
         {#each report.cron as c (c.name)}
           <li>

@@ -71,8 +71,9 @@
     error = "";
     notice = "";
     try {
-      await installExtension(ext.source);
+      const report = await installExtension(ext.source);
       await load();
+      notice = report.mcp_reload_warning ?? "";
       if (anyCron(extensions)) await automationStore.load();
     } catch (e) {
       // A failed install may have partially landed on disk (the kernel's

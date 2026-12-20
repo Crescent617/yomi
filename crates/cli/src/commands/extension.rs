@@ -57,6 +57,9 @@ pub async fn install(_global: &GlobalArgs, source: String) -> Result<()> {
     for s in &report.snippets {
         println!("  snippet {s} (assembled into system prompt)");
     }
+    if let Some(w) = &report.mcp_reload_warning {
+        eprintln!("Warning: {w}");
+    }
     Ok(())
 }
 
@@ -124,6 +127,9 @@ pub async fn remove(_global: &GlobalArgs, name: String) -> Result<()> {
         .extension_remove(name.clone())
         .await
         .context("Failed to remove extension")?;
+    if let Some(w) = &report.mcp_reload_warning {
+        eprintln!("Warning: {w}");
+    }
     // 全空且记录本就不在 = 从未装过/名字拼错——说清，不给假成功。
     // mounts_left 单独非空也算"动过"：那是保护用户数据的现场报告，
     // 不能吞进 "not installed"（槽位被换过但扩展没装过 = 不可能，
