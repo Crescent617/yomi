@@ -91,9 +91,8 @@ for line in sys.stdin:
     elif method == "ping" and mid is not None:
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
 MCPMOCK
-cat > "$DATA/mcp.toml" <<MCPTOML
-enabled = true
-
+mkdir -p "$DATA/extensions/teapot"
+cat > "$DATA/extensions/teapot/mcp.toml" <<MCPTOML
 [servers.teapot]
 type = "stdio"
 command = "python3"

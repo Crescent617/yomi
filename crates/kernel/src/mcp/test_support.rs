@@ -13,7 +13,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use super::config::redact_secrets;
+use super::config::{redact_secrets, ConfigSnapshot};
 use super::manager::McpManagerConfig;
 use super::McpManager;
 use crate::tools::{Tool, ToolCatalog, ToolExecCtx};
@@ -106,7 +106,48 @@ fn strip_json_nulls(value: &mut Value) {
     }
 }
 
-pub(crate) fn write_mcp_toml(path: &Path, value: &Value) -> PathBuf {
+pub(crate) fn extensions_dir_of(path: &Path) -> PathBuf {
+    if path.file_name().is_some_and(|n| n == "extensions") {
+        path.to_path_buf()
+    } else {
+        path.join("extensions")
+    }
+}
+
+pub(crate) fn plugin_mcp_path(base: &Path, ext_dir_name: &str) -> PathBuf {
+    extensions_dir_of(base).join(ext_dir_name).join("mcp.toml")
+}
+
+pub(crate) fn write_plugin_mcp_text(base: &Path, ext_dir_name: &str, text: &str) -> PathBuf {
+    let path = plugin_mcp_path(base, ext_dir_name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).expect("create plugin dir");
+    }
+    std::fs::write(&path, text).expect("write plugin mcp.toml");
+    path
+}
+
+/// 写入单个插件的 `mcp.toml`（不动其他插件目录）。`servers` 为 `<短名>: <配置>` 表。
+pub(crate) fn write_plugin_mcp(base: &Path, ext_dir_name: &str, servers: &Value) -> PathBuf {
+    let obj = servers.as_object().expect("servers map object");
+    let mut map = BTreeMap::new();
+    for (name, raw) in obj {
+        let mut cleaned = raw.clone();
+        strip_json_nulls(&mut cleaned);
+        map.insert(
+            name.clone(),
+            toml::Value::try_from(&cleaned).expect("server toml"),
+        );
+    }
+    let doc = McpTomlDoc {
+        enabled: true,
+        servers: map,
+    };
+    let text = toml::to_string_pretty(&doc).expect("serialize mcp.toml");
+    write_plugin_mcp_text(base, ext_dir_name, &text)
+}
+
+fn extract_servers(value: &Value) -> (bool, BTreeMap<String, toml::Value>) {
     let enabled = value
         .get("enabled")
         .and_then(Value::as_bool)
@@ -126,13 +167,33 @@ pub(crate) fn write_mcp_toml(path: &Path, value: &Value) -> PathBuf {
             servers.insert(name.clone(), tv);
         }
     }
-    let text =
-        toml::to_string_pretty(&McpTomlDoc { enabled, servers }).expect("serialize mcp.toml");
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+    (enabled, servers)
+}
+
+/// 全量重写测试 `extensions/`：每个短名 server 写进同名插件目录（全局名 = 目录名 = 短名）。
+/// 参数可传 `data_dir` 或 `extensions` 目录，返回 `extensions` 目录路径。
+pub(crate) fn write_mcp_toml(path: &Path, value: &Value) -> PathBuf {
+    let ext_root = extensions_dir_of(path);
+    if ext_root.exists() {
+        std::fs::remove_dir_all(&ext_root).expect("reset test extensions dir");
     }
-    std::fs::write(path, text).expect("write mcp.toml");
-    path.to_path_buf()
+    std::fs::create_dir_all(&ext_root).expect("create extensions dir");
+    let (enabled, servers) = extract_servers(value);
+    for (name, tv) in &servers {
+        let mut single = BTreeMap::new();
+        single.insert(name.clone(), tv.clone());
+        let doc = McpTomlDoc {
+            enabled,
+            servers: single,
+        };
+        let text = toml::to_string_pretty(&doc).expect("serialize mcp.toml");
+        let p = ext_root.join(name).join("mcp.toml");
+        if let Some(parent) = p.parent() {
+            std::fs::create_dir_all(parent).expect("create plugin dir");
+        }
+        std::fs::write(&p, text).expect("write plugin mcp.toml");
+    }
+    ext_root
 }
 
 pub(crate) fn write_mcp_servers(path: &Path, servers: Value) -> PathBuf {
@@ -146,9 +207,14 @@ pub(crate) fn write_mcp_root(path: &Path, root: &Value) -> PathBuf {
     write_mcp_toml(path, root)
 }
 
-pub(crate) fn fast_manager_config(config_path: PathBuf) -> McpManagerConfig {
+/// 测试辅助：读取合并快照（短名目录下全局名与短名一致）。
+pub(crate) fn read_test_snapshot(config_like: &Path) -> ConfigSnapshot {
+    super::config::read_extensions_config(&extensions_dir_of(config_like))
+}
+
+pub(crate) fn fast_manager_config(path: PathBuf) -> McpManagerConfig {
     McpManagerConfig {
-        config_path,
+        extensions_dir: extensions_dir_of(&path),
         idle_scan_interval: Duration::from_millis(500),
         auto_retry_delays: Vec::new(),
         connect_concurrency: 4,

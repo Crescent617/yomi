@@ -142,7 +142,8 @@ class Context:
         self.tmp_root = tmp_root
         self.data_dir = os.path.join(tmp_root, "data")
         self.config_path = os.path.join(tmp_root, "config.toml")
-        self.mcp_path = os.path.join(self.data_dir, "mcp.toml")
+        self.mcp_ext_root = os.path.join(self.data_dir, "extensions")
+        self.mcp_plugin_dirs = set()
         self.sock_path = os.path.join(tmp_root, "daemon.sock")
         self.work_dir = os.path.realpath(os.path.join(self.data_dir, "workspace"))
         self.daemon_log_path = os.path.join(tmp_root, "daemon.log")
@@ -1204,13 +1205,32 @@ def write_default_mcp_toml(ctx, servers=None):
 
 
 def read_mcp_servers(ctx):
-    with open(ctx.mcp_path, "rb") as f:
-        return tomllib.load(f)
+    merged = {}
+    for name in sorted(ctx.mcp_plugin_dirs):
+        with open(plugin_mcp_file(ctx, name), "rb") as f:
+            merged.update(tomllib.load(f).get("servers") or {})
+    return {"enabled": True, "servers": merged}
 
 
 def write_mcp_root(ctx, root):
-    with open(ctx.mcp_path, "w", encoding="utf-8") as f:
-        f.write(_root_to_toml(root))
+    """每个短名 server 写进同名插件目录（全局名 = 目录名 = 短名），全量替换脚本管理的目录。"""
+    servers = root.get("servers") or {}
+    enabled = root.get("enabled", True)
+    os.makedirs(ctx.mcp_ext_root, exist_ok=True)
+    for old_name in ctx.mcp_plugin_dirs - set(servers.keys()):
+        shutil.rmtree(os.path.join(ctx.mcp_ext_root, old_name), ignore_errors=True)
+    new_dirs = set()
+    for name, cfg in servers.items():
+        pdir = os.path.join(ctx.mcp_ext_root, name)
+        os.makedirs(pdir, exist_ok=True)
+        with open(os.path.join(pdir, "mcp.toml"), "w", encoding="utf-8") as f:
+            f.write(_root_to_toml({"enabled": enabled, "servers": {name: cfg}}))
+        new_dirs.add(name)
+    ctx.mcp_plugin_dirs = new_dirs
+
+
+def plugin_mcp_file(ctx, plugin_name):
+    return os.path.join(ctx.mcp_ext_root, plugin_name, "mcp.toml")
 
 
 def mcp_list(ctx):
@@ -1369,17 +1389,21 @@ def scenario_1(ctx, http_state):
         f"rc={p_rel1.returncode} pid_before={pid1} pid_after={pid_after1} pid1_status={pid_status(pid1)} httpd_state={http_after.get('state')} stderr={p_rel1.stderr[-300:]}",
     )
 
-    # 1.7 坏 TOML：mcp reload --json 输出含 config_error 的合法 JSON 并非零退出，保留旧配置且不泄密钥/源码行
+    # 1.7 坏插件包隔离：mcp reload --json 输出 config_error JSON、rc!=0，坏包跳过且好包改动照常生效、不泄密
     good_root = read_mcp_servers(ctx)
     bad_toml_secret = "sk-bad-toml-secret-12345"
-    with open(ctx.mcp_path, "w", encoding="utf-8") as f:
+    os.makedirs(os.path.join(ctx.mcp_ext_root, "badpkg"), exist_ok=True)
+    with open(plugin_mcp_file(ctx, "badpkg"), "w", encoding="utf-8") as f:
         f.write(
-            'enabled = true\n[servers.std]\ncommand = "python3"\n'
+            '[servers.std]\ncommand = "python3"\n'
             f'env = {{ TOKEN = "{bad_toml_secret}" }}\nbroken = = "{bad_toml_secret}"\n'
         )
-    p_bad = ctx.cli(["mcp", "reload", "--json"], timeout=20)
+    good_root["servers"]["httpd"]["level"] = "safe"
+    write_mcp_root(ctx, good_root)
+    p_bad = ctx.cli(["mcp", "reload", "--json"], timeout=30)
     lst_bad = mcp_list(ctx)
     std_bad = server_by_name(lst_bad, "std")
+    http_bad = server_by_name(lst_bad, "httpd")
     pid_bad = (read_pid_file(ctx.std_pid_file) or {}).get("pid")
     bad_stdout_json = None
     try:
@@ -1388,25 +1412,31 @@ def scenario_1(ctx, http_state):
         pass
     bad_all_err_text = (p_bad.stdout or "") + (p_bad.stderr or "") + str(lst_bad.get("config_error"))
     check(
-        "1.7 bad mcp.toml reload --json emits config_error JSON, rc!=0, keeps old config, no secret/source leak",
+        "1.7 bad plugin mcp.toml isolates only that package on reload: config_error JSON, rc!=0, good packages apply, no leak",
         p_bad.returncode != 0
         and isinstance(bad_stdout_json, dict)
         and bool(bad_stdout_json.get("config_error"))
+        and "badpkg/mcp.toml" in str(bad_stdout_json.get("config_error"))
         and bool(lst_bad.get("config_error"))
+        and server_by_name(lst_bad, "badpkg") is None
         and std_bad is not None
         and std_bad.get("state") == "ready"
         and pid_bad == pid1
+        and http_bad is not None
+        and http_bad.get("level") == "safe"
         and bad_toml_secret not in bad_all_err_text
         and "broken =" not in bad_all_err_text,
-        f"rc={p_bad.returncode} stdout_json_cfg_err={bool(isinstance(bad_stdout_json, dict) and bad_stdout_json.get('config_error'))} cfg_err={str(lst_bad.get('config_error'))[:160]!r} std_state={std_bad and std_bad.get('state')} pid={pid_bad}",
+        f"rc={p_bad.returncode} cfg_err={str(lst_bad.get('config_error'))[:160]!r} std_state={std_bad and std_bad.get('state')} http_level={http_bad and http_bad.get('level')} pid={pid_bad} vs {pid1}",
     )
 
+    shutil.rmtree(os.path.join(ctx.mcp_ext_root, "badpkg"), ignore_errors=True)
+    good_root["servers"]["httpd"]["level"] = "caution"
     write_mcp_root(ctx, good_root)
     p_rel2 = ctx.cli(["mcp", "reload", "--json"], timeout=30)
     lst_rec = mcp_list(ctx) if p_rel2.returncode == 0 else {}
     pid_rec = (read_pid_file(ctx.std_pid_file) or {}).get("pid")
     check(
-        "1.8 restore good mcp.toml reload succeeds with config_error None",
+        "1.8 removing bad plugin package and reload clears config_error",
         p_rel2.returncode == 0 and lst_rec.get("config_error") is None and pid_rec == pid1,
         f"rc={p_rel2.returncode} config_error={lst_rec.get('config_error')} pid={pid_rec} stderr={p_rel2.stderr[-300:]}",
     )
@@ -1471,7 +1501,7 @@ def scenario_1(ctx, http_state):
     check(
         "1.12 daemon reload reloads mcp.toml when config.toml unchanged (adds drel, keeps std PID)",
         p_dr_mcp.returncode == 0
-        and "MCP config reloaded" in p_dr_mcp.stdout
+        and "MCP reloaded" in p_dr_mcp.stdout
         and cfg_before_dr == cfg_after_dr
         and drel_ready
         and drel_pid is not None
@@ -1480,27 +1510,29 @@ def scenario_1(ctx, http_state):
         f"rc={p_dr_mcp.returncode} out={p_dr_mcp.stdout[-300:]!r} err={p_dr_mcp.stderr[-300:]!r} drel_ready={drel_ready} drel_pid={drel_pid} std_pid={std_pid_during_drel} vs {std_pid_before_drel}",
     )
 
-    # 1.13 daemon reload 遇坏 mcp.toml：非零退出、不泄密钥，旧 MCP 配置与进程保留
+    # 1.13 daemon reload 遇坏插件包：rc=0、坏包旧 server（drel）被隔离关闭、好包（std）保留且不泄密
     drel_secret = "sk-drel-secret-999888"
-    with open(ctx.mcp_path, "w", encoding="utf-8") as f:
+    with open(plugin_mcp_file(ctx, "drel"), "w", encoding="utf-8") as f:
         f.write(
-            f'enabled = true\n[servers.drel]\nenv = {{ T = "{drel_secret}" }}\nbad = = "{drel_secret}"\n'
+            f'[servers.drel]\nenv = {{ T = "{drel_secret}" }}\nbad = = "{drel_secret}"\n'
         )
-    p_dr_bad = ctx.cli(["daemon", "reload"], timeout=30)
+    p_dr_bad = ctx.cli(["daemon", "reload"], timeout=60)
     lst_after_bad_dr = mcp_list(ctx)
     s_drel_bad = server_by_name(lst_after_bad_dr, "drel")
+    cfg_err_dr_bad = str(lst_after_bad_dr.get("config_error") or "")
+    drel_closed = drel_pid is not None and pid_status(drel_pid) != "alive"
     check(
-        "1.13 daemon reload with bad mcp.toml rc!=0, keeps old MCP config/PIDs, no secret leak",
-        p_dr_bad.returncode != 0
-        and drel_secret not in ((p_dr_bad.stdout or "") + (p_dr_bad.stderr or ""))
-        and s_drel_bad is not None
-        and drel_pid is not None
-        and pid_status(drel_pid) == "alive"
+        "1.13 daemon reload with bad plugin mcp.toml: rc=0, bad pkg removed without secret leak, good std PID kept",
+        p_dr_bad.returncode == 0
+        and drel_secret not in ((p_dr_bad.stdout or "") + (p_dr_bad.stderr or "") + cfg_err_dr_bad)
+        and "drel/mcp.toml" in cfg_err_dr_bad
+        and s_drel_bad is None
+        and drel_closed
         and (read_pid_file(ctx.std_pid_file) or {}).get("pid") == std_pid_before_drel,
-        f"rc={p_dr_bad.returncode} drel={s_drel_bad is not None} drel_alive={drel_pid is not None and pid_status(drel_pid) == 'alive'} err={(p_dr_bad.stderr or '')[-250:]!r}",
+        f"rc={p_dr_bad.returncode} cfg_err={cfg_err_dr_bad[:120]!r} drel_in_list={s_drel_bad is not None} drel_alive={not drel_closed} err={(p_dr_bad.stderr or '')[-250:]!r}",
     )
 
-    # 1.14 恢复 mcp.toml 再 daemon reload：移除 drel 并回收其进程，std 仍不动
+    # 1.14 恢复好配置后再次 daemon reload：config_error 清除且不复活已移除的 drel，std 仍不动
     write_mcp_root(ctx, before_drel_root)
     p_dr_restore = ctx.cli(["daemon", "reload"], timeout=60)
     lst_restored = mcp_list(ctx)
@@ -1508,12 +1540,13 @@ def scenario_1(ctx, http_state):
     drel_gone = drel_pid is not None and pid_status(drel_pid) != "alive"
     std_pid_final = (read_pid_file(ctx.std_pid_file) or {}).get("pid")
     check(
-        "1.14 daemon reload removing server from mcp.toml closes drel process and keeps std PID",
+        "1.14 daemon reload after restoring good plugin files clears config_error, keeps drel closed and std PID",
         p_dr_restore.returncode == 0
+        and lst_restored.get("config_error") is None
         and s_drel_gone
         and drel_gone
         and std_pid_final == std_pid_before_drel,
-        f"rc={p_dr_restore.returncode} drel_in_list={not s_drel_gone} drel_pid_status={pid_status(drel_pid) if drel_pid else None} std_pid={std_pid_final}",
+        f"rc={p_dr_restore.returncode} cfg_err={lst_restored.get('config_error')} drel_in_list={not s_drel_gone} drel_pid_status={pid_status(drel_pid) if drel_pid else None} std_pid={std_pid_final}",
     )
 
     # 1.15 mcp reconnect 传空白名字报错且绝不触发 reconnect --all
@@ -2332,6 +2365,301 @@ def scenario_7(ctx, http_state):
 
 
 # ─────────────────────────────────────────────────────────────────────────────
+# 插件 MCP 生命周期：mcp add、extension install/remove 自动热更、命名、${EXT_DIR}、坏包隔离
+# ─────────────────────────────────────────────────────────────────────────────
+PLUGIN_SRV_PY = r'''#!/usr/bin/env python3
+import json
+import os
+import sys
+
+pid_file = sys.argv[1]
+tool_name = sys.argv[2] if len(sys.argv) > 2 else "ping"
+with open(pid_file, "w", encoding="utf-8") as f:
+    f.write(str(os.getpid()))
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        m = json.loads(line)
+    except Exception:
+        continue
+    method = m.get("method")
+    mid = m.get("id")
+    if method == "initialize":
+        params = m.get("params") or {}
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "protocolVersion": params.get("protocolVersion", "2025-11-25"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "plugin-srv", "version": "1.0"},
+        }})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [{
+            "name": tool_name,
+            "description": "plugin tool " + tool_name,
+            "inputSchema": {"type": "object", "properties": {}},
+        }]}})
+    elif method == "tools/call":
+        send({"jsonrpc": "2.0", "id": mid, "result": {
+            "content": [{"type": "text", "text": "ok:" + str((m.get("params") or {}).get("name"))}],
+            "isError": False,
+        }})
+    elif method == "ping" and mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+'''
+
+
+def _wait_until(fn, timeout=15.0, interval=0.25):
+    dl = time.monotonic() + timeout
+    while time.monotonic() < dl:
+        v = fn()
+        if v:
+            return v
+        time.sleep(interval)
+    return fn()
+
+
+def _read_plain_pid(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return int(f.read().strip())
+    except Exception:
+        return None
+
+
+def scenario_plugin_mcp_lifecycle(ctx, http_state):
+    std_pid0 = (read_pid_file(ctx.std_pid_file) or {}).get("pid")
+
+    # P1: yomi mcp add stdio（含 --env）→ 自动安装即生效、默认 deferred
+    add_srv = os.path.join(ctx.tmp_root, "plugin_srv_add.py")
+    with open(add_srv, "w", encoding="utf-8") as f:
+        f.write(PLUGIN_SRV_PY)
+    add_pid_file = os.path.join(ctx.tmp_root, "addstd.pid")
+    p_add = ctx.cli([
+        "mcp", "add", "addstd", "--description", "Add stdio demo",
+        "--env", "ADD_TOKEN=tok123456", "--", "python3", add_srv, add_pid_file, "ping_add",
+    ], timeout=60)
+    add_lst = mcp_list(ctx)
+    add_s = server_by_name(add_lst, "addstd") or {}
+    add_pid = _wait_until(lambda: _read_plain_pid(add_pid_file))
+    if add_pid:
+        ctx.known_pids.add(add_pid)
+    check(
+        "P1 mcp add stdio installs package and auto-applies deferred server",
+        p_add.returncode == 0
+        and os.path.isfile(os.path.join(ctx.data_dir, "extensions", "addstd", "ext.toml"))
+        and os.path.isfile(os.path.join(ctx.data_dir, "extensions", "addstd", "mcp.toml"))
+        and add_s.get("state") == "ready"
+        and add_s.get("exposure") == "deferred"
+        and add_s.get("tool_count") == 1
+        and add_s.get("namespace") == "mcp__addstd"
+        and add_s.get("description") == "Add stdio demo"
+        and add_pid is not None
+        and pid_status(add_pid) == "alive"
+        and add_lst.get("config_error") is None,
+        f"rc={p_add.returncode} err={p_add.stderr[-200:]!r} srv={json.dumps(add_s)[:300]} pid={add_pid}",
+    )
+
+    # P2: extension remove addstd → 自动关闭连接并回收 stdio 子进程
+    p_rm_add = ctx.cli(["extension", "remove", "addstd"], timeout=60)
+    add_gone = _wait_until(lambda: server_by_name(mcp_list(ctx), "addstd") is None, timeout=10)
+    add_dead = _wait_until(lambda: add_pid is not None and pid_status(add_pid) != "alive", timeout=10)
+    check(
+        "P2 extension remove addstd auto-closes server and reaps stdio process",
+        p_rm_add.returncode == 0 and bool(add_gone) and bool(add_dead),
+        f"rc={p_rm_add.returncode} gone={add_gone} pid_status={pid_status(add_pid) if add_pid else None}",
+    )
+
+    # P3: yomi mcp add HTTP (--url) → 安装即 ready，transport=http
+    p_add_h = ctx.cli([
+        "mcp", "add", "addhttp", "--url", f"http://127.0.0.1:{ctx.http_port}/mcp",
+    ], timeout=60)
+    h_srv = _wait_until(lambda: (
+        lambda s: s if s and s.get("state") == "ready" else None
+    )(server_by_name(mcp_list(ctx), "addhttp")), timeout=15)
+    check(
+        "P3 mcp add --url installs HTTP server and auto-connects ready",
+        p_add_h.returncode == 0
+        and h_srv is not None
+        and h_srv.get("transport") == "http"
+        and h_srv.get("exposure") == "deferred"
+        and h_srv.get("tool_count") >= 1,
+        f"rc={p_add_h.returncode} err={p_add_h.stderr[-200:]!r} srv={json.dumps(h_srv)[:300]}",
+    )
+    p_rm_h = ctx.cli(["extension", "remove", "addhttp"], timeout=60)
+    h_gone = _wait_until(lambda: server_by_name(mcp_list(ctx), "addhttp") is None, timeout=10)
+    check("P3b remove addhttp cleans up", p_rm_h.returncode == 0 and bool(h_gone),
+          f"rc={p_rm_h.returncode} gone={h_gone}")
+
+    # P4: 多 server 本地源包 extension install（${EXT_DIR} 指向包内脚本、默认 description、多 server 命名）
+    src_multi = os.path.join(ctx.tmp_root, "src-multidem")
+    os.makedirs(src_multi, exist_ok=True)
+    with open(os.path.join(src_multi, "srv.py"), "w", encoding="utf-8") as f:
+        f.write(PLUGIN_SRV_PY)
+    with open(os.path.join(src_multi, "ext.toml"), "w", encoding="utf-8") as f:
+        f.write('[ext]\nname = "multidem"\nversion = "0.1.0"\ndescription = "Multi demo plugin"\n')
+    with open(os.path.join(src_multi, "mcp.toml"), "w", encoding="utf-8") as f:
+        f.write(
+            '[servers.alpha]\ncommand = "python3"\nargs = ["${EXT_DIR}/srv.py", "${EXT_DIR}/alpha.pid", "ta"]\n\n'
+            '[servers.beta]\ncommand = "python3"\nargs = ["${EXT_DIR}/srv.py", "${EXT_DIR}/beta.pid", "tb"]\n'
+        )
+    p_inst = ctx.cli(["extension", "install", src_multi], timeout=90)
+    ext_root = os.path.join(ctx.data_dir, "extensions", "multidem")
+
+    def _both_ready():
+        lst = mcp_list(ctx)
+        a = server_by_name(lst, "multidem-alpha")
+        b = server_by_name(lst, "multidem-beta")
+        if a and b and a.get("state") == "ready" and b.get("state") == "ready":
+            return lst
+        return None
+
+    lst_multi = _wait_until(_both_ready, timeout=20)
+    a_pid = _read_plain_pid(os.path.join(ext_root, "alpha.pid"))
+    b_pid = _read_plain_pid(os.path.join(ext_root, "beta.pid"))
+    for p_ in (a_pid, b_pid):
+        if p_:
+            ctx.known_pids.add(p_)
+    a_info = server_by_name(lst_multi or {}, "multidem-alpha") or {}
+    b_info = server_by_name(lst_multi or {}, "multidem-beta") or {}
+    check(
+        "P4 multi-server extension install auto-applies with <dir>-<short> names, ${EXT_DIR} args and default descriptions",
+        p_inst.returncode == 0
+        and a_info.get("namespace") == "mcp__multidem-alpha"
+        and b_info.get("namespace") == "mcp__multidem-beta"
+        and a_info.get("description") == "Multi demo plugin: alpha"
+        and b_info.get("description") == "Multi demo plugin: beta"
+        and server_by_name(lst_multi or {}, "alpha") is None
+        and a_pid is not None and pid_status(a_pid) == "alive"
+        and b_pid is not None and pid_status(b_pid) == "alive",
+        f"rc={p_inst.returncode} err={p_inst.stderr[-200:]!r} a={json.dumps(a_info)[:240]} b={json.dumps(b_info)[:240]} pids={(a_pid, b_pid)}",
+    )
+    p_test_ma = ctx.cli(["mcp", "test", "multidem-alpha", "--json"], timeout=30)
+    test_ma_ok = False
+    try:
+        test_ma_ok = bool(json.loads(p_test_ma.stdout).get("ok"))
+    except Exception:
+        pass
+    check("P5 mcp test multidem-alpha probes package ${EXT_DIR} script ok", p_test_ma.returncode == 0 and test_ma_ok,
+          f"rc={p_test_ma.returncode} out={p_test_ma.stdout[:200]!r}")
+
+    # P6: 源包改为单 server 重装 → 全局名变回目录名 multidem，旧两个 server 与其进程被 diff 回收
+    with open(os.path.join(src_multi, "mcp.toml"), "w", encoding="utf-8") as f:
+        f.write('[servers.inner]\ncommand = "python3"\nargs = ["${EXT_DIR}/srv.py", "${EXT_DIR}/single.pid", "ts"]\n')
+    p_reinst = ctx.cli(["extension", "install", src_multi], timeout=90)
+
+    def _single_ready():
+        lst = mcp_list(ctx)
+        s = server_by_name(lst, "multidem")
+        if s and s.get("state") == "ready":
+            return lst
+        return None
+
+    lst_single = _wait_until(_single_ready, timeout=20)
+    single_s = server_by_name(lst_single or {}, "multidem") or {}
+    single_pid = _read_plain_pid(os.path.join(ext_root, "single.pid"))
+    if single_pid:
+        ctx.known_pids.add(single_pid)
+    old_dead = _wait_until(
+        lambda: a_pid is not None and b_pid is not None and all(pid_status(p_) != "alive" for p_ in (a_pid, b_pid)),
+        timeout=10,
+    )
+    check(
+        "P6 reinstall with 1 server renames to dir name multidem, drops old names and reaps old PIDs",
+        p_reinst.returncode == 0
+        and server_by_name(lst_single or {}, "multidem-alpha") is None
+        and server_by_name(lst_single or {}, "multidem-beta") is None
+        and single_s.get("namespace") == "mcp__multidem"
+        and single_s.get("description") == "Multi demo plugin"
+        and single_pid is not None and pid_status(single_pid) == "alive"
+        and bool(old_dead),
+        f"rc={p_reinst.returncode} single={json.dumps(single_s)[:240]} old_alive={[pid_status(p_) for p_ in (a_pid, b_pid) if p_]}",
+    )
+
+    # P7: 手改已装包 mcp.toml 写坏后 mcp reload → 坏包隔离（multidem 下线、PID 回收、不泄密、rc!=0）；修好后恢复
+    bad_secret = "sk-live-badpkg-secret-777"
+    installed_mcp = os.path.join(ext_root, "mcp.toml")
+    with open(installed_mcp, "r", encoding="utf-8") as f:
+        good_installed_text = f.read()
+    with open(installed_mcp, "w", encoding="utf-8") as f:
+        f.write(f'[servers.inner]\nenv = {{ T = "{bad_secret}" }}\nx = = "{bad_secret}"\n')
+    p_bad_rel = ctx.cli(["mcp", "reload", "--json"], timeout=30)
+    bad_lst = mcp_list(ctx)
+    bad_err_txt = str(bad_lst.get("config_error") or "")
+    bad_leak_check = bad_secret not in ((p_bad_rel.stdout or "") + (p_bad_rel.stderr or "") + bad_err_txt)
+    dead_after_bad = _wait_until(lambda: single_pid is not None and pid_status(single_pid) != "alive", timeout=10)
+    check(
+        "P7 broken installed mcp.toml isolates package on mcp reload (rc!=0, config_error, server closed, no leak)",
+        p_bad_rel.returncode != 0
+        and bool(bad_err_txt)
+        and "multidem/mcp.toml" in bad_err_txt
+        and bad_leak_check
+        and server_by_name(bad_lst, "multidem") is None
+        and bool(dead_after_bad)
+        and (read_pid_file(ctx.std_pid_file) or {}).get("pid") == std_pid0,
+        f"rc={p_bad_rel.returncode} cfg_err={bad_err_txt[:140]!r} leak_ok={bad_leak_check} pid_alive={pid_status(single_pid)}",
+    )
+
+    with open(installed_mcp, "w", encoding="utf-8") as f:
+        f.write(good_installed_text)
+    p_fix_rel = ctx.cli(["mcp", "reload", "--json"], timeout=30)
+    new_single_pid = None
+
+    def _restarted():
+        nonlocal new_single_pid
+        p_ = _read_plain_pid(os.path.join(ext_root, "single.pid"))
+        s = server_by_name(mcp_list(ctx), "multidem")
+        if p_ and s and s.get("state") == "ready" and pid_status(p_) == "alive":
+            new_single_pid = p_
+            return True
+        return False
+
+    _wait_until(_restarted, timeout=15)
+    if new_single_pid:
+        ctx.known_pids.add(new_single_pid)
+    check(
+        "P7b restoring mcp.toml and mcp reload recovers server and clears config_error",
+        p_fix_rel.returncode == 0 and new_single_pid is not None,
+        f"rc={p_fix_rel.returncode} new_pid={new_single_pid}",
+    )
+
+    # P8: 坏 mcp.toml 源包 install 预校验拒绝、不建目标目录、不影响已装 server
+    bad_src = os.path.join(ctx.tmp_root, "src-badmcp")
+    os.makedirs(bad_src, exist_ok=True)
+    with open(os.path.join(bad_src, "ext.toml"), "w", encoding="utf-8") as f:
+        f.write('[ext]\nname = "badmcp"\nversion = "0.1.0"\ndescription = "bad"\n')
+    with open(os.path.join(bad_src, "mcp.toml"), "w", encoding="utf-8") as f:
+        f.write("servers = {}\n")
+    p_bad_inst = ctx.cli(["extension", "install", bad_src], timeout=60)
+    check(
+        "P8 install rejects invalid mcp.toml package without touching existing servers",
+        p_bad_inst.returncode != 0
+        and not os.path.exists(os.path.join(ctx.data_dir, "extensions", "badmcp"))
+        and server_by_name(mcp_list(ctx), "multidem") is not None,
+        f"rc={p_bad_inst.returncode} out={p_bad_inst.stdout[-200:]!r} err={p_bad_inst.stderr[-200:]!r}",
+    )
+
+    # P9: extension remove multidem → 目录删除、自动热更移除 server、回收当前 PID，std PID 全程未变
+    p_rm_multi = ctx.cli(["extension", "remove", "multidem"], timeout=60)
+    rm_dead = _wait_until(lambda: new_single_pid is not None and pid_status(new_single_pid) != "alive", timeout=10)
+    check(
+        "P9 extension remove multidem auto-closes MCP server, reaps process and removes slot",
+        p_rm_multi.returncode == 0
+        and server_by_name(mcp_list(ctx), "multidem") is None
+        and not os.path.exists(ext_root)
+        and bool(rm_dead)
+        and (read_pid_file(ctx.std_pid_file) or {}).get("pid") == std_pid0
+        and mcp_list(ctx).get("config_error") is None,
+        f"rc={p_rm_multi.returncode} pid_status={pid_status(new_single_pid) if new_single_pid else None} slot_exists={os.path.exists(ext_root)}",
+    )
+
+
+# ─────────────────────────────────────────────────────────────────────────────
 # 场景 8：进程树整树收尾（含忽略 SIGTERM 的 killer 与 sleep 300 孙进程）
 # ─────────────────────────────────────────────────────────────────────────────
 def scenario_8(ctx, http_state):
@@ -2881,7 +3209,8 @@ def main():
             ("Scenario 6: Output mapping (big output spill + rich_content)", scenario_6),
             ("Scenario 7: Cancel, crash recovery, tools/list_changed", scenario_7),
             ("Scenario 8: Compaction preserves MCP unlocks and projection", scenario_compaction),
-            ("Scenario 9: Process tree teardown on daemon stop", scenario_8),
+            ("Scenario 9: Plugin MCP lifecycle (mcp add, install/remove, isolation)", scenario_plugin_mcp_lifecycle),
+            ("Scenario 10: Process tree teardown on daemon stop", scenario_8),
         ]
         for name, fn in scenarios:
             run_scenario(name, fn, ctx, http_state)

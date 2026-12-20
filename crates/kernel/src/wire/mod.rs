@@ -172,7 +172,7 @@ pub enum ReqMethod {
         content: String,
     },
     Restart,
-    /// 配置热更：从磁盘重读 config.toml 并应用（不整机重启）。返回
+    /// 配置热更：从磁盘重读 config.toml 与插件 mcp.toml 并应用（不整机重启）。返回
     /// `{ changed, applied }`；命中必须重启的字段时拒绝，
     /// 内存与磁盘都不动。
     Reload,
@@ -755,7 +755,7 @@ pub enum ReqMethod {
     },
 
     // ── MCP ──────────────────────────────────────────────────────────
-    /// 列出 `mcp.toml` 服务器与状态（Result: `McpListResult`）。
+    /// 列出插件 MCP 服务器与状态（Result: `McpListResult`）。
     McpList,
     /// 独立探测一个 MCP server（Result: `McpServerTestReport`）。
     McpTest {
@@ -766,7 +766,7 @@ pub enum ReqMethod {
         #[serde(default)]
         name: Option<String>,
     },
-    /// 重读 `mcp.toml` 并增量热加载（Result: `McpListResult`）。
+    /// 重扫插件 `mcp.toml` 并增量热加载（Result: `McpListResult`）。
     McpReload,
 
     // ── Model ────────────────────────────────────────────────────────

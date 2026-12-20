@@ -442,8 +442,8 @@ fn render_tool_namespaces_section(namespaces: &[crate::tools::ToolNamespace]) ->
 
     let mut body = String::from(
         "# Deferred tool namespaces\n\
-         Some tools (including MCP tools) are deferred and not declared upfront. \
-         Use `tool_search` to find and load them; loaded tools are declared on the next model call.\n",
+         Deferred tools are not declared upfront. Use `tool_search` to load them; \
+         loaded tools apply on the next model call.\n",
     );
     for ns in sorted {
         let summary = ns

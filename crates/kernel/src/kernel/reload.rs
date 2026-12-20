@@ -52,10 +52,10 @@ fn refuse(store: &config::ConfigStore, message: String) -> KernelError {
 }
 
 impl Kernel {
-    /// 从磁盘重读配置并应用（不整机重启）；`mcp` feature 下同时重读并热更 `mcp.toml`。
+    /// 从磁盘重读配置并应用（不整机重启）；`mcp` feature 下同时热更插件 MCP。
     ///
     /// 返回 `{ changed, applied }`：`applied` 是这次真正生效的段（MCP 配置变化时含 `"mcp"`）。
-    /// `config.toml` 与 `mcp.toml` 任一解析/校验失败则两者都不改（记 `last_error` 并报错）。
+    /// `config.toml` 解析/校验失败则不改动；插件 MCP 单包错误只记入该插件 `config_error`。
     pub async fn reload_config(&self) -> Result<serde_json::Value> {
         let store = self.config_store.clone();
         let _guard = tokio::time::timeout(RELOAD_LOCK_WAIT, store.reload_lock())
@@ -119,8 +119,8 @@ impl Kernel {
             ));
         }
 
-        // MCP 在改内存前先拿 reload 锁并锁内读盘解析：任一失败都发生在两侧换配置之前。
-        // 与当前快照无差异时 guard 在块尾立即释放，不长持 MCP 锁跨 channel reconcile。
+        // MCP 在改内存前先拿 reload 锁并锁内扫描插件快照：只有等锁超时失败（发生在换配置前）；
+        // 坏包错误记入快照 config_error 随 diff 应用。无差异时 guard 立即释放，不长持锁跨 channel reconcile。
         #[cfg(feature = "mcp")]
         let mcp_pending = {
             let guard = self
@@ -128,7 +128,7 @@ impl Kernel {
                 .begin_reload()
                 .await
                 .map_err(|e| refuse(&store, e))?;
-            let snap = guard.read_disk().map_err(|e| refuse(&store, e))?;
+            let snap = guard.read_disk();
             if guard.matches_current(&snap) {
                 None
             } else {

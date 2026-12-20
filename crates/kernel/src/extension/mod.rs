@@ -35,6 +35,9 @@ pub use manifest::{parse_manifest, CronEntry, ExtManifest, ExtMeta};
 pub use snippets::{load_snippets, Snippet, SnippetLoader};
 pub use source::{fetch_source, parse_source, ExtSource};
 
+pub(crate) use install::INIT_TIMEOUT;
+pub(crate) use source::CLONE_TIMEOUT;
+
 /// 包内 manifest 文件名（作者手写，install 后原封不动）。
 pub const MANIFEST_FILE: &str = "ext.toml";
 /// 安装锁文件名：**单个**注册表 `extensions/ext.lock`（Cargo.lock 式
@@ -55,6 +58,8 @@ pub const SNIPPETS_DIR: &str = "snippets";
 pub const HOOKS_DIR: &str = "hooks";
 /// 包内 bin 目录名：可执行文件挂进 `<data_dir>/bin`（PATH 层）。
 pub const BIN_DIR: &str = "bin";
+/// 包根 MCP server 声明文件名（约定式资源，运行时由 McpManager 直接读取）。
+pub const MCP_FILE_NAME: &str = "mcp.toml";
 
 /// cron job 全名前缀：`ext:<扩展名>:`（所有权标记，remove 按前缀清扫）。
 pub fn cron_name(ext: &str, entry: &str) -> String {

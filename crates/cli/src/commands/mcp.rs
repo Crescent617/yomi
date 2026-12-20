@@ -1,4 +1,4 @@
-//! `yomi mcp` — MCP server 列表、探测、重连与热加载。
+//! `yomi mcp` — 插件 MCP server 的列表、添加、探测、重连与热加载。
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -25,9 +25,26 @@ pub enum McpCommands {
         #[arg(long)]
         json: bool,
     },
+    /// Create and install a minimal extension wrapping one MCP server
+    Add {
+        /// Extension name ([a-z][a-z0-9-], <=32); single-server tools use it as namespace
+        name: String,
+        /// Namespace summary for `tool_search` (defaults to "MCP server <name>")
+        #[arg(long)]
+        description: Option<String>,
+        /// Streamable HTTP MCP URL (omit to pass a stdio command after `--`)
+        #[arg(long, conflicts_with = "command")]
+        url: Option<String>,
+        /// Stdio env entry KEY=VALUE (repeatable)
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
+        /// Stdio command and args (after `--`)
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
     /// Probe one MCP server with an independent temporary connection
     Test {
-        /// Server name in mcp.toml
+        /// Server name (see `yomi mcp list`)
         name: String,
         /// Print raw JSON
         #[arg(long)]
@@ -42,7 +59,7 @@ pub enum McpCommands {
         #[arg(long, conflicts_with = "name")]
         all: bool,
     },
-    /// Reload mcp.toml from disk with diff-based hot apply
+    /// Rescan extension mcp.toml files and hot-apply diffs
     Reload {
         /// Print raw JSON
         #[arg(long)]
@@ -51,9 +68,9 @@ pub enum McpCommands {
 }
 
 pub async fn run(args: McpArgs) -> Result<()> {
-    let kernel = crate::daemon::connect_strict().await?;
     match args.command {
         McpCommands::List { json } => {
+            let kernel = crate::daemon::connect_strict().await?;
             let result = kernel
                 .mcp_list()
                 .await
@@ -62,6 +79,7 @@ pub async fn run(args: McpArgs) -> Result<()> {
             Ok(())
         }
         McpCommands::Test { name, json } => {
+            let kernel = crate::daemon::connect_strict().await?;
             let report = kernel
                 .mcp_test(name)
                 .await
@@ -73,6 +91,7 @@ pub async fn run(args: McpArgs) -> Result<()> {
             Ok(())
         }
         McpCommands::Reconnect { name, all } => {
+            let kernel = crate::daemon::connect_strict().await?;
             let target = if all { None } else { name };
             let result = kernel
                 .mcp_reconnect(target)
@@ -82,16 +101,125 @@ pub async fn run(args: McpArgs) -> Result<()> {
             Ok(())
         }
         McpCommands::Reload { json } => {
+            let kernel = crate::daemon::connect_strict().await?;
             let result = kernel.mcp_reload().await.context("MCP reload failed")?;
             print_list(&result, json)?;
             ensure_reload_ok(&result)
         }
+        McpCommands::Add {
+            name,
+            description,
+            url,
+            env,
+            command,
+        } => {
+            let (ext_toml, mcp_toml) = build_mcp_add_tomls(
+                &name,
+                description.as_deref(),
+                url.as_deref(),
+                &env,
+                &command,
+            )?;
+            let tmp = tempfile::tempdir().context("create temp package dir")?;
+            std::fs::write(tmp.path().join("ext.toml"), ext_toml)?;
+            std::fs::write(tmp.path().join("mcp.toml"), mcp_toml)?;
+            crate::commands::extension::install(
+                &args.global,
+                tmp.path().to_string_lossy().into_owned(),
+            )
+            .await?;
+            println!("MCP tools default to deferred. Inspect: yomi mcp list; remove: yomi extension remove {name}");
+            Ok(())
+        }
     }
+}
+
+fn build_mcp_add_tomls(
+    name: &str,
+    description: Option<&str>,
+    url: Option<&str>,
+    env: &[String],
+    command: &[String],
+) -> Result<(String, String)> {
+    if name.is_empty()
+        || !name.starts_with(|c: char| c.is_ascii_lowercase())
+        || name.len() > 32
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        anyhow::bail!("name must match [a-z][a-z0-9-] and be <=32 chars");
+    }
+    if url.is_some() != command.is_empty() {
+        anyhow::bail!("specify either --url <URL> or a stdio command after `--`");
+    }
+    if url.is_some() && !env.is_empty() {
+        anyhow::bail!("--env is only valid with a stdio command");
+    }
+    let desc = match description.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => d.to_string(),
+        None if description.is_some() => anyhow::bail!("--description must not be blank"),
+        None => format!("MCP server {name}"),
+    };
+
+    let mut ext = toml::Table::new();
+    let mut ext_meta = toml::Table::new();
+    ext_meta.insert("name".into(), toml::Value::String(name.to_string()));
+    ext_meta.insert("version".into(), toml::Value::String("0.1.0".into()));
+    ext_meta.insert("description".into(), toml::Value::String(desc));
+    ext.insert("ext".into(), toml::Value::Table(ext_meta));
+
+    let mut server = toml::Table::new();
+    if let Some(u) = url {
+        let u = u.trim();
+        if !u.starts_with("http://") && !u.starts_with("https://") {
+            anyhow::bail!("--url must start with http:// or https://");
+        }
+        server.insert("type".into(), toml::Value::String("http".into()));
+        server.insert("url".into(), toml::Value::String(u.to_string()));
+    } else {
+        if command[0].trim().is_empty() {
+            anyhow::bail!("stdio command must not be blank");
+        }
+        server.insert("command".into(), toml::Value::String(command[0].clone()));
+        server.insert(
+            "args".into(),
+            toml::Value::Array(
+                command[1..]
+                    .iter()
+                    .cloned()
+                    .map(toml::Value::String)
+                    .collect(),
+            ),
+        );
+        if !env.is_empty() {
+            let mut env_table = toml::Table::new();
+            for entry in env {
+                let Some((k, v)) = entry.split_once('=') else {
+                    anyhow::bail!("--env expects KEY=VALUE, got '{entry}'");
+                };
+                if k.is_empty() {
+                    anyhow::bail!("--env key must not be empty");
+                }
+                env_table.insert(k.to_string(), toml::Value::String(v.to_string()));
+            }
+            server.insert("env".into(), toml::Value::Table(env_table));
+        }
+    }
+    let mut servers = toml::Table::new();
+    servers.insert("main".into(), toml::Value::Table(server));
+    let mut root = toml::Table::new();
+    root.insert("servers".into(), toml::Value::Table(servers));
+
+    Ok((
+        toml::to_string_pretty(&toml::Value::Table(ext))?,
+        toml::to_string_pretty(&toml::Value::Table(root))?,
+    ))
 }
 
 pub(crate) fn ensure_reload_ok(result: &McpListResult) -> Result<()> {
     if result.config_error.is_some() {
-        anyhow::bail!("MCP configuration error; previous configuration kept");
+        anyhow::bail!("MCP configuration has errors (see config_error above)");
     }
     Ok(())
 }
@@ -118,21 +246,12 @@ pub(crate) fn render_list_text(result: &McpListResult) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "MCP config: {} (enabled: {})",
-        result.path, result.enabled
-    );
+    let _ = writeln!(out, "MCP dir: {}", result.path);
     if let Some(err) = &result.config_error {
         let _ = writeln!(out, "Config error: {err}");
     }
     if result.servers.is_empty() {
-        out.push_str("No MCP servers configured.\n");
-        let _ = writeln!(
-            out,
-            "Add entries under [servers.<name>] in {}.",
-            result.path
-        );
+        out.push_str("No MCP servers. Add with: yomi mcp add <name> -- <cmd> (or put mcp.toml in an extension package)\n");
         return out;
     }
 

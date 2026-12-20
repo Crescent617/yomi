@@ -14,7 +14,7 @@ use super::super::test_support::{
     ensure_sentinel_secret_env, fast_manager_config, find_tool, mock_stdio_entry, output_text,
     pid_is_running, poll_until, python3_available, read_call_log_names, read_pid_file,
     test_exec_ctx, wait_initial_catalog, wait_pids_gone, write_mcp_servers, write_mock_script,
-    PidGuard,
+    write_plugin_mcp_text, PidGuard,
 };
 
 fn live_pool_count(mgr: &McpManager, server: &str) -> usize {
@@ -43,9 +43,8 @@ async fn stdio_end_to_end_catalog_exec_and_probe() {
     tokio::time::timeout(Duration::from_secs(45), async {
         let dir = tempfile::tempdir().unwrap();
         let script = write_mock_script(dir.path());
-        let cfg_path = dir.path().join("mcp.toml");
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({ "mock": mock_stdio_entry(&script, json!({})) }),
         );
 
@@ -179,9 +178,8 @@ async fn stdio_env_isolation_and_secret_redaction() {
     std::env::set_var(&token_var, token_secret);
     std::env::set_var(&stderr_var, stderr_secret);
 
-    let cfg_path = dir.path().join("mcp.toml");
     write_mcp_servers(
-        &cfg_path,
+        dir.path(),
         json!({
             "mock": mock_stdio_entry(&script, json!({
                 "env": {
@@ -234,7 +232,7 @@ async fn stdio_cancellation_is_prompt_and_server_survives() {
     let dir = tempfile::tempdir().unwrap();
     let script = write_mock_script(dir.path());
     write_mcp_servers(
-        &dir.path().join("mcp.toml"),
+        dir.path(),
         json!({
             "mock": mock_stdio_entry(&script, json!({"call_timeout_secs": 15}))
         }),
@@ -296,7 +294,7 @@ async fn stdio_sigkill_reconnects_before_next_call_without_process_leak() {
         let pid_file = dir.path().join("server-pids.json");
         let call_log = dir.path().join("calls.jsonl");
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "env": {
@@ -375,7 +373,7 @@ async fn mid_call_crash_is_never_retried_and_later_call_recovers() {
         let pid_file = dir.path().join("pids.json");
         let call_log = dir.path().join("calls.jsonl");
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "env": {
@@ -447,7 +445,7 @@ async fn shutdown_terminates_entire_process_tree() {
         let script = write_mock_script(dir.path());
         let pid_file = dir.path().join("tree-pids.json");
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "env": {
@@ -489,9 +487,8 @@ async fn idle_reaper_terminates_tree_and_lazy_reconnect_recovers() {
         let dir = tempfile::tempdir().unwrap();
         let script = write_mock_script(dir.path());
         let pid_file = dir.path().join("idle-pids.json");
-        let cfg_path = dir.path().join("mcp.toml");
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "idle_timeout_secs": 1,
@@ -503,7 +500,10 @@ async fn idle_reaper_terminates_tree_and_lazy_reconnect_recovers() {
             }),
         );
 
-        let mgr = McpManager::with_config(fast_manager_config(cfg_path), dir.path().to_path_buf());
+        let mgr = McpManager::with_config(
+            fast_manager_config(dir.path().to_path_buf()),
+            dir.path().to_path_buf(),
+        );
         mgr.start();
         assert!(wait_initial_catalog(&mgr, Duration::from_secs(15)).await);
         let (pid1, gc1) = read_pid_file(&pid_file, Duration::from_secs(5)).await;
@@ -543,14 +543,13 @@ async fn idle_reaper_terminates_tree_and_lazy_reconnect_recovers() {
 }
 
 #[tokio::test]
-async fn reload_diff_preserves_unchanged_pids_and_keeps_old_on_bad_toml() {
+async fn reload_diff_preserves_unchanged_pids_and_isolates_broken_pkg() {
     if !require_python() {
         return;
     }
     tokio::time::timeout(Duration::from_mins(1), async {
         let dir = tempfile::tempdir().unwrap();
         let script = write_mock_script(dir.path());
-        let cfg_path = dir.path().join("mcp.toml");
         let alpha_entry = mock_stdio_entry(
             &script,
             json!({
@@ -564,7 +563,7 @@ async fn reload_diff_preserves_unchanged_pids_and_keeps_old_on_bad_toml() {
             }),
         );
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({ "alpha": alpha_entry, "beta": beta_entry }),
         );
 
@@ -583,7 +582,7 @@ async fn reload_diff_preserves_unchanged_pids_and_keeps_old_on_bad_toml() {
         guard.track(beta_pid);
 
         // 坏 TOML：Ok(list) + config_error，旧连接与目录不动。
-        std::fs::write(&cfg_path, "enabled = [\n").unwrap();
+        write_plugin_mcp_text(dir.path(), "broken_pkg", "enabled = [\n");
         let list = mgr
             .reload()
             .await
@@ -607,7 +606,7 @@ async fn reload_diff_preserves_unchanged_pids_and_keeps_old_on_bad_toml() {
             }),
         );
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({ "alpha": alpha_entry, "beta": beta_disabled, "gamma": gamma_entry }),
         );
         mgr.reload().await.unwrap();
@@ -633,7 +632,7 @@ async fn reload_diff_preserves_unchanged_pids_and_keeps_old_on_bad_toml() {
         let mut alpha_direct = alpha_entry.clone();
         alpha_direct["exposure"] = json!("direct");
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({ "alpha": alpha_direct, "beta": beta_disabled, "gamma": gamma_entry }),
         );
         mgr.reload().await.unwrap();
@@ -664,9 +663,8 @@ async fn list_changed_debounce_refreshes_catalog_and_blocks_withdrawn_tool() {
         let dir = tempfile::tempdir().unwrap();
         let script = write_mock_script(dir.path());
         let call_log = dir.path().join("calls.jsonl");
-        let cfg_path = dir.path().join("mcp.toml");
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "env": { "MOCK_CALL_LOG": call_log.to_string_lossy() }
@@ -674,7 +672,7 @@ async fn list_changed_debounce_refreshes_catalog_and_blocks_withdrawn_tool() {
             }),
         );
 
-        let mut mgr_cfg = fast_manager_config(cfg_path);
+        let mut mgr_cfg = fast_manager_config(dir.path().to_path_buf());
         mgr_cfg.list_changed_debounce = Duration::from_millis(50);
         let mgr = McpManager::with_config(mgr_cfg, dir.path().to_path_buf());
         mgr.start();
@@ -735,7 +733,7 @@ async fn pagination_and_no_tools_capability() {
     let dir = tempfile::tempdir().unwrap();
     let script = write_mock_script(dir.path());
     write_mcp_servers(
-        &dir.path().join("mcp.toml"),
+        dir.path(),
         json!({
             "paged": mock_stdio_entry(&script, json!({
                 "env": { "MOCK_PAGINATE": "1" }
@@ -791,7 +789,7 @@ async fn stdio_pool_is_keyed_by_resolved_working_dir() {
     std::fs::create_dir_all(&cwd_a).unwrap();
     std::fs::create_dir_all(&cwd_b).unwrap();
     write_mcp_servers(
-        &dir.path().join("mcp.toml"),
+        dir.path(),
         json!({ "mock": mock_stdio_entry(&script, json!({})) }),
     );
 
@@ -842,7 +840,7 @@ async fn reconnect_server_replaces_process_and_reports_missing() {
     let script = write_mock_script(dir.path());
     let pid_file = dir.path().join("reconnect.pid");
     write_mcp_servers(
-        &dir.path().join("mcp.toml"),
+        dir.path(),
         json!({
             "mock": mock_stdio_entry(&script, json!({
                 "env": { "MOCK_PID_FILE": pid_file.to_string_lossy() }
@@ -881,11 +879,10 @@ async fn reconnect_and_reload_preconnect_failure_keep_catalog_for_lazy_connect()
     tokio::time::timeout(Duration::from_mins(1), async {
         let dir = tempfile::tempdir().unwrap();
         let script = write_mock_script(dir.path());
-        let cfg_path = dir.path().join("mcp.toml");
         let pid_file = dir.path().join("lazy-recover.pid");
         let pid_env = json!({ "MOCK_PID_FILE": pid_file.to_string_lossy() });
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "exposure": "deferred",
@@ -932,7 +929,7 @@ async fn reconnect_and_reload_preconnect_failure_keep_catalog_for_lazy_connect()
 
         // 仍处于断连与无脚本状态：修改非传输字段触发 to_restart 预连失败，同样保留旧目录。
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "exposure": "deferred",
@@ -988,7 +985,7 @@ async fn call_timeout_reports_seconds_and_does_not_retry() {
         let script = write_mock_script(dir.path());
         let call_log = dir.path().join("timeout-calls.jsonl");
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "call_timeout_secs": 1,
@@ -1047,7 +1044,7 @@ async fn startup_timeout_cleans_whole_tree_in_test_and_pool_paths() {
         let script = write_mock_script(dir.path());
         let pid_file = dir.path().join("hang-pids.json");
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "startup_timeout_secs": 1,
@@ -1104,7 +1101,7 @@ async fn term_ignoring_process_tree_escalates_to_sigkill() {
         let script = write_mock_script(dir.path());
         let pid_file = dir.path().join("ignore-term-pids.json");
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "env": {
@@ -1173,7 +1170,7 @@ async fn static_namespaces_are_config_only_and_stable_across_connect() {
         "disabled_srv": entry(json!({"exposure": "deferred", "disabled": true})),
         "bad_srv": entry(json!({"exposure": "deferred", "level": "not_a_level"}))
     });
-    write_mcp_servers(&dir.path().join("mcp.toml"), servers);
+    write_mcp_servers(dir.path(), servers);
 
     let mgr = McpManager::new(dir.path().to_path_buf(), dir.path().to_path_buf());
     let summarize = |list: Vec<crate::tools::ToolNamespace>| {
@@ -1229,7 +1226,7 @@ async fn static_namespaces_are_config_only_and_stable_across_connect() {
 
     let off_dir = tempfile::tempdir().unwrap();
     write_mcp_root(
-        &off_dir.path().join("mcp.toml"),
+        off_dir.path(),
         &json!({
             "enabled": false,
             "mcpServers": {
@@ -1238,6 +1235,15 @@ async fn static_namespaces_are_config_only_and_stable_across_connect() {
         }),
     );
     let off_mgr = McpManager::new(off_dir.path().to_path_buf(), off_dir.path().to_path_buf());
+    let off_list = off_mgr.list_result();
+    assert!(off_list.enabled);
+    assert!(off_list.config_error.is_none());
+    assert_eq!(off_list.servers.len(), 1);
+    assert_eq!(off_list.servers[0].name, "alpha_defer");
+    assert_eq!(
+        off_list.servers[0].state,
+        crate::wire::mcp::McpServerState::Disabled
+    );
     assert!(off_mgr.static_namespaces().is_empty());
     assert!(!off_mgr.has_deferred_tools());
 }
@@ -1271,7 +1277,6 @@ async fn live_policy_config_error_and_removal_apply_on_reload() {
     tokio::time::timeout(Duration::from_mins(1), async {
         let dir = tempfile::tempdir().unwrap();
         let script = write_mock_script(dir.path());
-        let cfg_path = dir.path().join("mcp.toml");
         let bad_log = dir.path().join("bad-pids.log");
         let alpha_v1 = mock_stdio_entry(
             &script,
@@ -1304,7 +1309,7 @@ async fn live_policy_config_error_and_removal_apply_on_reload() {
         );
         let removed_disabled = mock_stdio_entry(&script, json!({ "disabled": true }));
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({
                 "alpha": alpha_v1,
                 "bad_srv": bad_v1,
@@ -1342,7 +1347,7 @@ async fn live_policy_config_error_and_removal_apply_on_reload() {
         let mut bad_v2 = bad_v1.clone();
         bad_v2["level"] = json!("not_a_valid_level");
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({ "alpha": alpha_v2, "bad_srv": bad_v2, "beta": beta_v1 }),
         );
         mgr.reload().await.unwrap();
@@ -1383,7 +1388,7 @@ async fn live_policy_config_error_and_removal_apply_on_reload() {
         alpha_hidden["level"] = json!("safe");
         alpha_hidden["exposure"] = json!("hidden");
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({ "alpha": alpha_hidden, "bad_srv": bad_v2, "beta": beta_v1 }),
         );
         mgr.reload().await.unwrap();
@@ -1397,7 +1402,7 @@ async fn live_policy_config_error_and_removal_apply_on_reload() {
         let mut alpha_disabled = alpha_v1.clone();
         alpha_disabled["disabled"] = json!(true);
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({ "alpha": alpha_disabled, "bad_srv": bad_v2, "beta": beta_v1 }),
         );
         mgr.reload().await.unwrap();
@@ -1408,7 +1413,7 @@ async fn live_policy_config_error_and_removal_apply_on_reload() {
             .is_err());
 
         // 删除 alpha 后旧 Arc exposure 回落 Hidden。
-        write_mcp_servers(&cfg_path, json!({ "beta": beta_v1 }));
+        write_mcp_servers(dir.path(), json!({ "beta": beta_v1 }));
         mgr.reload().await.unwrap();
         assert_eq!(held_echo.exposure(), ToolExposure::Hidden);
         assert!(pid_is_running(beta_pid));
@@ -1428,11 +1433,10 @@ async fn inflight_old_config_connect_converges_after_reload() {
     tokio::time::timeout(Duration::from_secs(45), async {
         let dir = tempfile::tempdir().unwrap();
         let script = write_mock_script(dir.path());
-        let cfg_path = dir.path().join("mcp.toml");
         let pid_log = dir.path().join("pids.log");
         let pid_file = dir.path().join("cur.pid");
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "startup_timeout_secs": 20,
@@ -1463,7 +1467,7 @@ async fn inflight_old_config_connect_converges_after_reload() {
         tokio::time::sleep(Duration::from_millis(200)).await;
 
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "startup_timeout_secs": 20,
@@ -1537,9 +1541,8 @@ async fn multi_cwd_catalog_union_and_per_connection_withdrawal() {
         std::fs::write(cwd_a.join("mcp_tool_name.txt"), "cwd_alpha").unwrap();
         std::fs::write(cwd_b.join("mcp_tool_name.txt"), "cwd_beta").unwrap();
         let call_log = dir.path().join("calls.jsonl");
-        let cfg_path = dir.path().join("mcp.toml");
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "env": {
@@ -1550,7 +1553,7 @@ async fn multi_cwd_catalog_union_and_per_connection_withdrawal() {
             }),
         );
 
-        let mut mcfg = fast_manager_config(cfg_path);
+        let mut mcfg = fast_manager_config(dir.path().to_path_buf());
         mcfg.list_changed_debounce = Duration::from_millis(50);
         let mgr = McpManager::with_config(mcfg, dir.path().to_path_buf());
         mgr.start();
@@ -1645,7 +1648,7 @@ async fn pre_cancelled_token_never_sends_or_spawns() {
         let pid_file = dir.path().join("never.pid");
         let call_log = dir.path().join("calls.jsonl");
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "call_timeout_secs": 10,
@@ -1703,7 +1706,7 @@ async fn abort_during_handshake_resets_connecting_and_kills_tree() {
         let script = write_mock_script(dir.path());
         let pid_file = dir.path().join("handshake.pid");
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "startup_timeout_secs": 15,
@@ -1771,7 +1774,7 @@ async fn task_abort_mid_call_emits_cancel_and_server_survives() {
         let pid_file = dir.path().join("survive.pid");
         let call_log = dir.path().join("calls.jsonl");
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "call_timeout_secs": 15,
@@ -1838,7 +1841,7 @@ async fn cursor_cycle_fails_fast_and_many_pages_caps_at_64() {
         let cycle_log = dir.path().join("cycle-list.jsonl");
         let many_log = dir.path().join("many-list.jsonl");
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({
                 "cycle": mock_stdio_entry(&script, json!({
                     "env": {
@@ -1895,7 +1898,7 @@ async fn slow_three_page_list_within_total_budget_passes_test_server() {
         let script = write_mock_script(dir.path());
         let list_log = dir.path().join("three-list.jsonl");
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "call_timeout_secs": 3,
@@ -1933,9 +1936,8 @@ async fn concurrent_shutdown_waits_for_temp_test_server_process_trees() {
         let script = write_mock_script(dir.path());
         let pid_file = dir.path().join("temp.pid");
         let ready_file = dir.path().join("ready.flag");
-        let cfg_path = dir.path().join("mcp.toml");
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "startup_timeout_secs": 15,
@@ -1950,7 +1952,10 @@ async fn concurrent_shutdown_waits_for_temp_test_server_process_trees() {
                 }))
             }),
         );
-        let mgr = McpManager::with_config(fast_manager_config(cfg_path), dir.path().to_path_buf());
+        let mgr = McpManager::with_config(
+            fast_manager_config(dir.path().to_path_buf()),
+            dir.path().to_path_buf(),
+        );
 
         let m2 = Arc::clone(&mgr);
         let test_task = tokio::spawn(async move { m2.test_server("mock").await });
@@ -2021,15 +2026,14 @@ async fn catalog_change_bus_coalesces_without_256_cap() {
 #[tokio::test]
 async fn reload_lock_timeout_keeps_old_config_error_and_servers() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg_path = dir.path().join("mcp.toml");
     write_mcp_servers(
-        &cfg_path,
+        dir.path(),
         json!({ "alpha": { "command": "/nonexistent/yomi-lock-test-bin", "exposure": "deferred" } }),
     );
     let mgr = McpManager::new(dir.path().to_path_buf(), dir.path().to_path_buf());
 
-    // 坏 TOML 走持锁 reload：返回 Ok(list) 且 config_error 落内存，旧 servers 快照不变。
-    std::fs::write(&cfg_path, "enabled = [\n").unwrap();
+    // 另一包坏 TOML 走持锁 reload：返回 Ok(list) 带全局 config_error，好包 alpha 快照不变。
+    write_plugin_mcp_text(dir.path(), "broken_pkg", "enabled = [\n");
     let list = mgr.reload().await.expect("bad toml returns Ok list");
     let prior_err = list.config_error.clone().expect("prior config_error set");
     let before_snap = mgr.current_config_snapshot();
@@ -2040,7 +2044,7 @@ async fn reload_lock_timeout_keeps_old_config_error_and_servers() {
 
     // 磁盘换成另一份合法配置；另一持有者占住 reload_lock 时 reload 超时返回 Err 且零改动。
     write_mcp_servers(
-        &cfg_path,
+        dir.path(),
         json!({ "beta": { "command": "/nonexistent/yomi-lock-test-bin" } }),
     );
     let _hold = mgr.reload_lock.lock().await;
@@ -2060,10 +2064,16 @@ async fn reload_lock_timeout_keeps_old_config_error_and_servers() {
         mgr.list_result().config_error.as_deref(),
         Some(prior_err.as_str())
     );
-    assert!(mgr.server_summaries().iter().all(|s| s.name == "alpha"));
+    assert_eq!(
+        mgr.server_summaries()
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha"]
+    );
 
     let guard = mgr.begin_reload().await.unwrap();
-    let disk = guard.read_disk().unwrap();
+    let disk = guard.read_disk();
     assert!(
         !guard.matches_current(&disk),
         "disk has beta while memory has alpha"
@@ -2089,15 +2099,14 @@ async fn list_changed_burst_beyond_256_keeps_refreshing() {
         let cwd_a = dir.path().join("a");
         std::fs::create_dir_all(&cwd_a).unwrap();
         std::fs::write(cwd_a.join("mcp_tool_name.txt"), "cwd_burst_v1").unwrap();
-        let cfg_path = dir.path().join("mcp.toml");
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({ "env": { "MOCK_CWD_TOOLS": "1" } }))
             }),
         );
 
-        let mut mcfg = fast_manager_config(cfg_path);
+        let mut mcfg = fast_manager_config(dir.path().to_path_buf());
         mcfg.list_changed_debounce = Duration::from_millis(40);
         let mgr = McpManager::with_config(mcfg, cwd_a.clone());
         mgr.start();
@@ -2183,13 +2192,12 @@ async fn withdrawn_single_tool_hidden_to_policy_search_and_declaration() {
     tokio::time::timeout(Duration::from_secs(45), async {
         let dir = tempfile::tempdir().unwrap();
         let script = write_mock_script(dir.path());
-        let cfg_path = dir.path().join("mcp.toml");
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({ "mock": mock_stdio_entry(&script, json!({ "exposure": "deferred" })) }),
         );
 
-        let mut mcfg = fast_manager_config(cfg_path);
+        let mut mcfg = fast_manager_config(dir.path().to_path_buf());
         mcfg.list_changed_debounce = Duration::from_millis(40);
         let mgr = McpManager::with_config(mcfg, dir.path().to_path_buf());
         mgr.start();
@@ -2283,16 +2291,18 @@ async fn open_stdio_missing_cwd_fails_without_spawning() {
         let dir = tempfile::tempdir().unwrap();
         let script = write_mock_script(dir.path());
         let pid_log = dir.path().join("pids.log");
-        let cfg_path = dir.path().join("mcp.toml");
         write_mcp_servers(
-            &cfg_path,
+            dir.path(),
             json!({
                 "mock": mock_stdio_entry(&script, json!({
                     "env": { "MOCK_PID_LOG": pid_log.to_string_lossy() }
                 }))
             }),
         );
-        let mgr = McpManager::with_config(fast_manager_config(cfg_path), dir.path().to_path_buf());
+        let mgr = McpManager::with_config(
+            fast_manager_config(dir.path().to_path_buf()),
+            dir.path().to_path_buf(),
+        );
 
         // 会话 working_dir 不存在：open_stdio 在 spawn 前拒绝，不回落 daemon cwd、不占连接池槽位。
         let missing = dir.path().join("no_such_workdir");

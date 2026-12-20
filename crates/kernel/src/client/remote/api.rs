@@ -25,6 +25,22 @@ use tokio::sync::{broadcast, mpsc};
 
 const MCP_TEST_TIMEOUT: Duration = Duration::from_mins(2);
 const MCP_LIFECYCLE_CLIENT_TIMEOUT: Duration = Duration::from_mins(5);
+/// 单次 install（clone 3min + init 2min + MCP reload 最坏预算 + 60s IO 余量）须小于此值。
+const EXTENSION_LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+#[cfg(feature = "mcp")]
+const EXT_MCP_RELOAD_WORST_SECS: u64 = crate::mcp::MCP_RELOAD_SERVER_WORST_SECS;
+#[cfg(not(feature = "mcp"))]
+const EXT_MCP_RELOAD_WORST_SECS: u64 = 0;
+
+const _: () = assert!(
+    EXTENSION_LIFECYCLE_TIMEOUT.as_secs()
+        > crate::extension::CLONE_TIMEOUT.as_secs()
+            + crate::extension::INIT_TIMEOUT.as_secs()
+            + EXT_MCP_RELOAD_WORST_SECS
+            + 60,
+    "extension install/remove client timeout must exceed clone + init + MCP reload worst budget"
+);
 
 #[cfg(feature = "mcp")]
 const _: () = assert!(
@@ -847,7 +863,14 @@ impl KernelApi for RemoteKernel {
     }
 
     async fn extension_install(&self, source: String) -> Result<crate::extension::InstallReport> {
-        self.call_json(ReqMethod::ExtensionInstall { source }).await
+        self.ensure_connected().await?;
+        let value = self
+            .call_raw_with_timeout(
+                ReqMethod::ExtensionInstall { source },
+                EXTENSION_LIFECYCLE_TIMEOUT,
+            )
+            .await?;
+        Ok(serde_json::from_value(value)?)
     }
 
     async fn extension_list(&self) -> Result<Vec<crate::extension::ExtensionInfo>> {
@@ -855,7 +878,14 @@ impl KernelApi for RemoteKernel {
     }
 
     async fn extension_remove(&self, name: String) -> Result<crate::extension::RemoveReport> {
-        self.call_json(ReqMethod::ExtensionRemove { name }).await
+        self.ensure_connected().await?;
+        let value = self
+            .call_raw_with_timeout(
+                ReqMethod::ExtensionRemove { name },
+                EXTENSION_LIFECYCLE_TIMEOUT,
+            )
+            .await?;
+        Ok(serde_json::from_value(value)?)
     }
 
     async fn mcp_list(&self) -> Result<crate::wire::mcp::McpListResult> {

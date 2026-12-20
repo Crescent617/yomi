@@ -552,7 +552,7 @@ impl Kernel {
         let agent_shared = agent_shared.with_turn_tracker(tasks.tracker());
         // Wire the MCP catalog into `AgentShared` before it is frozen into an `Arc`,
         // so main sessions, subagents, and `btw` all share it. `with_config` loads
-        // `mcp.toml`; `Kernel::start` -> `McpManager::start` spawns initial preconnect
+        // plugin `mcp.toml`; `Kernel::start` -> `McpManager::start` spawns initial preconnect
         // and background maintenance tasks; servers also connect lazily.
         #[cfg(feature = "mcp")]
         let (agent_shared, mcp_manager) = {
@@ -2623,6 +2623,10 @@ impl Kernel {
         {
             self.notify_cron_scheduler();
         }
+        #[cfg(feature = "mcp")]
+        if let Err(e) = self.mcp_manager.reload().await {
+            tracing::warn!(error = %e, "MCP reload after extension install failed");
+        }
         Ok(report)
     }
 
@@ -2701,6 +2705,10 @@ impl Kernel {
         };
         if !report.cron_removed.is_empty() {
             self.notify_cron_scheduler();
+        }
+        #[cfg(feature = "mcp")]
+        if let Err(e) = self.mcp_manager.reload().await {
+            tracing::warn!(error = %e, "MCP reload after extension remove failed");
         }
         Ok(report)
     }

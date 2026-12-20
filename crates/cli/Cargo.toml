@@ -27,6 +27,7 @@ tracing-appender = { workspace = true }
 directories = { workspace = true }
 toml = { workspace = true }
 toml_edit = { workspace = true }
+tempfile = { workspace = true }
 comfy-table = { workspace = true }
 
 rustls = { workspace = true, features = ["ring"] }
@@ -39,5 +40,3 @@ nix = { version = "0.31", features = ["process"] }
 [lints]
 workspace = true
 
-[dev-dependencies]
-tempfile = { workspace = true }

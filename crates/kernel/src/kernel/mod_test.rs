@@ -1046,8 +1046,9 @@ async fn preview_system_prompt_with_deferred_namespaces_matches_spawn() {
     let tmp = tempfile::TempDir::new().unwrap();
     // deferred server 指向不存在的二进制：静态 namespace/has_deferred_tools 只看配置，
     // 预连接快速失败且不产生子进程，不干扰 prompt 对比。
+    std::fs::create_dir_all(tmp.path().join("extensions/nsdemo")).unwrap();
     std::fs::write(
-        tmp.path().join("mcp.toml"),
+        tmp.path().join("extensions/nsdemo/mcp.toml"),
         "enabled = true\n\n[servers.nsdemo]\ncommand = \"/nonexistent/yomi-preview-ns-bin\"\nexposure = \"deferred\"\ndescription = \"Deferred namespace demo server\"\n",
     )
     .unwrap();

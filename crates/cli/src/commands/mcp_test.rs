@@ -1,4 +1,4 @@
-use super::render_test_text;
+use super::{build_mcp_add_tomls, render_test_text};
 use super::{ensure_reload_ok, render_list_text};
 use crate::Args;
 use clap::Parser;
@@ -11,7 +11,7 @@ use kernel::wire::mcp::{
 fn sample_list() -> McpListResult {
     McpListResult {
         enabled: true,
-        path: "/tmp/example/mcp.toml".to_string(),
+        path: "/tmp/example/extensions".to_string(),
         servers: vec![
             McpServerSummary {
                 name: "fs".to_string(),
@@ -46,13 +46,13 @@ fn sample_list() -> McpListResult {
 fn list_render_handles_empty_and_populated_states() {
     let empty = McpListResult {
         enabled: true,
-        path: "/tmp/example/mcp.toml".to_string(),
+        path: "/tmp/example/extensions".to_string(),
         servers: Vec::new(),
         config_error: None,
     };
     let text = render_list_text(&empty);
-    assert!(text.contains("No MCP servers configured"));
-    assert!(text.contains("/tmp/example/mcp.toml"));
+    assert!(text.contains("No MCP servers."));
+    assert!(text.contains("/tmp/example/extensions"));
 
     let full = sample_list();
     let text = render_list_text(&full);
@@ -103,6 +103,16 @@ fn mcp_cli_arg_parsing_enforces_reconnect_target() {
     assert!(parse(&["yomi", "mcp", "list", "--json"]).is_ok());
     assert!(parse(&["yomi", "mcp", "test", "fs"]).is_ok());
     assert!(parse(&["yomi", "mcp", "reload"]).is_ok());
+    assert!(parse(&["yomi", "mcp", "add", "fs", "--", "npx", "-y", "pkg"]).is_ok());
+    assert!(parse(&[
+        "yomi",
+        "mcp",
+        "add",
+        "r",
+        "--url",
+        "https://example.com/mcp"
+    ])
+    .is_ok());
     assert!(parse(&["yomi", "mcp", "reconnect"]).is_err());
     assert!(parse(&["yomi", "mcp", "reconnect", "fs", "--all"]).is_err());
     assert!(parse(&["yomi", "mcp", "reconnect", "--all"]).is_ok());
@@ -137,5 +147,45 @@ fn reload_gate_errors_on_config_error_while_json_stays_clean() {
     let json = serde_json::to_string(&clean).unwrap();
     let back: McpListResult = serde_json::from_str(&json).unwrap();
     assert!(back.config_error.is_none());
-    assert_eq!(back.path, "/tmp/example/mcp.toml");
+    assert_eq!(back.path, "/tmp/example/extensions");
+}
+
+#[test]
+fn mcp_add_generates_installable_package() {
+    let (ext, mcp) = build_mcp_add_tomls(
+        "fsdemo",
+        Some("File tools"),
+        None,
+        &["TOKEN=abc".to_string()],
+        &["npx".to_string(), "-y".to_string(), "pkg".to_string()],
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ext.toml"), ext).unwrap();
+    std::fs::write(dir.path().join("mcp.toml"), mcp).unwrap();
+    let manifest = kernel::extension::parse_manifest(dir.path()).unwrap();
+    assert_eq!(manifest.ext.name, "fsdemo");
+    let v: toml::Value =
+        toml::from_str(&std::fs::read_to_string(dir.path().join("mcp.toml")).unwrap()).unwrap();
+    let srv = &v["servers"]["main"];
+    assert_eq!(srv["command"].as_str(), Some("npx"));
+    assert_eq!(srv["env"]["TOKEN"].as_str(), Some("abc"));
+
+    let (ext2, mcp2) =
+        build_mcp_add_tomls("rem", None, Some("https://example.com/mcp"), &[], &[]).unwrap();
+    assert!(ext2.contains("MCP server rem"));
+    let v2: toml::Value = toml::from_str(&mcp2).unwrap();
+    assert_eq!(
+        v2["servers"]["main"]["url"].as_str(),
+        Some("https://example.com/mcp")
+    );
+
+    assert!(build_mcp_add_tomls("Bad_Name", None, None, &[], &["x".into()]).is_err());
+    assert!(build_mcp_add_tomls("ok", None, None, &[], &[]).is_err());
+    assert!(build_mcp_add_tomls("ok", None, Some("https://x"), &[], &["x".into()]).is_err());
+    assert!(build_mcp_add_tomls("ok", None, Some("https://x"), &["A=B".into()], &[]).is_err());
+    assert!(build_mcp_add_tomls("ok", None, None, &["NOEQ".into()], &["x".into()]).is_err());
+    assert!(build_mcp_add_tomls("ok", None, Some(""), &[], &[]).is_err());
+    assert!(build_mcp_add_tomls("ok", None, Some("ftp://x"), &[], &[]).is_err());
+    assert!(build_mcp_add_tomls("ok", None, None, &[], &["  ".into()]).is_err());
 }

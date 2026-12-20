@@ -55,7 +55,7 @@ enum Commands {
     Task(TaskArgs),
     /// Install, list and remove extension packages (see `yomi doc ext-pkg`)
     Extension(ExtensionArgs),
-    /// Manage MCP servers (list, test, reconnect, reload)
+    /// Manage MCP servers from extension mcp.toml files (add, list, test, reconnect, reload)
     Mcp(commands::mcp::McpArgs),
     /// Drive platform channels (open a thread with a fresh session)
     Channel(commands::channel::ChannelArgs),

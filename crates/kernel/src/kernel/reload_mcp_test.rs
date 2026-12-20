@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -6,32 +5,8 @@ use serde_json::{json, Value};
 
 use crate::mcp::test_support::{
     mock_stdio_entry, output_text, pid_is_running, python3_available, read_pid_file,
-    wait_pids_gone, write_mock_script, PidGuard,
+    wait_pids_gone, write_mcp_toml, write_mock_script, write_plugin_mcp_text, PidGuard,
 };
-
-#[derive(serde::Serialize)]
-struct TestMcpToml {
-    enabled: bool,
-    servers: BTreeMap<String, toml::Value>,
-}
-
-fn write_mcp_toml(path: &Path, root: &Value) {
-    let mut servers = BTreeMap::new();
-    for (k, v) in root
-        .get("servers")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-    {
-        servers.insert(
-            k.clone(),
-            toml::Value::try_from(v).expect("toml server value"),
-        );
-    }
-    let enabled = root.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-    let text = toml::to_string_pretty(&TestMcpToml { enabled, servers }).expect("toml serialize");
-    std::fs::write(path, text).expect("write mcp.toml");
-}
 
 async fn build_kernel_with_mcp(
     dir: &Path,
@@ -77,10 +52,9 @@ async fn daemon_reload_applies_mcp_toml_even_when_config_toml_unchanged() {
     let script = write_mock_script(dir);
     let pid1_file = dir.join("pid1.json");
     let pid2_file = dir.join("pid2.json");
-    let mcp_path = dir.join("mcp.toml");
 
     write_mcp_toml(
-        &mcp_path,
+        dir,
         &json!({
             "enabled": true,
             "servers": {
@@ -107,7 +81,7 @@ async fn daemon_reload_applies_mcp_toml_even_when_config_toml_unchanged() {
 
     // 只改 mcp.toml，config.toml 完全不动。
     write_mcp_toml(
-        &mcp_path,
+        dir,
         &json!({
             "enabled": true,
             "servers": {
@@ -150,7 +124,7 @@ async fn daemon_reload_applies_mcp_toml_even_when_config_toml_unchanged() {
 
 #[tokio::test]
 #[allow(clippy::await_holding_lock)] // 进程 env 锁须持到 kernel 停止
-async fn daemon_reload_bad_mcp_toml_keeps_both_configs_atomically() {
+async fn daemon_reload_isolates_bad_plugin_mcp_from_config_toml() {
     if skip_without_python() {
         return;
     }
@@ -164,10 +138,9 @@ async fn daemon_reload_bad_mcp_toml_keeps_both_configs_atomically() {
     let script = write_mock_script(dir);
     let pid1_file = dir.join("pid1.json");
     let pid2_file = dir.join("pid2.json");
-    let mcp_path = dir.join("mcp.toml");
 
     write_mcp_toml(
-        &mcp_path,
+        dir,
         &json!({
             "servers": {
                 "srv": mock_stdio_entry(&script, json!({ "env": { "MOCK_PID_FILE": pid1_file } }))
@@ -190,43 +163,36 @@ async fn daemon_reload_bad_mcp_toml_keeps_both_configs_atomically() {
     let (pid1, _) = read_pid_file(&pid1_file, Duration::from_secs(10)).await;
     pids.track(pid1);
 
-    // 两侧同时改，但 mcp.toml 语法坏（错误行含密钥哨兵）：两者都必须不动，且错误文本不含密钥与源码片段。
+    // 插件 mcp.toml 语法坏（含密钥哨兵）：config.toml 照常生效，坏包移除且错误不泄密。
     std::fs::write(
         &config_path,
         base_toml.replace("max_iterations = 5", "max_iterations = 7"),
     )
     .unwrap();
     let secret = "sk-live-mcp-secret-999";
-    std::fs::write(
-        &mcp_path,
-        format!(
+    write_plugin_mcp_text(
+        dir,
+        "srv",
+        &format!(
             "enabled = true\n[servers.srv]\ncommand = \"python3\"\nenv = {{ TOKEN = \"{secret}\" }}\nbroken line = = \"{secret}\"\n"
         ),
-    )
-    .unwrap();
-    let err = kernel.reload_config().await.unwrap_err().to_string();
-    assert!(!err.contains(secret), "leaked secret in error: {err}");
-    assert!(err.contains("mcp.toml") || err.contains("MCP"), "{err}");
-    let last = kernel
-        .config_status()
-        .last_error
-        .expect("last_error recorded");
-    assert!(
-        !last.contains(secret),
-        "leaked secret in last_error: {last}"
     );
-    assert_eq!(
-        err,
-        format!("Configuration error: {last}"),
-        "last_error holds bare reason"
-    );
-    assert_eq!(kernel.config_store().get().file.agent.max_iterations, 5);
-    assert!(pid_is_running(pid1));
+    let resp_bad_pkg = kernel.reload_config().await.unwrap();
+    assert_eq!(resp_bad_pkg["changed"], true, "{resp_bad_pkg}");
+    assert_eq!(kernel.config_store().get().file.agent.max_iterations, 7);
+    assert!(wait_pids_gone(&[pid1], Duration::from_secs(10)).await);
     assert!(!pid2_file.exists());
+    let mcp_list = mgr.list_result();
+    assert!(mcp_list.servers.is_empty(), "{mcp_list:?}");
+    let mcp_err = mcp_list.config_error.as_deref().unwrap_or("");
+    assert!(mcp_err.contains("mcp.toml"), "{mcp_err}");
+    assert!(mcp_err.contains("line"), "{mcp_err}");
+    assert!(!mcp_err.contains(secret), "leaked secret: {mcp_err}");
+    assert!(!mcp_err.contains("broken line"), "source leaked: {mcp_err}");
 
-    // 反向：mcp.toml 合法 v2 但 config.toml 命中 restart_only → MCP 也不动。
+    // config.toml 命中 restart_only：整次拒绝，磁盘 MCP 配置也不应用。
     write_mcp_toml(
-        &mcp_path,
+        dir,
         &json!({
             "servers": {
                 "srv": mock_stdio_entry(&script, json!({ "env": { "MOCK_PID_FILE": pid2_file } }))
@@ -240,26 +206,27 @@ async fn daemon_reload_bad_mcp_toml_keeps_both_configs_atomically() {
     .unwrap();
     let err2 = kernel.reload_config().await.unwrap_err().to_string();
     assert!(err2.contains("log_dir"), "{err2}");
-    assert_eq!(kernel.config_store().get().file.agent.max_iterations, 5);
-    assert!(pid_is_running(pid1));
+    assert_eq!(kernel.config_store().get().file.agent.max_iterations, 7);
+    assert!(mgr.list_result().servers.is_empty());
     assert!(!pid2_file.exists());
 
-    // 修好两侧后一次 reload 同时生效。
+    // 修好 config.toml 后一次 reload 应用 MCP v2。
     std::fs::write(
         &config_path,
-        base_toml.replace("max_iterations = 5", "max_iterations = 7"),
+        base_toml.replace("max_iterations = 5", "max_iterations = 9"),
     )
     .unwrap();
     let resp = kernel.reload_config().await.unwrap();
     assert_eq!(resp["changed"], true, "{resp}");
-    assert_eq!(kernel.config_store().get().file.agent.max_iterations, 7);
-    assert!(wait_pids_gone(&[pid1], Duration::from_secs(10)).await);
+    assert_eq!(kernel.config_store().get().file.agent.max_iterations, 9);
     let (pid2, _) = read_pid_file(&pid2_file, Duration::from_secs(10)).await;
     pids.track(pid2);
     assert_ne!(pid1, pid2);
 
+    let resp_unchanged = kernel.reload_config().await.unwrap();
+    assert_eq!(resp_unchanged["changed"], false, "{resp_unchanged}");
+
     kernel.stop().await;
-    assert!(wait_pids_gone(&[pid1, pid2], Duration::from_secs(10)).await);
 }
 
 #[tokio::test]
@@ -277,7 +244,6 @@ async fn daemon_reload_isolates_per_server_type_error() {
     let dir = tmp.path();
     let script = write_mock_script(dir);
     let good_pid_file = dir.join("good_pid.json");
-    let mcp_path = dir.join("mcp.toml");
 
     let mut bad_entry = mock_stdio_entry(&script, json!({}));
     bad_entry["args"] = Value::String("sk-type-secret-777".to_string());
@@ -285,17 +251,14 @@ async fn daemon_reload_isolates_per_server_type_error() {
         &script,
         json!({ "env": { "MOCK_PID_FILE": good_pid_file } }),
     );
-    write_mcp_toml(
-        &mcp_path,
-        &json!({ "servers": { "good": good_entry.clone() } }),
-    );
+    write_mcp_toml(dir, &json!({ "servers": { "good": good_entry.clone() } }));
     let config_toml = format!("data_dir = \"{}\"\n", dir.display());
     let (kernel, _config_path) = build_kernel_with_mcp(dir, &config_toml).await;
     let mgr = mcp_mgr(&kernel);
     let mut pids = PidGuard::default();
 
     write_mcp_toml(
-        &mcp_path,
+        dir,
         &json!({ "servers": { "bad": bad_entry, "good": good_entry } }),
     );
     let resp = kernel.reload_config().await.unwrap();

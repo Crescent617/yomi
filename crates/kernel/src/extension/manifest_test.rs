@@ -287,3 +287,75 @@ fn init_path_validation() {
     let dir = write_pkg(&[("ext.toml", BASE)]);
     assert!(parse_manifest(dir.path()).unwrap().ext.init.is_none());
 }
+
+#[test]
+fn package_mcp_toml_precheck_rules() {
+    let base_ext = "[ext]\nname = \"demo\"\nversion = \"0.1.0\"\ndescription = \"demo\"\n";
+    // 无 mcp.toml 正常通过
+    let ok_plain = write_pkg(&[("ext.toml", base_ext)]);
+    assert!(parse_manifest(ok_plain.path()).is_ok());
+
+    // 合法 mcp.toml 通过
+    let ok_mcp = write_pkg(&[
+        ("ext.toml", base_ext),
+        ("mcp.toml", "[servers.a]\ncommand = \"npx\"\n"),
+    ]);
+    assert!(parse_manifest(ok_mcp.path()).is_ok());
+
+    // 语法坏、空 servers、缺 servers 键、server 值非表 均拒绝
+    for bad in [
+        "enabled = [\n",
+        "servers = {}\n",
+        "enabled = true\n",
+        "servers = { a = 1 }\n",
+        "enabled = \"yes\"\n[servers.a]\ncommand = \"x\"\n",
+        "[servers.a]\ncommand = \"x\"\n[mcp_servers.b]\ncommand = \"y\"\n",
+    ] {
+        let dir = write_pkg(&[("ext.toml", base_ext), ("mcp.toml", bad)]);
+        let err = parse_manifest(dir.path()).expect_err(bad);
+        assert!(err.to_string().contains("mcp.toml"), "{err}");
+    }
+
+    // 别名 mcpServers 合法通过
+    let ok_alias = write_pkg(&[
+        ("ext.toml", base_ext),
+        (
+            "mcp.toml",
+            "enabled = true\n[mcpServers.a]\ncommand = \"npx\"\n",
+        ),
+    ]);
+    assert!(parse_manifest(ok_alias.path()).is_ok());
+
+    // 超限 >1 MiB 拒绝
+    let big = format!(
+        "[servers.a]\ncommand = \"npx\"\n# {}\n",
+        "x".repeat(1024 * 1024)
+    );
+    let big_dir = write_pkg(&[("ext.toml", base_ext), ("mcp.toml", &big)]);
+    let big_err = parse_manifest(big_dir.path()).unwrap_err().to_string();
+    assert!(big_err.contains("mcp.toml"), "{big_err}");
+
+    // 非 UTF-8 拒绝
+    let non_utf8 = tempfile::tempdir().unwrap();
+    std::fs::write(non_utf8.path().join("ext.toml"), base_ext).unwrap();
+    std::fs::write(non_utf8.path().join("mcp.toml"), [0xff, 0xfe, 0xfd]).unwrap();
+    assert!(parse_manifest(non_utf8.path()).is_err());
+
+    // mcp.toml 为目录（非常规文件）拒绝且消息含 mcp.toml
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("ext.toml"), base_ext).unwrap();
+    std::fs::create_dir_all(dir.path().join("mcp.toml")).unwrap();
+    let derr = parse_manifest(dir.path()).unwrap_err().to_string();
+    assert!(derr.contains("mcp.toml"), "{derr}");
+
+    // 破损 symlink 拒绝且消息含 mcp.toml
+    #[cfg(unix)]
+    {
+        let sd = tempfile::tempdir().unwrap();
+        std::fs::write(sd.path().join("ext.toml"), base_ext).unwrap();
+        std::os::unix::fs::symlink(sd.path().join("no_such_target"), sd.path().join("mcp.toml"))
+            .unwrap();
+        let serr = parse_manifest(sd.path()).unwrap_err().to_string();
+        assert!(serr.contains("mcp.toml"), "{serr}");
+    }
+}

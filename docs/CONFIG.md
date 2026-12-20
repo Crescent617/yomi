@@ -36,7 +36,7 @@ KIMI_AGENT_API_KEY = "sk-..."
 
 ## 修改后如何生效
 
-改完配置文件，`yomi daemon reload` 让运行中的 daemon 重读并应用 `config.toml`（并同时热重载 `<data_dir>/mcp.toml`，见 `docs/MCP.md` 或运行 `yomi doc mcp`），不必重启。两份配置按锁顺序读取校验后原子提交：任一失败两份运行配置都保持旧值，`last_error` 只记在内存里（`yomi daemon config` 可查），不改写文件。
+改完配置文件，`yomi daemon reload` 让运行中的 daemon 重读并应用 `config.toml`（并同时热重载插件 `mcp.toml`，见 `docs/MCP.md` 或运行 `yomi doc mcp`），不必重启。按 `config.toml` 锁 → MCP 锁（各 ≤30 秒）顺序读取：`config.toml` 解析/校验失败则整次拒绝，两份运行配置都保持旧值，`last_error` 只记在内存里（`yomi daemon config` 可查），不改写文件；插件单包或单台 `config_error` 只隔离对应范围，不阻塞 `config.toml` 提交。
 `config.toml` 字段只有两类：
 
 | 分类 | 字段 | reload 行为 |
@@ -45,7 +45,7 @@ KIMI_AGENT_API_KEY = "sk-..."
 | 资源类 | `data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、`skill_folders`、`skill_scan_depth`、`max_checkpoints` | 拒绝并点名，改完 `yomi daemon restart`。这些在进程启动时已构建（数据库句柄、日志订阅、监听器、进程环境、技能扫描器、检查点存储），换不掉 |
 
 命中资源类字段时整份都不落——要么全部生效，要么全部不动。daemon 不改写你的文件：
-reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。只改 `mcp.toml` 也可单独用 `yomi mcp reload` 热重载。
+reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。只改插件 `mcp.toml` 也可单独用 `yomi mcp reload` 热重载；`yomi extension install`/`remove` 会自动热更插件 MCP。
 
 ---
 
@@ -139,7 +139,7 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。只�
 
 ### `defer_tools` 与 `tool_search` 行为细则
 
-- 延迟来源：`agent.defer_tools` 用 glob（非正则）匹配完整工具名，把命中的非 `"hidden"` 工具改为 `deferred`（`tool_search` 自身恒 `"direct"`，`["*"]` 也不延迟它）；MCP `exposure` 默认 `"deferred"`，故 `defer_tools = []` 时仍可能有延迟工具。「延迟开启」指 `defer_tools` 非空或存在生效 `deferred` MCP server（全局 `enabled`、非 `disabled`、无 `config_error`）。
+- 延迟来源：`agent.defer_tools` 用 glob（非正则）匹配完整工具名，把命中的非 `"hidden"` 工具改为 `deferred`（`tool_search` 自身恒 `"direct"`，`["*"]` 也不延迟它）；MCP `exposure` 默认 `"deferred"`，故 `defer_tools = []` 时仍可能有延迟工具。「延迟开启」指 `defer_tools` 非空或存在生效 `deferred` MCP server（非 `disabled`、无 `config_error`）。
 - `tool_blocklist` 与快照：`agent.tool_blocklist`（不区分大小写正则，非法跳过告警）命中即不声明、不可执行，优先于 `exposure` 与激活记录。`tool_blocklist` 与 `defer_tools` 在每个 `Agent` 实例创建时编译为策略快照，该实例存活期内（含存活期内 `/clear`）不变；热更只对新会话、新建 `btw` 旁问及老会话下次重建 `Agent`（空闲 2 分钟退出、取消退出或 daemon 重启后再次唤醒）生效。`tool_search` 被命中时不注册并告警、不注入命名空间段；`Agent` 存活期内仅当创建实例时未禁它且因初始无延迟工具未注册时，才在出现未屏蔽 `deferred` 工具后下一轮自动补注册。
 - `tool_search` 参数与候选：权限 `level` 为 `safe` 免审批，描述固定。`limit` 省略/`null` 默认 8（正整数 `n` 取 `min(n, 50)`，其他值报 `limit must be a positive integer`），`query` 去空白为空报 `query must not be empty`。候选为会话工具表中有效 `deferred`、未命中本会话 `tool_blocklist` 且输入 schema 可声明的工具。
 - `tool_search` 选择顺序：依次判定——（1）有精确命中已加载且最前未加载非精确命中（含无未加载）→ 列前 `limit` 条精确命中已加载项；（2）否则有未加载匹配 → 取前 `limit` 项写激活记录并返回 `Loaded ...`（下轮生效，同批不可见）；（3）否则有已加载匹配 → 列前 `limit` 条已加载匹配；（4）都无 → 返回 `No matching tools found.`。仅（2）写激活记录，（1）（3）提示已加载项可直调（排序、精确命中定义与 schema 细则见 `docs/MCP.md`，或运行 `yomi doc mcp`）。

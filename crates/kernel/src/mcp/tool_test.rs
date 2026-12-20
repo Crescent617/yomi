@@ -10,8 +10,8 @@ use crate::permission::Level;
 use crate::tools::{Tool, ToolExposure};
 use crate::types::ToolOutputBlock;
 
-use super::super::config::{read_config_file, McpServerConfig};
-use super::super::test_support::{test_exec_ctx, write_mcp_servers};
+use super::super::config::McpServerConfig;
+use super::super::test_support::{read_test_snapshot, test_exec_ctx, write_mcp_servers};
 use super::super::McpManager;
 
 #[test]
@@ -200,11 +200,8 @@ fn normalize_mcp_schema_forces_object_root_and_object_properties() {
 #[test]
 fn schema_normalization_and_declarable_check() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg_path = write_mcp_servers(
-        &dir.path().join("mcp.toml"),
-        json!({ "srv": { "command": "python3" } }),
-    );
-    let snap = read_config_file(&cfg_path, dir.path()).unwrap();
+    let ext_dir = write_mcp_servers(dir.path(), json!({ "srv": { "command": "python3" } }));
+    let snap = read_test_snapshot(&ext_dir);
     let cfg = &snap.servers["srv"];
     let mgr = McpManager::new(dir.path().to_path_buf(), dir.path().to_path_buf());
 
@@ -246,8 +243,8 @@ fn schema_normalization_and_declarable_check() {
 #[test]
 fn tool_metadata_matches_config_and_namespace() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg_path = write_mcp_servers(
-        &dir.path().join("mcp.toml"),
+    let ext_dir = write_mcp_servers(
+        dir.path(),
         json!({
             "my.server": {
                 "command": "python3",
@@ -256,7 +253,7 @@ fn tool_metadata_matches_config_and_namespace() {
             }
         }),
     );
-    let snap = read_config_file(&cfg_path, dir.path()).unwrap();
+    let snap = read_test_snapshot(&ext_dir);
     let cfg = &snap.servers["my.server"];
     let mgr = McpManager::new(dir.path().to_path_buf(), dir.path().to_path_buf());
     let tool = test_mcp_tool(
@@ -285,11 +282,8 @@ fn tool_metadata_matches_config_and_namespace() {
 #[tokio::test]
 async fn exec_fails_cleanly_when_manager_dropped() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg_path = write_mcp_servers(
-        &dir.path().join("mcp.toml"),
-        json!({ "srv": { "command": "python3" } }),
-    );
-    let snap = read_config_file(&cfg_path, dir.path()).unwrap();
+    let ext_dir = write_mcp_servers(dir.path(), json!({ "srv": { "command": "python3" } }));
+    let snap = read_test_snapshot(&ext_dir);
     let cfg = &snap.servers["srv"];
 
     let tool = {
@@ -662,13 +656,13 @@ async fn mcp_tool_dynamic_level_and_uncatalogued_exposure() {
     use super::super::config::{ConfigSnapshot, McpServerConfig};
 
     let dir = tempfile::tempdir().unwrap();
-    let cfg_path = write_mcp_servers(
-        &dir.path().join("mcp.toml"),
+    let ext_dir = write_mcp_servers(
+        dir.path(),
         json!({
             "srv": { "command": "/nonexistent/yomi-mcp-test-bin", "level": "safe", "exposure": "direct" }
         }),
     );
-    let snap = read_config_file(&cfg_path, dir.path()).unwrap();
+    let snap = read_test_snapshot(&ext_dir);
     let cfg: McpServerConfig = snap.servers["srv"].clone();
     let mgr = McpManager::new(dir.path().to_path_buf(), dir.path().to_path_buf());
     let tool = test_mcp_tool(&mgr, &cfg, "echo", None, &json!({}), "ns");

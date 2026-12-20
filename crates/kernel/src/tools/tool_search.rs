@@ -16,7 +16,7 @@ const MAX_TOOL_SEARCH_LIMIT: usize = 50;
 const FIRST_LINE_MAX_CHARS: usize = 160;
 
 /// Fixed description (never lists tools or namespaces, so it never drifts).
-pub const TOOL_SEARCH_DESCRIPTION: &str = "Search deferred tools (including deferred MCP tools) by keyword and load matching ones for the next model request. Loaded tools cannot be called in the same batch. Tools already declared upfront do not need searching.";
+pub const TOOL_SEARCH_DESCRIPTION: &str = "Search deferred tools by keyword and load matching ones for the next model request. Loaded tools cannot be called in the same batch. Tools already declared upfront do not need searching.";
 
 /// Assembled per-session tool registry, exposure policy and static namespace index.
 pub struct SessionToolSet {

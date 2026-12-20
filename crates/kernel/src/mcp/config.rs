@@ -1,4 +1,4 @@
-//! `mcp.toml` 读取、`${VAR}` 展开与单 server 校验。
+//! 插件包内 `mcp.toml` 解析、`${VAR}`/`${EXT_DIR}` 展开与跨包合并。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -254,61 +254,176 @@ struct RawServerConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ConfigSnapshot {
+    /// 恒为 true；包级 `enabled = false` 已折叠进各 server 的 `disabled`。
     pub enabled: bool,
     pub servers: BTreeMap<String, McpServerConfig>,
     pub config_error: Option<String>,
 }
 
-impl ConfigSnapshot {
-    pub(crate) fn error_fallback(error: String) -> Self {
-        Self {
-            enabled: false,
-            servers: BTreeMap::new(),
-            config_error: Some(error),
-        }
-    }
-}
-
-pub(crate) fn read_config_file(path: &Path, default_cwd: &Path) -> Result<ConfigSnapshot, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ConfigSnapshot {
-                enabled: true,
-                servers: BTreeMap::new(),
-                config_error: None,
-            });
-        }
+/// 解析单个包内 `mcp.toml` 文本，返回短名 server 表。文件级 TOML 错误返回 Err 文本。
+pub(crate) fn parse_mcp_toml_text(
+    text: &str,
+    ext_dir: &Path,
+    source_label: &str,
+) -> (BTreeMap<String, McpServerConfig>, Option<String>) {
+    let raw: RawMcpFile = match toml::from_str(text) {
+        Ok(raw) => raw,
         Err(e) => {
-            return Err(format!("failed to read {}: {e}", path.display()));
+            let msg = redact_secrets(
+                &format!(
+                    "invalid MCP config {source_label}: {}",
+                    sanitize_toml_error(text, &e)
+                ),
+                &[],
+            );
+            return (BTreeMap::new(), Some(msg));
         }
     };
-    let raw: RawMcpFile = toml::from_str(&text).map_err(|e| {
-        redact_secrets(
-            &format!(
-                "invalid MCP config {}: {}",
-                path.display(),
-                sanitize_toml_error(&text, &e)
-            ),
-            &[],
-        )
-    })?;
     let mut servers = BTreeMap::new();
     for (name, tv) in raw.servers {
-        let cfg = match serde_json::to_value(&tv) {
+        let mut cfg = match serde_json::to_value(&tv) {
             Ok(val) => match serde_json::from_value::<RawServerConfig>(val.clone()) {
-                Ok(raw_server) => resolve_server(&name, raw_server, default_cwd),
+                Ok(raw_server) => resolve_server(&name, raw_server, ext_dir),
                 Err(e) => placeholder_server_config(&name, &val, &e),
             },
             Err(e) => placeholder_server_config(&name, &Value::Null, &e),
         };
+        if !raw.enabled {
+            cfg.disabled = true;
+        }
         servers.insert(name, cfg);
     }
-    Ok(ConfigSnapshot {
-        enabled: raw.enabled,
-        servers,
+    (servers, None)
+}
+
+/// 扫描 `<data_dir>/extensions/*/mcp.toml` 合并快照。目录即注册表，不依赖 `ext.lock`。
+/// 单个包文件错误只跳过该包并汇总进 `config_error`，不影响其他包生效。
+pub(crate) fn read_extensions_config(extensions_dir: &Path) -> ConfigSnapshot {
+    let mut snapshot = ConfigSnapshot {
+        enabled: true,
+        servers: BTreeMap::new(),
         config_error: None,
-    })
+    };
+    let mut errors: Vec<String> = Vec::new();
+    let rd = match std::fs::read_dir(extensions_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return snapshot,
+        Err(e) => {
+            snapshot.config_error = Some(format!(
+                "read extensions dir {}: {e}",
+                extensions_dir.display()
+            ));
+            return snapshot;
+        }
+    };
+    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in rd {
+        match entry {
+            Ok(entry) => {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                match std::fs::metadata(&path) {
+                    Ok(md) if md.is_dir() => dirs.push((name, path)),
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(path = %path.display(), error = %e, "skipping unreadable extensions entry");
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("readdir entry failed: {e}")),
+        }
+    }
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (dir_name, dir_path) in dirs {
+        let label = format!("{dir_name}/{}", crate::extension::MCP_FILE_NAME);
+        let mcp_path = dir_path.join(crate::extension::MCP_FILE_NAME);
+        let md = match std::fs::metadata(&mcp_path) {
+            Ok(md) => md,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                errors.push(format!("{label}: stat failed: {e}"));
+                continue;
+            }
+        };
+        if !md.is_file() {
+            errors.push(format!("{label}: not a regular file"));
+            continue;
+        }
+        if md.len() > 1024 * 1024 {
+            errors.push(format!("{label}: exceeds 1 MiB"));
+            continue;
+        }
+        let text = match std::fs::read_to_string(&mcp_path) {
+            Ok(text) => text,
+            Err(e) => {
+                errors.push(format!("{label}: read failed: {e}"));
+                continue;
+            }
+        };
+        let ext_dir = std::fs::canonicalize(&dir_path).unwrap_or_else(|_| dir_path.clone());
+        let (parsed, file_err) = parse_mcp_toml_text(&text, &ext_dir, &label);
+        if let Some(err) = file_err {
+            errors.push(err);
+            continue;
+        }
+        if parsed.is_empty() {
+            continue;
+        }
+        let plugin_desc = read_plugin_description(&dir_path);
+        let single = parsed.len() == 1;
+        for (short_name, mut cfg) in parsed {
+            let global_name = if single {
+                dir_name.clone()
+            } else {
+                format!("{dir_name}-{short_name}")
+            };
+            if snapshot.servers.contains_key(&global_name) {
+                errors.push(format!(
+                    "duplicate MCP server name '{global_name}' from {label}"
+                ));
+                continue;
+            }
+            cfg.name.clone_from(&global_name);
+            if cfg.description.is_none() {
+                if let Some(pd) = &plugin_desc {
+                    cfg.description = Some(if single {
+                        pd.clone()
+                    } else {
+                        format!("{pd}: {short_name}")
+                    });
+                }
+            }
+            snapshot.servers.insert(global_name, cfg);
+        }
+    }
+    snapshot.config_error = if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    };
+    snapshot
+}
+
+fn read_plugin_description(dir_path: &Path) -> Option<String> {
+    let path = dir_path.join(crate::extension::MANIFEST_FILE);
+    let md = std::fs::metadata(&path).ok()?;
+    if !md.is_file() || md.len() > 1024 * 1024 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: toml::Value = toml::from_str(&raw).ok()?;
+    val.get("ext")?
+        .get("description")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 /// 单 server 字段 JSON/TOML 类型错误时的不可连接占位配置。
@@ -364,7 +479,7 @@ fn placeholder_server_config(name: &str, val: &Value, err: &serde_json::Error) -
     }
 }
 
-fn resolve_server(name: &str, raw: RawServerConfig, default_cwd: &Path) -> McpServerConfig {
+fn resolve_server(name: &str, raw: RawServerConfig, ext_dir: &Path) -> McpServerConfig {
     let mut errors = Vec::new();
     if name.trim().is_empty() {
         errors.push("server name must not be blank".to_string());
@@ -397,20 +512,28 @@ fn resolve_server(name: &str, raw: RawServerConfig, default_cwd: &Path) -> McpSe
 
     let command = raw
         .command
-        .map(|v| expand_vars(&v, &mut issues, &mut expanded));
+        .map(|v| expand_vars(&v, ext_dir, &mut issues, &mut expanded));
     let args = raw
         .args
         .iter()
-        .map(|v| expand_vars(v, &mut issues, &mut expanded))
+        .map(|v| expand_vars(v, ext_dir, &mut issues, &mut expanded))
         .collect::<Vec<_>>();
-    let url = raw.url.map(|v| expand_vars(&v, &mut issues, &mut expanded));
+    let url = raw
+        .url
+        .map(|v| expand_vars(&v, ext_dir, &mut issues, &mut expanded));
     let mut env = BTreeMap::new();
     for (k, v) in &raw.env {
-        env.insert(k.clone(), expand_vars(v, &mut issues, &mut expanded));
+        env.insert(
+            k.clone(),
+            expand_vars(v, ext_dir, &mut issues, &mut expanded),
+        );
     }
     let mut headers = BTreeMap::new();
     for (k, v) in &raw.headers {
-        headers.insert(k.clone(), expand_vars(v, &mut issues, &mut expanded));
+        headers.insert(
+            k.clone(),
+            expand_vars(v, ext_dir, &mut issues, &mut expanded),
+        );
     }
 
     match transport {
@@ -425,26 +548,15 @@ fn resolve_server(name: &str, raw: RawServerConfig, default_cwd: &Path) -> McpSe
         },
     }
 
-    if issues.bad_placeholder {
-        errors.push("invalid empty environment placeholder '${}'".to_string());
-    }
-    if !issues.missing.is_empty() {
-        let names = issues.missing.into_iter().collect::<Vec<_>>().join(", ");
-        errors.push(format!("missing environment variable(s): {names}"));
-    }
-
     let cwd = raw
         .cwd
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|raw_cwd| {
-            let p = PathBuf::from(raw_cwd);
-            let full = if p.is_absolute() {
-                p
-            } else {
-                default_cwd.join(p)
-            };
+            let expanded_cwd = expand_vars(raw_cwd, ext_dir, &mut issues, &mut expanded);
+            let p = PathBuf::from(&expanded_cwd);
+            let full = if p.is_absolute() { p } else { ext_dir.join(p) };
             match std::fs::canonicalize(&full) {
                 Ok(canon) => Some(canon),
                 Err(e) => {
@@ -453,6 +565,14 @@ fn resolve_server(name: &str, raw: RawServerConfig, default_cwd: &Path) -> McpSe
                 }
             }
         });
+
+    if issues.bad_placeholder {
+        errors.push("invalid empty environment placeholder '${}'".to_string());
+    }
+    if !issues.missing.is_empty() {
+        let names = issues.missing.into_iter().collect::<Vec<_>>().join(", ");
+        errors.push(format!("missing environment variable(s): {names}"));
+    }
 
     let exposure = match raw.exposure.as_deref() {
         None | Some("deferred") => ToolExposure::Deferred,
@@ -518,7 +638,12 @@ struct ExpandIssues {
     bad_placeholder: bool,
 }
 
-fn expand_vars(input: &str, issues: &mut ExpandIssues, expanded: &mut BTreeSet<String>) -> String {
+fn expand_vars(
+    input: &str,
+    ext_dir: &Path,
+    issues: &mut ExpandIssues,
+    expanded: &mut BTreeSet<String>,
+) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(start) = rest.find("${") {
@@ -531,6 +656,8 @@ fn expand_vars(input: &str, issues: &mut ExpandIssues, expanded: &mut BTreeSet<S
         let name = &after[..end];
         if name.is_empty() {
             issues.bad_placeholder = true;
+        } else if name == "EXT_DIR" {
+            out.push_str(&ext_dir.to_string_lossy());
         } else {
             match std::env::var(name) {
                 Ok(value) => {

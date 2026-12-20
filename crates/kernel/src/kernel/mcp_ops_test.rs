@@ -9,7 +9,7 @@ async fn kernel_local_and_remote_mcp_rpc_consistent_and_stop_cleans_processes() 
 
     use crate::mcp::test_support::{
         pid_is_running, python3_available, read_pid_file, wait_pids_gone, write_mcp_servers,
-        write_mock_script, PidGuard,
+        write_mock_script, write_plugin_mcp_text, PidGuard,
     };
     use crate::wire::ReqMethod;
 
@@ -25,7 +25,7 @@ async fn kernel_local_and_remote_mcp_rpc_consistent_and_stop_cleans_processes() 
     assert!(local_empty.config_error.is_none());
     assert_eq!(
         local_empty.path,
-        tmp.path().join("mcp.toml").display().to_string()
+        tmp.path().join("extensions").display().to_string()
     );
 
     let server = crate::server::KernelServer::with_lifecycle(Arc::clone(&kernel), None);
@@ -100,7 +100,6 @@ async fn kernel_local_and_remote_mcp_rpc_consistent_and_stop_cleans_processes() 
         let script = write_mock_script(tmp.path());
         let pid_file = tmp.path().join("kernel-mcp.pid");
         let pid_log = tmp.path().join("kernel-mcp-pids.log");
-        let toml_path = tmp.path().join("mcp.toml");
         let valid_servers = serde_json::json!({
             "mock": {
                 "command": "python3",
@@ -112,7 +111,7 @@ async fn kernel_local_and_remote_mcp_rpc_consistent_and_stop_cleans_processes() 
                 }
             }
         });
-        write_mcp_servers(&toml_path, valid_servers.clone());
+        write_mcp_servers(tmp.path(), valid_servers.clone());
 
         let reloaded = remote.mcp_reload().await.unwrap();
         assert!(reloaded.config_error.is_none());
@@ -178,13 +177,13 @@ async fn kernel_local_and_remote_mcp_rpc_consistent_and_stop_cleans_processes() 
             "expected reload + 2 temp tests + 2 reconnects to spawn >=4 processes, got {all_spawned_pids:?}"
         );
 
-        // 坏 TOML reload（方案 A）：RPC Ok + config_error，旧进程与 Ready 状态保持，秘密与源码行不外泄。
+        // 另一坏包 broken_pkg TOML reload：RPC Ok + 全局 config_error，未坏包 mock 的旧进程与 Ready 保持，秘密与源码行不外泄。
         let secret_marker = "sentinel-secret-xyz-987";
-        std::fs::write(
-            &toml_path,
-            format!("[servers.mock]\ncommand = \"python3\"\nlevel = [\"{secret_marker}\"\n"),
-        )
-        .unwrap();
+        write_plugin_mcp_text(
+            tmp.path(),
+            "broken_pkg",
+            &format!("[servers.mock]\ncommand = \"python3\"\nlevel = [\"{secret_marker}\"\n"),
+        );
         let reload_res = remote.mcp_reload().await.unwrap();
         let cfg_err = reload_res
             .config_error
@@ -221,7 +220,7 @@ async fn kernel_local_and_remote_mcp_rpc_consistent_and_stop_cleans_processes() 
         );
 
         // 恢复合法 TOML 后 reload 清除 config_error。
-        write_mcp_servers(&toml_path, valid_servers);
+        write_mcp_servers(tmp.path(), valid_servers);
         let recovered = remote.mcp_reload().await.unwrap();
         assert!(recovered.config_error.is_none());
     } else {
@@ -264,7 +263,7 @@ async fn close_tokens_terminates_mcp_process_tree_without_manager_shutdown() {
     let script = write_mock_script(tmp.path());
     let pid_file = tmp.path().join("close-tokens.pid");
     write_mcp_servers(
-        &tmp.path().join("mcp.toml"),
+        tmp.path(),
         serde_json::json!({
             "mock": {
                 "command": "python3",
@@ -329,4 +328,183 @@ async fn close_tokens_terminates_mcp_process_tree_without_manager_shutdown() {
     tokio::time::timeout(Duration::from_mins(1), kernel.stop())
         .await
         .expect("kernel.stop timed out after close_tokens");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn extension_install_and_remove_drive_plugin_mcp_lifecycle() {
+    use std::time::Duration;
+
+    use crate::mcp::test_support::{
+        find_tool, pid_is_running, python3_available, read_pid_file, wait_pids_gone,
+        write_mock_script, PidGuard,
+    };
+    use crate::tools::ToolCatalog;
+
+    if !python3_available() {
+        return;
+    }
+    let _env_lock = crate::config::env_test_lock();
+    let _dd = crate::config::EnvGuard::remove("YOMI_DATA_DIR");
+    let _ld = crate::config::EnvGuard::remove("YOMI_LOG_DIR");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let mut config = crate::config::Config {
+        data_dir: data_dir.clone(),
+        ..Default::default()
+    };
+    config.finalize();
+    let config_path = tmp.path().join("config.toml");
+    let kernel = crate::build_kernel(&config, true, Some(&config_path))
+        .await
+        .unwrap();
+    let mgr = kernel.mcp_manager.clone();
+    let mut pids = PidGuard::default();
+
+    // 单 server 插件：内层短名 inner 与插件名不同，命令用 ${EXT_DIR} 指包内脚本。
+    let pkg1 = tmp.path().join("pkg-fsdemo");
+    std::fs::create_dir_all(&pkg1).unwrap();
+    let script = write_mock_script(&pkg1);
+    let script_in_pkg = pkg1.join("mock_server.py");
+    assert_eq!(script, script_in_pkg);
+    std::fs::write(
+        pkg1.join("ext.toml"),
+        "[ext]\nname = \"fsdemo\"\nversion = \"0.1.0\"\ndescription = \"Filesystem demo plugin\"\n",
+    )
+    .unwrap();
+    let pid1_file = tmp.path().join("fsdemo.pid");
+    std::fs::write(
+        pkg1.join("mcp.toml"),
+        format!(
+            "[servers.inner]\ncommand = \"python3\"\nargs = [\"${{EXT_DIR}}/mock_server.py\"]\nstartup_timeout_secs = 10\n[servers.inner.env]\nMOCK_PID_FILE = \"{}\"\n",
+            pid1_file.display()
+        ),
+    )
+    .unwrap();
+
+    kernel
+        .extension_install(pkg1.to_string_lossy().to_string())
+        .await
+        .expect("install fsdemo plugin");
+    let summaries = mgr.server_summaries();
+    let s1 = summaries
+        .iter()
+        .find(|s| s.name == "fsdemo")
+        .expect("fsdemo server loaded");
+    assert_eq!(s1.exposure, crate::tools::ToolExposure::Deferred);
+    // mcp list 的 description 在握手返回 instructions 时优先取 instructions。
+    assert_eq!(s1.description, "Mock server instructions");
+
+    let ns = mgr
+        .static_namespaces()
+        .into_iter()
+        .find(|n| n.name == "mcp__fsdemo")
+        .expect("fsdemo namespace present");
+    assert_eq!(ns.description.as_deref(), Some("Filesystem demo plugin"));
+    let echo_tool = find_tool(&mgr, "mcp__fsdemo__echo").expect("echo tool in catalog");
+    assert_eq!(echo_tool.exposure(), crate::tools::ToolExposure::Deferred);
+
+    let out = mgr
+        .call_tool(
+            "fsdemo",
+            "echo",
+            serde_json::json!({ "text": "hello-from-plugin" }),
+            tmp.path(),
+            None,
+        )
+        .await
+        .expect("call plugin MCP tool");
+    assert!(!out.is_error, "call failed: {out:?}");
+    let (pid1, _) = read_pid_file(&pid1_file, Duration::from_secs(10)).await;
+    pids.track(pid1);
+    assert!(pid_is_running(pid1));
+
+    // 多 server 插件：一个启用 + 一个 disabled，验证 <插件>-<短名> 命名与不影响已有连接。
+    let pkg2 = tmp.path().join("pkg-multidem");
+    std::fs::create_dir_all(&pkg2).unwrap();
+    std::fs::write(
+        pkg2.join("ext.toml"),
+        "[ext]\nname = \"multidem\"\nversion = \"0.1.0\"\ndescription = \"Multi demo\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg2.join("mcp.toml"),
+        "[servers.a]\ncommand = \"/nonexistent/multidem-a-bin\"\n\n[servers.b]\ncommand = \"/nonexistent/multidem-b-bin\"\ndisabled = true\n",
+    )
+    .unwrap();
+    kernel
+        .extension_install(pkg2.to_string_lossy().to_string())
+        .await
+        .expect("install multidem plugin");
+    {
+        let list = mgr.list_result();
+        let a = list
+            .servers
+            .iter()
+            .find(|s| s.name == "multidem-a")
+            .expect("multidem-a present");
+        let b = list
+            .servers
+            .iter()
+            .find(|s| s.name == "multidem-b")
+            .expect("multidem-b present");
+        assert_eq!(b.state, crate::wire::mcp::McpServerState::Disabled);
+        assert_ne!(a.state, crate::wire::mcp::McpServerState::Disabled);
+        assert!(
+            pid_is_running(pid1),
+            "adding another plugin must not restart fsdemo"
+        );
+    }
+
+    // 非法 mcp.toml 插件：install 直接拒绝，不碰已装目录与现有连接。
+    let bad_pkg = tmp.path().join("pkg-badmcp");
+    std::fs::create_dir_all(&bad_pkg).unwrap();
+    std::fs::write(
+        bad_pkg.join("ext.toml"),
+        "[ext]\nname = \"badmcp\"\nversion = \"0.1.0\"\ndescription = \"Bad MCP\"\n",
+    )
+    .unwrap();
+    std::fs::write(bad_pkg.join("mcp.toml"), "servers = {}\n").unwrap();
+    let err = kernel
+        .extension_install(bad_pkg.to_string_lossy().to_string())
+        .await
+        .expect_err("empty servers mcp.toml must fail install");
+    assert!(err.to_string().contains("mcp.toml"), "{err}");
+    assert!(!data_dir.join("extensions/badmcp").exists());
+    assert!(pid_is_running(pid1));
+
+    // 卸载 fsdemo：server 移除、子进程回收，multidem 不受影响。
+    kernel
+        .extension_remove("fsdemo".to_string())
+        .await
+        .expect("remove fsdemo");
+    assert!(
+        wait_pids_gone(&[pid1], Duration::from_secs(10)).await,
+        "fsdemo MCP process survived uninstall"
+    );
+    let after_remove = mgr.list_result();
+    assert!(after_remove.servers.iter().all(|s| s.name != "fsdemo"));
+    assert!(after_remove.servers.iter().any(|s| s.name == "multidem-a"));
+    let after_call = mgr
+        .call_tool(
+            "fsdemo",
+            "echo",
+            serde_json::json!({ "text": "x" }),
+            tmp.path(),
+            None,
+        )
+        .await;
+    assert!(after_call.is_err() || after_call.unwrap().is_error);
+
+    // 卸载另一个插件只清理自身配置（不存在 server 连接也幂等）。
+    kernel
+        .extension_remove("multidem".to_string())
+        .await
+        .expect("remove multidem");
+    assert!(mgr.list_result().servers.is_empty());
+
+    tokio::time::timeout(Duration::from_mins(1), kernel.stop())
+        .await
+        .expect("kernel.stop timed out");
 }

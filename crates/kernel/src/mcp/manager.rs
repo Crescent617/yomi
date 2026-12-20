@@ -13,8 +13,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::config::{
-    is_active_cfg, namespace_name, read_config_file, redact_secrets, summary_text, ConfigSnapshot,
-    McpServerConfig, McpTransportKind,
+    is_active_cfg, namespace_name, read_extensions_config, redact_secrets, summary_text,
+    ConfigSnapshot, McpServerConfig, McpTransportKind,
 };
 use super::connection::{
     open_connection, resolve_pool_cwd, CatalogChangeBus, Connection, OpenConnectionArgs,
@@ -50,7 +50,7 @@ const KEY_LOCK_STRIPES: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct McpManagerConfig {
-    pub config_path: PathBuf,
+    pub extensions_dir: PathBuf,
     pub idle_scan_interval: Duration,
     pub auto_retry_delays: Vec<Duration>,
     pub connect_concurrency: usize,
@@ -61,7 +61,7 @@ pub struct McpManagerConfig {
 impl Default for McpManagerConfig {
     fn default() -> Self {
         Self {
-            config_path: PathBuf::from("mcp.toml"),
+            extensions_dir: PathBuf::from(crate::extension::DIR_NAME),
             idle_scan_interval: Duration::from_secs(30),
             auto_retry_delays: vec![Duration::from_secs(5), Duration::from_secs(30)],
             connect_concurrency: 4,
@@ -191,7 +191,7 @@ pub(crate) struct McpReloadGuard<'a> {
 }
 
 impl McpReloadGuard<'_> {
-    pub(crate) fn read_disk(&self) -> Result<ConfigSnapshot, String> {
+    pub(crate) fn read_disk(&self) -> ConfigSnapshot {
         self.mgr.read_disk_config()
     }
 
@@ -210,7 +210,7 @@ impl McpReloadGuard<'_> {
 impl std::fmt::Debug for McpManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpManager")
-            .field("config_path", &self.manager_config.config_path)
+            .field("extensions_dir", &self.manager_config.extensions_dir)
             .field("started", &self.started.load(Ordering::Acquire))
             .finish()
     }
@@ -222,7 +222,7 @@ impl McpManager {
     pub(crate) fn new(data_dir: PathBuf, default_cwd: PathBuf) -> Arc<Self> {
         Self::with_config_and_parent(
             McpManagerConfig {
-                config_path: data_dir.join("mcp.toml"),
+                extensions_dir: data_dir.join(crate::extension::DIR_NAME),
                 ..McpManagerConfig::default()
             },
             &default_cwd,
@@ -238,7 +238,7 @@ impl McpManager {
     ) -> Arc<Self> {
         Self::with_config_and_parent(
             McpManagerConfig {
-                config_path: data_dir.join("mcp.toml"),
+                extensions_dir: data_dir.join(crate::extension::DIR_NAME),
                 ..McpManagerConfig::default()
             },
             &default_cwd,
@@ -259,14 +259,7 @@ impl McpManager {
     ) -> Arc<Self> {
         let default_cwd = resolve_pool_cwd(default_cwd);
         let shutdown_token = parent.map_or_else(CancellationToken::new, |p| p.child_token());
-        let initial = match read_config_file(&manager_config.config_path, &default_cwd) {
-            Ok(snapshot) => snapshot,
-            Err(err) => {
-                let msg = redact_secrets(&err, &[]);
-                tracing::warn!(error = %msg, "initial MCP config load failed");
-                ConfigSnapshot::error_fallback(msg)
-            }
-        };
+        let initial = read_extensions_config(&manager_config.extensions_dir);
         let (shutdown_done, _) = watch::channel(false);
         Arc::new_cyclic(|weak| {
             let mut runtimes = HashMap::new();
@@ -334,9 +327,8 @@ impl McpManager {
             })
     }
 
-    /// Namespace summaries from `mcp.toml` only (never `initialize` instructions or
-    /// connection state), so the system prompt does not depend on which servers
-    /// have connected yet.
+    /// 命名空间简介只取插件静态配置（不取连接状态或 initialize instructions），
+    /// 保证 system prompt 不随连接先后漂移。
     fn static_namespaces_impl(&self) -> Vec<ToolNamespace> {
         let snapshot = self.config.read().unwrap_or_else(|e| e.into_inner());
         if !snapshot.enabled {
@@ -469,7 +461,7 @@ impl McpManager {
         };
         McpListResult {
             enabled,
-            path: self.manager_config.config_path.display().to_string(),
+            path: self.manager_config.extensions_dir.display().to_string(),
             servers: self.server_summaries(),
             config_error,
         }
@@ -608,7 +600,7 @@ impl McpManager {
             return Ok(report);
         }
 
-        // 显式诊断允许探测 disabled / 全局 enabled=false 的 server，但仍拒绝 config_error。
+        // 显式诊断允许探测 disabled（含包级 enabled=false 折叠）的 server，但仍拒绝 config_error。
         let stderr_tail = StderrTail::new(secrets.clone());
         let startup_timeout =
             Duration::from_secs(cfg.startup_timeout_secs.clamp(1, TEST_STARTUP_MAX_SECS));
@@ -706,8 +698,8 @@ impl McpManager {
         Ok(McpReloadGuard { mgr: self, guard })
     }
 
-    fn read_disk_config(&self) -> Result<ConfigSnapshot, String> {
-        read_config_file(&self.manager_config.config_path, &self.default_cwd)
+    fn read_disk_config(&self) -> ConfigSnapshot {
+        read_extensions_config(&self.manager_config.extensions_dir)
     }
 
     fn current_config_snapshot(&self) -> ConfigSnapshot {
@@ -825,16 +817,8 @@ impl McpManager {
     async fn reload_with_lock_wait(&self, wait: Duration) -> Result<McpListResult, String> {
         // 先拿 reload_lock 再读盘与写 config_error：锁超时返回 Err，绝不改动内存快照。
         let guard = self.lock_reload_inner(wait).await?;
-        match self.read_disk_config() {
-            Ok(new_snap) => self.apply_config_inner(new_snap).await,
-            Err(msg) => {
-                {
-                    let mut snap = self.config.write().unwrap_or_else(|e| e.into_inner());
-                    snap.config_error = Some(msg.clone());
-                }
-                tracing::warn!(error = %msg, "MCP config reload failed; keeping old config");
-            }
-        }
+        let new_snap = self.read_disk_config();
+        self.apply_config_inner(new_snap).await;
         drop(guard);
         Ok(self.list_result())
     }
@@ -1535,7 +1519,7 @@ impl McpManager {
             .get(server)
             .ok_or_else(|| format!("MCP server '{server}' is not configured"))?;
         if !snap.enabled {
-            return Err("MCP is disabled in mcp.toml".to_string());
+            return Err("MCP is disabled".to_string());
         }
         if cfg.disabled {
             return Err(format!("MCP server '{server}' is disabled"));

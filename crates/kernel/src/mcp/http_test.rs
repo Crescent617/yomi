@@ -460,8 +460,8 @@ async fn run_http_roundtrip(init_as_sse: bool) {
     tokio::time::timeout(Duration::from_secs(15), async {
         let server = MockHttpServer::start(init_as_sse, false).await;
         let dir = tempfile::tempdir().unwrap();
-        let cfg_path = write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+        let ext_dir = write_mcp_servers(
+            dir.path(),
             json!({
                 "remote": {
                     "type": "http",
@@ -476,7 +476,7 @@ async fn run_http_roundtrip(init_as_sse: bool) {
         );
         let mgr = McpManager::with_config(
             McpManagerConfig {
-                config_path: cfg_path,
+                extensions_dir: ext_dir.clone(),
                 auto_retry_delays: Vec::new(),
                 ..McpManagerConfig::default()
             },
@@ -603,7 +603,7 @@ async fn http_stateless_server_without_session_id() {
         let server = MockHttpServer::start(false, true).await;
         let dir = tempfile::tempdir().unwrap();
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({
                 "remote": { "url": server.clean_url(), "exposure": "direct" }
             }),
@@ -640,7 +640,7 @@ async fn http_session_expired_404_does_not_retry_tools_call() {
         let server = MockHttpServer::start(false, false).await;
         let dir = tempfile::tempdir().unwrap();
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({ "remote": { "type": "http", "url": server.clean_url() } }),
         );
         let mgr = McpManager::new(dir.path().to_path_buf(), dir.path().to_path_buf());
@@ -721,7 +721,7 @@ async fn http_unreachable_server_isolated_from_healthy_server() {
         let healthy = MockHttpServer::start(true, false).await;
         let dir = tempfile::tempdir().unwrap();
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({
                 "bad": {
                     "url": closed_url,
@@ -733,7 +733,7 @@ async fn http_unreachable_server_isolated_from_healthy_server() {
         );
         let mgr = McpManager::with_config(
             McpManagerConfig {
-                config_path: dir.path().join("mcp.toml"),
+                extensions_dir: dir.path().join("extensions"),
                 auto_retry_delays: Vec::new(),
                 ..McpManagerConfig::default()
             },
@@ -765,7 +765,7 @@ async fn http_unreachable_server_isolated_from_healthy_server() {
 
 #[test]
 fn lifecycle_for_respects_configured_protocol_version() {
-    use super::super::config::read_config_file;
+    use super::super::test_support::read_test_snapshot;
     use super::{lifecycle_for, ClientLifecycleMode, ProtocolVersion};
 
     let dir = tempfile::tempdir().unwrap();
@@ -777,12 +777,12 @@ fn lifecycle_for_respects_configured_protocol_version() {
         ("2026-07-28", ProtocolVersion::V_2026_07_28, true),
     ] {
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             serde_json::json!({
                 "srv": {"url": "https://example.com/mcp", "protocol": proto}
             }),
         );
-        let snap = read_config_file(&dir.path().join("mcp.toml"), dir.path()).unwrap();
+        let snap = read_test_snapshot(dir.path());
         let cfg = &snap.servers["srv"];
         assert_eq!(cfg.config_error, None, "protocol {proto} must be valid");
         let (mode, ver) = lifecycle_for(cfg);
@@ -806,7 +806,7 @@ async fn protocol_pin_echoes_matching_versions_and_rejects_mismatch() {
             let server = MockHttpServer::start(init_as_sse, true).await;
             let dir = tempfile::tempdir().unwrap();
             write_mcp_servers(
-                &dir.path().join("mcp.toml"),
+                dir.path(),
                 json!({
                     "srv": {
                         "url": server.clean_url(),
@@ -840,7 +840,7 @@ async fn protocol_pin_echoes_matching_versions_and_rejects_mismatch() {
         .await;
         let dir = tempfile::tempdir().unwrap();
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({
                 "srv": {
                     "url": server.clean_url(),
@@ -869,7 +869,7 @@ async fn discover_handshake_happy_path_and_mismatch() {
         let server = MockHttpServer::start(false, false).await;
         let dir = tempfile::tempdir().unwrap();
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({
                 "modern": {
                     "type": "http",
@@ -930,7 +930,7 @@ async fn discover_handshake_happy_path_and_mismatch() {
         )
         .await;
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({
                 "modern_bad": {
                     "type": "http",
@@ -1313,7 +1313,7 @@ async fn http_inflight_call_abort_aborts_post_and_server_recovers() {
         .await;
         let dir = tempfile::tempdir().unwrap();
         write_mcp_servers(
-            &dir.path().join("mcp.toml"),
+            dir.path(),
             json!({
                 "remote": {
                     "type": "http",

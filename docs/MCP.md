@@ -4,19 +4,20 @@ yomi 内置模型上下文协议（Model Context Protocol，MCP）客户端，�
 
 ## 配置文件
 
-MCP 只读用户级 TOML 文件 `<data_dir>/mcp.toml`（默认 `~/.yomi/mcp.toml`）。`data_dir` 优先级：`YOMI_DATA_DIR` 环境变量 > `config.toml` 的 `data_dir` > 默认 `~/.yomi`（支持 `~` 展开）。文件支持注释，未知键忽略；不读项目目录下的 `mcp.toml`（避免打开不可信仓库即执行本地命令），不监听文件变化。
+MCP server 只由插件目录里的 `<data_dir>/extensions/<目录名>/mcp.toml` 声明（默认 `~/.yomi/extensions/<目录名>/mcp.toml`），不读全局 `<data_dir>/mcp.toml`。`data_dir` 优先级：`YOMI_DATA_DIR` 环境变量 > `config.toml` 的 `data_dir` > 默认 `~/.yomi`（支持 `~` 展开）。文件支持注释，未知键忽略；不读项目目录下的配置，不监听文件变化。
 
-- 顶层 `enabled`（默认 `true`）是总开关，`false` 时全部 server 不预连、不懒连、不暴露，热更时关闭连接并清理目录。文件不存在按 `enabled = true`、0 个 server 处理；删除文件后热更清空全部 server。
-- server 写在 `[servers.<name>]` 下（`<name>` 为 server 名），接受顶层别名 `mcp_servers`、`mcpServers`。
-- `${VAR}` 支持 `"${VAR}"` 与 `"prefix-${VAR}-suffix"`，作用于 `command`、`args`、`env` 值、`url`、`headers` 值（不含 `cwd`、`description`）。不支持默认值语法；`${}` 空名报错，未闭合 `${` 按字面量保留；缺失变量记 `config_error`。变量取自 daemon 进程环境；`config.toml` 的 `[env]` 启动时注入，属重启生效字段，改后须 `yomi daemon restart`。
+- 目录即注册表：扫 `extensions/` 下非 `.` 开头的目录（允许指向目录的 symlink；非目录项与破损 symlink 跳过（不进 `config_error`；不可 stat 项记告警日志），不查 `ext.lock`，手放目录同样生效），只读其中的常规文件 `mcp.toml`（≤1 MiB，超限或非普通文件按该包文件错误处理，避免阻塞扫描）；无 `mcp.toml` 或 `servers` 为空的包跳过。`extensions/` 不存在按 0 个 server 处理；删掉某包的 `mcp.toml` 或目录后热更即移除对应 server。
+- server 写在 `[servers.<短名>]` 下（接受顶层别名 `mcp_servers`、`mcpServers`）。**全局 server 名**：包内仅 1 个 server 时为 `<目录名>`（忽略短名）；≥2 个时为 `<目录名>-<短名>`。`McpServerConfig.name` 与合并表键均为全局 server 名，目录名建议 `[a-z][a-z0-9-]`。不同包算出相同全局名时按目录名序后扫描到的跳过，并记一条全局 `config_error`。
+- 包级 `enabled`（默认 `true`）为 `false` 时该包所有 server 转为 `disabled = true`；合并快照的 `enabled` 恒为 `true`（`mcp list` 的 `enabled` 与 `path` 分别恒为 `true` 与 `<data_dir>/extensions` 路径）。
+- `${VAR}` 与 `${EXT_DIR}` 支持 `"${VAR}"` 与 `"prefix-${VAR}-suffix"`，作用于 `command`、`args`、`env` 值、`url`、`headers` 值与 `cwd`（不含 `description`）。`${EXT_DIR}` 展开为 canonicalize 后的插件目录绝对路径，不查环境变量、不计入缺失变量与脱敏集。`${VAR}` 不支持默认值语法；`${}` 空名报错，未闭合 `${` 按字面量保留；缺失变量展开为空串并记该台 `config_error`。变量取自 daemon 进程环境；`config.toml` 的 `[env]` 启动时注入，属重启生效字段，改后须 `yomi daemon restart`。
 
 ### 传输与启动字段
 
 下列字段的类型或取值不合法时，除另述外均记该 server 的 `config_error`。
 
 - `type`：`"stdio"` 或 `"http"`（别名 `"streamable_http"`、`"streamable-http"`）；省略时按 `command`/`url` 推断（`command` 优先，两者都有按 `stdio`）。
-- `command`（stdio 必填）：可执行文件或命令名，不经 shell，空白视为缺失。`args`（默认 `[]`）：参数数组。`env`（默认 `{}`）：子进程额外环境表，可用 `[servers.<name>.env]` 子表。
-- `cwd`（可选）：stdio 工作目录。显式配置时相对路径相对 `<data_dir>/workspace` 解析（绝对路径直接用）并规范化（解析符号链接与 `.`/`..`），目录不存在或不可规范化记 `config_error`；成功后所有会话与预连共用该目录建池。未配置时按工作目录分池：会话调用用会话工作目录，预连（启动与 reload）、`reconnect` 与 `mcp test` 用 `<data_dir>/workspace` 默认池（非默认目录会话可能另建进程，默认池按 `idle_timeout_secs` 闲置回收）。启动子进程前目标目录不存在或不是目录时直接报错、不启动进程、不回退到 daemon 当前目录。
+- `command`（stdio 必填）：可执行文件或命令名，不经 shell，空白视为缺失，不做 `./` 隐式改写（包内程序用 `${EXT_DIR}` 写全路径）。`args`（默认 `[]`）：参数数组。`env`（默认 `{}`）：子进程额外环境表，可用 `[servers.<name>.env]` 子表。
+- `cwd`（可选）：stdio 工作目录。显式配置时支持 `${VAR}`/`${EXT_DIR}`，相对路径相对插件目录解析（绝对路径直接用）并规范化（解析符号链接与 `.`/`..`），目录不存在或不可规范化记 `config_error`；成功后所有会话与预连共用该目录建池。未配置时按工作目录分池：会话调用用会话工作目录，预连（启动与 reload）、`reconnect` 与 `mcp test` 用 `<data_dir>/workspace` 默认池（非默认目录会话可能另建进程，默认池按 `idle_timeout_secs` 闲置回收）。启动子进程前目标目录不存在或不是目录时直接报错、不启动进程、不回退到 daemon 当前目录。
 - `url`（http 必填）：须以 `http://` 或 `https://` 开头。`headers`（默认 `{}`）：HTTP 请求头表，值支持 `${VAR}`，全部标记敏感以防进入普通调试输出。
 
 ### 暴露、权限与超时字段
@@ -25,38 +26,44 @@ MCP 只读用户级 TOML 文件 `<data_dir>/mcp.toml`（默认 `~/.yomi/mcp.toml
 - `startup_timeout_secs`（默认 `30`，钳 `1..=120`）：池内握手与首次 `tools/list` 总预算秒数（`mcp test` 另钳 `1..=45` 秒并加余量）。`call_timeout_secs`（默认 `60`，最小 `1`）：`tools/call` 无进展超时，进度通知重置计时；`tools/list` 单页超时取其 `1..=30` 秒值。`total_timeout_secs`（默认 `max(call_timeout_secs×4, 300)`，最小 `1`）：`tools/call` 总时长上限，续期不超此值。
 - `idle_timeout_secs`（默认 `600`，`0` 不回收）：仅回收空闲 stdio 连接，有在途调用或拉 `tools/list` 不回收；HTTP 为复用会话与流式响应不做空闲回收。
 - `protocol`（默认 `"2025-11-25"`）：`"2025-11-25"`、`"2025-06-18"`、`"2025-03-26"`、`"2024-11-05"` 走 `initialize`，`"2026-07-28"` 走 `server/discover`（Discover 流程）；握手钉住该版本，服务端回不同版本则握手失败。
-- `description`（可选）：静态简介，取首个非空行（先 trim），未配置或全空白用 `MCP tools from server <server 名>`。写入 system prompt 的 `# Deferred tool namespaces` 段时折叠连续空白为单空格，单条截断到 250 字节内（含 `...`，中文约 82 字）；整段含标记与省略行严格不超过 4096 字节（放不下后续条目时以 `- ...` 省略行收尾；连 `- ...` 也放不下时直接省略该行，不截出半截条目）。
+- `description`（可选）：静态简介，取首个非空行（先 trim）。未配置或全空白时依次回退：同目录 `ext.toml` 的 `ext.description`（单 server 直接用；多 server 用 `<插件 description>: <短名>`）→ `MCP tools from server <全局 server 名>`。system prompt 的 `# Deferred tool namespaces` 段与未连接时的 `namespace_desc` 只用静态简介；`yomi mcp list` 的 `description` 字段在连接握手返回非空 `instructions` 时优先取 `instructions` 摘要（`namespace_desc_for` 同一优先级规则）。写入 `# Deferred tool namespaces` 段时折叠连续空白为单空格，单条截断到 250 字节内（含 `...`，中文约 82 字）；整段含标记与省略行严格不超过 4096 字节（放不下后续条目时以 `- ...` 省略行收尾；连 `- ...` 也放不下时直接省略该行，不截出半截条目）。
 
 ### 配置错误的两种粒度
 
-- 单台 `config_error`：字段类型或取值错误、空白 server 名（去首尾空白后为空）、`${VAR}` 展开失败、显式 `cwd` 不存在等。错误显示在 `yomi mcp list` 的 `error` 字段（同时 `disabled` 时也显示，`state` 为 `disabled`）；该 server 不预连、不懒连、不被 `reconnect` 或 reload 激活，不进目录、搜索与静态命名空间，`mcp test` 拒绝为其建连。其余 server 正常生效，两条 reload 退出码不受影响。
-- 整文件失败：读取失败（文件不存在除外）或 TOML 解析失败（如语法错、`servers` 非表）时不应用半份配置；错误只含脱敏类别与行列号，不含源码行或字段原值。旧配置是否保留取决于 reload 入口（见下节）。
+- 单台 `config_error`：字段类型或取值错误、短名全空白（`server name must not be blank`）、stdio 缺非空 `command`、http `url` 非 `http(s)://` 开头、`${}`/`${VAR}` 展开失败、显式 `cwd` 不存在或不可规范化等。错误显示在 `yomi mcp list` 的 `error` 字段（同时 `disabled` 时也显示，`state` 为 `disabled`）；该 server 不预连、不懒连、不被 `reconnect` 或 reload 激活，不进目录、搜索与静态命名空间，`mcp test` 拒绝为其建连。其余 server 正常生效，`yomi mcp reload` 退出码仍为 0。
+- 单包文件失败：读取失败（`NotFound` 除外）或 TOML 解析失败（含顶层结构类型错）时跳过该包全部 server，不应用该包半份配置；错误只含 `<目录名>/mcp.toml`、脱敏类别与行列号，不含源码行或字段原值。错误汇入合并快照的全局 `config_error`（多包错误以 `; ` 连接），其他正常包照常热更生效；下一次无错误的热更自动清除全局 `config_error`。`extensions/` 根目录读取失败（`NotFound` 除外）同样只记全局 `config_error` 并给出空 `servers`（热更按空快照 diff）。
 
-## 热加载入口与语义
+## 热加载入口与生命周期
 
-两条入口共用 diff 规则：未变激活 server 保留连接（stdio 含 PID）与代际；新增或变更的激活 server 关闭其跨工作目录池的旧连接并并发预连（变更 server 在下次成功拉取前保留旧目录供懒连）；移除、`disabled`、`config_error` 或全局 `enabled = false` 的 server 关闭连接并移除运行项与目录。旧配置在途连接入池前复核配置与代际，过期连接关闭、不入池、不覆盖新配置。热更预连批预算 90 秒、并发度默认 4；未连上的记告警，不影响其他 server 或已提交快照，状态与原因见 `yomi mcp list` 的 `state`/`error`（连接失败且无活连接为 `error`）。
+热更入口共用 diff 规则：未变激活 server 保留连接（stdio 含 PID）与代际；新增或变更的激活 server 关闭其跨工作目录池的旧连接并并发预连（变更 server 在下次成功拉取前保留旧目录供懒连）；移除、`disabled` 或 `config_error` 的 server 关闭连接并移除运行项与目录。旧配置在途连接入池前复核配置与代际，过期连接关闭、不入池、不覆盖新配置。热更预连批预算 90 秒、并发度默认 4；未连上的记告警，不影响其他 server 或已提交快照，状态与原因见 `yomi mcp list` 的 `state`/`error`（连接失败且无活连接为 `error`）。
+
+### 安装与卸载联动
+
+- `yomi extension install` 预校验包内 `mcp.toml`（纯 TOML 检查，不受 `mcp` feature 影响）：存在时须解析为常规文件（破损 symlink 或目录拒绝）、≤1 MiB、合法 TOML，`servers`/`mcp_servers`/`mcpServers` 三键恰好出现其一且值为非空表（每项值为表）、顶层 `enabled` 若写须为 bool，否则拒绝安装、不改动目标槽位目录与现有 MCP 连接。字段级错误不在 install 硬拒，留给运行时记该台 `config_error`。
+- `yomi extension install` 与 `yomi extension remove` 拿到 `Ok(report)` 后自动调用 MCP reload（`#[cfg(feature = "mcp")]`）：reload 失败仅记 `tracing::warn!`，不回滚包安装结果。注意 install 若在复制换目录之后于挂载/init/cron 阶段返回 `Err`，属于失败分支不触发自动 reload，修好重跑 `install` 或手动 `yomi mcp reload` 收敛。复用上述 diff：未变 server 不断连（PID 不变），移除的 server 关闭连接并回收 stdio 进程树。
+- 不经 install 直接手放/手改 `<data_dir>/extensions/<目录名>/` 后，须执行 `yomi mcp reload` 或 `yomi daemon reload` 生效（运行期无文件监听）。
 
 ### `yomi daemon reload`
 
-`yomi daemon reload`（RPC `Reload`）同时热更两份配置：
+`yomi daemon reload`（RPC `Reload`）重读 `config.toml` 并同时热更插件 MCP：
 
 1. 先拿 `config.toml` 热更锁（上限 30 秒）；超时直接报错非零退出，不改状态、不记 `last_error`。
-2. 锁内读盘解析 `config.toml`，校验仅重启字段与通道约束（含启动无通道却新增）；失败不改内存并记 `last_error`。
-3. 再拿 MCP 热更锁（上限 30 秒），持锁读盘解析 `mcp.toml` 并与内存快照比较：超时或读取/解析失败都拒绝整个热更、两快照均不变；无差异立即放 MCP 锁，有差异持锁往下走。
+2. 锁内读盘解析 `config.toml`，校验仅重启字段与通道约束（含启动无通道却新增）；失败不改内存并记 `last_error`（整次拒绝，不进入 MCP 热更）。
+3. 再拿 MCP 热更锁（上限 30 秒），持锁扫描 `extensions/*/mcp.toml` 生成合并快照并与内存快照比较：等锁超时拒绝整个热更（两快照均不变）；扫描所得全局 `config_error` 不阻塞流程，照常参与 diff（坏包旧 server 关闭，正常包应用）；与当前快照无差异立即放 MCP 锁，有差异持锁往下走。
 4. 派生配置快照；通道有变化时做实例收敛，失败按旧配置回滚（回滚也失败则提示运行态可能不一致、建议重启）。
 5. 全部通过后提交 `config.toml` 快照（如有变化）并应用 MCP 变更，随后放锁。
 
-第 2 至 5 步失败时两内存快照不动、旧连接保留、非零退出并写 stderr；原因以裸文本（不加 `Configuration error:` 前缀）记内存 `last_error`（`yomi daemon config` 查看，不写 `config.toml` 文件）。单台 `config_error` 不阻塞整体热更。
+第 2、4、5 步失败时两内存快照不动、旧连接保留、非零退出并写 stderr；原因以裸文本（不加 `Configuration error:` 前缀）记内存 `last_error`（`yomi daemon config` 查看，不写 `config.toml` 文件）。单包或单台 `config_error` 不阻塞整体热更，也不使 `daemon reload` 非零退出（通过 `yomi mcp list` 查看）。
 
-输出：无变化返回 `changed: false`、不动连接并输出 `Config unchanged; nothing to reload`；`applied` 含 `"mcp"` 输出 `MCP config reloaded (mcp.toml)`；含非 `"mcp"` 段另输出 `Config reloaded` 与 `applied: <非 MCP 段列表>`（两份都改则两组都打印；`applied` 为空且非 `changed: false` 时打印 `Config unchanged`）。
+输出：无变化返回 `changed: false`、不动连接并输出 `Config unchanged; nothing to reload`；`applied` 含 `"mcp"` 输出 `MCP reloaded`；含非 `"mcp"` 段另输出 `Config reloaded` 与 `applied: <非 MCP 段列表>`（两份都改则两组都打印；`applied` 为空且非 `changed: false` 时打印 `Config unchanged`）。
 
 ### `yomi mcp reload`
 
-`yomi mcp reload`（`mcp_reload` RPC）只重读 `mcp.toml`，不拿 `config.toml` 锁：
+`yomi mcp reload`（`mcp_reload` RPC）只重扫插件 `mcp.toml`，不拿 `config.toml` 锁：
 
-- 先拿 MCP 热更锁（上限 30 秒）；超时返回 RPC 错误，CLI 非零退出、stdout 无输出，内存已有 `config_error` 不改写。
-- 锁内读取或 TOML 解析失败时，写内存全局 `config_error` 并返回正常列表（RPC `Ok`）：原有 `servers`、`enabled`、各 server 配置、进程与连接全部保留并继续服务。CLI 先打印该结果（`--json` 为合法 JSON，否则文本列表）再非零退出并写 stderr 原因；下一次任一入口成功热更清除该 `config_error`。
-- 解析成功但个别 server 有 `config_error` 时隔离该台、应用其余，返回 `Ok` 列表（顶层 `config_error` 为空，退出码 0）。
+- 先拿 MCP 热更锁（上限 30 秒）；超时返回 RPC 错误，CLI 非零退出、stdout 无输出，内存不改写。
+- 锁内读盘生成合并快照并总是执行 `apply_config_inner` diff：正常包与未变 server 照常生效或保留连接，坏包旧 server 被关闭，合并后的全局 `config_error` 写入内存并随正常列表返回（RPC `Ok`）。若结果 `config_error` 非空，CLI 先打印该结果（`--json` 为合法 JSON，否则文本列表）再非零退出并写 stderr；下一次无错误热更清除该 `config_error`。
+- 单台 `config_error` 隔离该台、应用其余，且顶层 `config_error` 为空，CLI 退出码 0。
 - RPC 错误只来自等锁超时、`mcp` feature 关闭、daemon 未运行或传输失败。`--json` 与 stdout 规则见「CLI 与 RPC」。
 
 ## 配置示例
@@ -64,17 +71,15 @@ MCP 只读用户级 TOML 文件 `<data_dir>/mcp.toml`（默认 `~/.yomi/mcp.toml
 ### stdio
 
 ```toml
-# ~/.yomi/mcp.toml
-enabled = true
-
-[servers.files]
+# ~/.yomi/extensions/files/mcp.toml（单 server，全局 server 名为目录名 files）
+[servers.inner]
 type = "stdio"
 command = "npx"
-args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/allowed-dir"]
+args = ["-y", "@modelcontextprotocol/server-filesystem", "${EXT_DIR}/data"]
 exposure = "deferred"
 level = "caution"
 
-[servers.files.env]
+[servers.inner.env]
 # 支持 ${VAR} 引用 daemon 环境变量，避免明文写密钥
 EXAMPLE_TOKEN = "${EXAMPLE_MCP_TOKEN}"
 ```
@@ -82,7 +87,8 @@ EXAMPLE_TOKEN = "${EXAMPLE_MCP_TOKEN}"
 ### Streamable HTTP
 
 ```toml
-[servers.remote_docs]
+# ~/.yomi/extensions/remote-docs/mcp.toml（单 server，全局 server 名为 remote-docs）
+[servers.http]
 type = "http"
 url = "https://mcp.example.com/mcp?tenant=demo"
 headers = { Authorization = "Bearer ${EXAMPLE_MCP_TOKEN}" }
@@ -98,9 +104,9 @@ Windows 注意：`command` 不经 shell 且按 `.exe` 解析，`npx` 这类 `.cm
 
 ## 工具命名与暴露方式
 
-工具名形如 `<命名空间>__<工具段>`，以 `命名空间 + "__"` 开头。下文短哈希均为 blake3 十六进制摘要的前 8 位：server 哈希输入为原 server 名，工具哈希输入为原 server 名、一个 NUL 字节（`0x00`）与原工具名依次拼接的字节。`yomi mcp list` 的 `namespace` 与 prompt 命名空间同名。
+工具名形如 `<命名空间>__<工具段>`，以 `命名空间 + "__"` 开头。下文短哈希均为 blake3 十六进制摘要的前 8 位：server 哈希输入为全局 server 名，工具哈希输入为全局 server 名、一个 NUL 字节（`0x00`）与原工具名依次拼接的字节。`yomi mcp list` 的 `namespace` 与 prompt 命名空间同名。
 
-- 命名空间：server 段把非 ASCII 字母数字（`A-Za-z0-9`）、非 `_`、非 `-` 字符替换为 `_`。结果与原 server 名一致、非空、不含 `__` 且不超过 32 字节时为 `mcp__<清洗段>`；否则为 `mcp__<清洗段前 32 字节>_<server 哈希>`（清洗段为空时取 `_`），避免不同 server 名清洗后拼名碰撞（如 `my.server` 与 `my_server`）。
+- 命名空间：server 段把非 ASCII 字母数字（`A-Za-z0-9`）、非 `_`、非 `-` 字符替换为 `_`。结果与全局 server 名一致、非空、不含 `__` 且不超过 32 字节时为 `mcp__<清洗段>`；否则为 `mcp__<清洗段前 32 字节>_<server 哈希>`（清洗段为空时取 `_`），避免不同 server 名清洗后拼名碰撞（如 `my.server` 与 `my_server`）。
 - 工具名：工具段同规则清洗。与原工具名一致、非空、不含 `__` 且与命名空间拼接后不超 64 字节时为 `<命名空间>__<清洗工具段>`；否则为 `<命名空间>__<截断的清洗工具段>_<工具哈希>`（清洗段为空时取 `_`，否则按剩余预算截断）。工具名全为 ASCII、总长不超过 64 字节。例如 server `files` 的工具 `read` 为 `mcp__files__read`，命名空间 `mcp__files`。`agent.defer_tools` 与 `tool_blocklist` 匹配完整工具名。
 
 | `exposure` | 首轮声明 | 可被 `tool_search` 搜到并激活 | 行为 |
@@ -109,7 +115,7 @@ Windows 注意：`command` 不经 shell 且按 `.exe` 解析，`npx` 这类 `.cm
 | `direct` | 是（目录可用后） | 不需要 | 目录可用后进声明列表，无需搜索 |
 | `hidden` | 否 | 否 | 不声明，也不允许执行 |
 
-下文「延迟开启」指 `agent.defer_tools` 非空或存在生效的 `deferred` MCP server（全局 `enabled`、非 `disabled`、无 `config_error` 且 `exposure = "deferred"`）。
+下文「延迟开启」指 `agent.defer_tools` 非空或存在生效的 `deferred` MCP server（非 `disabled`、无 `config_error` 且 `exposure = "deferred"`）。
 
 - 热更与旧会话：会话工具表只增同步、不替换同名已注册工具定义（保留原 schema 快照）；新工具与改为 `deferred` 的 MCP 工具在下一轮请求前补进老会话表。`level` 与 `exposure` 每次声明和执行前现读当前配置：改严 `level`、改 `hidden`、`disabled`、删除 server 或工具从对外目录撤回后，老会话下一轮停止声明、搜索与执行（句柄留在表里也按 `hidden` 处理；发送前还复查激活与撤回状态，目录规则见「连接池、重连、取消与协议细节」）。
 - `tool_search` 自身属性与参数：权限 `level` 为 `safe`（任何 `auto_approve` 阈值下免审批），`exposure` 恒为 `direct`，不被 `agent.defer_tools`（含 `["*"]`）延迟。`query` 去首尾空白为空报 `query must not be empty`；`limit` 省略或 `null` 默认 8，正整数 `n` 取 `min(n, 50)`，其他值（`0`、负数、浮点、字符串等）报 `limit must be a positive integer`。
@@ -133,6 +139,7 @@ Windows 注意：`command` 不经 shell 且按 `.exe` 解析，`npx` 这类 `.cm
 - 线上声明格式由 `models[].tool_support`（默认 `"auto"`）决定。请求使用顶层全量 `tools` 时（`"none"`、`"auto"` 未开启延迟或未命中白名单，或 `"system_tools"`/`"tool_search"` 当次无增量内容），激活工具作为普通函数定义进入下一轮顶层 `tools`，任何支持函数调用的模型都能用。中途连上的 `direct` 工具下一轮进入声明与基础工具集（当轮列表变化影响前缀缓存，要求缓存稳定优先 `deferred`）；已激活工具退出当前声明集（非加性收缩）时，增量模式当次首发前直接按顶层全量 `tools` 构建（不多付往返，不发增量项、占位工具或增量请求头，详见 `docs/CONFIG.md`）。
 - `"auto"` 只在延迟开启时按已验证的 provider、域名与 `model_id` 白名单选择增量格式（白名单见 `docs/CONFIG.md`），未开启延迟或未命中白名单用顶层全量 `tools`，因此未配延迟工具的用户请求格式不因 `"auto"` 改变。有效模式按 `Agent` 实例创建时的延迟开启状态固定（`btw` 每次求值），避免中途切换声明位置。增量遇响应头 HTTP 400 自动用顶层全量 `tools` 重发一次，仅重发 2xx 记入进程内共享缓存（跨请求、会话、子代理与旁问共享，daemon 重启清空）。HTTP 200 不代表遵循增量：DeepSeek 对 `system_tools` 返回 200 但忽略增量、400 降级不触发，故 `"auto"` 不为 DeepSeek 或非 Kimi 官方域名开启 `system_tools`。
 - 纯文本模型不能调工具；工具调用弱、不主动搜索的模型建议把常用 server 设 `exposure = "direct"`（或缩小 `agent.defer_tools`），其余保持 `deferred`。
+- 小工具池的取舍：工具少、schema 小时，deferred 的搜索往返可能使短任务的累计 token 与耗时高于 direct（首轮省的 schema token 抵不过额外请求的前缀重发）。此类插件在意短任务总开销可设 `exposure = "direct"`；工具多、schema 大或多轮会话保持 `deferred`。
 
 ## 权限、钩子与工具结果
 
@@ -168,19 +175,23 @@ Windows 注意：`command` 不经 shell 且按 `.exe` 解析，`npx` 这类 `.cm
 
 | 命令 | 作用 | 退出码（除注明外 RPC 错误非零） |
 |---|---|---|
-| `yomi mcp list [--json]` | 配置路径、`enabled`、全局与单台错误、状态、命名空间、工具数、跳过工具数等 | 0（含单台或全局 `config_error`） |
+| `yomi mcp add <name> [--description <文本>] [--env K=V]... -- <cmd> [args...]` 或 `--url <URL>` | 本地生成含 `ext.toml` 与 `mcp.toml`（`[servers.main]`）的临时包并调 `extension install` 安装（不经 MCP RPC，但要求 daemon 在跑）；server 名即 `<name>` | 安装成功 0；参数非法或安装失败非零 |
+| `yomi mcp list [--json]` | `extensions` 目录路径、`enabled`（恒 `true`）、全局与单台错误、状态、命名空间、`description`（握手 `instructions` 摘要优先，否则静态简介）、工具数、跳过工具数等 | 0（含单台或全局 `config_error`） |
 | `yomi mcp test <name> [--json]` | 临时连接探测后关闭（不动池内连接），输出工具、版本、耗时、错误与 stderr 尾 | 拿到报告 `ok=false`（含 `config_error`）先打印报告再非零；server 不存在直接非零 |
 | `yomi mcp reconnect <name>` | 关闭该 server 连接按内存配置重建，打印文本列表 | 成功 0；空白名、不存在、停用、`config_error`、连接失败、180 秒超时非零 |
 | `yomi mcp reconnect --all` | 有界并发重连启用且无 `config_error` 的 server（与名字互斥，无名须加 `--all`） | 拿到锁后尽力完成退出 0（单台失败/180 秒批超时记告警并在 `state`/`error` 体现）；等锁超时非零 |
-| `yomi mcp reload [--json]` | 重读 `mcp.toml` 热更并打印列表 | 0（含单台隔离错）；整文件读取/TOML 失败先打印含全局 `config_error` 结果再非零 |
+| `yomi mcp reload [--json]` | 重扫插件 `mcp.toml` 热更并打印列表 | 0（含单台隔离错）；有全局 `config_error`（坏包等）先打印结果再非零 |
+
+- `mcp add` 参数：`<name>` 须匹配 `[a-z][a-z0-9-]` 且 ≤32 字符；`--url`（须 `http(s)://` 开头）与 `-- <cmd>`（首元素非空白）恰好二选一；`--env KEY=VALUE` 可重复、仅限 stdio；`--description` 非空白。生成的包版本为 `0.1.0`，`ext.description` 取 `--description`（缺省 `MCP server <name>`），server 未写 `exposure`/`level` 走默认 `"deferred"`/`"caution"`。卸载用 `yomi extension remove <name>`。
 
 - JSON 字段：`mcp list --json` 顶层为 `enabled`、`path`、`servers`、`config_error`；`servers` 每项含 `name`、`namespace`、`description`、`exposure`、`level`、`state`、`tool_count`、`skipped_tool_count`、`error`、`transport` 等（单台 `config_error` 在 `error`，不含工具声明数组）。`mcp test --json` 含 `ok`、`server_name`、`protocol_version`、`latency_ms`、`tool_count`、`tools`、`skipped_tools`、`error`、`stderr_tail` 等（`tools` 项含 `name`/`tool_name`/`description`）。
-- 边界：`mcp test` 拒绝为 `config_error` server 建连（给 `ok=false` 报告），但允许探测 `disabled = true` 或全局 `enabled = false`（纳入停机跟踪）；运行期预连、懒连与调用严格拦截 `disabled`。`reconnect` 空白名由后端拒绝（CLI 不单独预检，`" "` 也非零且不触发全量）；不带名不加 `--all` 参数解析报错非零。
+- 边界：`mcp test` 拒绝为 `config_error` server 建连（给 `ok=false` 报告），但允许探测 `disabled = true`（含包级 `enabled = false` 转成的 `disabled`，纳入停机跟踪）；运行期预连、懒连与调用严格拦截 `disabled`。`reconnect` 空白名由后端拒绝（CLI 不单独预检，`" "` 也非零且不触发全量）；不带名不加 `--all` 参数解析报错非零。
 - 超时预算：客户端 RPC 超时均大于服务端最坏耗时之和，正常等待不会先被客户端超时打断；超时后 daemon 后台可能仍在收尾，重试前先 `yomi mcp list`。预算构成（服务端最坏约值，客户端预算）：
   - `mcp test`：约 108 秒（建连上限 55 秒含握手钳 `1..=45` 秒与 10 秒余量，拉目录 30 秒，关闭约 23 秒为 15+8 秒），客户端 120 秒。
   - `mcp reload`：约 143 秒（等锁 30 + 关闭约 23 + 预连批 90 秒），客户端 300 秒。
   - `yomi mcp reconnect`（含 `--all`）：约 210 秒（等锁 30 + 批次 180 秒，批次内已含关闭），客户端 300 秒。
   - `yomi daemon reload`：服务端合计约 293 秒（配置锁 30 + 通道应用/回滚各 60 + MCP 热更约 143 秒），客户端 360 秒。
+  - `extension install` / `extension remove`（含 `yomi mcp add` 内嵌的 install）：单次服务端最坏约 443 秒（clone 180 + init 120 + MCP reload 约 143，remove 无 clone/init 更短），另加 60 秒本地 IO 余量预算，客户端统一 600 秒（编译期断言客户端预算大于无 `mcp` feature 与有 `mcp` feature 两种预算）。若前面已有其他慢 install 持有注册表锁排队，总等待仍可能超时，重试或查 `yomi extension list` 确认前先看 `yomi mcp list`。
 
 - RPC 与 feature：`mcp_list`、`mcp_test`、`mcp_reconnect`、`mcp_reload` 为增量方法，协议版本不变。`mcp` 是 `kernel` crate 的 Cargo feature（默认开；`cli` crate 无 `[features]` 段，`cargo build -p cli --no-default-features` 不会关闭它）。关闭该 feature 编译后 4 个方法仍保留并返回 `mcp feature disabled` 配置错误，CLI 非零退出且无 stdout 成功结果。
 
@@ -191,4 +202,4 @@ Windows 注意：`command` 不经 shell 且按 `.exe` 解析，`npx` 这类 `.cm
 - `sampling`（server 请求模型）与 `elicitation`（server 索要输入）。
 - MCP `tasks` 长任务（返回 `tasks`/`elicitation`/`sampling` 结果时报不支持错误）。
 - 旧版 HTTP+SSE 传输（SSE 仅作 Streamable HTTP 响应流正常使用）。
-- 项目级 MCP 配置（只读用户级 `<data_dir>/mcp.toml`）与 GUI 配置面板。
+- 项目级 MCP 配置、独立全局 `<data_dir>/mcp.toml` 与 GUI 配置面板。

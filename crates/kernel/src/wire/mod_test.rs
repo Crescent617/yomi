@@ -321,7 +321,7 @@ fn mcp_dto_round_trip_uses_snake_case() {
 
     let list = McpListResult {
         enabled: true,
-        path: "/tmp/mcp.toml".to_string(),
+        path: "/tmp/extensions".to_string(),
         servers: vec![McpServerSummary {
             name: "fs".to_string(),
             namespace: "mcp__fs".to_string(),

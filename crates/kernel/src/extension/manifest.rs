@@ -198,7 +198,54 @@ impl ExtManifest {
                 )));
             }
         }
+        validate_package_mcp(pkg_dir)?;
         Ok(())
+    }
+}
+
+/// 包内可选 `mcp.toml` 的装前预校验：文件合法且声明非空 server 表。
+fn validate_package_mcp(pkg_dir: &Path) -> Result<(), ExtError> {
+    use super::MCP_FILE_NAME;
+    let path = pkg_dir.join(MCP_FILE_NAME);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(ExtError::Invalid(format!("stat {MCP_FILE_NAME}: {e}"))),
+    }
+    let md = std::fs::metadata(&path)
+        .map_err(|e| ExtError::Invalid(format!("{MCP_FILE_NAME}: stat failed: {e}")))?;
+    if !md.is_file() {
+        return Err(ExtError::Invalid(format!(
+            "{MCP_FILE_NAME} is not a regular file"
+        )));
+    }
+    if md.len() > 1024 * 1024 {
+        return Err(ExtError::Invalid(format!("{MCP_FILE_NAME} exceeds 1 MiB")));
+    }
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| ExtError::Invalid(format!("read {MCP_FILE_NAME}: {e}")))?;
+    let val: toml::Value = toml::from_str(&raw)
+        .map_err(|e| ExtError::Invalid(format!("parse {MCP_FILE_NAME}: {e}")))?;
+    if val.get("enabled").is_some_and(|v| !v.is_bool()) {
+        return Err(ExtError::Invalid(format!(
+            "{MCP_FILE_NAME} enabled must be a boolean"
+        )));
+    }
+    let keys = ["servers", "mcp_servers", "mcpServers"];
+    if keys.iter().filter(|&&k| val.get(k).is_some()).count() != 1 {
+        return Err(ExtError::Invalid(format!(
+            "{MCP_FILE_NAME} must define exactly one of servers/mcp_servers/mcpServers"
+        )));
+    }
+    let servers = keys
+        .iter()
+        .find_map(|k| val.get(*k))
+        .and_then(|v| v.as_table());
+    match servers {
+        Some(t) if !t.is_empty() && t.values().all(|v| v.is_table()) => Ok(()),
+        _ => Err(ExtError::Invalid(format!(
+            "{MCP_FILE_NAME} must define non-empty [servers.<name>] tables"
+        ))),
     }
 }
 

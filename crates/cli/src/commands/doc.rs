@@ -32,7 +32,7 @@ const TOPICS: &[Topic] = &[
     Topic {
         name: "mcp",
         aliases: &["mcp-server"],
-        summary: "MCP 与延迟工具：mcp.toml（stdio/Streamable HTTP）、tool_search、exposure、权限与超时、mcp list/test/reconnect/reload、tool_support",
+        summary: "插件 MCP（stdio/HTTP，默认 defer）与 tool_search：包内 mcp.toml、exposure、权限、超时、mcp 命令、tool_support",
         content: include_str!("../../docs/mcp.md"),
     },
     Topic {

@@ -4,7 +4,7 @@
 
 - `yomi daemon status|stop|restart|lock-path`（`start` 内部命令）：unix `stop` 按 `data_dir` 锁找进程（不看 `YOMI_SOCKET`）；`restart` 先按 `YOMI_SOCKET`（缺省默认 socket）发 wire `restart`，失败或未停妥才回退 `stop` 再拉起。
 - 另开 socket 的实例须同时设对 `YOMI_SOCKET` 与 `YOMI_DATA_DIR`：只漏前者，`restart` 连默认 socket，默认实例在跑且 wire 成功即误重启它；只漏后者，wire `restart` 仍命中目标，但 `stop` 与回退路径按默认 `data_dir` 锁停进程（默认实例在跑即误停）。
-- `yomi daemon reload`：应用盘上 `config.toml`（不重启不断会话，命中资源类则整份拒绝）；资源类改动须 `restart`。
+- `yomi daemon reload`：应用盘上 `config.toml`（不重启不断会话，命中资源类或解析失败则整份拒绝）并热更插件 `mcp.toml`（单包/单台 `config_error` 只隔离不阻塞）；资源类改动须 `restart`。输出无变化 `Config unchanged; nothing to reload`、配置变化 `Config reloaded` + `applied: ...`、MCP 变化 `MCP reloaded`。
 - `yomi daemon config`：盘上与运行中差异、生效方式、上次 reload/解析失败原因。
 - `restart` 打断在跑轮次，先 `yomi rpc list_running_sessions` 确认。IM `/restart` 限 `admin_users`；GUI Restart 同为重启（限 GUI 托管 daemon）。
 - `yomi daemon auth-hash [密码]` / `--generate`：用法与配置指引见 `yomi doc config`。

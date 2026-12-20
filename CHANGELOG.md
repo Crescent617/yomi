@@ -15,6 +15,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 新增 `yomi mcp add <名> -- <命令>` 与 `yomi mcp add <名> --url <URL>`（可选 `--description`、`--env`），生成并安装单服务器扩展包。
+- 扩展包内 `mcp.toml` 支持 `${EXT_DIR}` 变量（展开为插件目录绝对路径），`cwd` 也支持变量展开且相对路径按插件目录解析。
+- 扩展包可放多个 MCP 服务器：包内 1 个时全局名为扩展目录名，多个时为 `<目录名>-<短名>`。
+
+### Changed
+
+- MCP 服务器改由扩展目录内的 `mcp.toml`（默认 `~/.yomi/extensions/<目录名>/mcp.toml`）声明，安装或卸载扩展（`yomi extension install`、`yomi extension remove`）会自动热加载，不再需要手动重载。
+- 包级 `enabled = false` 改为停用该扩展包的全部 MCP 服务器，服务器默认仍延迟加载（`deferred`）。
+- `yomi daemon reload` 遇到单个扩展包 `mcp.toml` 写坏时不再整次拒绝：只关闭该包服务器并在 `yomi mcp list` 报告错误，`config.toml` 与其他扩展包照常生效，命令退出码仍为 0。
+- `yomi mcp reload` 遇到坏扩展包时照常应用其他正常扩展包并隔离坏包，存在包级错误时先打印列表再以非零码退出；`yomi daemon reload` 的 MCP 生效提示改为 `MCP reloaded`。
+- `tool_search` 工具描述与系统提示中的延迟工具命名空间说明文案精简。
+
+### Removed
+
+- 移除用户级全局 `mcp.toml` 配置入口（不再读取 `<data_dir>/mcp.toml`，也不保留兼容合并）；删除 MCP 服务器改用 `yomi extension remove <名>` 或移除对应包内 `mcp.toml` 后重载。
+
 ### Fixed
 
 - 修复 `yomi run` 输出的 token 用量把同一条回复多次上报的用量事件重复累加、导致统计值偏大的问题。

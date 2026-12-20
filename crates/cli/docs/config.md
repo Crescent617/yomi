@@ -15,7 +15,7 @@
 | `yomi daemon config` | 盘上与运行中差异、须重启项、reload/解析失败原因 |
 
 - key 以 `.` 分隔；`config set` 与 `config get` 的数组均用数字下标（如 `models.0.max_tokens`），下标须已存在（越界、非数字或负下标报错，set 不改文件），新增数组元素仍需直接编辑文件；set 的值依次按 bool、整数、浮点解析，其余作字符串，写盘前整份校验。
-- `yomi daemon reload` 应用盘上配置（不重启不断会话，同时重读 `mcp.toml`，两侧内存配置快照同成同败，见下文「延迟工具加载与 MCP」）：`config.toml` 命中资源类则整份拒绝并点名（值类也不生效），内存与文件均不改：
+- `yomi daemon reload` 应用盘上配置（不重启不断会话，同时热更插件 `mcp.toml`，见下文「延迟工具加载与 MCP」）：`config.toml` 命中资源类或解析失败则整份拒绝并点名（值类也不生效），内存与文件均不改：
   - **值类（其余字段）**：新工作单元用新快照（在跑轮不换）。`[[channels]]`：非 `platform` 字段就地换（不断连）；删除/停用直接停，新增/启用探活启动；`platform`（凭据）变更蓝绿重建（先探活再切，失败留旧连接）。启动时无 `channels` 则新增须重启。
   - **资源类（须 `yomi daemon restart`）**：`data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、`skill_folders`、`skill_scan_depth`、`max_checkpoints`。
 - `[env]`：启动时注入并覆盖宿主同名变量；删项在进程内留到退出，重启拉子进程前先清旧注入值再重读。
@@ -73,4 +73,4 @@ You are {{name}}.
 - `"auto"` 白名单（仅在延迟开启时按 `provider`、endpoint host 与 `model_id` 匹配，未开启延迟或未命中用顶层全量，`tool_search` 模式不进白名单）：Kimi/Moonshot 官方域名 `kimi-k3*`/`kimi-for-coding`（Chat）用 `system_tools`；`api.openai.com` 指定 GPT 型号或 `api.kimi.com` 精确 `kimi-for-coding`（Responses）用 `additional_tools`；`api.anthropic.com` 指定 Claude 型号用 `inline_tools`。
 - `tool_support` 400 降级：非顶层模式响应头 HTTP 400 用顶层全量 `tools` 重发一次，仅 2xx 按 `(endpoint, model_id, 模式)` 记进程内共享缓存（重启清空；SSE 流内错误与 HTTP 200 不触发）。
 - 兼容边界：HTTP 200 不代表遵循增量——`deepseek-v4.1-flash-1017` 对 `system_tools` 返回 200 但忽略增量，故 `"auto"` 不对 DeepSeek 或非 Kimi 官方域名开 `system_tools`；OpenAI/Anthropic 官方增量尚未做官方模型真机验证。弱搜索模型可设 `exposure = "direct"`。
-- MCP 配置：`<data_dir>/mcp.toml`（`data_dir` 取 `YOMI_DATA_DIR` > `config.toml` 的 `data_dir` > `~/.yomi`）的 `[servers.<name>]`，顶层 `enabled` 默认 `true`。`yomi daemon reload` 同时热更两份（`config.toml` 锁 → MCP 锁，各 ≤30 秒、锁内读盘；整份级失败两快照不动、原因记内存 `last_error` 不写文件，单台 `config_error` 只隔离该台）；单独热更用 `yomi mcp reload`（整文件失败保留旧配置记全局错、打印后非零；等锁超时 RPC 错误非零）。字段与 CLI 见 `yomi doc mcp`。
+- MCP 配置：只读 `<data_dir>/extensions/<目录名>/mcp.toml` 的 `[servers.<短名>]`（1 个 server 全局名为目录名，多个为 `<目录名>-<短名>`），不读全局 `<data_dir>/mcp.toml`。`yomi daemon reload` 在 `config.toml` 锁内校验后再拿 MCP 锁（各 ≤30 秒）扫描插件热更：`config.toml` 失败整次拒绝（两快照不动、原因记内存 `last_error` 不写文件）；单包或单台 `config_error` 只隔离对应范围，不阻塞 `config.toml` 也不使退出非零。单独热更用 `yomi mcp reload`（有全局 `config_error` 即坏包错误时其余包照常生效、先打印列表再非零；等锁超时 RPC 错误非零）。`yomi mcp add` 生成最小包并安装，`yomi extension remove` 卸载并自动热更。字段与 CLI 见 `yomi doc mcp`。

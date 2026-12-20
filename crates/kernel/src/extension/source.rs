@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use super::ExtError;
 
 /// Git clone 超时（网络慢/挂时别让 RPC 路径无限等）。
-const CLONE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(3);
+pub(crate) const CLONE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(3);
 
 /// 已解析的安装来源。
 #[derive(Debug, Clone, PartialEq, Eq)]

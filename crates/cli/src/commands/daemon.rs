@@ -4,14 +4,14 @@ use clap::Subcommand;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// `yomi daemon reload`：重读 config.toml（及 `<data_dir>/mcp.toml`）并应用到运行中的 daemon（不整机重启）。
+/// `yomi daemon reload`：重读 config.toml 与插件 mcp.toml 并应用到运行中的 daemon（不整机重启）。
 ///
 /// 值类字段（`agent` / `models` / `tasks` / `gc` / `channels` / `features` /
 /// `auto_approve` …）reload 即生效；资源类字段（`data_dir` / `log_dir` /
 /// `socket_auth_hash` / `[env]` / `skill_folders` / `skill_scan_depth` /
-/// `max_checkpoints`）只能重启，命中就被拒并列名。`config.toml` 与 `mcp.toml`
-/// 配置快照要么一起应用要么都不动；MCP 单台 server 连接失败记在该 server 的
-/// 运行状态与 `error` 字段（`yomi mcp list` 可查），不影响配置快照生效。
+/// `max_checkpoints`）只能重启，命中就被拒并列名。`config.toml` 校验失败则不改动；
+/// 插件 MCP 按包隔离错误（单包错误不阻塞 `config.toml`），单台连接失败记在该 server
+/// 的 `error` 字段（`yomi mcp list` 可查）。
 pub async fn reload(_global: &GlobalArgs) -> Result<()> {
     let kernel = crate::daemon::connect_strict().await?;
     let result = kernel::client::KernelApi::reload(&kernel)
@@ -44,7 +44,7 @@ pub async fn reload(_global: &GlobalArgs) -> Result<()> {
         println!("applied: {}", config_applied.join(", "));
     }
     if applied.iter().any(|s| s == "mcp") {
-        println!("MCP config reloaded (mcp.toml)");
+        println!("MCP reloaded");
     }
     if applied.is_empty() {
         println!("Config unchanged");
@@ -110,7 +110,7 @@ pub enum DaemonCommands {
     Restart,
     /// Check daemon status
     Status,
-    /// Re-read config.toml and apply it to the running daemon (no restart)
+    /// Re-read config.toml and extension mcp.toml files and apply to the running daemon (no restart)
     Reload,
     /// Show how config.toml differs from what the daemon is running
     Config,

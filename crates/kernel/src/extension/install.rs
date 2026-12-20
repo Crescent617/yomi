@@ -296,7 +296,7 @@ pub async fn install(
 
 /// init 安装钩子上限：初始化脚本约定是秒级；超时说明脚本挂了或
 /// 在等交互，连后裔一起收树后判失败（install 报错、可重跑）。
-const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
+pub(crate) const INIT_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
 
 /// init 输出保留字节数（报告与错误信息共用，看尾不看头）。
 const INIT_OUTPUT_KEEP: usize = 4096;
