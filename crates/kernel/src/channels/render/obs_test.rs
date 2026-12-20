@@ -3972,7 +3972,7 @@ async fn header_template_tracks_stage() {
         .await;
     let h = header_of(&last_patch_card(&mock).await);
     assert_eq!(h["template"], "orange", "retry header orange: {h}");
-    assert!(h["text_tag_list"].is_null(), "no tags without model/usage");
+    assert!(h["text_tag_list"].is_null(), "no tags without usage");
 
     tracker
         .handle_event(
@@ -4022,7 +4022,7 @@ async fn header_template_tracks_stage() {
 }
 
 #[tokio::test]
-async fn header_subtitle_and_model_tag_stay_out_of_cross_bot_text() {
+async fn header_subtitle_and_tags_stay_out_of_cross_bot_text() {
     let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
     let mock = MockAdapter::new();
     let sid = sid();
@@ -4034,7 +4034,10 @@ async fn header_subtitle_and_model_tag_stay_out_of_cross_bot_text() {
         .await;
     let h = header_of(&mock.cards.lock().await[0].1);
     assert!(h.get("subtitle").is_none(), "no tool yet → no subtitle");
-    assert_eq!(find_tag(&h, "kimi"), Some(("kimi-for-coding", "neutral")));
+    assert!(
+        h.get("text_tag_list").is_none(),
+        "no model tag in header: {h}"
+    );
 
     tracker
         .handle_event(
@@ -4048,6 +4051,15 @@ async fn header_subtitle_and_model_tag_stay_out_of_cross_bot_text() {
             ),
         )
         .await;
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &token_usage_event(20_000, 100_000),
+        )
+        .await;
     let raw = last_patch_card(&mock).await;
     let h = header_of(&raw);
     assert_eq!(h["title"]["content"], "🐹 Shell…");
@@ -4056,7 +4068,8 @@ async fn header_subtitle_and_model_tag_stay_out_of_cross_bot_text() {
         h["subtitle"]["content"], "cargo test -p kernel --lib && echo 2>&1",
         "subtitle keeps plain ASCII shell chars and flattens newline"
     );
-    assert_eq!(find_tag(&h, "kimi"), Some(("kimi-for-coding", "neutral")));
+    assert_eq!(find_tag(&h, "ctx "), Some(("ctx 20%", "blue")));
+    assert_eq!(find_tag(&h, "kimi"), None, "model not in header tags: {h}");
 
     #[cfg(feature = "feishu")]
     {
@@ -4167,7 +4180,7 @@ async fn header_ctx_tag_thresholds_and_unknown_window() {
         "no ctx tag on 0 window: {h}"
     );
 
-    // Model and ctx tags coexist (model first, ctx second).
+    // Setting the model never adds a header tag; ctx tag still renders alone.
     tracker.set_model(&sid, "m".to_string());
     tracker
         .handle_event(
@@ -4180,9 +4193,8 @@ async fn header_ctx_tag_thresholds_and_unknown_window() {
         .await;
     let h = header_of(&last_patch_card(&mock).await);
     let tags = h["text_tag_list"].as_array().unwrap();
-    assert_eq!(tags.len(), 2, "two tags: {h}");
-    assert_eq!(tags[0]["text"]["content"], "m");
-    assert_eq!(tags[1]["text"]["content"], "ctx 20%");
+    assert_eq!(tags.len(), 1, "only ctx tag with model set: {h}");
+    assert_eq!(tags[0]["text"]["content"], "ctx 20%");
 }
 
 #[tokio::test]
@@ -4308,7 +4320,11 @@ async fn header_subtitle_concurrent_switch_unicode_and_special_chars() {
     let h2 = header_of(&raw2);
     assert_eq!(h2["title"]["content"], "🐹 Shell 等 2 个…");
     assert_eq!(h2["subtitle"]["content"], "ls second_dir");
-    assert_eq!(find_tag(&h2, "kimi"), Some(("kimi-tag-模型", "neutral")));
+    assert_eq!(
+        find_tag(&h2, "kimi"),
+        None,
+        "model not in header tags: {h2}"
+    );
 
     // Cross-bot isolation via both value and string body.content entry points.
     #[cfg(feature = "feishu")]
@@ -4390,32 +4406,19 @@ async fn header_subtitle_concurrent_switch_unicode_and_special_chars() {
 }
 
 #[test]
-fn header_model_tag_truncation_and_blank_omission() {
+fn header_model_never_renders_as_tag() {
     let mock = MockAdapter::new();
     let mut s = ObsCardState::new(adapter_ref(&mock), "chat-1", None);
+    let long_model = format!("{}🚀", "模".repeat(40));
 
-    s.model = Some("模".repeat(40) + "🚀");
-    let h = header_json(&s);
-    let tags = h["text_tag_list"].as_array().unwrap();
-    assert_eq!(tags.len(), 1);
-    let model_tag = tags[0]["text"]["content"].as_str().unwrap();
-    assert_eq!(
-        model_tag.chars().count(),
-        24,
-        "23 chars + ellipsis: {model_tag}"
-    );
-    assert!(model_tag.ends_with('…'));
-    assert_eq!(tags[0]["color"], "neutral");
-
-    for blank in ["", "   ", "\n\t"] {
-        s.model = Some(blank.to_string());
+    for model in ["kimi-for-coding", long_model.as_str(), "", "   ", "\n\t"] {
+        s.model = Some(model.to_string());
         assert!(
             header_json(&s).get("text_tag_list").is_none(),
-            "blank model tag omitted for {blank:?}"
+            "model never renders a header tag for {model:?}"
         );
     }
 
-    s.model = None;
     s.ctx_pct = Some(60);
     let h = header_json(&s);
     let tags = h["text_tag_list"].as_array().unwrap();

@@ -17,7 +17,7 @@
 //! ("whisper") inside one expanded collapsible panel; a rotating placeholder
 //! fills the fresh card until the first tool, text, or phase detail arrives,
 //! and idle phase titles rotate for fun. Header `subtitle` (current tool
-//! summary) and `text_tag_list` (model, context usage percent) are
+//! summary) and `text_tag_list` (context usage percent) are
 //! human-only: cross-bot text extraction reads only the title. The stats line rides the panel
 //! title and shows real usage once reported (providers only emit it at
 //! response end); a live output estimate (`out ~z`), accumulated across
@@ -86,8 +86,6 @@ const STATUS_DETAIL_MAX_CHARS: usize = 120;
 /// Budget (before the `…` suffix) for the header `plain_text` subtitle
 /// showing the current tool's argument summary (human-only, one line).
 const SUBTITLE_MAX_CHARS: usize = 95;
-/// Budget (before the `…` suffix) for the model `text_tag` label.
-const MODEL_TAG_MAX_CHARS: usize = 23;
 /// Fresh-card placeholder lines (no tools or text yet): a random -ing
 /// verb, plain text (the title already carries the fun/emoji).
 const IDLE_PLACEHOLDERS: &[&str] = &[
@@ -193,8 +191,8 @@ fn header_subtitle(s: &ObsCardState) -> Option<String> {
 }
 
 /// Live card header: clean stage title + stage color, plus human-only
-/// `subtitle` and `text_tag_list` metadata. `extract_card_text` reads only
-/// `title.content`, so subtitle and tags never reach other bots.
+/// `subtitle` and `ctx` `text_tag_list` metadata. `extract_card_text` reads
+/// only `title.content`, so subtitle and tags never reach other bots.
 fn header_json(s: &ObsCardState) -> serde_json::Value {
     let mut header = json!({
         "title": { "tag": "plain_text", "content": phase_title(s) },
@@ -204,14 +202,6 @@ fn header_json(s: &ObsCardState) -> serde_json::Value {
     if let Some(subtitle) = header_subtitle(s) {
         header["subtitle"] = json!({ "tag": "plain_text", "content": subtitle });
     }
-    let mut tags = Vec::new();
-    if let Some(model) = s.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-        tags.push(json!({
-            "tag": "text_tag",
-            "text": { "tag": "plain_text", "content": truncate_by_chars(model, MODEL_TAG_MAX_CHARS, "…") },
-            "color": "neutral",
-        }));
-    }
     if let Some(pct) = s.ctx_pct {
         let color = if pct >= 85 {
             "red"
@@ -220,14 +210,11 @@ fn header_json(s: &ObsCardState) -> serde_json::Value {
         } else {
             "blue"
         };
-        tags.push(json!({
+        header["text_tag_list"] = json!([{
             "tag": "text_tag",
             "text": { "tag": "plain_text", "content": format!("ctx {pct}%") },
             "color": color,
-        }));
-    }
-    if !tags.is_empty() {
-        header["text_tag_list"] = json!(tags);
+        }]);
     }
     header
 }
@@ -251,9 +238,9 @@ struct ObsCardState {
     running_tools: Vec<(String, String)>,
     /// The full run trace shown live on the status card.
     trace: reply::RunReplyBuffer,
-    /// The session's model key, shown in the header model tag and stats
-    /// line; set by the hub forwarder at the run's first `Running` (absent
-    /// when unknown).
+    /// The session's model key, shown in the stats and trace panel
+    /// titles; set by the hub forwarder at the run's first `Running`
+    /// (absent when unknown).
     model: Option<String>,
     /// Live tail of the assistant's in-progress text output ("whisper") —
     /// the one piece of not-yet-finished content on the card. Completed
@@ -361,9 +348,8 @@ impl ObsCardState {
         }
     }
 
-    /// The session's model key: shown in the header model tag and live
-    /// stats line and mirrored into the trace buffer so the terminal trace
-    /// title carries it too.
+    /// The session's model key: shown in the live stats line and mirrored
+    /// into the trace buffer so the terminal trace title carries it too.
     fn assign_model(&mut self, model: String) {
         self.trace.set_model(model.clone());
         self.model = Some(model);
@@ -555,11 +541,10 @@ impl ObsTracker {
         self.states.contains_key(session_id)
     }
 
-    /// Set the model name shown in the status card's header tag and stats
-    /// line. With a
-    /// live state the field updates in place (the next PATCH picks it
-    /// up); before materialization the name is stashed and consumed when
-    /// the first `Running` materializes the state.
+    /// Set the model name shown in the status card's stats and trace
+    /// titles. With a live state the field updates in place (the next
+    /// PATCH picks it up); before materialization the name is stashed
+    /// and consumed when the first `Running` materializes the state.
     pub(crate) fn set_model(&self, session_id: &SessionId, model: String) {
         if let Some(mut entry) = self.states.get_mut(session_id) {
             entry.value_mut().assign_model(model);
