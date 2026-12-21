@@ -4,6 +4,7 @@
 
 ## 怎么查会话
 
+- 读会话内容用 `yomi session` 子命令，别直接读/grep `sessions/*.jsonl` 或查 `yomi.db`（损坏恢复、跨会话批统计除外）；核对条数与覆盖看 `cat` 首行 `total=` 和 `end` 行 `shown=`/`omitted=`（有 `omitted` 按提示续读）。
 - 找关键词/报错/工具调用：`yomi session search "<词>"` → 整行复制输出末行的 `cat` 命令回读（只定位首个返回会话首片段）。看其它命中：按片段行 `#<seq>` 执行 `yomi session cat <id> --around <seq> --context 3 --tools --grep='<词>'`（原搜索带 `--verbose` 则补 `--verbose`；词含引号时建议直接改末行命令的 `--around/--context`）。
 - 看某会话最近进展/收尾：`yomi session cat <id>`。找目录下会话：`yomi session list -d <目录>`（含子代理加 `--origin all`）。
 - 只要结论不要原文（需 daemon）：`yomi session btw "<问题>" -s <id>`。跨多个长会话核对：派 `agent` 子代理分批读并短汇报，别全塞进主会话。

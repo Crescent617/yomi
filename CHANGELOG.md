@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `yomi doc sessions` 明确默认只用 `yomi session` 子命令读取会话内容，条数与覆盖核对以 `cat` 统计行为准。
+
 ## [0.13.27] - 2026-12-21
 
 ### Added

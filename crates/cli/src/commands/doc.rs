@@ -294,6 +294,16 @@ mod tests {
     }
 
     #[test]
+    fn sessions_doc_stays_under_default_outer_limit() {
+        let c = lookup("sessions").unwrap().content;
+        assert!(
+            c.len() < 16_000,
+            "sessions doc must fit 16KB outer limit: {}B",
+            c.len()
+        );
+    }
+
+    #[test]
     fn topic_names_and_aliases_are_unique() {
         let mut names: Vec<&str> = TOPICS
             .iter()

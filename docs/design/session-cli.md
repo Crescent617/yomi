@@ -898,6 +898,11 @@ include_next) -> Option<String>` 执行）：
     **1,190B**，与 `yomi doc sessions`（13,854B）之间加 1 个换行单次组合连读共 **15,045B**（约 15.0KB），
     低于外层默认 16,000B（余量约 0.95KB）；不承诺把 `list`/`search`/`cat` 等全部子命令 `--help` 任意拼接
     进同一 shell 仍不超 16KB。
+    后续在 `## 怎么查会话` 首条追加一行会话内容读取边界规则后，上述 R6 数字保留为历史实测；当前分支
+    私有构建实测（sha256 `3586490d6fc9e1d2d883ddd39484bb373dac49549f494b9bdcf409ea7ec3de42`）：
+    `yomi doc sessions` = **14,122B**，`session --help`（1,190B）+ 换行 + `doc sessions` = **15,313B**
+    （仍 <16,000B，余量约 0.69KB），`list`/`search` 节 2,559B，`cat` 节与 `route_session`/`控制面`/`规则`
+    各节字节数不变；`doc.rs` 的 `sessions_doc_stays_under_default_outer_limit` 测试守住 `<16_000`。
 - 同步更新仓库内引用旧写法的活文档与注释：`crates/cli/docs/debug.md`、`hooks.md`、`tools.md`、
   `mcp.md`/`docs/MCP.md`（MCP 包内 headers 完整路径与热更内存目录口径）、`docs/EXTENSIONS.md`
   （第 129 行 `session rewind` 改为 `RPC \`command\` 的 \`rewind\``，对齐 `hooks.md` 写法）、
