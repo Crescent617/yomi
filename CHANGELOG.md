@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.27] - 2026-12-21
+
 ### Added
 
 - `yomi session list` 新增位置参数 `QUERY` 做标题子串过滤，不区分英文大小写，默认不过滤。
