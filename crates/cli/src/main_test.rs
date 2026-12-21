@@ -53,7 +53,10 @@ fn session_help_texts_carry_ranges_and_boundaries() {
     assert!(session_h.contains("skips self by default"), "{session_h}");
 
     let cat_h = help_text(&["yomi", "session", "cat", "--help"]);
-    assert!(cat_h.contains("> 16000"), "{cat_h}");
+    assert!(
+        !cat_h.contains("16000") && cat_h.contains("outer limit"),
+        "{cat_h}"
+    );
     assert!(
         cat_h.contains("min(I,500)") && cat_h.contains("min(I/2,800)"),
         "{cat_h}"

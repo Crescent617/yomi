@@ -41,7 +41,7 @@
           "type": "integer"
         },
         "max_tool_output_length": {
-          "description": "Maximum tool output length in bytes (default `16_000`)",
+          "description": "Maximum tool output length in bytes (default `30_000`)",
           "format": "uint",
           "minimum": 0,
           "type": "integer"

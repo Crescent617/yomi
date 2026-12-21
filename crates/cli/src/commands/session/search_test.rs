@@ -58,7 +58,13 @@ fn call_cat_last_line(data_dir: &Path, search_text: &str) -> String {
     let w = cat::resolve_window(&c).unwrap();
     // Run synchronously via runtime handle (test is #[tokio::test] multi-thread or block_in_place)
     tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(cat::run_with(data_dir, &sid, w, &c))
+        tokio::runtime::Handle::current().block_on(cat::run_with(
+            data_dir,
+            &sid,
+            w,
+            &c,
+            kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+        ))
     })
     .expect("cat from search last line succeeds")
 }
@@ -571,7 +577,15 @@ async fn replay_last_line(data_dir: &Path, search_out: &str) -> (Vec<String>, St
     };
     let sid = c.session_id.clone().expect("sid");
     let w = cat::resolve_window(&c).unwrap();
-    let out = cat::run_with(data_dir, &sid, w, &c).await.unwrap();
+    let out = cat::run_with(
+        data_dir,
+        &sid,
+        w,
+        &c,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    )
+    .await
+    .unwrap();
     (tokens, out)
 }
 

@@ -51,7 +51,15 @@ async fn cat_windows_filters_and_existence() {
     // Default last 30 (seq 11..=40 -> msg-10..=msg-39)
     let a = args_from(&["yomi", "session", "cat", sid]);
     let w = resolve_window(&a).unwrap();
-    let out = run_with(tmp.path(), sid, w, &a).await.unwrap();
+    let out = run_with(
+        tmp.path(),
+        sid,
+        w,
+        &a,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    )
+    .await
+    .unwrap();
     assert!(out.contains("msg-10") && out.contains("msg-39"));
     assert!(!out.contains("msg-09") && !out.contains("msg-40"));
 
@@ -66,9 +74,15 @@ async fn cat_windows_filters_and_existence() {
         "--context",
         "2",
     ]);
-    let out2 = run_with(tmp.path(), sid, resolve_window(&a2).unwrap(), &a2)
-        .await
-        .unwrap();
+    let out2 = run_with(
+        tmp.path(),
+        sid,
+        resolve_window(&a2).unwrap(),
+        &a2,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    )
+    .await
+    .unwrap();
     assert!(out2.contains("msg-17") && out2.contains("msg-21"));
     assert!(!out2.contains("msg-16") && !out2.contains("msg-22"));
 
@@ -90,27 +104,45 @@ async fn cat_windows_filters_and_existence() {
         ],
     );
     let at = args_from(&["yomi", "session", "cat", sid_r, "--role", "tool"]);
-    let outt = run_with(tmp.path(), sid_r, resolve_window(&at).unwrap(), &at)
-        .await
-        .unwrap();
+    let outt = run_with(
+        tmp.path(),
+        sid_r,
+        resolve_window(&at).unwrap(),
+        &at,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    )
+    .await
+    .unwrap();
     assert!(
         outt.contains("tool-say") && !outt.contains("user-say") && !outt.contains("assistant-say")
     );
 
     // --json shortcut maps to OutFormat::Json
     let aj = args_from(&["yomi", "session", "cat", sid, "--json"]);
-    let outj = run_with(tmp.path(), sid, resolve_window(&aj).unwrap(), &aj)
-        .await
-        .unwrap();
+    let outj = run_with(
+        tmp.path(),
+        sid,
+        resolve_window(&aj).unwrap(),
+        &aj,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    )
+    .await
+    .unwrap();
     let v: serde_json::Value = serde_json::from_str(&outj).unwrap();
     assert_eq!(v["session_id"], sid);
     assert_eq!(v["shown"], 30);
 
     // Out-of-range window exits 0 with explicit explanation
     let ao = args_from(&["yomi", "session", "cat", sid, "--from", "999"]);
-    let outo = run_with(tmp.path(), sid, resolve_window(&ao).unwrap(), &ao)
-        .await
-        .unwrap();
+    let outo = run_with(
+        tmp.path(),
+        sid,
+        resolve_window(&ao).unwrap(),
+        &ao,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    )
+    .await
+    .unwrap();
     assert!(outo.contains("matched=0 shown=0") && !outo.trim().is_empty());
 }
 
@@ -119,11 +151,15 @@ async fn cat_existence_rules_with_and_without_db() {
     let tmp = TempDir::new().unwrap();
     // Neither db nor jsonl -> Err
     let a = args_from(&["yomi", "session", "cat", "sess_missing"]);
-    assert!(
-        run_with(tmp.path(), "sess_missing", resolve_window(&a).unwrap(), &a)
-            .await
-            .is_err()
-    );
+    assert!(run_with(
+        tmp.path(),
+        "sess_missing",
+        resolve_window(&a).unwrap(),
+        &a,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH
+    )
+    .await
+    .is_err());
 
     // DB record without JSONL -> Ok, empty transcript message
     let storage = kernel::storage::StorageSet::open(tmp.path()).await.unwrap();
@@ -139,14 +175,26 @@ async fn cat_existence_rules_with_and_without_db() {
         .await
         .unwrap();
 
-    let out = run_with(tmp.path(), sid.as_str(), WindowSpec::Tail(30), &a)
-        .await
-        .unwrap();
+    let out = run_with(
+        tmp.path(),
+        sid.as_str(),
+        WindowSpec::Tail(30),
+        &a,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    )
+    .await
+    .unwrap();
     assert!(out.contains("total=0") && out.contains("matched=0") && out.contains("end "));
     let aj = args_from(&["yomi", "session", "cat", "--json"]);
-    let jout = run_with(tmp.path(), sid.as_str(), WindowSpec::Tail(30), &aj)
-        .await
-        .unwrap();
+    let jout = run_with(
+        tmp.path(),
+        sid.as_str(),
+        WindowSpec::Tail(30),
+        &aj,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    )
+    .await
+    .unwrap();
     let v: serde_json::Value = serde_json::from_str(&jout).unwrap();
     assert_eq!(v["title"], "DB Only Title");
     assert_eq!(v["total"], 0);
@@ -158,9 +206,15 @@ async fn cat_existence_rules_with_and_without_db() {
         "sess_file_only",
         &[Message::user("file-only-token")],
     );
-    let out2 = run_with(tmp2.path(), "sess_file_only", WindowSpec::Tail(30), &a)
-        .await
-        .unwrap();
+    let out2 = run_with(
+        tmp2.path(),
+        "sess_file_only",
+        WindowSpec::Tail(30),
+        &a,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    )
+    .await
+    .unwrap();
     assert!(out2.contains("file-only-token"));
 
     // Directory pointer resolution is read-only and honors dir
@@ -284,7 +338,15 @@ async fn cat_next_command_round_trips_via_clap_parser() {
         "6000",
     ]);
     let w = resolve_window(&a).unwrap();
-    let out = run_with(tmp.path(), sid, w, &a).await.unwrap();
+    let out = run_with(
+        tmp.path(),
+        sid,
+        w,
+        &a,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    )
+    .await
+    .unwrap();
     assert!(out.len() <= 6000);
     let last = out.lines().last().unwrap();
     assert!(last.starts_with("yomi session cat "), "last line: {last}");
@@ -302,7 +364,15 @@ async fn cat_next_command_round_trips_via_clap_parser() {
     let w2 = resolve_window(&c2).unwrap();
     let mut j_opts = c2.clone();
     j_opts.format = OutFormat::Json;
-    let j2 = run_with(tmp.path(), sid, w2, &j_opts).await.unwrap();
+    let j2 = run_with(
+        tmp.path(),
+        sid,
+        w2,
+        &j_opts,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    )
+    .await
+    .unwrap();
     let v2: serde_json::Value = serde_json::from_str(&j2).unwrap();
     let replay_seqs: std::collections::BTreeSet<u64> = v2["messages"]
         .as_array()
@@ -313,7 +383,15 @@ async fn cat_next_command_round_trips_via_clap_parser() {
     // Compare against original window's omitted set: run original args in JSON mode.
     let mut j1_opts = a.clone();
     j1_opts.format = OutFormat::Json;
-    let j1 = run_with(tmp.path(), sid, w, &j1_opts).await.unwrap();
+    let j1 = run_with(
+        tmp.path(),
+        sid,
+        w,
+        &j1_opts,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    )
+    .await
+    .unwrap();
     let v1: serde_json::Value = serde_json::from_str(&j1).unwrap();
     let shown1: std::collections::BTreeSet<usize> = v1["messages"]
         .as_array()
@@ -356,9 +434,15 @@ async fn corrupt_db_with_missing_jsonl_reports_db_error_not_session_not_found() 
     )
     .unwrap();
     let a = args_from(&["yomi", "session", "cat", "sess_any_id"]);
-    let err = run_with(tmp.path(), "sess_any_id", WindowSpec::Tail(30), &a)
-        .await
-        .unwrap_err();
+    let err = run_with(
+        tmp.path(),
+        "sess_any_id",
+        WindowSpec::Tail(30),
+        &a,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    )
+    .await
+    .unwrap_err();
     let msg = format!("{err:#}");
     assert!(
         !msg.contains("session not found"),
@@ -427,6 +511,7 @@ async fn cat_on_disk_control_char_filename_respects_budget() {
                 context: 5,
             },
             &a,
+            kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
         )
         .await
         .unwrap();
@@ -459,9 +544,15 @@ async fn corrupt_db_with_existing_jsonl_still_reads_transcript() {
         &[Message::user("jsonl survives corrupt db")],
     );
     let a = args_from(&["yomi", "session", "cat", "sess_jsonl_only"]);
-    let out = run_with(tmp.path(), "sess_jsonl_only", WindowSpec::Tail(30), &a)
-        .await
-        .unwrap();
+    let out = run_with(
+        tmp.path(),
+        "sess_jsonl_only",
+        WindowSpec::Tail(30),
+        &a,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    )
+    .await
+    .unwrap();
     assert!(out.contains("jsonl survives corrupt db"), "{out}");
 }
 
@@ -478,9 +569,15 @@ async fn cat_db_open_failure_includes_underlying_reason_and_orphan_rules() {
     if let Err(open_e) = kernel::storage::open_read_only_session_store(tmp.path()).await {
         let cause = format!("{open_e:#}");
         let a = args_from(&["yomi", "session", "cat", "sess_missing_jsonl"]);
-        let err = run_with(tmp.path(), "sess_missing_jsonl", WindowSpec::Tail(30), &a)
-            .await
-            .unwrap_err();
+        let err = run_with(
+            tmp.path(),
+            "sess_missing_jsonl",
+            WindowSpec::Tail(30),
+            &a,
+            kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+        )
+        .await
+        .unwrap_err();
         let chain = format!("{err:#}");
         assert!(!chain.contains("session not found"), "{chain}");
         assert!(
@@ -510,6 +607,7 @@ async fn cat_db_open_failure_includes_underlying_reason_and_orphan_rules() {
         "sess_orphan_only_jsonl",
         WindowSpec::Tail(30),
         &ao,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     )
     .await
     .unwrap();
@@ -521,6 +619,7 @@ async fn cat_db_open_failure_includes_underlying_reason_and_orphan_rules() {
         "sess_definitely_absent",
         WindowSpec::Tail(30),
         &ao,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     )
     .await
     .unwrap_err();
@@ -544,9 +643,15 @@ async fn cat_unopenable_db_file_permission_includes_open_cause() {
     if let Err(open_e) = kernel::storage::open_read_only_session_store(tmp.path()).await {
         let cause = format!("{open_e:#}");
         let a = args_from(&["yomi", "session", "cat", "sess_perm_missing"]);
-        let err = run_with(tmp.path(), "sess_perm_missing", WindowSpec::Tail(30), &a)
-            .await
-            .unwrap_err();
+        let err = run_with(
+            tmp.path(),
+            "sess_perm_missing",
+            WindowSpec::Tail(30),
+            &a,
+            kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+        )
+        .await
+        .unwrap_err();
         std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
         let chain = format!("{err:#}");
         assert!(!chain.contains("session not found"), "{chain}");
@@ -554,4 +659,51 @@ async fn cat_unopenable_db_file_permission_includes_open_cause() {
     } else {
         std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
+}
+
+#[tokio::test]
+async fn cat_run_with_honors_outer_limit_param() {
+    let tmp = TempDir::new().unwrap();
+    let sid = "sess_cat_outer_cfg";
+    let msgs: Vec<Message> = (0..20)
+        .map(|i| Message::user(format!("m{i} {}", "z".repeat(1_800))))
+        .collect();
+    write_log(tmp.path(), sid, &msgs);
+    let a = args_from(&[
+        "yomi",
+        "session",
+        "cat",
+        sid,
+        "--from",
+        "1",
+        "--to",
+        "20",
+        "--max-bytes",
+        "0",
+    ]);
+    let w = resolve_window(&a).unwrap();
+    let natural = run_with(tmp.path(), sid, w, &a, 1_000_000).await.unwrap();
+    assert!(
+        natural.len() > 30_000 && natural.len() < 40_000,
+        "len={}",
+        natural.len()
+    );
+    let out_default = run_with(
+        tmp.path(),
+        sid,
+        w,
+        &a,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    )
+    .await
+    .unwrap();
+    assert!(
+        out_default.starts_with("warn output exceeds 30000B outer shell limit"),
+        "{out_default:.120}"
+    );
+    let out_raised = run_with(tmp.path(), sid, w, &a, 40_000).await.unwrap();
+    assert!(
+        !out_raised.starts_with("warn "),
+        "40K outer limit should not warn: {out_raised:.120}"
+    );
 }

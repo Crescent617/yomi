@@ -148,7 +148,7 @@ Windows 注意：`command` 不经 shell 且按 `.exe` 解析，`npx` 这类 `.cm
 - 无头 `yomi run` 审批：对进入权限询问的调用立即应答，仅本次运行 `auto_approve` 为 `"dangerous"`（`--yolo`、`--auto-approve dangerous` 或 `config.toml` 设 `auto_approve = "dangerous"`）时批准，否则自动拒绝。只放行 `caution` 用 `--auto-approve caution`（或 `config.toml` 设 `"caution"`），不必用 `--yolo` 连 `dangerous` 一起放行。
 - 结果映射：`isError = true` 为工具错误；非空文本块保留（空文本忽略）；嵌入文本资源输出 `[resource: <uri>]` 加换行与文本；音频输出 `[audio omitted: <mime>, <字节数> bytes]`；非图片二进制输出 `[binary resource: <uri> (<mime>), <字节数> bytes]`（`mime` 默认 `application/octet-stream`）；resource link 输出 `[resource link: <name> (<uri>)]`（非空白描述追加 ` — <描述>`）。没有非空文本块与嵌入文本资源文本时补上 `structuredContent` 的 JSON 文本；最终列表仍空则输出 `(no output)`。占位说明文本不算正文，不阻止该兜底。
 - 图片块与 `image/` 资源 blob 先 base64 解码查大小（上限 10 MiB），要求声明 `mimeType` 属于 `image/png`、`image/jpeg`、`image/gif`、`image/webp` 且等于魔数嗅探结果（SVG、BMP 与声明不符的不进模型请求），再像素解码校验并重编码为 data URL（阻塞线程池执行）。失败转 `[Image unavailable: ...]` 文本不出图，避免坏图入历史致后续每轮 HTTP 400。单结果最多保留 10 张校验通过的图片（只计通过者），超出在 base64 解码前转 `[Image omitted: per-result image limit of 10 reached]`。
-- 大文本按 `agent.max_tool_output_length`（默认 16000 字节）超限落盘留头尾。
+- 大文本按 `agent.max_tool_output_length`（默认 30000 字节）超限落盘留头尾。
 
 ## 连接池、重连、取消与协议细节
 

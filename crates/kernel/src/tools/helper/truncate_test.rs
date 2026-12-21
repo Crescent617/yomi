@@ -41,3 +41,14 @@ fn test_find_utf8_boundary() {
     // Should find a valid UTF-8 boundary
     assert!(text.is_char_boundary(boundary));
 }
+
+#[test]
+fn default_max_tool_output_length_is_30000_and_shared_with_config() {
+    assert_eq!(DEFAULT_MAX_TOOL_OUTPUT_LENGTH, 30_000);
+    assert_eq!(
+        crate::config::Config::default()
+            .agent
+            .max_tool_output_length,
+        DEFAULT_MAX_TOOL_OUTPUT_LENGTH
+    );
+}

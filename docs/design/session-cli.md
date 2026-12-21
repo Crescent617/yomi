@@ -193,7 +193,7 @@
   - `list --limit` 范围 `1..=1000`（默认 30）；`search --limit` `1..=100`（默认 10）、
     `--snippets` `1..=50`（默认 3）；`cat --tail`/`--from`/`--to`/`--around` `>= 1`，
     `--context` `0..`（默认 3）；`cat --max-bytes` `0` 或 `>= 2000`（默认 12000），help 写
-    `Total output byte budget (0 = unlimited, otherwise >= 2000; > 16000 risks outer shell truncation)`；
+    `Total output byte budget (0 = unlimited, otherwise >= 2000; exceeding outer limit warns)`；
     `cat --item-bytes` `0` 或 `>= 100`（默认 2000），help 写
     `Text/result cap (0 = no per-item cut, else >=100); args=min(I,500), thinking=min(I/2,800)`。
     优先用 `clap::value_parser!(usize).range(...)` 替换手写校验函数（类型不匹配则保留小函数仅改
@@ -577,7 +577,7 @@ yomi session cat [SESSION_ID] [-d <DIR>] [--tools] [--verbose]
 （不改 `kernel::utils::strs` 现有函数）。
 
 - `--max-bytes <B>`：默认 **12,000**；`value_parser` 允许 `0`（不限总预算）或 `>= 2000`
-  （其余 exit 2），help 阈值写 `> 16000`。`B > 0` 时严格保证最终完整输出 `out.len() <= B`。
+  （其余 exit 2），help 写明超外层上限会告警但不写死阈值数值（阈值随配置）。`B > 0` 时严格保证最终完整输出 `out.len() <= B`。
 - `--item-bytes <I>`：单条 `text`/`result` 的基准字节上限，默认 **2,000**；`value_parser` 允许
   `0`（基准不做单条字段截断）或 `>= 100`（其余 exit 2）。help 写
   `Text/result cap (0 = no per-item cut, else >=100); args=min(I,500), thinking=min(I/2,800)`。
@@ -804,15 +804,18 @@ include_next) -> Option<String>` 执行）：
       比原查询宽；② 多段省略（`full_flags = false`）精简命令只带 `--from/--to` 与 `--tools`，
       不带 `--grep`/`--role`/`--verbose`。文档不得写「补读严格等于省略集」。
 - 外层 shell 截断首行警告（`render_cat` 包装层，`render_cat_budgeted` 做内层装配）：
-  - `const OUTER_SHELL_LIMIT: usize = 16_000;`（与 `LIST_SEARCH_BUDGET = 14_000` 解耦），
-    `OUTER_CAP_WARN = "warn output exceeds 16000B outer shell limit; narrow --from/--to or --grep, or redirect to file\n"`
-    （不断言外层已砍中间，只陈述超阈值事实）。
-  - 仅当 `OutFormat::Text` 且 `unbounded = raw_opts.max_bytes == 0 || raw_opts.max_bytes >
-    OUTER_SHELL_LIMIT`（即 `--max-bytes` 为 0 或大于 16,000）时进入外层检查：先跑一次内层装配，
-    首轮结果 `first.len() <= OUTER_SHELL_LIMIT`（`<= 16,000`）直接返回**不加前缀**；仅当
-    `first.len() > 16_000` 时加 `OUTER_CAP_WARN` 前缀。
-  - `max_bytes == 0` 直接拼接前缀；`max_bytes > 16_000` 时用
-    `max_bytes.saturating_sub(OUTER_CAP_WARN.len())` 作为内层预算重算再拼前缀，保证总长度仍
+  - 外层上限不单独设常量：`cat::run` 复用一次 `load_config` 得到的 `Config` 同时取 `data_dir` 与
+    `config.agent.max_tool_output_length`（含 `YOMI_MAX_TOOL_OUTPUT_LENGTH` 环境变量覆盖），作为
+    `outer_limit` 传给 `cat::run_with` 与 `render_cat`。默认值来自单一常量
+    `kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH = 30_000`（`AgentConfig`/`ToolContext` 默认均引用它）。
+  - `outer_cap_warn(outer_limit)` 动态生成
+    `"warn output exceeds {outer_limit}B outer shell limit; narrow --from/--to or --grep, or redirect to file\n"`
+    （不断言外层已砍中间，只陈述超阈值事实；文案不含硬编码数值）。
+  - 仅当 `OutFormat::Text` 且 `unbounded = raw_opts.max_bytes == 0 || raw_opts.max_bytes > outer_limit`
+    时进入外层检查：先跑一次内层装配，首轮结果 `first.len() <= outer_limit` 直接返回**不加前缀**；
+    仅当 `first.len() > outer_limit` 时加 warn 前缀。
+  - `max_bytes == 0` 直接拼接前缀；`max_bytes > outer_limit` 时用
+    `max_bytes.saturating_sub(warn.len())` 作为内层预算重算再拼前缀，保证总长度仍
     `<= max_bytes`。`OutFormat::Json`/`Jsonl` 一律不加此前缀。默认预算 12,000 路径只装配一次、
     零额外开销。
 - 空结果早退（窗口为空或过滤后 `matched == 0`，或预算连单条最小渲染都装不下导致 `shown == 0`）：首行照常打印
@@ -870,7 +873,7 @@ include_next) -> Option<String>` 执行）：
     规范化与已删目录与 `-d ""` exit 2、`--origin`/`sub_` 历史行、只读存在性矩阵、`0/1/2` 退出码、
     补读命令通用格式）；`list`/`search`（自排除 `YOMI_SESSION_ID` 非空白、`-s` 互斥与 `-d` 核对
     条件、IO 错误规则）；`cat`（窗口/过滤/试装顺序、pending 精确格式与中断判读、`FieldCaps` 与
-    `I=0` 真不限、两类 `note` 与完整补读命令、预算保真与 `omitted`/`next`、16,000B `warn`）；
+    `I=0` 真不限、两类 `note` 与完整补读命令、预算保真与 `omitted`/`next`、外层 `warn`）；
     `## 控制面命令（需 daemon 在线；-s 省略时取目录指针）` 小表（`send --steer` 下一步模型调用前
     注入不打断工具、`wait` 完整特殊退出码与不含 pending 邮箱的静默定义、`mailbox-remove
     <ITEM_ID>` 与 clap `item_id` 字段真实占位符一致、`mailbox-clear [--steer\|--queue]` 表内 `\|`
@@ -898,11 +901,12 @@ include_next) -> Option<String>` 执行）：
     **1,190B**，与 `yomi doc sessions`（13,854B）之间加 1 个换行单次组合连读共 **15,045B**（约 15.0KB），
     低于外层默认 16,000B（余量约 0.95KB）；不承诺把 `list`/`search`/`cat` 等全部子命令 `--help` 任意拼接
     进同一 shell 仍不超 16KB。
-    后续在 `## 怎么查会话` 首条追加一行会话内容读取边界规则后，上述 R6 数字保留为历史实测；当前分支
-    私有构建实测（sha256 `3586490d6fc9e1d2d883ddd39484bb373dac49549f494b9bdcf409ea7ec3de42`）：
-    `yomi doc sessions` = **14,122B**，`session --help`（1,190B）+ 换行 + `doc sessions` = **15,313B**
-    （仍 <16,000B，余量约 0.69KB），`list`/`search` 节 2,559B，`cat` 节与 `route_session`/`控制面`/`规则`
-    各节字节数不变；`doc.rs` 的 `sessions_doc_stays_under_default_outer_limit` 测试守住 `<16_000`。
+    后续追加会话读取边界句并将默认外层上限调为 30,000 后，上述 R6 数字（含当时默认 16,000）保留为历史
+    实测；当前分支私有构建实测（sha256 `2501bfd7db260ae001706ec18568d2c3d9c4c9bb6fe9c9808bff5944eb0356f7`）：
+    `yomi doc sessions` = **14,149B**，`session --help`（1,190B）+ 换行 + `doc sessions` = **15,340B**
+    （既低于新默认 30,000B，也仍低于旧 16,000B、余量 660B），`list`/`search` 节 2,559B，`cat` 节 4,873B，
+    `route_session`/`控制面`/`规则` 各节字节数不变；`doc.rs` 的 `sessions_doc_stays_under_16000_bytes`
+    测试守住 `<16_000` 紧凑体积上限。
 - 同步更新仓库内引用旧写法的活文档与注释：`crates/cli/docs/debug.md`、`hooks.md`、`tools.md`、
   `mcp.md`/`docs/MCP.md`（MCP 包内 headers 完整路径与热更内存目录口径）、`docs/EXTENSIONS.md`
   （第 129 行 `session rewind` 改为 `RPC \`command\` 的 \`rewind\``，对齐 `hooks.md` 写法）、
@@ -980,10 +984,13 @@ include_next) -> Option<String>` 执行）：
        补读均不重复已显示项；`--grep` 截短前缀与多段精简命令按文档口径允许变宽；会话 ID 含
        `\n`/ESC 等控制字符时 `note` 以 ` (command omitted)` 结尾、不输出 `next` 行（末行保持
        `end ...`）且无裸控制字符进命令行。
-     - 外层 `warn` 阈值边界：`max_bytes` 为 `14_001`/`15_500`/`16_000` 且输出在 `14_001..=16_000`
-       时不 warn 且内容不比无 warn 版本少；`max_bytes=20_000` 输出 `>16_000` 时首行 warn 且总长
-       `<=20_000`；`max_bytes=0` 输出 `>16_000` 时首行 warn；`max_bytes=12_000` 默认不 warn；
-       JSON/JSONL 任何情况不加 `warn` 前缀，文案断言为 `OUTER_CAP_WARN` 新字面串。
+     - 外层 `warn` 阈值边界（`cat_outer_cap_warning_on_first_line_within_budget`、
+       `outer_cap_warn_uses_given_outer_limit`、`cat_run_with_honors_outer_limit_param`）：
+       默认 `outer_limit=30_000` 下自然输出约 18KB/25KB 在 `max_bytes` 为 `0` 或大于旧 16K 预算时
+       均不 warn；自然输出 >40KB 时 `max_bytes=0` 首行 warn 且保留全文、`max_bytes=40_000` 首行单条
+       warn 且总长 `<=40_000`；自定义 `outer_limit=20_000`/`40_000` 按传入值判定并格式化对应数值
+       （自定义 `20000B` 与默认 `30000B` 精确文案断言）；`--max-bytes 12_000` 默认不 warn；JSON/JSONL 不加 `warn`
+       前缀；`main_test` 断言 `cat --help` 不含 `16000` 且含 `outer limit`。
    - `sqlite_test.rs` / `list_test.rs`：`query` 不保证 SQL 顺序（测试排序后比较或断言集合，不依赖
      旧 `ORDER BY`）；`title_like` 大小写与 `%`/`_`/`\`（含结尾 `\`）转义、不 trim（`" foo "` 字面
      匹配）；SQL 下推 `working_dir`（第 201 条以外目录不漏、多值 `IN`、空 `vec![]` 返回空）、非 ASCII

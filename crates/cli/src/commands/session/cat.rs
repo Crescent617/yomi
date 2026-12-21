@@ -52,7 +52,7 @@ pub struct CatArgs {
     #[arg(long, value_parser = non_blank)]
     pub grep: Option<String>,
 
-    /// Total output byte budget (0 = unlimited, otherwise >= 2000; > 16000 risks outer shell truncation)
+    /// Total output byte budget (0 = unlimited, otherwise >= 2000; exceeding outer limit warns)
     #[arg(long, default_value = "12000", value_parser = parse_max_bytes)]
     pub max_bytes: usize,
 
@@ -94,9 +94,11 @@ pub(crate) fn resolve_window(args: &CatArgs) -> std::result::Result<WindowSpec, 
 
 pub async fn run(global: &GlobalArgs, args: CatArgs) -> Result<()> {
     let window = resolve_window(&args).unwrap_or_else(|e| e.exit());
-    let data_dir = crate::utils::data_dir(global)?;
+    let config = crate::utils::load_config(global.config.as_ref())?;
+    let data_dir = config.data_dir.clone();
+    let outer_limit = config.agent.max_tool_output_length;
     let session_id = super::resolve_session_id(global, args.session_id.clone()).await?;
-    let out = run_with(&data_dir, &session_id, window, &args).await?;
+    let out = run_with(&data_dir, &session_id, window, &args, outer_limit).await?;
     print!("{out}");
     std::io::stdout().flush()?;
     Ok(())
@@ -107,6 +109,7 @@ pub(crate) async fn run_with(
     session_id: &str,
     window: WindowSpec,
     args: &CatArgs,
+    outer_limit: usize,
 ) -> Result<String> {
     let path = transcript_path(data_dir, session_id);
     let jsonl_exists = path.is_file();
@@ -142,7 +145,13 @@ pub(crate) async fn run_with(
         },
     };
     let title = info.and_then(|i| i.title);
-    Ok(render_cat(session_id, title.as_deref(), &t, &opts))
+    Ok(render_cat(
+        session_id,
+        title.as_deref(),
+        &t,
+        &opts,
+        outer_limit,
+    ))
 }
 
 #[cfg(test)]

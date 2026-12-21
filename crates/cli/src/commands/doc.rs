@@ -294,11 +294,11 @@ mod tests {
     }
 
     #[test]
-    fn sessions_doc_stays_under_default_outer_limit() {
+    fn sessions_doc_stays_under_16000_bytes() {
         let c = lookup("sessions").unwrap().content;
         assert!(
             c.len() < 16_000,
-            "sessions doc must fit 16KB outer limit: {}B",
+            "sessions doc must stay under 16000B compact budget: {}B",
             c.len()
         );
     }

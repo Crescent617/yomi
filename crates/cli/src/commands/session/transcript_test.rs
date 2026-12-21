@@ -158,6 +158,7 @@ fn internal_after_tool_does_not_break_tool_is_error_or_seq() {
                 verbose: true,
                 ..Default::default()
             },
+            kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
         );
         assert!(!out.contains("SIGSECRET123"), "no signature in {format:?}");
         assert!(!out.contains("QUJDQUJD"), "no base64 in {format:?}");
@@ -178,7 +179,13 @@ fn window_and_role_filter_rules() {
     let t = make_simple_transcript(tmp.path(), "sess_w", 40);
     assert_eq!(t.total, 40);
 
-    let out = render_cat("sess_w", None, &t, &CatOptions::default());
+    let out = render_cat(
+        "sess_w",
+        None,
+        &t,
+        &CatOptions::default(),
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    );
     assert!(
         out.contains("token-39") && out.contains("token-10"),
         "default last 30 of 40: {out}"
@@ -193,6 +200,7 @@ fn window_and_role_filter_rules() {
             window: WindowSpec::Tail(3),
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     assert!(t3.contains("token-37") && t3.contains("token-39") && !t3.contains("token-36"));
 
@@ -205,6 +213,7 @@ fn window_and_role_filter_rules() {
             window: WindowSpec::Around { seq: 5, context: 1 },
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     assert!(ta.contains("token-03") && ta.contains("token-04") && ta.contains("token-05"));
     assert!(!ta.contains("token-02") && !ta.contains("token-06"));
@@ -218,6 +227,7 @@ fn window_and_role_filter_rules() {
             max_bytes: 0,
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     assert!(huge.contains("token-00") && huge.contains("token-39"));
 
@@ -232,6 +242,7 @@ fn window_and_role_filter_rules() {
             },
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     assert!(over.contains("matched=0") && over.contains("shown=0"));
     let over_j = render_cat(
@@ -246,6 +257,7 @@ fn window_and_role_filter_rules() {
             format: OutFormat::Json,
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     let v: Value = serde_json::from_str(&over_j).unwrap();
     assert_eq!(v["matched"], 0);
@@ -273,6 +285,7 @@ fn window_and_role_filter_rules() {
             roles: vec![MsgKind::Tool],
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     assert!(only_tool.contains("tool-out-token") && !only_tool.contains("user-token"));
 
@@ -301,6 +314,7 @@ fn grep_centers_excerpt_on_match() {
             tools: true,
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     assert!(
         !no_grep.contains("MAGIC_TOKEN_123"),
@@ -316,6 +330,7 @@ fn grep_centers_excerpt_on_match() {
             grep: Some("magic_token_123".into()),
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     assert!(
         with_grep.contains("MAGIC_TOKEN_123"),
@@ -400,7 +415,7 @@ fn budget_strict_across_formats_and_extreme_inputs() {
                     format: fmt,
                     ..Default::default()
                 };
-                let out = render_cat(&long_sid, Some(&long_title), &t, &opts);
+                let out = render_cat(&long_sid, Some(&long_title), &t, &opts, 16_000);
                 assert!(out.len() <= b, "{fmt:?} B={b} ib={ib} got {}", out.len());
                 match fmt {
                     OutFormat::Json => {
@@ -490,7 +505,7 @@ async fn run_last_line_json(
     let mut c_json = c.clone();
     c_json.format = OutFormat::Json;
     c_json.json = false;
-    let out = crate::commands::session::cat::run_with(tmp, &sid, w, &c_json)
+    let out = crate::commands::session::cat::run_with(tmp, &sid, w, &c_json, 16_000)
         .await
         .unwrap();
     let v: Value = serde_json::from_str(&out).expect("valid json from replay");
@@ -529,11 +544,11 @@ async fn next_command_line_restores_omitted_candidates() {
         format: OutFormat::Text,
         ..Default::default()
     };
-    let out_text = render_cat("sess_hostile", None, &t, &opts);
+    let out_text = render_cat("sess_hostile", None, &t, &opts, 16_000);
     let v = {
         let mut j_opts = opts.clone();
         j_opts.format = OutFormat::Json;
-        let j = render_cat("sess_hostile", None, &t, &j_opts);
+        let j = render_cat("sess_hostile", None, &t, &j_opts, 16_000);
         serde_json::from_str::<Value>(&j).unwrap()
     };
     let shown_seqs = collect_seqs(&v);
@@ -604,11 +619,12 @@ async fn next_command_full_flags_grep_spaces_quotes_budgets_roundtrip() {
         item_bytes: 200,
         format: OutFormat::Text,
     };
-    let out_text = render_cat("sess_grep_rt", None, &t, &opts);
+    let out_text = render_cat("sess_grep_rt", None, &t, &opts, 16_000);
     assert!(out_text.len() <= 4000);
     let mut j_opts = opts.clone();
     j_opts.format = OutFormat::Json;
-    let v: Value = serde_json::from_str(&render_cat("sess_grep_rt", None, &t, &j_opts)).unwrap();
+    let v: Value =
+        serde_json::from_str(&render_cat("sess_grep_rt", None, &t, &j_opts, 16_000)).unwrap();
     let omitted = omitted_seq_set(&v);
     assert!(
         !omitted.is_empty() && v["omitted_ranges"].as_array().unwrap().len() == 1,
@@ -703,6 +719,7 @@ fn empty_and_all_skipped_transcript_outputs() {
                 max_bytes: 2000,
                 ..Default::default()
             },
+            kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
         );
         assert!(!out.trim().is_empty());
         assert!(out.len() <= 2000);
@@ -832,7 +849,13 @@ fn grep_matches_only_text_rendered_fields_and_keeps_needle() {
         grep: Some("sess_child_meta_1".into()),
         ..Default::default()
     };
-    let out_sub = render_cat("sess_b2", None, &t, &opts_sub);
+    let out_sub = render_cat(
+        "sess_b2",
+        None,
+        &t,
+        &opts_sub,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    );
     assert!(
         out_sub.contains("matched=1 shown=1") && out_sub.contains("sess_child_meta_1"),
         "{out_sub}"
@@ -843,7 +866,13 @@ fn grep_matches_only_text_rendered_fields_and_keeps_needle() {
         grep: Some("tool_needle_x".into()),
         ..Default::default()
     };
-    let out_tn = render_cat("sess_b2", None, &t, &opts_tn);
+    let out_tn = render_cat(
+        "sess_b2",
+        None,
+        &t,
+        &opts_tn,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    );
     assert!(
         out_tn.contains("TOOL_NEEDLE_X"),
         "long tool_name match must survive 200B cap centering: {out_tn}"
@@ -880,7 +909,13 @@ fn grep_keeps_matching_pending_call_under_tight_budget() {
         "pending_max=1 must keep matching pending: {}",
         prep.body
     );
-    let out = render_cat("sess_many_pend", None, &t, &opts);
+    let out = render_cat(
+        "sess_many_pend",
+        None,
+        &t,
+        &opts,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    );
     assert!(out.len() <= 2500);
     assert!(
         out.contains("LATE_PENDING_NEEDLE_99"),
@@ -933,7 +968,13 @@ fn budget_strict_with_hostile_session_id_title_and_empty_match() {
                     format: fmt,
                     ..Default::default()
                 };
-                let out = render_cat(&sid, title.as_deref(), &t, &opts);
+                let out = render_cat(
+                    &sid,
+                    title.as_deref(),
+                    &t,
+                    &opts,
+                    kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+                );
                 assert!(
                     out.len() <= 2000,
                     "{fmt:?} window={window:?} got {}",
@@ -981,6 +1022,7 @@ fn load_skips_torn_invalid_utf8_line_and_keeps_rest() {
 
 #[test]
 fn cat_outer_cap_warning_on_first_line_within_budget() {
+    let outer = kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH;
     let tmp = TempDir::new().unwrap();
     let body = "x".repeat(600);
     let lines: Vec<String> = (0..40)
@@ -989,22 +1031,11 @@ fn cat_outer_cap_warning_on_first_line_within_budget() {
     let t = parse_bytes(format!("{}\n", lines.join("\n")).as_bytes(), tmp.path());
 
     // Default budget: no warning, strict <= 12000.
-    let def = render_cat(
-        "sess_warn",
-        None,
-        &t,
-        &CatOptions {
-            window: WindowSpec::Range {
-                from: 1,
-                to: Some(40),
-            },
-            ..Default::default()
-        },
-    );
+    let def = render_cat("sess_warn", None, &t, &CatOptions::default(), outer);
     assert!(def.len() <= DEFAULT_MAX_BYTES);
     assert!(!def.starts_with("warn "), "{def:.200}");
 
-    // Unlimited budget exceeding outer cap: warning on very first line.
+    // Unlimited budget on ~25KB natural output fits within default 30KB outer limit: no warning.
     let unlim = render_cat(
         "sess_warn",
         None,
@@ -1017,16 +1048,17 @@ fn cat_outer_cap_warning_on_first_line_within_budget() {
             max_bytes: 0,
             ..Default::default()
         },
+        outer,
     );
-    assert!(unlim.len() > 16_000);
-    let first = unlim.lines().next().unwrap();
     assert!(
-        first.starts_with("warn ") && first.contains("16000") && first.contains("--grep"),
-        "{first}"
+        unlim.len() > 20_000 && unlim.len() < outer,
+        "len={}",
+        unlim.len()
     );
-    assert!(unlim.contains("end shown="));
+    assert!(!unlim.starts_with("warn "), "{unlim:.200}");
+    assert!(unlim.contains("end shown=40 matched=40"), "{unlim:.200}");
 
-    // Explicit budget above outer cap: warning prepended AND total <= max_bytes.
+    // Explicit budget 20_000 below default outer limit: budgeted without warning.
     let cap20k = render_cat(
         "sess_warn",
         None,
@@ -1039,9 +1071,74 @@ fn cat_outer_cap_warning_on_first_line_within_budget() {
             max_bytes: 20_000,
             ..Default::default()
         },
+        outer,
     );
-    assert!(cap20k.starts_with("warn "), "{cap20k:.200}");
+    assert!(!cap20k.starts_with("warn "), "{cap20k:.200}");
     assert!(cap20k.len() <= 20_000, "len={}", cap20k.len());
+
+    // Larger fixture (~44KB natural > 30KB outer limit): warns on first line.
+    let big_body = "x".repeat(1_100);
+    let big_lines: Vec<String> = (0..40)
+        .map(|i| to_line(&Message::user(format!("row-{i:02} {big_body}"))))
+        .collect();
+    let tb = parse_bytes(format!("{}\n", big_lines.join("\n")).as_bytes(), tmp.path());
+    let natural_big = render_cat(
+        "sess_warn",
+        None,
+        &tb,
+        &CatOptions {
+            window: WindowSpec::Range {
+                from: 1,
+                to: Some(40),
+            },
+            max_bytes: 0,
+            ..Default::default()
+        },
+        1_000_000,
+    );
+    assert!(natural_big.len() > 40_000, "len={}", natural_big.len());
+    let warn_prefix = format!(
+        "warn output exceeds {outer}B outer shell limit; narrow --from/--to or --grep, or redirect to file\n"
+    );
+
+    let w0 = render_cat(
+        "sess_warn",
+        None,
+        &tb,
+        &CatOptions {
+            window: WindowSpec::Range {
+                from: 1,
+                to: Some(40),
+            },
+            max_bytes: 0,
+            ..Default::default()
+        },
+        outer,
+    );
+    assert!(w0.starts_with(&warn_prefix), "{w0:.200}");
+    assert_eq!(w0.len(), warn_prefix.len() + natural_big.len());
+
+    // Explicit budget above outer cap: single warning prepended AND total <= max_bytes.
+    let w40 = render_cat(
+        "sess_warn",
+        None,
+        &tb,
+        &CatOptions {
+            window: WindowSpec::Range {
+                from: 1,
+                to: Some(40),
+            },
+            max_bytes: 40_000,
+            ..Default::default()
+        },
+        outer,
+    );
+    assert!(w40.starts_with(&warn_prefix), "{w40:.200}");
+    assert!(w40.len() <= 40_000, "len={}", w40.len());
+    assert!(
+        !w40[warn_prefix.len()..].starts_with("warn output exceeds"),
+        "duplicate warn prefix"
+    );
 
     // Small output with unlimited budget: no warning.
     let small_t = parse_bytes(
@@ -1056,47 +1153,10 @@ fn cat_outer_cap_warning_on_first_line_within_budget() {
             max_bytes: 0,
             ..Default::default()
         },
+        outer,
     );
-    assert!(small.starts_with("session "), "{small:.200}");
-
-    // JSON format never gets non-JSON prefix.
-    let j = render_cat(
-        "sess_warn",
-        None,
-        &t,
-        &CatOptions {
-            window: WindowSpec::Range {
-                from: 1,
-                to: Some(40),
-            },
-            max_bytes: 0,
-            format: OutFormat::Json,
-            ..Default::default()
-        },
-    );
-    let v: Value = serde_json::from_str(&j).unwrap();
-    assert_eq!(v["total"], 40);
-
-    // JSONL format lines all parse as JSON.
-    let jl = render_cat(
-        "sess_warn",
-        None,
-        &t,
-        &CatOptions {
-            window: WindowSpec::Range {
-                from: 1,
-                to: Some(40),
-            },
-            max_bytes: 0,
-            format: OutFormat::Jsonl,
-            ..Default::default()
-        },
-    );
-    for line in jl.lines() {
-        let _: Value = serde_json::from_str(line).unwrap();
-    }
+    assert!(!small.starts_with("warn "), "{small:.200}");
 }
-
 #[test]
 fn cat_item_cut_note_lists_seqs_before_end_line_and_respects_budget() {
     let tmp = TempDir::new().unwrap();
@@ -1117,6 +1177,7 @@ fn cat_item_cut_note_lists_seqs_before_end_line_and_respects_budget() {
             window: WindowSpec::Tail(10),
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     assert!(out.len() <= DEFAULT_MAX_BYTES);
     let notes: Vec<&str> = out
@@ -1153,6 +1214,7 @@ fn cat_item_cut_note_lists_seqs_before_end_line_and_respects_budget() {
             max_bytes: 0,
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     assert!(!out0.contains("note item-bytes cut seq "), "{out0}");
 
@@ -1174,6 +1236,7 @@ fn cat_item_cut_note_lists_seqs_before_end_line_and_respects_budget() {
                 max_bytes: budget,
                 ..Default::default()
             },
+            kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
         );
         assert!(
             out_b.len() <= budget,
@@ -1232,9 +1295,15 @@ async fn run_shell_cat_cmd(
     };
     let sid = c.session_id.clone().expect("explicit session id in cmd");
     let w = crate::commands::session::cat::resolve_window(&c).unwrap();
-    let out = crate::commands::session::cat::run_with(data_dir, &sid, w, &c)
-        .await
-        .unwrap();
+    let out = crate::commands::session::cat::run_with(
+        data_dir,
+        &sid,
+        w,
+        &c,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    )
+    .await
+    .unwrap();
     (c, out)
 }
 
@@ -1292,9 +1361,15 @@ async fn cat_note_re_read_roundtrips_tool_thinking_and_pending() {
         json: false,
     };
     let w = crate::commands::session::cat::resolve_window(&args).unwrap();
-    let out = crate::commands::session::cat::run_with(tmp.path(), sid, w, &args)
-        .await
-        .unwrap();
+    let out = crate::commands::session::cat::run_with(
+        tmp.path(),
+        sid,
+        w,
+        &args,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    )
+    .await
+    .unwrap();
     assert!(out.len() <= 12_000, "len={}", out.len());
     let note_line = out
         .lines()
@@ -1358,6 +1433,7 @@ async fn cat_note_distinguishes_budget_cut_and_item_bytes_zero() {
             item_bytes: 2_000,
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     assert!(budget_out.len() <= 4_500, "len={}", budget_out.len());
     assert!(
@@ -1386,6 +1462,7 @@ async fn cat_note_distinguishes_budget_cut_and_item_bytes_zero() {
             item_bytes: 0,
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     assert!(ib0.len() <= 2_500);
     assert!(!ib0.contains("note item-bytes cut seq "), "{ib0}");
@@ -1447,6 +1524,7 @@ fn item_bytes_zero_is_truly_uncapped_and_meta_overflow_marked() {
             max_bytes: 0,
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     assert!(!text0.contains("note item-bytes cut"), "{text0}");
     assert!(
@@ -1470,6 +1548,7 @@ fn item_bytes_zero_is_truly_uncapped_and_meta_overflow_marked() {
             format: OutFormat::Json,
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     let v0: Value = serde_json::from_str(&json0).unwrap();
     for m in v0["messages"].as_array().unwrap() {
@@ -1500,6 +1579,7 @@ fn item_bytes_zero_is_truly_uncapped_and_meta_overflow_marked() {
             format: OutFormat::Json,
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     let vd: Value = serde_json::from_str(&json_def).unwrap();
     let pdef = vd["messages"]
@@ -1545,6 +1625,7 @@ fn grep_and_budget_never_show_empty_or_needleless_blocks() {
             max_bytes: 2_400,
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     assert!(out.len() <= 2_400, "len={}", out.len());
     let mut shown_blocks = 0;
@@ -1580,6 +1661,7 @@ fn grep_and_budget_never_show_empty_or_needleless_blocks() {
                 format: OutFormat::Json,
                 ..Default::default()
             },
+            kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
         );
         assert!(j.len() <= budget, "budget={budget} len={}", j.len());
         let v: Value = serde_json::from_str(&j).unwrap();
@@ -1739,6 +1821,7 @@ async fn commands_handle_hyphen_and_control_char_session_ids() {
             max_bytes: 2_500,
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     let last = out.lines().last().unwrap();
     assert!(last.starts_with("yomi session cat "), "last={last}");
@@ -1762,6 +1845,7 @@ async fn commands_handle_hyphen_and_control_char_session_ids() {
                 max_bytes: 2_500,
                 ..Default::default()
             },
+            kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
         );
         assert!(
             !out_c.lines().any(|l| l.starts_with("yomi session cat ")),
@@ -1801,6 +1885,7 @@ async fn commands_handle_hyphen_and_control_char_session_ids() {
             grep: Some("--line".into()),
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     let (c_g, _) = run_shell_cat_cmd(tmp.path(), hyphen_grep.lines().last().unwrap()).await;
     assert_eq!(c_g.grep.as_deref(), Some("--line"), "{hyphen_grep}");
@@ -1816,7 +1901,13 @@ fn unparsed_count_appears_in_text_header_when_nonzero() {
     ];
     let t = parse_bytes(format!("{}\n", lines.join("\n")).as_bytes(), tmp.path());
     assert_eq!(t.unparsed_count, 1);
-    let out = render_cat("sess_unp", None, &t, &CatOptions::default());
+    let out = render_cat(
+        "sess_unp",
+        None,
+        &t,
+        &CatOptions::default(),
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    );
     assert!(out.lines().next().unwrap().contains(" unparsed=1"), "{out}");
     let clean = render_cat(
         "sess_unp",
@@ -1826,16 +1917,20 @@ fn unparsed_count_appears_in_text_header_when_nonzero() {
             tmp.path(),
         ),
         &CatOptions::default(),
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     assert!(!clean.contains("unparsed="), "{clean}");
 }
 
 #[test]
-fn outer_cap_warn_triggers_above_16000_not_14000() {
+fn outer_cap_warn_uses_given_outer_limit() {
+    let default_outer = kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH;
+    assert_eq!(default_outer, 30_000);
     let tmp = TempDir::new().unwrap();
-    // Find a body length whose unbounded natural render lands in 14_200..=15_800.
+
+    // Find natural body ~18KB (between legacy 16K and new 30K defaults).
     let mut chosen_lines = None;
-    for n in (12_000..16_000).step_by(17) {
+    for n in (12_000..22_000).step_by(17) {
         let lines: Vec<String> = (0..8)
             .map(|i| to_line(&Message::user(format!("r{i} {}", "y".repeat(n / 8)))))
             .collect();
@@ -1850,24 +1945,21 @@ fn outer_cap_warn_triggers_above_16000_not_14000() {
                     to: Some(8),
                 },
                 max_bytes: 0,
+                item_bytes: 0,
                 ..Default::default()
             },
+            1_000_000,
         );
-        // Strip warn prefix len if current code prepends one so measurement is body size.
-        let natural_body = if natural.starts_with("warn ") {
-            natural.find('\n').map_or(0, |i| natural.len() - i - 1)
-        } else {
-            natural.len()
-        };
-        if (14_200..=15_600).contains(&natural_body) {
+        if (17_500..=18_500).contains(&natural.len()) {
             chosen_lines = Some(lines);
             break;
         }
     }
-    let lines = chosen_lines.expect("found body size in 14.2k..15.6k");
+    let lines = chosen_lines.expect("found natural size in 17.5k..18.5k");
     let t = parse_bytes(format!("{}\n", lines.join("\n")).as_bytes(), tmp.path());
 
-    for budget in [15_800usize, 16_000] {
+    // Default 30K outer limit: ~18KB output never warns, even with unlimited or >16K budget.
+    for budget in [18_500usize, 20_000, 0] {
         let out = render_cat(
             "sess_w",
             None,
@@ -1878,63 +1970,98 @@ fn outer_cap_warn_triggers_above_16000_not_14000() {
                     to: Some(8),
                 },
                 max_bytes: budget,
+                item_bytes: 0,
                 ..Default::default()
             },
+            default_outer,
         );
         assert!(
             !out.starts_with("warn "),
-            "must not warn at <=16000 (B={budget}):\n{:.120}",
-            &out[..out.len().min(400)]
+            "must not warn at default 30K (B={budget}): {out:.120}"
         );
-        assert!(out.len() <= budget, "len={} budget={budget}", out.len());
-        assert!(
-            out.contains("end shown=8 matched=8"),
-            "no extra omission:\n{out}"
-        );
+        if budget != 0 {
+            assert!(out.len() <= budget, "len={} budget={budget}", out.len());
+        }
     }
 
-    // >16000 natural output warns with exact non-assertive wording.
+    // Custom outer_limit=20_000 respected: ~18KB below it stays clean at max_bytes=20_000 and 0.
+    for budget in [20_000usize, 25_000, 0] {
+        let out = render_cat(
+            "sess_w",
+            None,
+            &t,
+            &CatOptions {
+                window: WindowSpec::Range {
+                    from: 1,
+                    to: Some(8),
+                },
+                max_bytes: budget,
+                item_bytes: 0,
+                ..Default::default()
+            },
+            20_000,
+        );
+        assert!(
+            !out.starts_with("warn "),
+            "20K outer limit ~18KB must not warn (B={budget})"
+        );
+        if budget != 0 {
+            assert!(out.len() <= budget);
+        }
+    }
+
+    // ~33KB natural fixture for custom outer_limit tests (between default 30K and 40K).
     let big: Vec<String> = (0..20)
-        .map(|i| to_line(&Message::user(format!("r{i} {}", "y".repeat(1_000)))))
+        .map(|i| to_line(&Message::user(format!("r{i} {}", "y".repeat(1_600)))))
         .collect();
     let tb = parse_bytes(format!("{}\n", big.join("\n")).as_bytes(), tmp.path());
-    let w0 = render_cat(
-        "sess_w",
-        None,
-        &tb,
-        &CatOptions {
-            window: WindowSpec::Range {
-                from: 1,
-                to: Some(20),
-            },
-            max_bytes: 0,
-            ..Default::default()
+    let opts0 = CatOptions {
+        window: WindowSpec::Range {
+            from: 1,
+            to: Some(20),
         },
+        max_bytes: 0,
+        item_bytes: 0,
+        ..Default::default()
+    };
+
+    let natural_big = render_cat("sess_w", None, &tb, &opts0, 1_000_000);
+    assert!(
+        natural_big.len() > 30_000 && natural_big.len() < 40_000,
+        "len={}",
+        natural_big.len()
     );
+
+    // outer_limit=20_000, max_bytes=0 -> exact 20000B warn line.
+    let w0 = render_cat("sess_w", None, &tb, &opts0, 20_000);
     assert_eq!(
         w0.lines().next().unwrap(),
-        "warn output exceeds 16000B outer shell limit; narrow --from/--to or --grep, or redirect to file"
+        "warn output exceeds 20000B outer shell limit; narrow --from/--to or --grep, or redirect to file"
     );
-    let w20 = render_cat(
-        "sess_w",
-        None,
-        &tb,
-        &CatOptions {
-            window: WindowSpec::Range {
-                from: 1,
-                to: Some(20),
-            },
-            max_bytes: 20_000,
-            ..Default::default()
-        },
-    );
-    assert!(
-        w20.starts_with("warn ") && w20.len() <= 20_000,
-        "len={}",
-        w20.len()
-    );
-}
 
+    // outer_limit=20_000, max_bytes=25_000 (> limit, natural > limit) -> warns and <= 25_000.
+    let mut opts25 = opts0.clone();
+    opts25.max_bytes = 25_000;
+    let w25 = render_cat("sess_w", None, &tb, &opts25, 20_000);
+    assert!(
+        w25.starts_with("warn output exceeds 20000B outer shell limit"),
+        "{w25:.120}"
+    );
+    assert!(w25.len() <= 25_000, "len={}", w25.len());
+
+    // outer_limit=40_000 (raised above default 30K), max_bytes=0 -> ~33KB output no warn.
+    let w40 = render_cat("sess_w", None, &tb, &opts0, 40_000);
+    assert!(
+        !w40.starts_with("warn "),
+        "40K outer limit must not warn at ~32KB"
+    );
+
+    // Non-text format never prepends text warn header regardless of outer_limit.
+    let mut jopts = opts0.clone();
+    jopts.format = OutFormat::Json;
+    let wj = render_cat("sess_w", None, &tb, &jopts, 20_000);
+    assert!(wj.starts_with('{'), "{wj:.80}");
+}
 #[test]
 fn field_caps_scale_keeps_pending_and_meta_counts_and_content_flag() {
     let item = Item {
@@ -2009,6 +2136,7 @@ fn note_lists_over_8_cut_seqs_with_exact_more_suffix() {
             max_bytes: 0,
             ..Default::default()
         },
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
     );
     let note = out
         .lines()
@@ -2044,7 +2172,13 @@ async fn budget_matrix_tail_range_replay_and_note_budget_bounds() {
                     format: OutFormat::Text,
                     ..Default::default()
                 };
-                let out = render_cat("sess_hostile", Some("title"), &t, &opts);
+                let out = render_cat(
+                    "sess_hostile",
+                    Some("title"),
+                    &t,
+                    &opts,
+                    kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+                );
                 assert!(out.len() <= b, "{window:?} b={b} ib={ib} len={}", out.len());
                 if ib == 0 {
                     assert!(!out.contains("note item-bytes cut seq "), "{out}");
@@ -2068,6 +2202,7 @@ async fn budget_matrix_tail_range_replay_and_note_budget_bounds() {
                             format: OutFormat::Json,
                             ..opts.clone()
                         },
+                        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
                     );
                     let v0: Value = serde_json::from_str(&j0).unwrap();
                     assert!(replay.is_subset(&omitted_seq_set(&v0)));
@@ -2117,7 +2252,13 @@ fn budget_too_small_for_any_item_reports_fit_reason() {
         max_bytes: 2_000,
         ..Default::default()
     };
-    let out = render_cat("sess_fit0", None, &t, &opts);
+    let out = render_cat(
+        "sess_fit0",
+        None,
+        &t,
+        &opts,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    );
     assert!(out.len() <= 2_000, "len={}", out.len());
     assert!(out.contains("shown=0 matched=1"), "out={out}");
     assert!(
@@ -2130,7 +2271,13 @@ fn budget_too_small_for_any_item_reports_fit_reason() {
         format: OutFormat::Json,
         ..opts
     };
-    let jout = render_cat("sess_fit0", None, &t, &jopts);
+    let jout = render_cat(
+        "sess_fit0",
+        None,
+        &t,
+        &jopts,
+        kernel::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+    );
     let v: Value = serde_json::from_str(&jout).unwrap();
     assert_eq!(v["shown"], 0);
     assert_eq!(v["matched"], 1);

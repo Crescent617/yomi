@@ -133,7 +133,7 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。只�
 | `system_prompt` | string | 自定义系统提示模板（Jinja2：`{{name}}`、`{{builtin_sp}}`、`{% if is_watch_mode %}` 等，见 `yomi doc config`） | 内置 |
 | `tool_blocklist` | string[] | 工具禁用列表（正则，不区分大小写；对内置、MCP、扩展与 `tool_search` 工具统一生效） | `[]` |
 | `defer_tools` | string[] | 延迟暴露的工具名或 glob 通配符模式列表（语法为 glob 非正则），如 `["grep", "mcp__github__*"]`；命中且非 `"hidden"` 的工具需经 `tool_search` 激活后下一轮才可用，有延迟候选时注册 `tool_search`（细则见下） | `[]` |
-| `max_tool_output_length` | integer | 最大工具输出（字节），超限先落盘再保留头尾（`read`/`shell` 自管分页与日志） | `16000` |
+| `max_tool_output_length` | integer | 最大工具输出（字节），超限先落盘再保留头尾（`read`/`shell` 自管分页与日志） | `30000` |
 | `grep_max_files` | integer | `grep` 目录搜索最多读取的候选文件数（`0` 不限）；超限后停止读取后续文件、返回已搜部分结果并在末尾提示未搜完（显式指定单个文件不受限） | `50000` |
 | `grep_max_bytes` | integer | `grep` 目录搜索最多读取的候选文件累计字节数，规则同 `grep_max_files`（`0` 不限） | `536870912` |
 
@@ -316,7 +316,7 @@ cron 主动投递）；没有卡片与表情回应，运行进度只用「正在
 | `YOMI_ENABLE_SUB_AGENTS` | 启用子 agent | `true` |
 | `YOMI_CONTEXT_WINDOW` | 上下文窗口（写入 `from_env` 模型） | `131072` |
 | `YOMI_COMPACTOR_RATIO` | 压缩阈值比例 | `0.9` |
-| `YOMI_MAX_TOOL_OUTPUT_LENGTH` | 最大工具输出（字节） | `16000` |
+| `YOMI_MAX_TOOL_OUTPUT_LENGTH` | 最大工具输出（字节） | `30000` |
 | `YOMI_MAX_CHECKPOINTS` | 最大检查点数 | `5` |
 | `YOMI_TOOL_BLOCKLIST` | 工具禁用列表（逗号分隔正则） | — |
 | `YOMI_DEFAULT_MODEL` | 默认模型标识名（用模型环境变量时设为 `from_env`） | — |

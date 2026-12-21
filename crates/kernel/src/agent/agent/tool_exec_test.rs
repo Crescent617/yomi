@@ -1164,7 +1164,7 @@ async fn post_tool_use_fires_in_call_order_and_skips_denied() {
     );
 
     let mut agent = spawn_agent_with_data_dir(data_dir.path().to_path_buf()).await;
-    // Exercise the production 16 KB budget so the 2,000-char preview cannot
+    // Exercise the production default budget so the 2,000-char preview cannot
     // reach the middle `Full output:` notice; the path must come from the field.
     agent.max_tool_output_length = crate::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH;
     // Keep the hook's cwd alive for the duration of the test.
@@ -1179,12 +1179,18 @@ async fn post_tool_use_fires_in_call_order_and_skips_denied() {
             })
         }),
     });
+    let big_output = format!(
+        "HEAD{}TAIL",
+        "x".repeat(crate::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH + 5_000)
+    );
+    let expected_big = big_output.clone();
     agent.tool_registry.register(NamedTool {
         name: "probe_fast",
-        run: Box::new(|| {
-            Box::pin(async {
+        run: Box::new(move || {
+            let out = big_output.clone();
+            Box::pin(async move {
                 tokio::time::sleep(Duration::from_millis(10)).await;
-                ToolOutput::text(format!("HEAD{}TAIL", "x".repeat(20_000)))
+                ToolOutput::text(out)
             })
         }),
     });
@@ -1223,10 +1229,7 @@ async fn post_tool_use_fires_in_call_order_and_skips_denied() {
     let spill_path = events[1]["full_output_path"]
         .as_str()
         .expect("spilled path must be present in payload");
-    assert_eq!(
-        std::fs::read_to_string(spill_path).unwrap(),
-        format!("HEAD{}TAIL", "x".repeat(20_000))
-    );
+    assert_eq!(std::fs::read_to_string(spill_path).unwrap(), expected_big);
     #[cfg(unix)]
     {
         let mode = std::fs::metadata(spill_path).unwrap().permissions().mode();

@@ -39,7 +39,7 @@ pub struct AgentConfig {
     pub defer_tools: Vec<String>,
     /// Compactor configuration for context management
     pub compactor: Compactor,
-    /// Maximum tool output length in bytes (default `16_000`)
+    /// Maximum tool output length in bytes (default `30_000`)
     pub max_tool_output_length: usize,
     /// `grep` 目录搜索最多读取的候选文件数（默认 50,000，0 = 不限；超限返回已搜部分并提示未搜完）
     pub grep_max_files: usize,

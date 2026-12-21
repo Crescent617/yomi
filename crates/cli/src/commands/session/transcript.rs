@@ -12,7 +12,6 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_MAX_BYTES: usize = 12_000;
 pub const DEFAULT_ITEM_BYTES: usize = 2_000;
 pub const LIST_SEARCH_BUDGET: usize = 14_000;
-const OUTER_SHELL_LIMIT: usize = 16_000;
 const MATCH_FIELD_LIMIT: usize = 64 * 1024;
 const META_VALUE_CAP: usize = 200;
 const META_KEY_CAP: usize = 100;
@@ -1267,30 +1266,35 @@ fn build_next_cmd(
     cmd
 }
 
-const OUTER_CAP_WARN: &str =
-    "warn output exceeds 16000B outer shell limit; narrow --from/--to or --grep, or redirect to file\n";
+fn outer_cap_warn(outer_limit: usize) -> String {
+    format!(
+        "warn output exceeds {outer_limit}B outer shell limit; narrow --from/--to or --grep, or redirect to file\n"
+    )
+}
 
 pub fn render_cat(
     session_id: &str,
     title: Option<&str>,
     transcript: &Transcript,
     raw_opts: &CatOptions,
+    outer_limit: usize,
 ) -> String {
-    let unbounded = raw_opts.max_bytes == 0 || raw_opts.max_bytes > OUTER_SHELL_LIMIT;
+    let unbounded = raw_opts.max_bytes == 0 || raw_opts.max_bytes > outer_limit;
     if raw_opts.format != OutFormat::Text || !unbounded {
         return render_cat_budgeted(session_id, title, transcript, raw_opts);
     }
     let first = render_cat_budgeted(session_id, title, transcript, raw_opts);
-    if first.len() <= OUTER_SHELL_LIMIT {
+    if first.len() <= outer_limit {
         return first;
     }
+    let warn = outer_cap_warn(outer_limit);
     if raw_opts.max_bytes == 0 {
-        return format!("{OUTER_CAP_WARN}{first}");
+        return format!("{warn}{first}");
     }
     let mut inner = raw_opts.clone();
-    inner.max_bytes = raw_opts.max_bytes.saturating_sub(OUTER_CAP_WARN.len());
+    inner.max_bytes = raw_opts.max_bytes.saturating_sub(warn.len());
     format!(
-        "{OUTER_CAP_WARN}{}",
+        "{warn}{}",
         render_cat_budgeted(session_id, title, transcript, &inner)
     )
 }

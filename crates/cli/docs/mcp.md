@@ -71,7 +71,7 @@ headers = { Authorization = "Bearer ${MCP_TOKEN}" }
 - 重发与取消：`tools/call` 交传输层后超时/断线/404 不重发（交传输层前失败未取消最多重连 1 次）；404/会话过期当次报错关旧连、下次新握手；等待中取消发 `notifications/cancelled`，主动取消不重连。
 - 权限审批：声明检查在 `pre_tool_use` 钩子与权限前（见 `yomi doc hooks`），支持按名记住批准；工具 `level` 不超 `auto_approve` 阈值（默认 `"safe"`）免审批，MCP 默认 `caution` 故需审批。无头 `yomi run` 对进入权限询问的调用仅 `auto_approve="dangerous"`（`--yolo`、`--auto-approve dangerous` 或 `config.toml` 的 `auto_approve = "dangerous"`）批准，否则拒绝；放行 `caution` 用 `--auto-approve caution`。
 - 子进程环境与收尾：只留白名单环境与 `env`，独立进程组在关闭/停机时按 SIGTERM 宽限后 SIGKILL 整树收尾。
-- 输出：非空文本与文本资源保留，`isError` 为工具错误，无正文补 `structuredContent` JSON 或 `(no output)`；超 `agent.max_tool_output_length`（默认 16000 字节）落盘。图片须 png/jpeg/gif/webp MIME 与嗅探一致、≤10 MiB、像素解码通过（单结果 ≤10 张合格图），不合格转文字。
+- 输出：非空文本与文本资源保留，`isError` 为工具错误，无正文补 `structuredContent` JSON 或 `(no output)`；超 `agent.max_tool_output_length`（默认 30000 字节）落盘。图片须 png/jpeg/gif/webp MIME 与嗅探一致、≤10 MiB、像素解码通过（单结果 ≤10 张合格图），不合格转文字。
 
 ## CLI 命令
 
