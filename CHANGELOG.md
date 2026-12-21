@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.28] - 2026-12-21
+
 ### Changed
 
 - 配置项 `agent.max_tool_output_length` 和环境变量 `YOMI_MAX_TOOL_OUTPUT_LENGTH` 的默认值从 16,000 字节提高到 30,000 字节，减少长工具输出截断。
