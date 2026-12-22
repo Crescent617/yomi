@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.29] - 2026-12-22
+
+### Changed
+- 无用户可见变化（内部维护发布）。
+
 ## [0.13.28] - 2026-12-21
 
 ### Changed
