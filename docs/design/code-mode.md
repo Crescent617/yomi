@@ -1,9 +1,9 @@
 # Code Mode（程序式工具编排）设计
 
-> 状态（2026-12-23）：第二轮调研与设计收敛完成。**最小集已落地**
-> （`yomi tool call` 子命令 + `parent_tool_call_id` + shell desc 编排
-> 指引，含 E2E 验证）；`interpreter` 参数 + sdk 仍为触发候选。
-> 本文是唯一事实源。
+> 状态（2026-12-23）：第二轮调研与设计收敛完成。**最小集与触发候选
+> （interpreter + sdk）均已落地**；token 效率三臂 eval 实测：
+> sdk 臂较直调逐轮 prompt 12.6×↓、模型轮数 10.5×↓、墙钟 7.5×↓
+> （evals/yomi-token-eval.sh，n=1）。本文是唯一事实源。
 
 ## 两轮决策史料
 
