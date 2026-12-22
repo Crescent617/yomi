@@ -65,8 +65,12 @@ def _call(tool: str, kwargs: dict) -> Any:
             "YOMI_SESSION_ID not set — the yomi sdk only works inside a "
             "yomi shell tool run (interpreter='python')",
         )
+    # 同版本 CLI 优先（daemon 注入的自身路径）；PATH 解析作回退——
+    # 但 PATH 上的 yomi 可能是旧版 GUI app，子命令缺失时错误信息会
+    # 如实暴露，不静默。
+    yomi = os.environ.get("YOMI_EXE", "yomi")
     proc = subprocess.run(
-        ["yomi", "tool", "call", tool, json.dumps(kwargs), "--format", "json"],
+        [yomi, "tool", "call", tool, json.dumps(kwargs), "--format", "json"],
         capture_output=True,
         text=True,
     )

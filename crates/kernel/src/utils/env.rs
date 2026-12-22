@@ -27,6 +27,12 @@ pub const YOMI_SHELL: &str = crate::env_name!("SHELL");
 /// 事件流上嵌套调用挂到父调用下，"stream is reality" 不破例。
 pub const YOMI_PARENT_TOOL_CALL_ID: &str = crate::env_name!("PARENT_TOOL_CALL_ID");
 
+/// daemon 自身的可执行路径：所有 daemon spawn 的子进程（shell 工具、
+/// cron、hook、外挂 tool）经此拿到「同版本 yomi CLI」——脚本/编排 sdk
+/// 里调 `yomi` 时不靠 PATH 解析（PATH 可能指向旧版 GUI app 或 brew
+/// 副本，版本错配时子命令静默缺失）。
+pub const YOMI_EXE: &str = crate::env_name!("EXE");
+
 /// 给 tokio `Command` 注入 yomi 标准环境变量，返回 `&mut` 便于链式。
 /// `None` 的项会被**显式移除**而非保留继承值：父进程自身可能带着这些
 /// 变量（daemon 从 shell 工具里被拉起、测试跑在 yomi 会话内），不主动
@@ -39,6 +45,10 @@ pub fn inject_child_env<'a>(
     data_dir: Option<&std::path::Path>,
     session_id: Option<&str>,
 ) -> &'a mut tokio::process::Command {
+    // 同版本 CLI 保证（与 PATH 解析解耦，见 YOMI_EXE 注释）。
+    if let Ok(exe) = std::env::current_exe() {
+        cmd.env(YOMI_EXE, exe);
+    }
     match data_dir {
         Some(dir) => {
             cmd.env(YOMI_DATA_DIR, dir);
