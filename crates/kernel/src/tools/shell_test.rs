@@ -1,4 +1,4 @@
-use super::{clean_stream, format_background_result, read_segment, RunOutcome, ShellTool};
+use super::{clean_stream, format_background_result, read_segment, RunOutcome, ShellTool, Tool};
 use crate::tools::format_shell_message;
 use std::ffi::OsStr;
 use std::path::Path;
@@ -87,7 +87,7 @@ fn build_command_disables_interactive_prompters() {
         Path::new("/tmp"),
         "sess_test",
         Some(Path::new("/data")),
-        None,
+        &Default::default(),
     );
     let env = |key: &str| {
         cmd.as_std()
@@ -131,7 +131,7 @@ async fn spawned_command_cannot_open_controlling_tty() {
         Path::new("/tmp"),
         "sess_test",
         None,
-        None,
+        &Default::default(),
     );
     let (child, _tree) = crate::utils::process::spawn_in_new_tree(&mut cmd).unwrap();
     let output = child.wait_with_output().await.unwrap();
@@ -149,7 +149,7 @@ async fn spawned_command_reads_eof_on_stdin() {
         Path::new("/tmp"),
         "sess_test",
         None,
-        None,
+        &Default::default(),
     );
     let (child, _tree) = crate::utils::process::spawn_in_new_tree(&mut cmd).unwrap();
     let output = child.wait_with_output().await.unwrap();
@@ -161,8 +161,13 @@ async fn spawned_command_reads_eof_on_stdin() {
 #[cfg(unix)]
 #[tokio::test]
 async fn spawned_command_runs_normally() {
-    let mut cmd =
-        ShellTool::build_command("echo hello", Path::new("/tmp"), "sess_test", None, None);
+    let mut cmd = ShellTool::build_command(
+        "echo hello",
+        Path::new("/tmp"),
+        "sess_test",
+        None,
+        &Default::default(),
+    );
     let (child, _tree) = crate::utils::process::spawn_in_new_tree(&mut cmd).unwrap();
     let output = child.wait_with_output().await.unwrap();
 
@@ -854,4 +859,61 @@ async fn markers_from_log_dedupes_repeated_markers() {
         2,
         "distinct images must both survive repeated markers"
     );
+}
+
+// ── python 模式（interpreter 参数 + sdk）──────────────────────────
+
+#[test]
+fn python_snippet_roundtrip() {
+    let path = super::write_python_snippet("print('hi')\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "print('hi')\n");
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn ensure_python_sdk_materializes_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = super::ensure_python_sdk(dir.path()).unwrap();
+    let init = std::fs::read_to_string(root.join("yomi/__init__.py")).unwrap();
+    assert!(init.contains("class _Tools"), "sdk is the tools facade");
+    // 幂等：第二次不炸且内容一致
+    let root2 = super::ensure_python_sdk(dir.path()).unwrap();
+    assert_eq!(root, root2);
+    assert_eq!(
+        std::fs::read_to_string(root2.join("yomi/__init__.py")).unwrap(),
+        init
+    );
+}
+
+#[test]
+fn build_command_python_mode_prepends_pythonpath() {
+    let dir = tempfile::tempdir().unwrap();
+    let sdk = dir.path().join("yomi-sdk");
+    let opts = super::SpawnOpts {
+        parent_tool_call_id: None,
+        python_sdk: Some(&sdk),
+    };
+    let cmd = ShellTool::build_command("x", Path::new("/tmp"), "sess_test", None, &opts);
+    let pp = cmd
+        .as_std()
+        .get_envs()
+        .find(|(k, _)| *k == std::ffi::OsStr::new("PYTHONPATH"))
+        .and_then(|(_, v)| v)
+        .map(|v| v.to_string_lossy().into_owned());
+    let pp = pp.expect("PYTHONPATH set in python mode");
+    assert!(pp.starts_with(sdk.to_string_lossy().as_ref()), "got {pp}");
+}
+
+#[tokio::test]
+async fn unknown_interpreter_errors() {
+    let tool = ShellTool::new();
+    let ctx = crate::tools::ToolExecCtx::new("tc_t", Path::new("/tmp"), "sess_test");
+    let out = tool
+        .exec(
+            serde_json::json!({"command": "x", "interpreter": "ruby"}),
+            ctx,
+        )
+        .await
+        .unwrap_err();
+    assert!(out.to_string().contains("unknown interpreter"), "{out}");
 }

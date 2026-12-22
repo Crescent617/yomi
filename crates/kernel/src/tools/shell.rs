@@ -126,7 +126,7 @@ static DESC: LazyLock<String> = LazyLock::new(|| {
             "stdout and stderr are captured together; stderr lines are prefixed `[stderr] `. Set `background: true` only when you don't need the result now (servers, unknown-duration scripts). A synchronous call waits at most {}s, then detaches to the background — the result arrives later as a notification. ",
             "{}",
             " To stop a background shell, kill its whole process group: `kill -TERM -- -<pid>` (unix) or `taskkill /T /F /PID <pid>` (Windows) — a bare `kill <pid>` orphans children.",
-            " Batch orchestration: when a task needs many tool calls (loops over files, multi-hop data flows, filtering large outputs), write a python script that calls `yomi tool call <tool> '<json>' --format json` (session id comes from $YOMI_SESSION_ID; parse the envelope's output_json field) — intermediate results then stay in the script instead of entering context. For one or two quick calls, call the tools directly instead; wrapping tiny tasks in a script costs more than it saves.",
+            " Batch orchestration: when a task needs many tool calls (loops over files, multi-hop data flows, filtering large outputs), use interpreter=python and write a script that orchestrates via `from yomi import tools` (tools.<name>(**kwargs), backed by `yomi tool call --format json`; session id comes from $YOMI_SESSION_ID) — intermediate results then stay in the script instead of entering context. In default (shell) mode the same works by calling `yomi tool call <tool> '<json>' --format json` manually and parsing the envelope's output_json field. For one or two quick calls, call the tools directly instead; wrapping tiny tasks in a script costs more than it saves.",
             " Print `yomi://image/<path>` alone on a line to attach that image file to the result."
         ),
         FRONT_WAIT.as_secs(),
@@ -168,6 +168,12 @@ impl Tool for ShellTool {
                     "type": "boolean",
                     "description": "Run command in background. When true, returns immediately with a shell id, pid, and output file path. Output will be sent via notification when complete.",
                     "default": false
+                },
+                "interpreter": {
+                    "type": "string",
+                    "enum": ["default", "python"],
+                    "description": "default: run `command` in the platform shell (bash/pwsh). python: `command` is Python source — run it with the system python3 (snippet file + injected yomi sdk; `from yomi import tools` gives orchestration access to registry tools). Use python only for batch/multi-hop orchestration, not for one or two quick calls.",
+                    "default": "default"
                 }
             },
             "required": ["command"]
@@ -182,34 +188,144 @@ impl Tool for ShellTool {
             .as_u64()
             .and_then(|s| if s > 0 { Some(s) } else { None });
         let background = args["background"].as_bool().unwrap_or(false);
+        let interpreter = args["interpreter"].as_str().unwrap_or("default");
 
-        tracing::debug!("Executing shell command: {}", command);
+        tracing::debug!(interpreter, "Executing shell command");
 
         let cancel_token = ctx.cancel_token.clone();
-        if background {
-            self.exec_async(
-                command,
-                timeout_secs,
-                &ctx.working_dir,
-                cancel_token,
-                &ctx.session_id,
-                ctx.max_tool_output_length,
-                Some(ctx.tool_call_id),
-            )
-            .await
+        let mut opts = SpawnOpts::nested(ctx.tool_call_id);
+        // python 模式：command 是 python 源码，落临时文件后交给平台
+        // python 解释器跑——sync/background/日志/截断整条管线复用，
+        // 只是 shell 命令行变成 `python3 <file>`（9-30 结论：临时文件
+        // 优于 -c，免引号转义与平台差异）。
+        let sdk_dir;
+        let (command, snippet) = match interpreter {
+            "default" => (command.to_string(), None),
+            "python" => {
+                sdk_dir =
+                    ensure_python_sdk(self.data_dir().ok_or_else(|| {
+                        KernelError::tool("python interpreter needs a data dir")
+                    })?)?;
+                opts.python_sdk = Some(sdk_dir.as_path());
+                let snippet = write_python_snippet(command)?;
+                let runner = python_bin();
+                tracing::debug!(snippet = %snippet.display(), runner, "python mode");
+                (format!("{} {}", runner, snippet.display()), Some(snippet))
+            }
+            other => {
+                return Err(KernelError::tool(format!(
+                    "unknown interpreter: {other} (expected default|python)"
+                )));
+            }
+        };
+        let command = &command;
+
+        let rc = ShellRunCtx {
+            working_dir: &ctx.working_dir,
+            session_id: &ctx.session_id,
+            timeout_secs,
+            cancel_token,
+            max_tool_output_length: ctx.max_tool_output_length,
+            opts: &opts,
+        };
+        let result = if background {
+            // 后台模式：snippet 文件生命周期交给 OS 临时目录回收（进程
+            // 组可能跑到调用方早已离场，这里不追着删）。
+            self.exec_async(command, &rc).await
         } else {
-            self.exec_sync(
-                command,
-                timeout_secs,
-                &ctx.working_dir,
-                cancel_token,
-                &ctx.session_id,
-                ctx.max_tool_output_length,
-                Some(ctx.tool_call_id),
-            )
-            .await
+            let out = self.exec_sync(command, &rc).await;
+            // 同步路径：结果到手，snippet 使命完成。解释器启动时已
+            // 打开文件描述符，此刻删除无竞态。
+            if let Some(path) = snippet {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    tracing::debug!(path = %path.display(), "snippet cleanup: {e}");
+                }
+            }
+            out
+        };
+        result
+    }
+}
+
+/// 子进程 spawn 选项：`build_command` 的工具调用方上下文。
+///
+/// 两个正交维度各一个字段——嵌套调用链标识（任何模式都可能有）与
+/// python 模式的 sdk 注入；`Default` 即「裸 default 模式」，测试与
+/// cron 等非工具调用路径用它。
+#[derive(Default)]
+pub(crate) struct SpawnOpts<'a> {
+    /// 嵌套调用链：子进程 `yomi tool call` 带回的外层调用 id。
+    pub parent_tool_call_id: Option<&'a str>,
+    /// python 模式：sdk 包父目录（`yomi` 包的上级），前置进 PYTHONPATH。
+    pub python_sdk: Option<&'a std::path::Path>,
+}
+
+/// python 模式的平台解释器命令（`python3` 是 unix 事实标准；Windows
+/// 官方安装只保证 `python` 在 PATH）。
+#[cfg(windows)]
+const fn python_bin() -> &'static str {
+    "python"
+}
+
+/// python 模式的平台解释器命令。
+#[cfg(not(windows))]
+const fn python_bin() -> &'static str {
+    "python3"
+}
+
+/// python 模式的源码落盘：OS 临时目录 + ulid 文件名（与 run log 同
+/// 目录同风格，排查时按时间相邻）。调用方负责生命周期：同步路径
+/// 结果到手即删；后台路径交给 OS 回收。
+fn write_python_snippet(source: &str) -> Result<std::path::PathBuf> {
+    let path = std::env::temp_dir().join(format!("yomi_snippet_{}.py", ulid::Ulid::new()));
+    std::fs::write(&path, source).map_err(|e| {
+        KernelError::tool(format!(
+            "cannot write python snippet {}: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(path)
+}
+
+/// sdk 包（`from yomi import tools`）的惰性物化：源码打进 binary
+///（`crates/kernel/sdk/`，可审查、随版本走），首次 python 模式调用
+/// 时落到 `<data_dir>/lib/yomi-sdk/yomi/__init__.py`（tmp + 原子 rename），
+/// 返回包父目录（PYTHONPATH 前置项）。每次调用都重写——文件小
+/// （~4KB），换来「升级 daemon 即升级 sdk」的无缓存语义。
+fn ensure_python_sdk(data_dir: &std::path::Path) -> Result<std::path::PathBuf> {
+    const SDK_INIT: &str = include_str!("../../sdk/yomi/__init__.py");
+    let root = data_dir.join("lib").join("yomi-sdk");
+    let pkg = root.join("yomi");
+    std::fs::create_dir_all(&pkg)
+        .map_err(|e| KernelError::tool(format!("cannot create sdk dir {}: {e}", pkg.display())))?;
+    let target = pkg.join("__init__.py");
+    let tmp = pkg.join(format!("__init__.py.{}.tmp", ulid::Ulid::new()));
+    std::fs::write(&tmp, SDK_INIT)
+        .map_err(|e| KernelError::tool(format!("cannot write sdk: {e}")))?;
+    std::fs::rename(&tmp, &target)
+        .map_err(|e| KernelError::tool(format!("cannot install sdk: {e}")))?;
+    Ok(root)
+}
+
+impl<'a> SpawnOpts<'a> {
+    /// default 模式 + 嵌套调用链（常规 shell 工具执行）。
+    fn nested(parent_tool_call_id: &'a str) -> Self {
+        Self {
+            parent_tool_call_id: Some(parent_tool_call_id),
+            python_sdk: None,
         }
     }
+}
+
+/// `exec_sync`/`exec_async` 共享的运行上下文（`exec` 组装一次）——把散参数
+/// 收拢成单一来源，两个入口各自只剩 (command, ctx)。
+struct ShellRunCtx<'a> {
+    working_dir: &'a std::path::Path,
+    session_id: &'a str,
+    timeout_secs: Option<u64>,
+    cancel_token: Option<tokio_util::sync::CancellationToken>,
+    max_tool_output_length: usize,
+    opts: &'a SpawnOpts<'a>,
 }
 
 impl ShellTool {
@@ -232,7 +348,7 @@ impl ShellTool {
         working_dir: &std::path::Path,
         session_id: &str,
         data_dir: Option<&std::path::Path>,
-        parent_tool_call_id: Option<&str>,
+        opts: &SpawnOpts<'_>,
     ) -> Command {
         Self::build_command_with_shell(
             crate::utils::shell::detect(),
@@ -240,7 +356,7 @@ impl ShellTool {
             working_dir,
             session_id,
             data_dir,
-            parent_tool_call_id,
+            opts,
         )
     }
 
@@ -252,7 +368,7 @@ impl ShellTool {
         working_dir: &std::path::Path,
         session_id: &str,
         data_dir: Option<&std::path::Path>,
-        parent_tool_call_id: Option<&str>,
+        opts: &SpawnOpts<'_>,
     ) -> Command {
         let wrapped = shell.wrap_command(command);
         let mut cmd = Command::new(&shell.path);
@@ -274,13 +390,21 @@ impl ShellTool {
         // 嵌套调用链：子进程里的 `yomi tool call` 经此把外层调用 id 带回
         // daemon（写进 ToolEvent::parent_tool_call_id）。显式移除 None——
         // 父进程可能带着残留值（daemon 从 shell 工具里被拉起）。
-        match parent_tool_call_id {
+        match opts.parent_tool_call_id {
             Some(id) => {
                 cmd.env(crate::utils::env::YOMI_PARENT_TOOL_CALL_ID, id);
             }
             None => {
                 cmd.env_remove(crate::utils::env::YOMI_PARENT_TOOL_CALL_ID);
             }
+        }
+        // python 模式的 sdk 注入：PYTHONPATH 前置 sdk 包父目录（保留继承值）。
+        if let Some(sdk_dir) = opts.python_sdk {
+            let merged = std::env::var("PYTHONPATH").map_or_else(
+                |_| sdk_dir.to_string_lossy().into_owned(),
+                |existing| format!("{}:{existing}", sdk_dir.display()),
+            );
+            cmd.env("PYTHONPATH", merged);
         }
 
         // BatchMode makes ssh fail instead of prompting (host-key confirm,
@@ -328,7 +452,7 @@ impl ShellTool {
         data_dir: Option<&std::path::Path>,
         lifetime_secs: Option<u64>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
-        parent_tool_call_id: Option<&str>,
+        opts: &SpawnOpts<'_>,
     ) -> Result<ShellRun> {
         let task_id = Self::gen_task_id();
         let output_path = Self::log_path(&task_id);
@@ -341,13 +465,7 @@ impl ShellTool {
                 ))
             })?;
 
-        let mut cmd = Self::build_command(
-            command,
-            working_dir,
-            session_id,
-            data_dir,
-            parent_tool_call_id,
-        );
+        let mut cmd = Self::build_command(command, working_dir, session_id, data_dir, opts);
         let (child, tree) = crate::utils::process::spawn_in_new_tree(&mut cmd)?;
         let pid = child.id().unwrap_or(0);
         let done = tokio::spawn(wait_for_child(
@@ -459,16 +577,18 @@ impl ShellTool {
 
     /// Execute command synchronously: wait in the foreground, and detach to
     /// the background if it outlives [`FRONT_WAIT`].
-    async fn exec_sync(
-        &self,
-        command: &str,
-        timeout_secs: Option<u64>,
-        working_dir: &std::path::Path,
-        cancel_token: Option<tokio_util::sync::CancellationToken>,
-        session_id: &str,
-        max_tool_output_length: usize,
-        parent_tool_call_id: Option<&str>,
-    ) -> Result<ToolOutput> {
+    async fn exec_sync(&self, command: &str, rc: &ShellRunCtx<'_>) -> Result<ToolOutput> {
+        let ShellRunCtx {
+            working_dir,
+            session_id,
+            timeout_secs,
+            cancel_token,
+            max_tool_output_length,
+            opts,
+        } = rc;
+        let timeout_secs = *timeout_secs;
+        let max_tool_output_length = *max_tool_output_length;
+        let cancel_token = cancel_token.clone();
         let lifetime = timeout_secs.unwrap_or(SYNC_DEFAULT_LIFETIME.as_secs());
         let run = Self::start_run(
             command,
@@ -477,7 +597,7 @@ impl ShellTool {
             self.data_dir(),
             Some(lifetime),
             cancel_token,
-            parent_tool_call_id,
+            opts,
         )
         .await?;
         let ShellRun {
@@ -543,16 +663,18 @@ impl ShellTool {
     }
 
     /// Execute command in background and send its completion as a steer message.
-    async fn exec_async(
-        &self,
-        command: &str,
-        timeout_secs: Option<u64>,
-        working_dir: &std::path::Path,
-        cancel_token: Option<tokio_util::sync::CancellationToken>,
-        session_id: &str,
-        max_tool_output_length: usize,
-        parent_tool_call_id: Option<&str>,
-    ) -> Result<ToolOutput> {
+    async fn exec_async(&self, command: &str, rc: &ShellRunCtx<'_>) -> Result<ToolOutput> {
+        let ShellRunCtx {
+            working_dir,
+            session_id,
+            timeout_secs,
+            cancel_token,
+            max_tool_output_length,
+            opts,
+        } = rc;
+        let timeout_secs = *timeout_secs;
+        let max_tool_output_length = *max_tool_output_length;
+        let cancel_token = cancel_token.clone();
         // 后台模式靠 Steer 投递结果：没有 InputBus 的调用方（嵌入式、
         // 测试）无处投递，只能用同步路径。
         let ctx = self
@@ -569,7 +691,7 @@ impl ShellTool {
             Some(&ctx.data_dir),
             timeout_secs,
             cancel_token,
-            parent_tool_call_id,
+            opts,
         )
         .await?;
         let text = format!(
