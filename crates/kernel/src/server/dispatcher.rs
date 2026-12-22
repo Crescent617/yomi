@@ -538,6 +538,17 @@ impl KernelServer {
                     .get_session_rules(&SessionId::from(session_id))
                     .await,
             ),
+            ReqMethod::ToolCall {
+                session_id,
+                name,
+                arguments,
+                parent_tool_call_id,
+            } => rpc_body(
+                "tool_call_failed",
+                self.kernel
+                    .execute_tool_call(&session_id, &name, arguments, parent_tool_call_id)
+                    .await,
+            ),
             ReqMethod::DeleteSession { session_id } => {
                 let sid = SessionId::from(session_id);
                 let result = self

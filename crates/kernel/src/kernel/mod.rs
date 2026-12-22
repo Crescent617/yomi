@@ -6,6 +6,7 @@ mod mcp_ops;
 pub(crate) mod persist_pool;
 pub mod reload;
 mod tasks;
+pub mod tool_call;
 pub use conductor::Conductor;
 
 use crate::agent::{AgentInput, AgentShared, AgentState};

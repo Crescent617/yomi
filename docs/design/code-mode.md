@@ -1,123 +1,145 @@
-# Code Mode（程序式工具编排）评估与候选设计
+# Code Mode（程序式工具编排）设计
 
-> 后续状态（2026-12-20）：yomi 已落地内置 MCP client 与延迟工具机制，`yomi mcp add`
-> 现为生成含 `mcp.toml` 的单服务器扩展包并安装（见 `docs/MCP.md`）。下文「kernel 现状：
-> 无 MCP 支持」「接法二 shim 安装器」等仅作 2026-09-30 决策史料保留，勿作现状依据。
+> 状态（2026-12-23）：第二轮调研与设计收敛完成。**最小集已落地**
+> （`yomi tool call` 子命令 + `parent_tool_call_id` + shell desc 编排
+> 指引，含 E2E 验证）；`interpreter` 参数 + sdk 仍为触发候选。
+> 本文是唯一事实源。
 
-## 背景
+## 两轮决策史料
 
-2026-09-30 调研了 pi 的 codemode 与 DSH 的 PTC，并评估 yomi 是否需要、以及
-如何实现同一能力。结论先行：**概念已想透，实施暂缓**——见文末触发信号。
+- **2026-09-30（第一轮）**：调研 pi codemode（QuickJS 沙箱）与 DSH PTC
+  （run_code/Node worker），当时 kernel 无 MCP。结论：概念已想透、
+  实施暂缓；否决内嵌 QuickJS（前提不成立：yomi 已有全信任 shell）；
+  选定 `yomi tool call` CLI 路线；shell `interpreter` 参数做了一版
+  又撤（「大多用 skill 和 cli，没必要单独加」）。留下的增量认知：
+  脚本喂解释器的通用约定是「临时文件 + `<解释器> <文件>`」，优于 `-c`。
+- **2026-12-23（第二轮）**：kernel 已落地内置 MCP client、
+  `ToolExposure` 三级（Direct/Deferred/Hidden）、内置 `tool_search`
+  （BM25 + `_meta` 激活）、`inject_child_env` 已注入
+  `YOMI_SESSION_ID`/`YOMI_DATA_DIR`。本轮调研 PTC 模式一手资料并
+  核验关键数据，把设计收敛为「最小集 + 触发候选 + 已论证不做」。
 
-调研对象（一手资料）：
+## PTC 模式调研（一手资料 + 核验）
 
-- **pi codemode**（earendil-works/pi）：模型提交一段 JavaScript，在 **QuickJS
-  沙箱**执行，脚本经 `tools.<name>(args)` 调其他工具；只有脚本输出回模型；
-  配套 exposure 五级（direct/model-only/codemode/deferred/hidden）+
-  BM25 `search_tools()` 解决 MCP 工具数量膨胀；`store()/load()` 跨脚本
-  持久化；`// @options` 行自设超时/输出上限。嵌套调用走
-  `ctx.executeTool()` 原管线，权限钩子照常。
-- **DSH PTC**（DeepSeek Harness preset 之一）：`run_code` 工具，模型提交
-  TypeScript 函数体，在 **Node worker thread** 执行（非沙箱，信任等级对齐
-  bash），工具以 TS SDK 形态（`tools.bash({...})`）呈现，Promise.all 并发。
-  概念源自 Cloudflare 的 Program-Tool-Call 观察：LLM 写程序比填
-  tool-call 参数更自然。
+PTC（Program Tool Call，程序式工具调用）：模型写一段程序在受控
+运行时里编排多个工具调用，只有脚本最终输出回模型。买的是
+**O(n) 工具往返压成 1 次模型往返 + 中间结果不进 context**，不买新能力。
 
-两者买的东西相同：**O(n) 的工具往返压成 1 次模型往返 + 中间结果不进
-context**。买的是成本与延迟，不买新能力。
+| 实现 | 运行时 | 要点 |
+|---|---|---|
+| Cloudflare Code Mode | V8 isolate（Dynamic Worker） | 2,500+ 端点经 search()/execute() 两入口，schema 足迹 ~1,000 token |
+| DeepSeek Harness ptc | Node worker（信任级=bash） | TS 函数体 + 生成类型声明 + Promise.all；较标准 preset 砍 workflow 工具 |
+| pi codemode | QuickJS 沙箱 | 无 OS/网络/定时器，唯一出口 tools.*/models.*；输出 10k token 封顶、全文落盘 |
+| Anthropic code execution + MCP | 代码执行环境 | MCP 呈现代码 API；`allowed_callers` opt-in；工具搜索按需发现 |
 
-## yomi 的候选设计（推演结论）
+核验过的数据：
 
-### 候选一：内嵌 QuickJS（pi 路线）——否决
+- Anthropic：工具定义 150,000 → 2,000 token（-98.7%，engineering 博文原文）。
+- Pydantic 基准（pydantic.dev/articles/why-code-mode-is-the-future，
+  5,276 次评分跑、8 模型、CRUD 小工具）：**长任务成本 -58%、墙钟 -51%、
+  成功率 +16 分；但 5 条规模 3/5 任务更贵（+21%~+38%）**——
+  收益集中在批量/多跳，零星调用直接调工具更省。
+- pi 文档的关键语义：工具调用真实不可回滚；失败脚本保留部分输出 +
+  traceback；脚本侧 bash 输出预算 1 MiB（模型直调仅 2000 行/50KB）——
+  「同一输出、程序看宽预算、模型看紧预算」的双层截断出处。
 
-- 需要新增：JS 引擎依赖、自研 async↔tokio 桥（pi 代码库中最难部分）、
-  沙箱中断/超时语义、exposure 工具发现机制。
-- 关键认识：pi 需要 QuickJS 的隐含前提是"不想让模型为批量只读操作获得
-  bash 权限"。**yomi 的 shell 工具本来就在那里**，这个前提不成立。拿掉
-  该约束后此方案剩不下独有收益。
+## 最终设计
 
-### 候选二：`yomi tool call` CLI 子命令（选定，暂缓实施）
+### 理念分层
 
-不新增运行时：模型继续用现有 shell 工具，写 bash/python 脚本编排，脚本内
-调 `yomi tool call <tool> '<json>' [--format json] [--session <id>]`。
+- **CLI/skill 不需要桥**：编排程序 spawn CLI 本来就是 PTC 的正当形态，
+  shell+真 python 是最适合 CLI 生态的运行时（沙箱 JS 反而够不着进程）。
+- **缺口只在 registry 可达性**：脚本够不着内核/ext/MCP 工具——
+  唯一要造的东西是 `yomi tool call`。
+- **声明态与执行解耦**：`yomi tool call` 执行只看「工具存在 +
+  permission 定级」，不看 prompt 声明态；Direct/Deferred 脚本均可调，
+  Hidden 双路径封死。脚本内发现 = 调 `tool_search` 工具（其激活副作用
+  无害且有益）；参数 schema 走校验错误自带，不单独设 schema 命令。
 
-设计要点：
+### 最小集（~~触发前唯一实施范围~~ 2026-12-23 已落地）
 
-1. **子命令是 daemon 的 RPC client，不自己执行工具**：经 socket 挂到 live
-   session，由 session 的 `tool_exec` 管线执行——参数校验、
-   `permission::resolver` 定级、checker/conductor 审批全部照常生效。
-   嵌套调用逐个过 checker，比 DSH 的"等同 bash 权限"细。
-2. **权限语义**：无可挂接 session 时 fail-closed（对齐外挂工具镜像语义），
-   不留 `--yolo` 后门。
-3. **归属与事件流**：shell 工具 spawn 时注入 `YOMI_SESSION_ID`；
-   ToolEvent 加可选 `parent_tool_call_id`；"stream is reality" 不破例，
-   conductor 看得见每个嵌套调用。
-4. **输出给程序用**：`--format json` 结构化结果（exit_code/truncated/
-   full_output_path），脚本 jq/python 过滤；只有最终输出经 shell 截断回模型。
-5. **顺带收益**：对人、CI、hook 同样可用。
+实现要点（与下述设计一一对应）：`kernel::tool_call` 在 Agent 循环外
+执行（registry 现场组装、Checker 基于 input_bus——shell 阻塞时审批
+照常弹卡）；执行错误是信封 `ok:false` 而非 RPC 错误；`text` 模式
+exit code 语义 0/1/2/3/4；`ActiveAgent.permission_state` 已有字段
+直接复用，嵌套调用继承「remember」记忆；E2E（隔离 daemon）8 项断言
+含真模型 shell 内嵌套调用。
 
-实现清单（将来上马时）：cli 新 subcommand；daemon dispatcher 加"指定
-session 执行工具调用"请求；shell 注入 `YOMI_SESSION_ID`；ToolEvent/wire
-加 `parent_tool_call_id`；checker 非交互等待超时→deny；shell 工具描述补
-一段编排指引；`evals/harness-e2e.sh` 回归。
+1. **`yomi tool call <name> '<json>' [--format text|json]`**
+   daemon 的 RPC client，挂 live session 由 `tool_exec` 管线执行——
+   参数校验、permission 定级、checker/conductor 审批照常。
+   无可挂 session 时 fail-closed，无 `--yolo`。
+   - `text`（默认）：原样吐工具输出，exit code 表成败（截断用非零值
+     如 3），stderr 带原因与 `full_output_path`。人/管道/简单 bash 用。
+   - `json`：信封 `{ok, output_text, output_json, output_image
+     {path,mime}, truncated, full_output_path, error_kind, error,
+     input_schema}`。python 编排用。
+   - **双层截断**：内层（CLI→程序）预算 1 MiB，保留首尾 +
+     omission 标记 + `truncated` + 全文落盘；截断时 `output_json`
+     必须为 null（半截 JSON 是静默数据损坏）；图像只给
+     `{path, mime}` 不进信封。外层（脚本输出→模型）沿用 shell 现有
+     紧截断。
+   - 失败分类 `denied | timeout | error`；参数校验失败时错误体带
+     `input_schema`（模型一轮自纠，pi 同款）。
+   - checker 非交互等待超时 → deny。
+2. **`parent_tool_call_id` 上 ToolEvent/wire**：嵌套调用事件流可见，
+   "stream is reality" 不破例，conductor 看得见每个嵌套调用。
+3. **shell 工具描述补编排指引**：适用判据（批量/多跳/大输出才编排，
+   零星调用直接调工具，引 Pydantic 边界数据）；python-first；
+   附 subprocess 封装示例（`yomi tool call --format json` + 信封取
+   `output_json`），模型现场照抄。
+4. ~~shell 注入 `YOMI_SESSION_ID`~~——已由 `inject_child_env` 覆盖，划掉。
 
-主要风险：审批往返依赖用户在线——子命令须带合理超时，超时 deny 并让
-脚本报错退出。
+### 触发候选（信号出现后按此规格动工）
 
-### MCP 如何接入（同一轮推演的结论）
+**shell `interpreter` 参数 + `yomi` sdk**（取代曾讨论的 run_code
+独立工具——同一能力挂到最高频工具上，工具列表/审批面/desc 零新增）：
 
-kernel 现状：**无 MCP 支持**；能力端口 out-of-proc 形态 = ext/
-（`tools/<name>/tool.json` + `run`，静态 manifest、每次调用 spawn）。
+```
+shell(
+  command: string,
+  interpreter?: "default" | "python",   # default = detect() 现有行为（bash→pwsh 回退），零变化
+)
+```
 
-- **接法一（kernel 内置 MCP client）**：JSON-RPC、双传输、server 生命周期、
-  OAuth、schema 翻译——一整个新子系统。且与 ext 的 spawn-per-call 模型
-  本质冲突（MCP server 是有状态长驻进程）。后置。
-- **接法二（选定，同样暂缓）**：`yomi mcp add <server>` 安装器：做一次
-  `tools/list`，每个 MCP 工具翻译为 ext 条目（manifest 缓存 schema，
-  `run` 为通用 shim 回源 server+tool）。kernel 零改动。工具名翻译复用
-  ext 已有命名约束；manifest `level` 默认 Caution（MCP 工具能做的事没有
-  上限）。
-- 触发 promote 到接法一的条件：真实出现有状态 server（浏览器自动化类）
-  或 OAuth 需求，或 shim 进程链延迟被实际抱怨。
+- `python` 模式：落临时文件 + spawn python3（复用 9-30 结论），注入
+  `PYTHONPATH`（sdk 置 `YOMI_DATA_DIR` 下）+ 既有 `YOMI_SESSION_ID`。
+- sdk 形态：`from yomi import tools`——import 包（不玩 builtins 魔法），
+  `tools.*` 惰性代理（`__getattr__` 接动态工具名），同步顺序调用，
+  内部走 `yomi tool call --format json` + 信封；黑名单 `{agent}`
+  （子代理必须顶层调用，保成本逐项可见；报错提示可用工具列表）。
+- 工具间语义：信任级=shell；模型 spawn 的子进程同样吃到 PYTHONPATH
+  （可接受）；desc 写明 python 模式适用判据。
 
-### 两个设计的协同
+### 已论证不做（重提时直接引用）
 
-MCP-as-ext 工具进 ToolRegistry 后，`yomi tool call` 立刻覆盖 MCP 编排：
-pi 需要 exposure 五级 + BM25 撑住的几百个 MCP 工具的批量调用问题，yomi
-用 shell + jq 解决。
+- **内嵌 QuickJS / RustPython / MicroPython / Lua**：yomi 信任模型下
+  沙箱收益为零（隔壁 shell 全开）；Lua 语料少无正则，LLM 编排语言
+  死路；嵌入式 Python 要么不能沙箱要么能力残缺。若将来信任模型收紧
+  （多用户/不可信代码），QuickJS 是唯一候选，届时另立 `run_js`。
+- **run_code 独立工具**：与 shell+interpreter 能力等价，仅多一个
+  工具定义；被 interpreter 形态取代。
+- **脚本内并发（Promise.all/call_all）**：并发省墙钟不省 token，
+  顺序调用在 120s 超时内无压力；并发是故障放大器。将来疼了再加
+  （线程池十行）。
+- **store/load**：pi 的 store 是「无文件系统时的文件系统」；yomi
+  脚本自带真文件系统，scratch 落 `.yomi/` 即可。
+- **classify / model_call**：pi 的模型目录是产品化资产，yomi 无此
+  infra；将来真需要时做通用 `model_call`（复用模型注册表 +
+  `resolve_model`），一个工具覆盖 classify/图像判断/生成。
+- **第四级 exposure（codemode-only）**：三级已闭合（脚本不看声明态）。
+- **解释器枚举/自定义路径**：9-30 已否，不借尸还魂。
 
-## 现状覆盖度评估（为什么暂缓）
+### 触发信号（满足任一即上马最小集或候选）
 
-`yomi tool call` 相对 yomi 现状的增量只剩两条窄缝：
+- session 记录里模型烧 10+ 轮机械工具往返（心疼 token 时刻）；
+- ext/MCP 工具需要被脚本循环编排（真实任务出现）;
+- 模型反复手写 subprocess 样板或该编排没编排（→ interpreter 参数
+  候选）;
+- 多用户/不可信代码执行需求（→ QuickJS/run_js 单独立项）。
 
-1. 脚本里调 ToolRegistry 的**动态工具**（ext/MCP）——CLI 无对应子命令，
-   唯一硬性能力缺口；
-2. 对话中编排 permission-gated 的 edit/write 且保持 gate 在环——bash 的
-   sed/python 写文件绕过 conductor。但每次嵌套调用仍单独审批，批量化在
-   权限侧反而被拆开，使用频率存疑。
+## 实施顺序（触发后）
 
-其余 code mode 价值的 ~80% 已被现有三件覆盖：shell 工具 + 真 bash/python
-（文件循环/过滤/多跳数据流）；yomi CLI 本身会话级可脚本化（`session`/
-`cron`/`gc`/`events` 子命令——维护类 O(n) 任务已闭环）；subagent（上下文
-隔离的多步任务出口）。
-
-## 决策（2026-09-30，hrli 拍板）
-
-**暂不实施 code mode 与 MCP 接入。** 是优化项不是缺口项；优化项不预测性
-地建。设计定型备查，届时为加法。
-
-**同日追加拍板**：shell 工具的 `interpreter` 参数（枚举 default/python/
-自定义路径、脚本落临时文件执行）曾实现一版，最终**不做**——现有 skill +
-CLI 已覆盖脚本化需求，不值得为解释器选择单独加参数。实现过程留下的唯一
-增量认知：脚本喂给解释器的通用约定是「临时文件 + `<解释器> <文件>`」，
-优于 `-c`（免平台差异与引号转义），将来若重启此设计可直接沿用。
-
-从"可选"变"必要"的触发信号（满足任一即上马）：
-
-- 真实任务让模型烧掉 10+ 轮机械往返（看 session 记录时心疼 token）；
-- ext/MCP 工具数量上两位数，模型需要循环调用它们；
-- cron 脚本里反复拼装 CLI 子命令做"类工具调用"的事；
-- 出现有状态 MCP server 或 OAuth 需求（MCP 线单独触发）。
-
-届时实施顺序：`yomi tool call` 先行（纯增量、无决策遗留），MCP 安装器
-视工具生态需要跟进。
+`yomi tool call` 先行（纯增量、无决策遗留）→ `parent_tool_call_id`
+→ shell desc 指引 →（信号继续）interpreter 参数 + sdk →
+（信任模型变化）run_js 另立项。

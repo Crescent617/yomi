@@ -49,6 +49,11 @@ enum Commands {
     Rpc(RpcArgs),
     /// Manage cron jobs
     Cron(CronArgs),
+    /// Execute a tool call on behalf of a session (script orchestration)
+    Tool {
+        #[command(subcommand)]
+        command: commands::tool::ToolArgs,
+    },
     /// Manage tasks (see `yomi doc tasks`)
     Task(TaskArgs),
     /// Install, list and remove extension packages (see `yomi doc ext-pkg`)
@@ -612,6 +617,7 @@ async fn main() -> Result<()> {
         Some(Commands::Events(args)) => commands::events::run(args).await,
         Some(Commands::Rpc(args)) => commands::rpc::run(args).await,
         Some(Commands::Cron(args)) => run_cron(args).await,
+        Some(Commands::Tool { command }) => commands::tool::run(command).await,
         Some(Commands::Task(args)) => run_task(args).await,
         Some(Commands::Extension(args)) => run_extension(args).await,
         Some(Commands::Mcp(args)) => commands::mcp::run(args).await,

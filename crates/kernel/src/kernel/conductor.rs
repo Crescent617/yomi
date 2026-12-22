@@ -48,6 +48,19 @@ impl Conductor {
         self.config.get()
     }
 
+    /// Live session 的共享权限状态（`yomi tool call` 嵌套执行用）：
+    /// 命中则沿用——「remember always approve」等运行时记忆对嵌套调用
+    /// 同样生效；未命中（session 不在跑）返回 `None`，调用方按
+    /// session 记录重建。
+    pub(crate) fn active_permission_state(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<crate::permission::PermissionState> {
+        self.active
+            .get(session_id)
+            .and_then(|a| a.permission_state.clone())
+    }
+
     /// 标记会话已删除（幂等）。详见 `deleted_sessions` 字段注释。
     pub fn tombstone_session(&self, session_id: &SessionId) {
         self.deleted_sessions.insert(session_id.clone());

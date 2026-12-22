@@ -313,6 +313,11 @@ pub enum ToolEvent {
         tool_id: String,
         tool_name: String,
         arguments: Option<String>,
+        /// Nested call origin: set when this call was issued from inside
+        /// another tool's script (via `yomi tool call`), value = the outer
+        /// call's id. Plain agent-issued calls leave it `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
     },
     Metadata {
         message_id: MessageId,
@@ -328,6 +333,9 @@ pub enum ToolEvent {
         elapsed_ms: u64,
         /// Whether this output represents an error
         is_error: bool,
+        /// See [`ToolEvent::Start::parent_tool_call_id`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
     },
 }
 

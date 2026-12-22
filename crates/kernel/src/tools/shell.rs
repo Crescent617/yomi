@@ -126,6 +126,7 @@ static DESC: LazyLock<String> = LazyLock::new(|| {
             "stdout and stderr are captured together; stderr lines are prefixed `[stderr] `. Set `background: true` only when you don't need the result now (servers, unknown-duration scripts). A synchronous call waits at most {}s, then detaches to the background — the result arrives later as a notification. ",
             "{}",
             " To stop a background shell, kill its whole process group: `kill -TERM -- -<pid>` (unix) or `taskkill /T /F /PID <pid>` (Windows) — a bare `kill <pid>` orphans children.",
+            " Batch orchestration: when a task needs many tool calls (loops over files, multi-hop data flows, filtering large outputs), write a python script that calls `yomi tool call <tool> '<json>' --format json` (session id comes from $YOMI_SESSION_ID; parse the envelope's output_json field) — intermediate results then stay in the script instead of entering context. For one or two quick calls, call the tools directly instead; wrapping tiny tasks in a script costs more than it saves.",
             " Print `yomi://image/<path>` alone on a line to attach that image file to the result."
         ),
         FRONT_WAIT.as_secs(),
@@ -193,6 +194,7 @@ impl Tool for ShellTool {
                 cancel_token,
                 &ctx.session_id,
                 ctx.max_tool_output_length,
+                Some(ctx.tool_call_id),
             )
             .await
         } else {
@@ -203,6 +205,7 @@ impl Tool for ShellTool {
                 cancel_token,
                 &ctx.session_id,
                 ctx.max_tool_output_length,
+                Some(ctx.tool_call_id),
             )
             .await
         }
@@ -229,6 +232,7 @@ impl ShellTool {
         working_dir: &std::path::Path,
         session_id: &str,
         data_dir: Option<&std::path::Path>,
+        parent_tool_call_id: Option<&str>,
     ) -> Command {
         Self::build_command_with_shell(
             crate::utils::shell::detect(),
@@ -236,6 +240,7 @@ impl ShellTool {
             working_dir,
             session_id,
             data_dir,
+            parent_tool_call_id,
         )
     }
 
@@ -247,6 +252,7 @@ impl ShellTool {
         working_dir: &std::path::Path,
         session_id: &str,
         data_dir: Option<&std::path::Path>,
+        parent_tool_call_id: Option<&str>,
     ) -> Command {
         let wrapped = shell.wrap_command(command);
         let mut cmd = Command::new(&shell.path);
@@ -265,6 +271,17 @@ impl ShellTool {
             .env("EDITOR", "true")
             .kill_on_drop(true);
         crate::utils::env::inject_child_env(&mut cmd, data_dir, Some(session_id));
+        // 嵌套调用链：子进程里的 `yomi tool call` 经此把外层调用 id 带回
+        // daemon（写进 ToolEvent::parent_tool_call_id）。显式移除 None——
+        // 父进程可能带着残留值（daemon 从 shell 工具里被拉起）。
+        match parent_tool_call_id {
+            Some(id) => {
+                cmd.env(crate::utils::env::YOMI_PARENT_TOOL_CALL_ID, id);
+            }
+            None => {
+                cmd.env_remove(crate::utils::env::YOMI_PARENT_TOOL_CALL_ID);
+            }
+        }
 
         // BatchMode makes ssh fail instead of prompting (host-key confirm,
         // passphrase). Only set when the user hasn't configured their own,
@@ -311,6 +328,7 @@ impl ShellTool {
         data_dir: Option<&std::path::Path>,
         lifetime_secs: Option<u64>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
+        parent_tool_call_id: Option<&str>,
     ) -> Result<ShellRun> {
         let task_id = Self::gen_task_id();
         let output_path = Self::log_path(&task_id);
@@ -323,7 +341,13 @@ impl ShellTool {
                 ))
             })?;
 
-        let mut cmd = Self::build_command(command, working_dir, session_id, data_dir);
+        let mut cmd = Self::build_command(
+            command,
+            working_dir,
+            session_id,
+            data_dir,
+            parent_tool_call_id,
+        );
         let (child, tree) = crate::utils::process::spawn_in_new_tree(&mut cmd)?;
         let pid = child.id().unwrap_or(0);
         let done = tokio::spawn(wait_for_child(
@@ -443,6 +467,7 @@ impl ShellTool {
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         session_id: &str,
         max_tool_output_length: usize,
+        parent_tool_call_id: Option<&str>,
     ) -> Result<ToolOutput> {
         let lifetime = timeout_secs.unwrap_or(SYNC_DEFAULT_LIFETIME.as_secs());
         let run = Self::start_run(
@@ -452,6 +477,7 @@ impl ShellTool {
             self.data_dir(),
             Some(lifetime),
             cancel_token,
+            parent_tool_call_id,
         )
         .await?;
         let ShellRun {
@@ -525,6 +551,7 @@ impl ShellTool {
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         session_id: &str,
         max_tool_output_length: usize,
+        parent_tool_call_id: Option<&str>,
     ) -> Result<ToolOutput> {
         // 后台模式靠 Steer 投递结果：没有 InputBus 的调用方（嵌入式、
         // 测试）无处投递，只能用同步路径。
@@ -542,6 +569,7 @@ impl ShellTool {
             Some(&ctx.data_dir),
             timeout_secs,
             cancel_token,
+            parent_tool_call_id,
         )
         .await?;
         let text = format!(

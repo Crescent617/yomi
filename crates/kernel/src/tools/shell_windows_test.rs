@@ -41,7 +41,8 @@ fn detect_finds_working_shell() {
 /// 默认探测到的 shell 能跑通完整链路（detect → wrap → spawn → 输出）。
 #[tokio::test]
 async fn default_shell_executes_echo() {
-    let mut cmd = ShellTool::build_command("echo hello", Path::new("C:\\"), "sess_test", None);
+    let mut cmd =
+        ShellTool::build_command("echo hello", Path::new("C:\\"), "sess_test", None, None);
     let out = cmd.output().await.unwrap();
     assert!(
         out.status.success(),
@@ -206,8 +207,13 @@ async fn powershell_pipe_chinese_to_native_survives() {
 #[tokio::test]
 async fn detected_shell_executes_quoted_echo() {
     let shell = crate::utils::shell::detect();
-    let mut cmd =
-        ShellTool::build_command(r#"echo "quoted ok""#, Path::new("C:\\"), "sess_test", None);
+    let mut cmd = ShellTool::build_command(
+        r#"echo "quoted ok""#,
+        Path::new("C:\\"),
+        "sess_test",
+        None,
+        None,
+    );
     let out = cmd.output().await.unwrap();
     assert!(
         out.status.success(),

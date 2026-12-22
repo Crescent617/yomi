@@ -87,6 +87,7 @@ fn build_command_disables_interactive_prompters() {
         Path::new("/tmp"),
         "sess_test",
         Some(Path::new("/data")),
+        None,
     );
     let env = |key: &str| {
         cmd.as_std()
@@ -125,8 +126,13 @@ async fn spawned_command_cannot_open_controlling_tty() {
     // setsid（由 spawn_in_new_tree 建立）detaches the child from the
     // controlling terminal, so opening /dev/tty fails — this is what makes
     // sudo/ssh/gpg fail fast instead of blocking on a hidden password prompt.
-    let mut cmd =
-        ShellTool::build_command("echo x < /dev/tty", Path::new("/tmp"), "sess_test", None);
+    let mut cmd = ShellTool::build_command(
+        "echo x < /dev/tty",
+        Path::new("/tmp"),
+        "sess_test",
+        None,
+        None,
+    );
     let (child, _tree) = crate::utils::process::spawn_in_new_tree(&mut cmd).unwrap();
     let output = child.wait_with_output().await.unwrap();
 
@@ -143,6 +149,7 @@ async fn spawned_command_reads_eof_on_stdin() {
         Path::new("/tmp"),
         "sess_test",
         None,
+        None,
     );
     let (child, _tree) = crate::utils::process::spawn_in_new_tree(&mut cmd).unwrap();
     let output = child.wait_with_output().await.unwrap();
@@ -154,7 +161,8 @@ async fn spawned_command_reads_eof_on_stdin() {
 #[cfg(unix)]
 #[tokio::test]
 async fn spawned_command_runs_normally() {
-    let mut cmd = ShellTool::build_command("echo hello", Path::new("/tmp"), "sess_test", None);
+    let mut cmd =
+        ShellTool::build_command("echo hello", Path::new("/tmp"), "sess_test", None, None);
     let (child, _tree) = crate::utils::process::spawn_in_new_tree(&mut cmd).unwrap();
     let output = child.wait_with_output().await.unwrap();
 

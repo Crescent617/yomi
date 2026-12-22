@@ -21,6 +21,12 @@ pub const SPAWN_CONTRACT_VERSION: u32 = 1;
 /// 指定入口；不设则按平台回退链探测）。
 pub const YOMI_SHELL: &str = crate::env_name!("SHELL");
 
+/// 嵌套工具调用的父调用标识：shell 工具 spawn 子进程时注入（值为该
+/// 次 shell 调用的 `tool_call_id`），`yomi tool call` 子命令读取并经
+/// wire 带回，daemon 执行时写进 `ToolEvent::parent_tool_call_id`——
+/// 事件流上嵌套调用挂到父调用下，"stream is reality" 不破例。
+pub const YOMI_PARENT_TOOL_CALL_ID: &str = crate::env_name!("PARENT_TOOL_CALL_ID");
+
 /// 给 tokio `Command` 注入 yomi 标准环境变量，返回 `&mut` 便于链式。
 /// `None` 的项会被**显式移除**而非保留继承值：父进程自身可能带着这些
 /// 变量（daemon 从 shell 工具里被拉起、测试跑在 yomi 会话内），不主动

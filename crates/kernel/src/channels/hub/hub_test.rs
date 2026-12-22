@@ -5475,6 +5475,7 @@ fn tool_start_event() -> crate::event::Event {
         tool_id: "t1".to_string(),
         tool_name: "bash".to_string(),
         arguments: None,
+        parent_tool_call_id: None,
     })
 }
 
