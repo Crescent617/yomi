@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -uo pipefail
+ROOT="$HOME/repos/yomi"
+YOMI="$ROOT/target/debug/yomi"
+E2E="$(mktemp -d /tmp/yomi-toolcall-e2e.XXXXXX)"
+DATA="$E2E/data"; mkdir -p "$DATA"
+SOCK="$E2E/daemon.sock"
+REAL_CONFIG="$HOME/.yomi/config.toml"
+if [ -f "$REAL_CONFIG" ]; then
+  awk '/^\[\[channels\]\]/ { skip=1; next }
+       skip && /^\[/ && $0 !~ /^\[channels[.\]]/ { skip=0 }
+       !skip { print }' "$REAL_CONFIG" > "$E2E/config.toml"
+else
+  printf '# empty\n' > "$E2E/config.toml"
+fi
+export YOMI_DATA_DIR="$DATA" YOMI_CONFIG="$E2E/config.toml" YOMI_SOCKET="unix://$SOCK"
+PASS=0; FAIL=0
+ok()   { PASS=$((PASS+1)); echo "PASS  $1"; }
+bad()  { FAIL=$((FAIL+1)); echo "FAIL  $1 — $2"; }
+
+cat > "$E2E/check_env.py" << 'PY'
+import sys, json
+e = json.load(sys.stdin)
+missing = [k for k in ("ok","output_text","truncated") if k not in e]
+sys.exit(0 if not missing and e["ok"] is True and e["truncated"] is False else 1)
+PY
+cat > "$E2E/check_schema.py" << 'PY'
+import sys, json
+e = json.load(sys.stdin)
+sys.exit(0 if e.get("ok") is False and e.get("input_schema") else 1)
+PY
+
+"$YOMI" daemon start >>"$E2E/daemon.log" 2>&1 &
+for i in $(seq 1 50); do "$YOMI" rpc hello >/dev/null 2>&1 && break; sleep 0.2; done
+
+SID=$("$YOMI" rpc create_session '{}' | python3 -c 'import sys,json;print(json.load(sys.stdin))')
+echo "session: $SID"
+
+out=$(env -u YOMI_SESSION_ID "$YOMI" tool call cron '{"action":"list"}' 2>&1); code=$?
+[ $code -eq 4 ] && ok "fail-closed 无 session exit 4" || bad "fail-closed" "exit=$code out=$out"
+
+out=$(YOMI_SESSION_ID=$SID "$YOMI" tool call cron '{"action":"list"}' 2>&1); code=$?
+[ $code -eq 0 ] && ok "text 模式 sleep exit 0" || bad "text sleep" "exit=$code out=$out"
+
+if YOMI_SESSION_ID=$SID "$YOMI" tool call cron '{"action":"list"}' --format json | python3 "$E2E/check_env.py"; then
+  ok "json envelope 形状"
+else
+  bad "json envelope" "shape check failed"
+fi
+
+out=$(YOMI_SESSION_ID=$SID "$YOMI" tool call no_such_tool '{}' 2>&1); code=$?
+[ $code -eq 4 ] && ok "未知工具 exit 4" || bad "未知工具" "exit=$code out=$(echo "$out"|head -c 120)"
+
+YOMI_SESSION_ID=$SID "$YOMI" tool call cron '{"action":42}' --format json > "$E2E/badargs.json" 2>/dev/null
+if python3 "$E2E/check_schema.py" < "$E2E/badargs.json"; then
+  ok "校验失败带 input_schema"
+else
+  bad "校验失败" "no input_schema"
+fi
+YOMI_SESSION_ID=$SID "$YOMI" tool call cron '{"action":42}' >/dev/null 2>&1
+[ $? -eq 1 ] && ok "校验失败 exit 1" || bad "校验失败 exit" "exit=$?"
+
+"$YOMI" events --all > "$E2E/events.ndjson" 2>&1 &
+EVPID=$!
+sleep 0.5
+YOMI_SESSION_ID=$SID YOMI_PARENT_TOOL_CALL_ID=tc_outer_demo "$YOMI" tool call cron '{"action":"list"}' >/dev/null
+sleep 0.5
+kill $EVPID 2>/dev/null
+if grep -q '"parent_tool_call_id":"tc_outer_demo"' "$E2E/events.ndjson"; then
+  ok "事件流 parent_tool_call_id"
+else
+  bad "parent 链" "events 里无 parent_tool_call_id"
+fi
+
+prompt='用 shell 工具（command 参数）执行，不要直接调用其他工具：运行 `yomi tool call cron "{\"action\":\"list\"}" --format json`，告诉我 exit code 和输出第一行。'
+result=$(cd "$E2E" && "$YOMI" run "$prompt" 2>&1 | tail -30)
+if echo "$result" | grep -qi "exit code.*0\|exit.*0.*{"; then
+  ok "真模型 shell 内嵌套 yomi tool call"
+  echo "----- 模型回答尾部 -----"; echo "$result" | tail -6
+else
+  bad "真模型嵌套编排" "$(echo "$result" | tail -3 | head -c 300)"
+fi
+
+echo "== $PASS passed, $FAIL failed =="
+echo "E2E dir: $E2E"
