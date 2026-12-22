@@ -876,6 +876,12 @@ fn ensure_python_sdk_materializes_package() {
     let root = super::ensure_python_sdk(dir.path()).unwrap();
     let init = std::fs::read_to_string(root.join("yomi/__init__.py")).unwrap();
     assert!(init.contains("class _Tools"), "sdk is the tools facade");
+    // 零 import 直用的注入钩子随 sdk 一起物化
+    let hook = std::fs::read_to_string(root.join("sitecustomize.py")).unwrap();
+    assert!(
+        hook.contains("builtins.tools"),
+        "sitecustomize injects tools"
+    );
     // 幂等：第二次不炸且内容一致
     let root2 = super::ensure_python_sdk(dir.path()).unwrap();
     assert_eq!(root, root2);

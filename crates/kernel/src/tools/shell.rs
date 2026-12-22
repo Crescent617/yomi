@@ -126,7 +126,7 @@ static DESC: LazyLock<String> = LazyLock::new(|| {
             "stdout and stderr are captured together; stderr lines are prefixed `[stderr] `. Set `background: true` only when you don't need the result now (servers, unknown-duration scripts). A synchronous call waits at most {}s, then detaches to the background — the result arrives later as a notification. ",
             "{}",
             " To stop a background shell, kill its whole process group: `kill -TERM -- -<pid>` (unix) or `taskkill /T /F /PID <pid>` (Windows) — a bare `kill <pid>` orphans children.",
-            " Batch orchestration: when a task needs many tool calls (loops over files, multi-hop data flows, filtering large outputs), use interpreter=python and write a script that orchestrates via `from yomi import tools` (tools.<name>(**kwargs), backed by `yomi tool call --format json`; session id comes from $YOMI_SESSION_ID) — intermediate results then stay in the script instead of entering context. In default (shell) mode the same works by calling `yomi tool call <tool> '<json>' --format json` manually and parsing the envelope's output_json field. For one or two quick calls, call the tools directly instead; wrapping tiny tasks in a script costs more than it saves.",
+            " Batch orchestration: when a task needs many tool calls (loops over files, multi-hop data flows, filtering large outputs), use interpreter=python — registry tools are pre-injected, call them as tools.<name>(**kwargs) with no import needed (`from yomi import tools` also works), backed by `yomi tool call --format json`; session id comes from $YOMI_SESSION_ID — intermediate results then stay in the script instead of entering context. In default (shell) mode the same works by calling `yomi tool call <tool> '<json>' --format json` manually and parsing the envelope's output_json field. For one or two quick calls, call the tools directly instead; wrapping tiny tasks in a script costs more than it saves.",
             " Print `yomi://image/<path>` alone on a line to attach that image file to the result."
         ),
         FRONT_WAIT.as_secs(),
@@ -172,7 +172,7 @@ impl Tool for ShellTool {
                 "interpreter": {
                     "type": "string",
                     "enum": ["default", "python"],
-                    "description": "default: run `command` in the platform shell (bash/pwsh). python: `command` is Python source — run it with the system python3 (snippet file + injected yomi sdk; `from yomi import tools` gives orchestration access to registry tools). Use python only for batch/multi-hop orchestration, not for one or two quick calls.",
+                    "description": "default: run `command` in the platform shell (bash/pwsh). python: `command` is Python source — run it with the system python3 (snippet file + injected yomi sdk; registry tools pre-injected as tools.<name>, no import needed). Use python only for batch/multi-hop orchestration, not for one or two quick calls.",
                     "default": "default"
                 }
             },
@@ -293,17 +293,40 @@ fn write_python_snippet(source: &str) -> Result<std::path::PathBuf> {
 /// 返回包父目录（PYTHONPATH 前置项）。每次调用都重写——文件小
 /// （~4KB），换来「升级 daemon 即升级 sdk」的无缓存语义。
 fn ensure_python_sdk(data_dir: &std::path::Path) -> Result<std::path::PathBuf> {
-    const SDK_INIT: &str = include_str!("../../sdk/yomi/__init__.py");
+    /// (相对 sdk 根的文件, 内嵌源码)。两处都打进 binary：sitecustomize
+    /// 是零 import 直用 `tools.xxx` 的注入钩子（PYTHONPATH 上 site 阶段
+    /// 自动执行），yomi/__init__.py 是 sdk 本体；显式
+    /// `from yomi import tools` 与裸 `tools.xxx` 等价。
+    const FILES: &[(&str, &str)] = &[
+        (
+            "sitecustomize.py",
+            include_str!("../../sdk/sitecustomize.py"),
+        ),
+        (
+            "yomi/__init__.py",
+            include_str!("../../sdk/yomi/__init__.py"),
+        ),
+    ];
     let root = data_dir.join("lib").join("yomi-sdk");
-    let pkg = root.join("yomi");
-    std::fs::create_dir_all(&pkg)
-        .map_err(|e| KernelError::tool(format!("cannot create sdk dir {}: {e}", pkg.display())))?;
-    let target = pkg.join("__init__.py");
-    let tmp = pkg.join(format!("__init__.py.{}.tmp", ulid::Ulid::new()));
-    std::fs::write(&tmp, SDK_INIT)
-        .map_err(|e| KernelError::tool(format!("cannot write sdk: {e}")))?;
-    std::fs::rename(&tmp, &target)
-        .map_err(|e| KernelError::tool(format!("cannot install sdk: {e}")))?;
+    for (rel, content) in FILES {
+        let target = root.join(rel);
+        let parent = target.parent().expect("rel path has parent");
+        std::fs::create_dir_all(parent).map_err(|e| {
+            KernelError::tool(format!("cannot create sdk dir {}: {e}", parent.display()))
+        })?;
+        let tmp = parent.join(format!(
+            "{}.{}.tmp",
+            target
+                .file_name()
+                .expect("rel path has name")
+                .to_string_lossy(),
+            ulid::Ulid::new()
+        ));
+        std::fs::write(&tmp, content)
+            .map_err(|e| KernelError::tool(format!("cannot write sdk: {e}")))?;
+        std::fs::rename(&tmp, &target)
+            .map_err(|e| KernelError::tool(format!("cannot install sdk: {e}")))?;
+    }
     Ok(root)
 }
 
