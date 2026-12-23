@@ -15,10 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `run_code` 工具在界面里的专属展示：折叠态显示源码首行与行数，展开态 Python 源码语法高亮、输出按 markdown 渲染（GUI 与终端一致）。
+
 ### Fixed
 
-- 修复 GUI 形态下 `run_code` 编排 sdk 全部调用失败：daemon 注入的 `YOMI_EXE` 原指向 GUI 入口（`yomi-gui`），脚本里 `yomi tool call` 的 stdout 恒为空、解不出 JSON；现在自动解析同目录的 CLI 兄弟（`yomi`/`yomi.exe`）。
-- 修复脚本经 `yomi tool call` 发起的嵌套调用污染界面：此前每个嵌套调用都发 tool event，卡片/工具列表被刷出幻影条目；现在嵌套调用完全静默（不发事件、不落 transcript），事件流只呈现模型直调。
+- 修复运行结束后进度卡偶发永远停在"运行中"：收尾更新被平台频控拒绝后没有重试，现在按分钟级间隔后台补刷，直至终态渲染落到旧卡。
+- 修复卡片刷新触发平台频控（更新过快）后仍按原频率重试、把限流窗口顶死的问题：连续失败后的刷新自动降频为每分钟一次探测，成功即恢复正常心跳。
+- 修复 GUI 形态下 `run_code` 脚本内工具调用全部失败：注入的可执行路径原指向 GUI 入口、子命令没有输出，现在自动改用同目录的命令行程序（`yomi`/`yomi.exe`）。
+- 修复脚本内嵌套工具调用在界面刷出幻影条目：此前每个嵌套调用都产生一条工具事件，现在嵌套调用完全静默，界面只呈现模型直调。
 
 ## [0.13.30] - 2026-12-23
 

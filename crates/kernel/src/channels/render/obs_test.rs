@@ -548,8 +548,9 @@ async fn event_driven_patch_failures_trip_breaker_and_probe_recovers() {
         super::PATCH_FAILURE_LIMIT as usize
     );
 
-    // Event-driven probe still fires on real events and lifts the breaker
-    // on success, re-enabling heartbeats.
+    // 熔断期事件驱动 PATCH 同样受 60s 探测间隔节流：窗口内的到达不再
+    // 发 PATCH（持续失败只会把平台限流窗口顶满）；窗口过后的一次成功
+    // 探测重置熔断、恢复心跳。
     mock.fail_patches.store(false, Ordering::Relaxed);
     tracker
         .handle_event(
@@ -558,6 +559,24 @@ async fn event_driven_patch_failures_trip_breaker_and_probe_recovers() {
             "chat-1",
             None,
             &tool_start_id("t-probe", "grep"),
+        )
+        .await;
+    assert_eq!(
+        tracker.states.get(&sid).unwrap().patch_failures,
+        super::PATCH_FAILURE_LIMIT,
+        "probe inside the paused window is throttled away"
+    );
+
+    // 越过探测间隔后的事件恢复探活：成功重置熔断计数。
+    tracker.states.get_mut(&sid).unwrap().last_patch_at =
+        Instant::now() - super::PAUSED_PROBE_INTERVAL - Duration::from_millis(1);
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &tool_start_id("t-probe-2", "grep"),
         )
         .await;
     assert_eq!(tracker.states.get(&sid).unwrap().patch_failures, 0);
@@ -1390,6 +1409,154 @@ async fn settle_without_reply_patch_failure_sends_terminal_card_fallback() {
         mock.reactions_added.lock().await.is_empty(),
         "new message notifies by itself — no settle reaction"
     );
+}
+
+#[tokio::test]
+async fn settle_patch_failure_retries_terminal_patch_in_background() {
+    let tracker = ObsTracker::with_terminal_patch_retry_delays(vec![Duration::from_millis(50)]);
+    let mock = MockAdapter::new();
+    let sid = sid();
+    tracker.record_user_msg(&sid, "user-msg-1".into());
+    drive_materialized_run(&tracker, &mock, &sid).await;
+    mock.fail_patches.store(true, Ordering::Relaxed);
+
+    // 终态 morph PATCH 撞限流（飞书 230020 类瞬时错误）：回复交回
+    // 调用方走新消息，旧卡由后台重试补终态，不永停"运行中"。
+    let outcome = tracker
+        .handle_stopped(
+            &sid,
+            &StopReason::Completed {
+                finish_reason: None,
+            },
+            Some(reply_with("the final answer")),
+        )
+        .await;
+    assert!(
+        outcome.unsettled.is_some(),
+        "reply handed back for the caller to flush"
+    );
+    assert!(
+        mock.patches.lock().await.is_empty(),
+        "failed settle patch not recorded"
+    );
+
+    // 限流解除 → 重试落地终态渲染到旧卡。
+    mock.fail_patches.store(false, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let patches = mock.patches.lock().await;
+    assert_eq!(
+        patches.len(),
+        1,
+        "terminal retry patched the old card: {patches:?}"
+    );
+    assert!(
+        patches[0].1.contains("✅ **Done**"),
+        "terminal render: {}",
+        patches[0].1
+    );
+}
+
+#[tokio::test]
+async fn paused_breaker_throttles_event_driven_probes() {
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
+    let mock = MockAdapter::new();
+    let adapter = adapter_ref(&mock);
+    let sid = sid();
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &running())
+        .await;
+    mock.fail_patches.store(true, Ordering::Relaxed);
+
+    // 连败 3 次触发熔断后，事件驱动 PATCH 不再按节流间隔续刷——否则
+    // 探活会把平台限流窗口顶满（2026-12-23 实机：进度卡每 3s 刷新触发
+    // 飞书 230020，收尾终态 PATCH 同窗口被拒）。熔断期探测降到 1/min：
+    // 窗口内继续灌事件，PATCH 次数必须停在熔断点。
+    for _ in 0..8 {
+        tracker
+            .handle_event(&adapter, &sid, "chat-1", None, &text_chunk("more"))
+            .await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        mock.patch_attempts.load(Ordering::Relaxed),
+        PATCH_FAILURE_LIMIT as usize,
+        "no probing past the breaker within the paused window"
+    );
+}
+
+#[tokio::test]
+async fn freeze_patch_failure_retries_terminal_patch_in_background() {
+    let tracker = ObsTracker::with_terminal_patch_retry_delays(vec![Duration::from_millis(50)]);
+    let mock = MockAdapter::new();
+    let sid = sid();
+    tracker.record_receipt(&sid, "mid-run".into());
+    drive_materialized_run(&tracker, &mock, &sid).await;
+    mock.fail_patches.store(true, Ordering::Relaxed);
+
+    // 冻结 PATCH 撞限流：后台重试把旧卡补成终态收据。
+    tracker
+        .freeze_stopped(
+            &sid,
+            &StopReason::Completed {
+                finish_reason: None,
+            },
+            false,
+        )
+        .await;
+    assert!(
+        mock.patches.lock().await.is_empty(),
+        "failed freeze patch not recorded"
+    );
+
+    mock.fail_patches.store(false, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let patches = mock.patches.lock().await;
+    assert_eq!(
+        patches.len(),
+        1,
+        "terminal retry patched the frozen card: {patches:?}"
+    );
+    assert!(patches[0].1.contains("✅ **Done**"));
+}
+
+#[tokio::test]
+async fn compact_settle_patch_failure_retries_old_card_in_background() {
+    let tracker = ObsTracker::with_terminal_patch_retry_delays(vec![Duration::from_millis(50)]);
+    let mock = MockAdapter::new();
+    let sid = sid();
+    let adapter = adapter_ref(&mock);
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", Some("msg-1"), &compacting(true))
+        .await;
+    mock.fail_patches.store(true, Ordering::Relaxed);
+
+    // PATCH 失败：结果回执卡已另行补发（两张终态卡并存是有意设计），
+    // 旧卡靠后台重试收面。
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &compacted("Compacted 42 messages", false),
+        )
+        .await;
+    assert_eq!(
+        mock.cards.lock().await.len(),
+        2,
+        "fallback result card sent"
+    );
+    assert!(mock.patches.lock().await.is_empty());
+
+    mock.fail_patches.store(false, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let patches = mock.patches.lock().await;
+    assert_eq!(
+        patches.len(),
+        1,
+        "terminal retry patched the old compact card: {patches:?}"
+    );
+    assert!(patches[0].1.contains("✅ **Compacted**"));
 }
 
 #[tokio::test]

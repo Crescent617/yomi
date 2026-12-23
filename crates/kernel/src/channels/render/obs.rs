@@ -65,12 +65,27 @@ use crate::channels::reply::{self, FinalReply};
 use crate::channels::PlatformAdapter;
 
 /// Minimum interval between two in-place card updates (low-frequency updates).
-const PATCH_MIN_INTERVAL: Duration = Duration::from_secs(3);
+const PATCH_MIN_INTERVAL: Duration = Duration::from_secs(4);
 
 /// Consecutive card-update failures before heartbeats pause (until a
 /// real-event update succeeds): a card that keeps failing updates (deleted
 /// remotely, API down) must not be stormed every heartbeat.
 const PATCH_FAILURE_LIMIT: u32 = 3;
+
+/// 心跳熔断后事件驱动 PATCH 的探测间隔。熔断期间不再按 3s 节流刷：
+/// 持续失败说明在撞平台频控，3s 一探只会把限流窗口顶满、把收尾的
+/// 终态 PATCH 也拖死（2026-12-23 实机：进度卡每 3s 刷新触发飞书
+/// 230020，settle morph 同窗口被拒，旧卡永停"运行中"）。降到 1/min
+/// 探活，成功即恢复心跳。
+const PAUSED_PROBE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// 终态 PATCH 被拒后的补偿重试间隔：平台频控窗口以分钟计，2m/6m/12m
+/// 跨窗口 rollover；全败即弃（回复/回执已另行送达，旧卡只是外观）。
+const TERMINAL_PATCH_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(120),
+    Duration::from_secs(360),
+    Duration::from_secs(720),
+];
 /// Trace entries shown live on the status card (most recent kept).
 const STATUS_TRACE_MAX_ENTRIES: usize = 10;
 /// Error summary truncation on terminal cards.
@@ -502,6 +517,9 @@ pub(crate) struct ObsTracker {
     /// steers) still have a message to react on.
     last_user_msg: DashMap<SessionId, ReactionTarget>,
     patch_interval: Duration,
+    /// 终态 PATCH 补偿重试间隔（测试可注入短间隔），见
+    /// [`ObsTracker::spawn_terminal_patch_retry`]。
+    terminal_patch_retry_delays: Vec<Duration>,
 }
 
 impl ObsTracker {
@@ -512,6 +530,7 @@ impl ObsTracker {
             receipts: DashMap::new(),
             last_user_msg: DashMap::new(),
             patch_interval: PATCH_MIN_INTERVAL,
+            terminal_patch_retry_delays: TERMINAL_PATCH_RETRY_DELAYS.to_vec(),
         }
     }
 
@@ -519,6 +538,14 @@ impl ObsTracker {
     fn with_patch_interval(patch_interval: Duration) -> Self {
         Self {
             patch_interval,
+            ..Self::new()
+        }
+    }
+
+    #[cfg(test)]
+    fn with_terminal_patch_retry_delays(delays: Vec<Duration>) -> Self {
+        Self {
+            terminal_patch_retry_delays: delays,
             ..Self::new()
         }
     }
@@ -959,6 +986,29 @@ impl ObsTracker {
         }
     }
 
+    /// 终态 PATCH 失败补偿：内容固定（state 已摘除，预渲染终态卡），
+    /// 按 `terminal_patch_retry_delays` 间隔重 PATCH 旧卡，成功即停，
+    /// 全败放弃。限流窗口以分钟计，瞬时重试无意义。
+    fn spawn_terminal_patch_retry(
+        &self,
+        adapter: Arc<dyn PlatformAdapter>,
+        msg_id: String,
+        card: String,
+    ) {
+        let delays = self.terminal_patch_retry_delays.clone();
+        tokio::spawn(async move {
+            for delay in delays {
+                tokio::time::sleep(delay).await;
+                if let Err(e) = adapter.update_card(&msg_id, &card).await {
+                    warn!(error = %e, msg_id, "obs terminal patch retry failed");
+                } else {
+                    tracing::info!(msg_id, "obs terminal patch retry landed");
+                    return;
+                }
+            }
+        });
+    }
+
     /// Mutate a running card's state and PATCH if outside the throttle window
     /// (or when the informative stage label changed). Before the card is
     /// materialized this is memory-only.
@@ -987,12 +1037,19 @@ impl ObsTracker {
             // throttle: backoff windows can be shorter than `patch_interval`,
             // so throttling them away lets the card never show the stage at
             // all. Bounded by retry budget/backoff (each attempt sleeps).
+            // 熔断期间旁路一并关闭：stage PATCH 同样只会撞频控。
+            let paused = s.patch_failures >= PATCH_FAILURE_LIMIT;
             let stage_changed = match &s.phase {
-                Phase::Text(label) => prev_stage.as_ref() != Some(label),
+                Phase::Text(label) if !paused => prev_stage.as_ref() != Some(label),
                 _ => false,
             };
+            let throttle = if paused {
+                PAUSED_PROBE_INTERVAL
+            } else {
+                self.patch_interval
+            };
             if s.status_msg_id.is_empty()
-                || (!stage_changed && s.last_patch_at.elapsed() < self.patch_interval)
+                || (!stage_changed && s.last_patch_at.elapsed() < throttle)
             {
                 None
             } else {
@@ -1175,6 +1232,14 @@ impl ObsTracker {
         let outcome = match state.adapter.update_card(&state.status_msg_id, &card).await {
             Err(e) => {
                 warn!(error = %e, "obs settle card patch failed");
+                // 终态 PATCH 被限流等瞬时错误拒绝时旧卡会永停"运行中"——
+                // 回复走新消息、回执走兜底卡，都不依赖这次 PATCH，但卡
+                // 面没人再收尾。后台 best-effort 补终态。
+                self.spawn_terminal_patch_retry(
+                    Arc::clone(&state.adapter),
+                    state.status_msg_id.clone(),
+                    render_terminal(&state, settle, true),
+                );
                 // 调用方能刷正文时交回 flush_reply 兜底；无正文可刷时本地补发
                 // 终态卡，再失败退纯文本，避免旧卡永停运行中且回执丢失。
                 if !caller_can_flush {
@@ -1273,6 +1338,11 @@ impl ObsTracker {
         let card = render_terminal(&state, settle, keep_trace);
         if let Err(e) = state.adapter.update_card(&state.status_msg_id, &card).await {
             warn!(error = %e, "obs freeze card patch failed");
+            self.spawn_terminal_patch_retry(
+                Arc::clone(&state.adapter),
+                state.status_msg_id.clone(),
+                card,
+            );
         }
     }
 
@@ -1307,9 +1377,16 @@ impl ObsTracker {
         }
         if let Err(e) = state.adapter.update_card(&state.status_msg_id, &card).await {
             warn!(error = %e, "obs compact settle card patch failed");
+            self.spawn_terminal_patch_retry(
+                Arc::clone(&state.adapter),
+                state.status_msg_id.clone(),
+                card.clone(),
+            );
             // `/compact` 在卡片覆盖路径下没有文本 ack：PATCH 超时/失败时补发
             // 结果回执卡（成败结果都是唯一反馈），避免原卡永远停在
-            // 📦 Compacting context… 而用户收不到任何结果。
+            // 📦 Compacting context… 而用户收不到任何结果。回执卡与上面
+            // 后台重试补 PATCH 的旧卡会同时存在——有意重复：回执保证结
+            // 果必达，重试负责收旧卡面。
             drop(_guard);
             if let Err(send_err) = state
                 .adapter
