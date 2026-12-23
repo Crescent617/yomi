@@ -7,6 +7,9 @@ E2E="$(mktemp -d /tmp/yomi-token-eval.XXXXXX)"
 DATA="$E2E/data"; mkdir -p "$DATA"
 SOCK="$E2E/daemon.sock"
 REAL_CONFIG="$HOME/.yomi/config.toml"
+if [ ! -f "$REAL_CONFIG" ]; then
+  echo "need $REAL_CONFIG (model credentials)" >&2; exit 2
+fi
 awk '/^\[\[channels\]\]/ { skip=1; next }
      skip && /^\[/ && $0 !~ /^\[channels[.\]]/ { skip=0 }
      !skip { print }' "$REAL_CONFIG" > "$E2E/config.toml"
@@ -25,6 +28,9 @@ for i in range(1, 21):
         f.write("\n".join(f"line {j} " + ("TODO item" if j < n else "note") for j in range(20)))
 print(f"GROUND_TRUTH total={total} ge3={','.join(ge3)}")
 PY
+
+cleanup() { "$YOMI" daemon stop >/dev/null 2>&1 || true; }
+trap cleanup EXIT
 
 "$YOMI" daemon start >>"$E2E/daemon.log" 2>&1 &
 for i in $(seq 1 50); do "$YOMI" rpc hello >/dev/null 2>&1 && break; sleep 0.2; done
@@ -46,7 +52,4 @@ run_arm "B_shell"  "$COMMON 要求：写一个 bash 脚本用 shell 工具（def
 
 run_arm "C_python" "$COMMON 要求：用 shell 工具、interpreter 参数设为 python——from yomi import tools，循环 tools.read(path=...) 逐文件读取并汇总，print 结果。"
 
-echo "===== 汇总（arm | prompt | completion | cached | 模型轮数 | 耗时s | session）====="
-sqlite3 "$DB" "SELECT arm, prompt, completion, cached, rounds, secs, sid FROM (
-  SELECT 'A_direct' arm, SUM(prompt_tokens) prompt, SUM(completion_tokens) completion, SUM(COALESCE(cached_tokens,0)) cached, COUNT(*) rounds, 0 secs, session_id sid FROM token_usage WHERE usage_type='normal' GROUP BY session_id);"
 echo "E2E dir: $E2E"

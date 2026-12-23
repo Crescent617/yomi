@@ -30,6 +30,9 @@ e = json.load(sys.stdin)
 sys.exit(0 if e.get("ok") is False and e.get("input_schema") else 1)
 PY
 
+cleanup() { "$YOMI" daemon stop >/dev/null 2>&1 || true; }
+trap cleanup EXIT
+
 "$YOMI" daemon start >>"$E2E/daemon.log" 2>&1 &
 for i in $(seq 1 50); do "$YOMI" rpc hello >/dev/null 2>&1 && break; sleep 0.2; done
 

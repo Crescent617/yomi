@@ -6,6 +6,9 @@ E2E="$(mktemp -d /tmp/yomi-pymode-e2e.XXXXXX)"
 DATA="$E2E/data"; mkdir -p "$DATA"
 SOCK="$E2E/daemon.sock"
 REAL_CONFIG="$HOME/.yomi/config.toml"
+if [ ! -f "$REAL_CONFIG" ]; then
+  echo "need $REAL_CONFIG (model credentials)" >&2; exit 2
+fi
 awk '/^\[\[channels\]\]/ { skip=1; next }
      skip && /^\[/ && $0 !~ /^\[channels[.\]]/ { skip=0 }
      !skip { print }' "$REAL_CONFIG" > "$E2E/config.toml"
@@ -13,6 +16,9 @@ export YOMI_DATA_DIR="$DATA" YOMI_CONFIG="$E2E/config.toml" YOMI_SOCKET="unix://
 PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "PASS  $1"; }
 bad() { FAIL=$((FAIL+1)); echo "FAIL  $1 — $2"; }
+
+cleanup() { "$YOMI" daemon stop >/dev/null 2>&1 || true; }
+trap cleanup EXIT
 
 "$YOMI" daemon start >>"$E2E/daemon.log" 2>&1 &
 for i in $(seq 1 50); do "$YOMI" rpc hello >/dev/null 2>&1 && break; sleep 0.2; done
