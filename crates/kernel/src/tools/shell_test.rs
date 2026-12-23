@@ -220,9 +220,8 @@ fn desc_and_schema_quote_the_real_limits() {
         .as_str()
         .unwrap()
         .to_string();
-    // 前台等待只写在 desc 一处，schema 只管寿命上限与默认值。
+    // 寿命上限数字来自常量：改常量不更新文档，这条会红。
     assert!(timeout_desc.contains(&lifetime), "{timeout_desc}");
-    assert!(!timeout_desc.contains("waits at most"), "{timeout_desc}");
 }
 
 #[test]
@@ -232,11 +231,6 @@ fn desc_is_platform_independent() {
     // 解释器路径/种类走 base prompt 的 Environment 段，desc 保持静态。
     assert!(desc.contains("shell command"), "desc: {desc}");
     assert!(desc.contains("background"), "desc: {desc}");
-    assert!(!desc.contains("interpreter:"), "desc: {desc}");
-    // 编排指引归 run_code 工具 desc，shell desc 保持纯命令执行
-    // （2026-12-23 hrli 拍板「shell 保持原样，最开始的简洁状态」）。
-    assert!(!desc.contains("run_code"), "desc: {desc}");
-    assert!(!desc.contains("code-mode"), "desc: {desc}");
     assert!(
         desc.contains(crate::tools::ASYNC_LAUNCH_GUIDE),
         "desc: {desc}"

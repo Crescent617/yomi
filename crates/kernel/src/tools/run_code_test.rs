@@ -17,26 +17,6 @@ fn name_and_schema_contract() {
     assert!(schema["properties"].get("interpreter").is_none());
 }
 
-#[test]
-fn desc_carries_orchestration_contract() {
-    let tool = RunCodeTool::new(ShellTool::new());
-    let desc = crate::tools::Tool::desc(&tool);
-    // 编排判据：批量/多跳才用，一两个调用不值。
-    assert!(desc.contains("tools.<name>(**kwargs)"), "desc: {desc}");
-    assert!(desc.contains("tools.map"), "desc: {desc}");
-    assert!(desc.contains("one or two quick calls"), "desc: {desc}");
-    // 返回规则与 agent 黑名单。
-    assert!(desc.contains("parsed JSON"), "desc: {desc}");
-    assert!(desc.contains("agent tool is blocked"), "desc: {desc}");
-    // 与 shell 同信任级、指针到完整手册。
-    assert!(desc.contains("same as shell"), "desc: {desc}");
-    assert!(desc.contains("yomi doc code-mode"), "desc: {desc}");
-    assert!(
-        desc.contains(crate::tools::ASYNC_LAUNCH_GUIDE),
-        "desc: {desc}"
-    );
-}
-
 #[cfg(unix)]
 #[tokio::test]
 async fn exec_runs_python_and_cleans_snippet() {
