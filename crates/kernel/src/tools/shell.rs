@@ -126,7 +126,7 @@ static DESC: LazyLock<String> = LazyLock::new(|| {
             "stdout and stderr are captured together; stderr lines are prefixed `[stderr] `. Set `background: true` only when you don't need the result now (servers, unknown-duration scripts). A synchronous call waits at most {}s, then detaches to the background — the result arrives later as a notification. ",
             "{}",
             " To stop a background shell, kill its whole process group: `kill -TERM -- -<pid>` (unix) or `taskkill /T /F /PID <pid>` (Windows) — a bare `kill <pid>` orphans children.",
-            " Batch orchestration: when a task needs many tool calls (loops over files, multi-hop data flows, filtering large outputs), use interpreter=python — registry tools are pre-injected, call them as tools.<name>(**kwargs) with no import needed (`from yomi import tools` also works), backed by `yomi tool call --format json` (session id from $YOMI_SESSION_ID). Each call returns the tool's parsed JSON output, or its raw text when the output is not JSON; invalid args raise with the tool's input_schema. Wide independent fan-out: tools.map(tools.<name>, [kwargs, ...], concurrency=4). Intermediate results stay in the script instead of entering context. In default (shell) mode the same works by calling `yomi tool call <tool> '<json>' --format json` manually and parsing the envelope's output_json field. For one or two quick calls, call the tools directly instead; wrapping tiny tasks in a script costs more than it saves.",
+            " Batch orchestration: for tasks needing many tool calls (loops over files, multi-hop data flows, filtering large outputs) use interpreter=python — registry tools are pre-injected as tools.<name>(**kwargs), no import needed (`from yomi import tools` also works); each call returns the tool's parsed JSON output, or its raw text when the output is not JSON; invalid args raise with the tool's input_schema; wide independent fan-out: tools.map(tools.<name>, [kwargs, ...], concurrency=4). In default mode the same works via `yomi tool call <tool> '<json>' --format json` (parse the envelope's output_json). For one or two quick calls, call the tools directly instead; wrapping tiny tasks in a script costs more than it saves. Full reference: `yomi doc code-mode`.",
             " Print `yomi://image/<path>` alone on a line to attach that image file to the result."
         ),
         FRONT_WAIT.as_secs(),
@@ -210,7 +210,9 @@ impl Tool for ShellTool {
                 let snippet = write_python_snippet(command)?;
                 let runner = python_bin();
                 tracing::debug!(snippet = %snippet.display(), runner, "python mode");
-                (format!("{} {}", runner, snippet.display()), Some(snippet))
+                // 路径加引号：temp 目录含空格时（Windows 用户目录常见）
+                // 裸拼接必挂——snippet 方案初衷就是免引号问题。
+                (format!("{} \"{}\"", runner, snippet.display()), Some(snippet))
             }
             other => {
                 return Err(KernelError::tool(format!(
@@ -422,12 +424,18 @@ impl ShellTool {
             }
         }
         // python 模式的 sdk 注入：PYTHONPATH 前置 sdk 包父目录（保留继承值）。
+        // join_paths 处理平台分隔符（unix `:` / windows `;`）与转义——
+        // 硬编码 `:` 会让 Windows 上整个串变成非法条目、sdk 静默失效。
         if let Some(sdk_dir) = opts.python_sdk {
-            let merged = std::env::var("PYTHONPATH").map_or_else(
-                |_| sdk_dir.to_string_lossy().into_owned(),
-                |existing| format!("{}:{existing}", sdk_dir.display()),
-            );
-            cmd.env("PYTHONPATH", merged);
+            let mut paths = vec![sdk_dir.to_path_buf()];
+            if let Some(existing) = std::env::var_os("PYTHONPATH") {
+                paths.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(merged) = std::env::join_paths(paths) {
+                cmd.env("PYTHONPATH", merged);
+            } else {
+                tracing::warn!("PYTHONPATH join failed; sdk injection skipped");
+            }
         }
 
         // BatchMode makes ssh fail instead of prompting (host-key confirm,

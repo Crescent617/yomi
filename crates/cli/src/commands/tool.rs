@@ -89,7 +89,13 @@ async fn run_call(args: CallArgs) -> Result<()> {
     };
     let parent_tool_call_id = std::env::var("YOMI_PARENT_TOOL_CALL_ID").ok();
 
-    let kernel = crate::daemon::connect_strict().await?;
+    let kernel = match crate::daemon::connect_strict().await {
+        Ok(k) => k,
+        Err(e) => {
+            eprintln!("yomi tool call: cannot reach daemon: {e:#}");
+            std::process::exit(exit_code::USAGE);
+        }
+    };
     // RPC 层失败（session 不存在、工具名未知、daemon 不可达）是「调用
     // 不成立」——exit 4，与信封里的执行失败（exit 1/2）区分开。
     let value = match kernel
@@ -133,16 +139,21 @@ fn finish(envelope: &ToolCallEnvelope, format: OutputFormat) -> i32 {
             if !envelope.output_text.is_empty() {
                 println!("{}", envelope.output_text);
             }
+            if let Some(image) = &envelope.output_image {
+                eprintln!("[image: {}]", image.path);
+            }
         }
     }
     if envelope.ok {
-        // 截断是成功但部分：exit 3 让 `$? -eq 0` 的管道把「不完整输出」
-        // 当失败处理——对程序，静默用半截数据比报错更糟。
-        return if envelope.truncated {
-            exit_code::TRUNCATED
-        } else {
-            exit_code::OK
-        };
+        if envelope.truncated {
+            // 截断是成功但部分：exit 3 让 `$? -eq 0` 的管道把「不完整
+            // 输出」当失败处理；stderr 给全文指针。
+            if let Some(path) = &envelope.full_output_path {
+                eprintln!("[output truncated, full output at {path}]");
+            }
+            return exit_code::TRUNCATED;
+        }
+        return exit_code::OK;
     }
     let code = match envelope.error_kind.as_deref() {
         Some("denied") => exit_code::DENIED,
@@ -152,11 +163,6 @@ fn finish(envelope: &ToolCallEnvelope, format: OutputFormat) -> i32 {
         .error
         .as_deref()
         .unwrap_or("tool call failed without detail");
-    if envelope.truncated {
-        if let Some(path) = &envelope.full_output_path {
-            eprintln!("[output truncated, full output at {path}]");
-        }
-    }
     if matches!(format, OutputFormat::Text) {
         eprintln!("{detail}");
     }

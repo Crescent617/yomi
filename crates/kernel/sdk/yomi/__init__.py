@@ -41,8 +41,8 @@ __all__ = ["tools", "ToolError"]
 # 逐项暴露在事件流上（stream is reality），不允许藏进脚本循环。
 _BLOCKED = {"agent"}
 
-# kernel 报错的历史包装层（execute_single_tool 包 ToolOutput::error、
-# KernelError::Tool 自带前缀）——对脚本消费方是噪音，逐层剥掉只留原文。
+# 兼容垫片：新 kernel 的信封 error 已是原文（executor::clean_error_text
+# 在产生处剥包装）；这里保留剥离以兼容旧 daemon，双保险不碍事。
 _ERROR_PREFIXES = (
     "Tool execution error: Tool error: ",
     "Tool execution error: ",

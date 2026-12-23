@@ -328,6 +328,25 @@ pub fn build_cancelled_result(params: ToolResultParams) -> (ToolEvent, Message) 
     (event, message)
 }
 
+/// Strip kernel-internal error wrappers for consumer-facing surfaces
+/// (tool-call envelopes): the prefix chain is produced at
+/// `execute_single_tool` (`"Tool execution error: "`) plus
+/// `KernelError::Tool`'s Display (`"Tool error: "`). Consumers must not
+/// substring-match across layers — the original boundary is sealed here.
+pub fn clean_error_text(raw: &str) -> String {
+    let mut text = raw.trim_start();
+    loop {
+        let stripped = text
+            .strip_prefix("Tool execution error: ")
+            .or_else(|| text.strip_prefix("Tool error: "));
+        match stripped {
+            Some(rest) => text = rest.trim_start(),
+            None => break,
+        }
+    }
+    text.to_string()
+}
+
 /// Log a completed tool result.
 pub fn log_tool_result(result: &ToolExecutionResult) {
     if let ToolEvent::End {

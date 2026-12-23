@@ -133,6 +133,18 @@ impl crate::kernel::Kernel {
             &cfg.agent.defer_tools,
             self.agent_shared.tool_catalogs.clone(),
         );
+        // 子代理必须对话顶层调用：嵌套路径（脚本文）里 spawn 子代理会把
+        // 一次完整 LLM 运行的成本藏进脚本循环。event 流可见性在嵌套
+        // 路径上仍在，但成本逐项可见的原则要求此处硬拒（sdk 黑名单只是
+        // 同一约束的 UX 层）。
+        if tool_name == crate::tools::subagent::SUBAGENT_TOOL_NAME {
+            return Ok(ToolCallEnvelope::failure(
+                "denied",
+                "subagent must be called at the conversation top level, not from a script"
+                    .to_string(),
+                serde_json::json!({"type": "object"}),
+            ));
+        }
         let tool = session_tools
             .registry
             .get(tool_name)
@@ -141,7 +153,11 @@ impl crate::kernel::Kernel {
         let call_id = format!("tc_{}", ulid::Ulid::new());
         let message_id = MessageId::default();
         let emit = |event: Event| {
-            let _ = event_tx.try_send(Envelope::new(sid.clone(), event));
+            if let Err(e) = event_tx.try_send(Envelope::new(sid.clone(), event)) {
+                // try_send 失败（通道满）即丢事件——checker 用 send().await，
+                // 这里不能阻塞执行管线，退而求其次留痕（评审：静默丢事件）。
+                tracing::warn!(session = %sid.0, "nested tool event dropped: {e}");
+            }
         };
 
         // 权限：优先 live session 的 PermissionState（「remember」记忆
@@ -216,10 +232,15 @@ impl crate::kernel::Kernel {
     }
 
     fn session_event_handle(&self, sid: &SessionId) -> EventBusHandle {
-        self.agent_shared.event_bus.as_ref().map_or_else(
-            || Arc::new(crate::comms::EventBus::new()).handle(sid.clone()),
-            |eb| eb.handle(sid.clone()),
-        )
+        self.agent_shared.event_bus.as_ref().map_or_else(|| {
+            // 静默退化会让 PermissionRequest 发进真空、checker 空等至
+            // 超时 deny——行为 fail-closed 安全但调试困难，必须留痕。
+            tracing::warn!(
+                session = %sid.0,
+                "no event bus configured; nested tool events and permission requests go nowhere"
+            );
+            Arc::new(crate::comms::EventBus::new()).handle(sid.clone())
+        }, |eb| eb.handle(sid.clone()))
     }
 }
 
@@ -252,6 +273,14 @@ async fn build_envelope(
     let text = output.text_content();
     let (visible_text, truncated, full_output_path) = if text.len() > ENVELOPE_TEXT_BUDGET {
         let spill = spill_tool_output(data_dir, &sid.0, call_id, message_id, &text).await;
+        if spill.is_none() {
+            // 落盘失败只剩有损截断——程序侧必须留痕（评审：静默数据丢失）。
+            tracing::warn!(
+                session = %sid.0,
+                call = call_id,
+                "envelope truncated but spill to file failed; only head+tail retained"
+            );
+        }
         (
             truncate_keep_edges(&text, ENVELOPE_TEXT_BUDGET, TRUNCATION_MESSAGE),
             true,
@@ -278,9 +307,12 @@ async fn build_envelope(
             input_schema: None,
         }
     } else {
+        // 报错只给原文：kernel 内部的包装前缀（Tool execution error 等）
+        // 在信封层剥掉——跨层 substring 契约（sdk 剥前缀）会随文案改动
+        // 静默失效，原文边界收在产生处。
         ToolCallEnvelope {
             error_kind: Some("error".to_string()),
-            error: Some(visible_text.clone()),
+            error: Some(crate::tools::executor::clean_error_text(&visible_text)),
             input_schema: Some(schema),
             ..ToolCallEnvelope::failure_stub(visible_text, truncated, full_output_path)
         }
@@ -333,8 +365,16 @@ async fn first_image(
         // base64 data URL → 落盘给路径（信封不背 base64 体积）
         (Some(mime), Some(data)) => {
             let bytes =
-                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.as_bytes())
-                    .ok()?;
+                match base64::Engine::decode(
+                    &base64::engine::general_purpose::STANDARD,
+                    data.as_bytes(),
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::warn!(session = %sid.0, "image data URL decode failed: {e}");
+                        return None;
+                    }
+                };
             let ext = mime.rsplit_once('/').map_or("img", |(_, s)| s);
             let path = tool_outputs_dir(data_dir)
                 .join(crate::tools::executor::sanitize_path_component(&sid.0, 128))
