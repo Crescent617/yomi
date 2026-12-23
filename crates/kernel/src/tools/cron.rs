@@ -537,11 +537,11 @@ Edge semantics — missed one-shot runs, async receipt bookkeeping, the 45-day r
                 "action": {
                     "type": "string",
                     "enum": ["list", "get", "create", "update", "delete", "trigger"],
-                    "description": "list: summaries; get: full detail by id or name; create: add; update: partial update (pause/resume via status); delete: remove; trigger: run once now"
+                    "description": "Action to perform (per-action semantics in the Actions line above)"
                 },
                 "id": {
                     "type": "string",
-                    "description": "Job id. Required for update/delete/trigger; get accepts id or name"
+                    "description": "Job id. Required for update/delete/trigger"
                 },
                 "status": {
                     "type": "string",
@@ -583,7 +583,7 @@ Edge semantics — missed one-shot runs, async receipt bookkeeping, the 45-day r
                 },
                 "working_dir": {
                     "type": "string",
-                    "description": "Shell cwd for type=shell only; default daemon cwd, NOT session cwd — pass an absolute path (rules in tool desc / `yomi doc cron`)"
+                    "description": "Shell cwd for type=shell only; default daemon cwd, NOT session cwd — pass an absolute path (`yomi doc cron`)"
                 },
                 "max_runs": {
                     "type": ["integer", "null"],

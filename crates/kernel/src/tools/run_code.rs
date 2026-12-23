@@ -64,7 +64,7 @@ impl Tool for RunCodeTool {
             "properties": {
                 "source": {
                     "type": "string",
-                    "description": "Python source to execute. Registry tools are pre-injected as tools.<name>(**kwargs); results come back as parsed JSON (or raw text for non-JSON output)."
+                    "description": "Python source to execute"
                 },
                 "timeout": {
                     "type": "integer",

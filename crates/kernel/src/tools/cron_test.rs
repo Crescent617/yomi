@@ -1332,10 +1332,7 @@ async fn cron_desc_and_schema_state_rules_split_with_doc() {
     let precheck_desc = props["precheck"]["description"].as_str().unwrap();
     assert!(precheck_desc.contains("yomi doc cron"));
     let id_desc = props["id"]["description"].as_str().unwrap();
-    assert_eq!(
-        id_desc,
-        "Job id. Required for update/delete/trigger; get accepts id or name"
-    );
+    assert_eq!(id_desc, "Job id. Required for update/delete/trigger");
     let schema_text = props
         .as_object()
         .unwrap()
