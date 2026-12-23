@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # token 效率三臂 eval：同一批任务、同模型、三策略（直调逐轮 / shell 裸编排 / python sdk）
+# 正确性不对脚本断言：各臂答案对 GROUND_TRUTH 人工核验（token 数是主指标）。
 set -uo pipefail
 ROOT="$HOME/repos/yomi"
 YOMI="$ROOT/target/debug/yomi"
@@ -30,7 +31,7 @@ print(f"GROUND_TRUTH total={total} ge3={','.join(ge3)}")
 PY
 
 cleanup() { "$YOMI" daemon stop >/dev/null 2>&1 || true; }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 "$YOMI" daemon start >>"$E2E/daemon.log" 2>&1 &
 for i in $(seq 1 50); do "$YOMI" rpc hello >/dev/null 2>&1 && break; sleep 0.2; done

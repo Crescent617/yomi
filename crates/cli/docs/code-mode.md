@@ -24,7 +24,7 @@ shell/run_code 工具写脚本批量编排 registry 工具（内核/ext/MCP）�
 yomi tool call <name> '<json>' [--format text|json] [--session <id>]
 ```
 
-- session 缺省 `$YOMI_SESSION_ID`（shell 工具子进程已注入）；两者皆无则拒绝（fail-closed）。
+- session 缺省 `$YOMI_SESSION_ID`（shell/run_code 子进程已注入）；两者皆无则拒绝（fail-closed）。
 - `text`（默认）：stdout 原样输出，exit code `0` 成功 / `1` 工具错误 / `2` 权限拒绝 / `3` 截断 / `4` 调用不成立。
 - `json`：信封。关键字段：`ok`、`output_text`、`output_json`（stdout 恰为 JSON 时的解析值；**为 null 时回退 output_text**，它不是 `{}`/`[]`）、`truncated` + `full_output_path`（超出 1 MiB 时全文落盘）、`error_kind`（denied|error）、`error`、`input_schema`（失败时带上，改参数自纠）。
 - 工具发现：deferred 工具（如 cron）先 `tool_search` 激活；脚本内直接调不受声明态影响。
@@ -38,10 +38,15 @@ yomi tool call <name> '<json>' [--format text|json] [--session <id>]
 ## 示例
 
 ```python
-# 统计 30 个文件的关键词出现次数，只回汇总
-files = tools.glob(pattern="data/*.txt")
-counts = {}
-for f in tools.map(tools.read, [{"path": f} for f in files]):
-    counts[f] = count = sum(1 for line in f.splitlines() if "TODO" in line)
+import json
+
+# 统计 30 个文件的关键词出现次数，只回汇总（glob 返回换行分隔文本，逐行解析）
+listing = tools.glob(pattern="data/*.txt")
+paths = [line for line in listing.splitlines() if line and not line.startswith("(")]
+contents = tools.map(tools.read, [{"path": p} for p in paths])
+counts = {
+    p: sum(1 for line in c.splitlines() if "TODO" in line)
+    for p, c in zip(paths, contents)
+}
 print(json.dumps({"total": sum(counts.values())}))
 ```

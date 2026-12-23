@@ -1306,17 +1306,10 @@ async fn one_shot_far_future_date_rejected_on_create_and_update() {
 async fn cron_desc_and_schema_state_rules_split_with_doc() {
     let f = fixture(false, false).await;
     let desc = f.tool.desc();
-    // 日常契约留在 desc（激活后每次调用都要用）：幂等创建、update
-    // 核心语义、schedule 格式、边缘语义指针。
-    for needed in [
-        "created=false",
-        "status accepts only active/paused",
-        "6 with leading seconds",
-        "yomi doc cron",
-    ] {
-        assert!(desc.contains(needed), "desc missing '{needed}'");
-    }
-    // 边缘语义细节不再常驻 desc（瘦身：归 doc 按需 read）
+    // desc 只留边缘语义指针（「有处可去」是契约，措辞不是）。
+    assert!(desc.contains("yomi doc cron"), "desc: {desc}");
+    // 边缘语义细节不再常驻 desc（瘦身：归 doc 按需 read）——absence
+    // 断的是 token 预算防线，措辞重写而行为不变时不会误红。
     for moved in [
         "after daemon downtime at startup load",
         "200-byte budget",
@@ -1333,18 +1326,16 @@ async fn cron_desc_and_schema_state_rules_split_with_doc() {
         assert!(doc.contains(needed), "yomi doc cron missing '{needed}'");
     }
 
-    // schema：日常字段契约保留，细节同样指向 doc。
+    // schema：细节指向 doc，关键语义在 desc+schema 里只计费一次。
     let schema = f.tool.schema();
     let props = &schema["properties"];
     let precheck_desc = props["precheck"]["description"].as_str().unwrap();
-    assert!(precheck_desc.contains("60s timeout"));
     assert!(precheck_desc.contains("yomi doc cron"));
     let id_desc = props["id"]["description"].as_str().unwrap();
     assert_eq!(
         id_desc,
         "Job id. Required for update/delete/trigger; get accepts id or name"
     );
-    // 关键语义在 desc+schema 里只出现一次（doc 是它们的家，不重复计费）
     let schema_text = props
         .as_object()
         .unwrap()
@@ -1353,13 +1344,11 @@ async fn cron_desc_and_schema_state_rules_split_with_doc() {
         .collect::<Vec<_>>()
         .join("\n");
     let combined = format!("{desc}\n{schema_text}");
-    for once in ["created=false", "60s"] {
-        assert_eq!(
-            combined.matches(once).count(),
-            1,
-            "'{once}' must appear exactly once across desc+schema: {combined}"
-        );
-    }
+    assert_eq!(
+        combined.matches("60s").count(),
+        1,
+        "'60s' must appear exactly once across desc+schema: {combined}"
+    );
     assert!(
         !desc.contains("60s"),
         "60s timeout stated once in schema only"

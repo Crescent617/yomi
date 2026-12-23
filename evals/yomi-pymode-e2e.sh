@@ -18,17 +18,12 @@ ok()  { PASS=$((PASS+1)); echo "PASS  $1"; }
 bad() { FAIL=$((FAIL+1)); echo "FAIL  $1 — $2"; }
 
 cleanup() { "$YOMI" daemon stop >/dev/null 2>&1 || true; }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 "$YOMI" daemon start >>"$E2E/daemon.log" 2>&1 &
 for i in $(seq 1 50); do "$YOMI" rpc hello >/dev/null 2>&1 && break; sleep 0.2; done
-SID=$("$YOMI" rpc create_session '{}' | python3 -c 'import sys,json;print(json.load(sys.stdin))')
-echo "session: $SID"
 
-# 1. 裸 python：print 走 stdout，exit 0
-out=$("$YOMI" rpc send_message "{\"session_id\":\"$SID\",\"blocks\":[{\"type\":\"text\",\"text\":\"占位\"}]}" >/dev/null 2>&1; true)
-# 直接经 RPC 调 shell 工具更确定性——用 tool_call RPC 本身不行（那是本特性）。
-# 用真模型驱动更真实，但先用 yomi run 的确定性变体：让模型跑一次 python 模式。
+# 1. run_code + sdk：真模型驱动，COUNT=0 为预期（隔离环境无 cron）
 prompt='用 run_code 工具，source 是：
 from yomi import tools
 jobs = tools.cron(action="list")

@@ -6,13 +6,12 @@ E2E="$(mktemp -d /tmp/yomi-toolcall-e2e.XXXXXX)"
 DATA="$E2E/data"; mkdir -p "$DATA"
 SOCK="$E2E/daemon.sock"
 REAL_CONFIG="$HOME/.yomi/config.toml"
-if [ -f "$REAL_CONFIG" ]; then
-  awk '/^\[\[channels\]\]/ { skip=1; next }
-       skip && /^\[/ && $0 !~ /^\[channels[.\]]/ { skip=0 }
-       !skip { print }' "$REAL_CONFIG" > "$E2E/config.toml"
-else
-  printf '# empty\n' > "$E2E/config.toml"
+if [ ! -f "$REAL_CONFIG" ]; then
+  echo "need $REAL_CONFIG (model credentials)" >&2; exit 2
 fi
+awk '/^\[\[channels\]\]/ { skip=1; next }
+     skip && /^\[/ && $0 !~ /^\[channels[.\]]/ { skip=0 }
+     !skip { print }' "$REAL_CONFIG" > "$E2E/config.toml"
 export YOMI_DATA_DIR="$DATA" YOMI_CONFIG="$E2E/config.toml" YOMI_SOCKET="unix://$SOCK"
 PASS=0; FAIL=0
 ok()   { PASS=$((PASS+1)); echo "PASS  $1"; }
@@ -31,7 +30,7 @@ sys.exit(0 if e.get("ok") is False and e.get("input_schema") else 1)
 PY
 
 cleanup() { "$YOMI" daemon stop >/dev/null 2>&1 || true; }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 "$YOMI" daemon start >>"$E2E/daemon.log" 2>&1 &
 for i in $(seq 1 50); do "$YOMI" rpc hello >/dev/null 2>&1 && break; sleep 0.2; done
@@ -43,7 +42,7 @@ out=$(env -u YOMI_SESSION_ID "$YOMI" tool call cron '{"action":"list"}' 2>&1); c
 [ $code -eq 4 ] && ok "fail-closed 无 session exit 4" || bad "fail-closed" "exit=$code out=$out"
 
 out=$(YOMI_SESSION_ID=$SID "$YOMI" tool call cron '{"action":"list"}' 2>&1); code=$?
-[ $code -eq 0 ] && ok "text 模式 sleep exit 0" || bad "text sleep" "exit=$code out=$out"
+[ $code -eq 0 ] && ok "text 模式 cron list exit 0" || bad "text cron list" "exit=$code out=$out"
 
 if YOMI_SESSION_ID=$SID "$YOMI" tool call cron '{"action":"list"}' --format json | python3 "$E2E/check_env.py"; then
   ok "json envelope 形状"

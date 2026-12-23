@@ -14,7 +14,7 @@
 常见工具返回形状（tools.<name> 的返回值；拿不准时按「JSON→解析值，
 否则→str」推，或故意少传参数看报错里的 schema）：
     read(path=...)        str      文件文本
-    grep/glob             结构化   匹配清单（JSON 解析值）
+    grep/glob             str      换行分隔的匹配清单（纯文本，逐行解析）
     cron(action="list")   list     job dict 列表（字段见报错 schema/文档）
     write/edit            str      结果说明文本
     tool_search(query=)   str      名字+首行描述清单（激活下轮生效）
@@ -41,14 +41,6 @@ __all__ = ["tools", "ToolError"]
 # 逐项暴露在事件流上（stream is reality），不允许藏进脚本循环。
 _BLOCKED = {"agent"}
 
-# 兼容垫片：新 kernel 的信封 error 已是原文（executor::clean_error_text
-# 在产生处剥包装）；这里保留剥离以兼容旧 daemon，双保险不碍事。
-_ERROR_PREFIXES = (
-    "Tool execution error: Tool error: ",
-    "Tool execution error: ",
-    "Tool error: ",
-)
-
 
 class ToolError(RuntimeError):
     """工具调用失败。kind: denied（权限拒绝/审批超时）| error。"""
@@ -56,12 +48,7 @@ class ToolError(RuntimeError):
     def __init__(self, tool: str, kind: str, message: str):
         self.tool = tool
         self.kind = kind
-        message = message.strip()
-        for prefix in _ERROR_PREFIXES:
-            if message.startswith(prefix):
-                message = message[len(prefix) :]
-                break
-        super().__init__(f"[{kind}] {tool}: {message}")
+        super().__init__(f"[{kind}] {tool}: {message.strip()}")
 
 
 def _call(tool: str, kwargs: dict) -> Any:
@@ -75,13 +62,16 @@ def _call(tool: str, kwargs: dict) -> Any:
         )
     # 同版本 CLI 优先（daemon 注入的自身路径）；PATH 解析作回退——
     # 但 PATH 上的 yomi 可能是旧版 GUI app，子命令缺失时错误信息会
-    # 如实暴露，不静默。
-    yomi = os.environ.get("YOMI_EXE", "yomi")
-    proc = subprocess.run(
-        [yomi, "tool", "call", tool, json.dumps(kwargs), "--format", "json"],
-        capture_output=True,
-        text=True,
-    )
+    # 如实暴露，不静默。不加 timeout：审批卡可能等用户数分钟。
+    yomi = os.environ.get("YOMI_EXE") or "yomi"
+    try:
+        proc = subprocess.run(
+            [yomi, "tool", "call", tool, json.dumps(kwargs), "--format", "json"],
+            capture_output=True,
+            text=True,
+        )
+    except OSError as e:
+        raise ToolError(tool, "error", f"cannot run `{yomi} tool call`: {e}") from None
     try:
         envelope = json.loads(proc.stdout)
     except json.JSONDecodeError:
@@ -89,9 +79,19 @@ def _call(tool: str, kwargs: dict) -> Any:
             tool,
             "error",
             f"yomi tool call exited {proc.returncode} without a JSON envelope: "
-            f"{proc.stderr.strip()[:300]}",
+            f"stdout={proc.stdout.strip()[:300]!r} stderr={proc.stderr.strip()[:300]!r}",
         ) from None
     if envelope.get("ok"):
+        # 截断 = 数据损坏：design 明确「对程序截断是数据损坏」，静默把
+        # 半截 output_text 喂进脚本的汇总逻辑比直接失败更糟。
+        if envelope.get("truncated"):
+            full = envelope.get("full_output_path") or "(path unavailable)"
+            raise ToolError(
+                tool,
+                "error",
+                f"output truncated; full output at {full} — narrow the call "
+                "or raise the budget",
+            )
         # output_json 为 null = 输出不是 JSON 或已截断：回退 output_text。
         # 绝不把 null 当合法业务值（静默全 0 类错误的根因防线）。
         if envelope.get("output_json") is not None:
@@ -121,7 +121,9 @@ class _Tools:
         """宽扇出：对每项 dict 并发执行 call(**item)，返回结果列表
         （顺序与 items 一致）。只用于彼此独立、顺序无关的批量调用；
         写操作和有序依赖保持顺序调用。"""
-        with ThreadPoolExecutor(max_workers=max(1, concurrency)) as pool:
+        # 上界防 fork 洪峰：concurrency 直接变 CLI 进程数砸向同一 socket。
+        workers = min(max(1, concurrency), 16)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             return list(pool.map(lambda kw: call(**kw), items))
 
     def __getattr__(self, name: str):
