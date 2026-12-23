@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.32] - 2026-12-24
+
 ### Added
 
 - code mode 编排提速：脚本内顺序工具调用改走 `yomi tool serve` 常驻通道（单进程复用连接，省掉每次调用的启动开销），通道不可用时自动退回逐调用模式、行为不变；宽扇出 `tools.map` 仍为多进程并发。环境变量 `YOMI_TOOL_SERVE=off` 可关闭该通道。
