@@ -135,6 +135,11 @@ sdk 形态（`crates/kernel/sdk/`）：
 - CLI 解析：`YOMI_EXE` 注入（daemon 自身路径；GUI 形态先解析同目录
   CLI 兄弟——`yomi-gui` 跑 CLI 子命令 stdout 恒空，2026-12-23 实机踩坑）
   优先于 PATH——防 PATH 上的旧版 GUI app 被调到。
+- 传输分层（2026-12-24）：顺序调用走 `yomi tool serve` 常驻通道
+  （一进程一连接复用，免每调用 fork+握手；行协议 stdin/stdout 逐行
+  JSON，任何语言可用），通道死后一次性降级 subprocess（契约一致，
+  实测 3 连发 14ms vs 39ms）；`tools.map` 恒走多进程并发——通道是
+  顺序一问一答，并发只能来自进程并行。`YOMI_TOOL_SERVE=off` 禁用。
 
 ### 已论证不做（重提时直接引用）
 

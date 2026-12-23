@@ -22,6 +22,10 @@
 设计约束（docs/design/code-mode.md）：
 - `tools.<name>(**kwargs)` 同步调用；宽扇出用
   `tools.map(call, items, concurrency=4)`（线程池，顺序无关的结果集）；
+- 传输：顺序调用走 `yomi tool serve` 常驻通道（一条进程复用 wire
+  连接，免每调用 fork+握手）；通道不可用自动退回每调用 subprocess，
+  行为不变；`tools.map` 恒走多进程并发（通道是顺序一问一答）。
+  环境变量 `YOMI_TOOL_SERVE=off` 可禁用通道（调试逃生门）；
 - 黑名单 `agent`：子代理必须对话顶层调用，保成本逐项可见；
 - fail-closed：无 YOMI_SESSION_ID 直接报错（sdk 只在 yomi 子进程注入
   环境里可用，顶层交互式 python 里 import 也会立刻说明原因）。
@@ -32,6 +36,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Iterable
 
@@ -51,6 +56,100 @@ class ToolError(RuntimeError):
         super().__init__(f"[{kind}] {tool}: {message.strip()}")
 
 
+class _ChannelDead(RuntimeError):
+    """serve 通道已死（进程退出/EOF/非 JSON 响应）：调用方应降级到
+    subprocess 路径。与 ToolError（工具真失败）区分——后者是信封里
+    的 ok:false，不触发传输降级。"""
+
+
+class _Channel:
+    """`yomi tool serve` 常驻通道：一条进程 + 一条 wire 连接复用
+    整条脚本的顺序调用，免每调用 fork+握手（顺序多跳循环的主优化）。
+
+    锁内严格一问一答（serve 端顺序执行），tools.map 不走这里——并发
+    靠 subprocess 多进程。通道死后一次性降级：本进程内不再重开
+    （CLI 二进制定死，重开没有新信息），退回 subprocess 行为不变。
+    """
+
+    def __init__(self, yomi: str):
+        self._proc = subprocess.Popen(
+            [yomi, "tool", "serve"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            # stderr 继承：serve 自己的诊断落 run 日志可查，不混进
+            # 协议流（stdout 逐行信封是唯一的机读面）。
+            text=True,
+            encoding="utf-8",
+        )
+        self._lock = threading.Lock()
+
+    def call(self, tool: str, kwargs: dict) -> Any:
+        with self._lock:
+            if self._proc.poll() is not None:
+                raise _ChannelDead(f"serve exited {self._proc.returncode}")
+            assert self._proc.stdin is not None and self._proc.stdout is not None
+            try:
+                self._proc.stdin.write(
+                    json.dumps({"name": tool, "arguments": kwargs}) + "\n"
+                )
+                self._proc.stdin.flush()
+                line = self._proc.stdout.readline()
+            except (BrokenPipeError, OSError) as e:
+                raise _ChannelDead(f"serve pipe broken: {e}") from None
+            if not line:
+                raise _ChannelDead("serve closed the channel (daemon restarted?)")
+            try:
+                return json.loads(line)
+            except json.JSONDecodeError as e:
+                raise _ChannelDead(
+                    f"serve returned non-JSON: {line.strip()[:300]!r} ({e})"
+                ) from None
+
+    def close(self) -> None:
+        try:
+            if self._proc.stdin is not None:
+                self._proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self._proc.terminate()
+            self._proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+_channel: _Channel | None = None
+_channel_lock = threading.Lock()
+_channel_disabled = False
+
+
+def _channel_get(yomi: str) -> _Channel | None:
+    global _channel, _channel_disabled
+    if _channel_disabled:
+        return None
+    with _channel_lock:
+        if _channel is None:
+            try:
+                _channel = _Channel(yomi)
+            except OSError:
+                _channel_disabled = True
+                return None
+        return _channel
+
+
+def _channel_drop() -> None:
+    global _channel, _channel_disabled
+    with _channel_lock:
+        if _channel is not None:
+            _channel.close()
+            _channel = None
+        _channel_disabled = True
+
+
+def _serve_enabled() -> bool:
+    return os.environ.get("YOMI_TOOL_SERVE", "").lower() not in ("0", "off", "false")
+
+
 def _call(tool: str, kwargs: dict) -> Any:
     session = os.environ.get("YOMI_SESSION_ID")
     if not session:
@@ -64,6 +163,33 @@ def _call(tool: str, kwargs: dict) -> Any:
     # 但 PATH 上的 yomi 可能是旧版 GUI app，子命令缺失时错误信息会
     # 如实暴露，不静默。不加 timeout：审批卡可能等用户数分钟。
     yomi = os.environ.get("YOMI_EXE") or "yomi"
+    if _serve_enabled():
+        ch = _channel_get(yomi)
+        if ch is not None:
+            try:
+                envelope = ch.call(tool, kwargs)
+                # 连接层失败（daemon 重启瞬态）serve 用独立 kind 标记：
+                # 丢弃通道走 subprocess 重连重试，不得伪装成工具失败。
+                if envelope.get("error_kind") == "rpc_unavailable":
+                    raise _ChannelDead(envelope.get("error") or "rpc unavailable")
+                return _unwrap(tool, envelope)
+            except _ChannelDead:
+                _channel_drop()  # 本进程退回 subprocess，行为不变
+    return _call_subprocess(tool, kwargs, yomi)
+
+
+def _call_subprocess(tool: str, kwargs: dict, yomi: str | None = None) -> Any:
+    """每调用 fork 一个 CLI 的原始路径：并发安全（tools.map 靠它），
+    也是通道不可用时的降级终点。返回解包后的值，失败抛 ToolError。"""
+    session = os.environ.get("YOMI_SESSION_ID")
+    if not session:
+        raise ToolError(
+            tool,
+            "error",
+            "YOMI_SESSION_ID not set — the yomi sdk only works inside a "
+            "yomi run_code tool call",
+        )
+    yomi = yomi or os.environ.get("YOMI_EXE") or "yomi"
     try:
         proc = subprocess.run(
             [yomi, "tool", "call", tool, json.dumps(kwargs), "--format", "json"],
@@ -81,6 +207,12 @@ def _call(tool: str, kwargs: dict) -> Any:
             f"yomi tool call exited {proc.returncode} without a JSON envelope: "
             f"stdout={proc.stdout.strip()[:300]!r} stderr={proc.stderr.strip()[:300]!r}",
         ) from None
+    return _unwrap(tool, envelope)
+
+
+def _unwrap(tool: str, envelope: dict) -> Any:
+    """信封 → 返回值或 ToolError。两种传输共用（通道/serve 与
+    subprocess 的行为契约必须一致）。"""
     if envelope.get("ok"):
         # 截断 = 数据损坏：design 明确「对程序截断是数据损坏」，静默把
         # 半截 output_text 喂进脚本的汇总逻辑比直接失败更糟。
@@ -120,11 +252,20 @@ class _Tools:
     ) -> list:
         """宽扇出：对每项 dict 并发执行 call(**item)，返回结果列表
         （顺序与 items 一致）。只用于彼此独立、顺序无关的批量调用；
-        写操作和有序依赖保持顺序调用。"""
+        写操作和有序依赖保持顺序调用。
+
+        yomi 工具 callable（tools.<name>）恒走 subprocess 多进程——
+        serve 通道是顺序一问一答，并发必须靠进程并行。"""
         # 上界防 fork 洪峰：concurrency 直接变 CLI 进程数砸向同一 socket。
         workers = min(max(1, concurrency), 16)
+        name = getattr(call, "_yomi_tool", None)
+        if name is not None:
+            # 通道并发度为 1，map 的并发语义只能靠多进程兑现。
+            fn = lambda kw: _call_subprocess(name, kw)  # noqa: E731
+        else:
+            fn = call
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            return list(pool.map(lambda kw: call(**kw), items))
+            return list(pool.map(fn, items))
 
     def __getattr__(self, name: str):
         if name in _BLOCKED:
@@ -139,6 +280,8 @@ class _Tools:
             return _call(name, kwargs)
 
         call.__name__ = name
+        # map 靠这个标记识别 yomi 工具 callable，绕过顺序通道走多进程。
+        call._yomi_tool = name
         call.__doc__ = (
             f"yomi tool `{name}` — call with keyword args; errors raise "
             "ToolError carrying input_schema when the args were invalid."

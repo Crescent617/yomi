@@ -79,6 +79,38 @@ else
   ok "嵌套调用不发 tool event"
 fi
 
+# serve 常驻通道：顺序调用复用单进程单连接（连接内 3 连发应远快于
+# 逐调用 subprocess），通道运行期存活、脚本结束即退出；降级开关与
+# 错误契约（input_schema 一轮自纠）同路径验证。
+cat > "$E2E/serve_check.py" << 'PY'
+import os, subprocess as sp, time
+from yomi import tools, ToolError
+t0 = time.perf_counter()
+for _ in range(3):
+    assert isinstance(tools.cron(action="list"), list)
+dt = time.perf_counter() - t0
+alive = bool(sp.run(["pgrep", "-f", "yomi tool serve"],
+                    capture_output=True, text=True).stdout.strip())
+assert alive, "serve channel not running during script"
+os.environ["YOMI_TOOL_SERVE"] = "off"
+assert isinstance(tools.cron(action="list"), list), "subprocess fallback broken"
+del os.environ["YOMI_TOOL_SERVE"]
+try:
+    tools.cron(action=42)
+    raise SystemExit("schema error not raised")
+except ToolError as e:
+    assert "input schema" in str(e), f"no input_schema in: {e}"
+print(f"serve e2e ok ({dt:.3f}s/3 calls)")
+PY
+src_json=$(python3 -c 'import json,sys;print(json.dumps(open(sys.argv[1]).read()))' "$E2E/serve_check.py")
+out=$(YOMI_SESSION_ID=$SID "$YOMI" tool call run_code "{\"source\": $src_json, \"timeout\": 120}" --format json 2>&1)
+if echo "$out" | grep -q "serve e2e ok"; then
+  ok "serve 通道 + 降级 + 错误契约"
+  echo "$out" | grep -o "serve e2e ok.*" | head -1
+else
+  bad "serve 通道" "$(echo "$out" | head -c 300)"
+fi
+
 prompt='用 shell 工具（command 参数）执行，不要直接调用其他工具：运行 `yomi tool call cron "{\"action\":\"list\"}" --format json`，告诉我 exit code 和输出第一行。'
 result=$(cd "$E2E" && "$YOMI" run "$prompt" 2>&1 | tail -30)
 if echo "$result" | grep -qi "exit code.*0\|exit.*0.*{"; then
