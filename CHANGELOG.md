@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.31] - 2026-12-23
+
 ### Added
 
 - `run_code` 工具在界面里的专属展示：折叠态显示源码首行与行数，展开态 Python 源码语法高亮、输出按 markdown 渲染（GUI 与终端一致）。
