@@ -87,7 +87,6 @@ async fn run_call(args: CallArgs) -> Result<()> {
             std::process::exit(exit_code::USAGE);
         }
     };
-    let parent_tool_call_id = std::env::var("YOMI_PARENT_TOOL_CALL_ID").ok();
 
     let kernel = match crate::daemon::connect_strict().await {
         Ok(k) => k,
@@ -103,7 +102,6 @@ async fn run_call(args: CallArgs) -> Result<()> {
             session_id: session,
             name: args.name,
             arguments,
-            parent_tool_call_id,
         })
         .await
     {

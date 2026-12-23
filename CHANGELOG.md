@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- 修复 GUI 形态下 `run_code` 编排 sdk 全部调用失败：daemon 注入的 `YOMI_EXE` 原指向 GUI 入口（`yomi-gui`），脚本里 `yomi tool call` 的 stdout 恒为空、解不出 JSON；现在自动解析同目录的 CLI 兄弟（`yomi`/`yomi.exe`）。
+- 修复脚本经 `yomi tool call` 发起的嵌套调用污染界面：此前每个嵌套调用都发 tool event，卡片/工具列表被刷出幻影条目；现在嵌套调用完全静默（不发事件、不落 transcript），事件流只呈现模型直调。
+
 ## [0.13.30] - 2026-12-23
 
 ### Added

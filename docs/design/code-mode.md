@@ -6,9 +6,7 @@
 > token 效率实测：sdk 臂较直调逐轮 prompt 12.6×↓、轮数 10.5×↓、
 > 墙钟 7.5×↓（evals/yomi-token-eval.sh，n=1）。
 > 已知边界：常驻 context 比 pi 大 ~0.7-1.3k/轮（skills 清单 3.4k
-> 是主项，重设计挂起中）；cron 已默认 defer（CONFIG.md）；
-> `parent_tool_call_id` 经 env 明文传递、脚本可自行伪造——当前仅作
-> 事件注解无安全后果，将来若用于成本核算/审计需改传递方式。
+> 是主项，重设计挂起中）；cron 已默认 defer（CONFIG.md）。
 > 本文是唯一事实源。
 
 ## 两轮决策史料
@@ -91,11 +89,14 @@ exit code 语义 0/1/2/3/4；`ActiveAgent.permission_state` 已有字段
      不区分两者，要区分得动 Checker 返回类型，留待真需求）；参数校验
      失败时错误体带 `input_schema`（模型一轮自纠，pi 同款）。
    - checker 非交互等待超时 → deny。
-2. **`parent_tool_call_id` 上 ToolEvent/wire**：嵌套调用事件流可见，
-   "stream is reality" 不破例，conductor 看得见每个嵌套调用。
-   已知边界：**嵌套调用不可中途取消**（cancel token 每次新建，CLI
-   Ctrl-C/断连不停 daemon 侧执行中的工具）；真出现长工具挂在嵌套
-   路径的需求，再在 dispatcher 挂客户端断连 watcher 触发 cancel。
+2. ~~**`parent_tool_call_id` 上 ToolEvent/wire**~~——**2026-12-23 发版当晚
+   被 hrli 撤掉**：嵌套调用（脚本内经 `yomi tool call`）**完全静默**——
+   不发事件、不落 transcript，结果只回给调用方脚本。理由：嵌套调用是
+   脚本的实现细节，事件流/卡片只呈现模型直调；一批 20 连发会把卡片
+   刷成 20 行幻影工具。曾经落地过的形态：事件带 parent 字段、渲染层
+   按 parent 折叠——整条链（env → CLI → wire → ToolEvent）已删除。
+   已知边界：**嵌套调用不可中途取消**（cancel token 每次新建）；真
+   出现长工具挂在嵌套路径的需求，再在 dispatcher 挂客户端断连 watcher。
 3. **工具描述补编排指引**：适用判据（批量/多跳/大输出才编排，
    零星调用直接调工具）与零 import/返回规则/tools.map 全由
    run_code desc 承载；**shell desc 保持原样**（2026-12-23 hrli 拍板：
@@ -166,4 +167,11 @@ sdk 形态（`crates/kernel/sdk/`）：
 
 ## 落地清单（2026-12-23，main）
 
-placeholder
+`yomi tool call` → ~~`parent_tool_call_id`~~（当晚被 hrli 撤，嵌套静默）
+→ 工具描述编排指引 → run_code 工具 + sdk（评测信号触发；同日评审后
+从 shell interpreter 参数拆出）→ tools.map / 信封契约 / 报错去包装
+（对比评测修复）→ cron 默认 defer + desc 瘦身（常驻瘦身线，详见
+CONFIG.md）→ registry 组装收口 `assemble_session_tools` +
+`ToolFlags::for_session`（三处复制跨 blocklist 安全边界，架构评审后
+纯搬移）→ `[features] run_code` 显式信任开关（不受 all 覆盖）。
+evals/ 下有三个 E2E 脚本可回归。

@@ -376,18 +376,15 @@ pub enum ReqMethod {
     },
     /// 代表 session 在 Agent 循环外执行单次工具调用（`yomi tool
     /// call` 的 RPC 面，见 `kernel::tool_call`）。权限/审批照常走
-    /// checker；结果以信封返回，不落 transcript。执行错误是信封里的
-    /// `ok: false` 而非 RPC 错误——RPC 错误只表示调用本身不成立
-    /// （session 不存在、工具名未知等）。
+    /// checker；结果以信封返回，不落 transcript、不发事件（嵌套调用
+    /// 静默，2026-12-23 hrli 拍板）。执行错误是信封里的 `ok: false`
+    /// 而非 RPC 错误——RPC 错误只表示调用本身不成立（session 不存在、
+    /// 工具名未知等）。
     ToolCall {
         session_id: String,
         name: String,
         #[schemars(with = "serde_json::Value")]
         arguments: serde_json::Value,
-        /// 嵌套调用链：外层 shell 工具调用经 env 传给 CLI，CLI 原样
-        /// 带回；daemon 写进 ToolEvent 的 `parent_tool_call_id`。
-        #[serde(default)]
-        parent_tool_call_id: Option<String>,
     },
     GetCheckpoints {
         session_id: String,

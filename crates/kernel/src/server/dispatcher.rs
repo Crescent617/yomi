@@ -542,11 +542,10 @@ impl KernelServer {
                 session_id,
                 name,
                 arguments,
-                parent_tool_call_id,
             } => rpc_body(
                 "tool_call_failed",
                 self.kernel
-                    .execute_tool_call(&session_id, &name, arguments, parent_tool_call_id)
+                    .execute_tool_call(&session_id, &name, arguments)
                     .await,
             ),
             ReqMethod::DeleteSession { session_id } => {

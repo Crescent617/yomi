@@ -37,6 +37,32 @@ fn yomi_env_var_names_use_prefix() {
     assert_eq!(YOMI_DATA_DIR, "YOMI_DATA_DIR");
 }
 
+#[test]
+fn cli_exe_for_resolves_gui_sibling() {
+    // Tauri sidecar 布局：yomi-gui 与 CLI yomi 同目录。GUI 入口必须解析
+    // 出 CLI 兄弟——注入 yomi-gui 会让 sdk 的 `yomi tool call` stdout 恒空。
+    let dir = tempfile::tempdir().unwrap();
+    let mac_gui = dir.path().join("yomi-gui");
+    let mac_cli = dir.path().join("yomi");
+    std::fs::write(&mac_gui, b"").unwrap();
+    std::fs::write(&mac_cli, b"").unwrap();
+    assert_eq!(cli_exe_for(&mac_gui), mac_cli);
+    // CLI 自身原样返回。
+    assert_eq!(cli_exe_for(&mac_cli), mac_cli);
+
+    // Windows 带扩展名：yomi-gui.exe → yomi.exe。
+    let win_gui = dir.path().join("yomi-gui.exe");
+    let win_cli = dir.path().join("yomi.exe");
+    std::fs::write(&win_gui, b"").unwrap();
+    std::fs::write(&win_cli, b"").unwrap();
+    assert_eq!(cli_exe_for(&win_gui), win_cli);
+
+    // GUI 命名但无 CLI 兄弟：退回原值（有 YOMI_EXE 好过没有，报错可见）。
+    let lonely = dir.path().join("other-gui");
+    std::fs::write(&lonely, b"").unwrap();
+    assert_eq!(cli_exe_for(&lonely), lonely);
+}
+
 /// `None` 项是显式移除：测试进程自身带着这两个变量时（比如整个测试
 /// 就跑在某个 yomi 会话的 shell 里），子进程不得继承到残留值。
 #[cfg(unix)]

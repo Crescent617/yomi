@@ -4,18 +4,14 @@
 //! 为什么不在 Agent 循环里执行：嵌套调用的典型发起方是正在跑的
 //! shell 工具脚本——Agent 的并发池正被它占着，进循环执行就是死锁。
 //! 这里走的是 daemon 侧独立执行：registry 按 spawn 同款路径现场组装
-//! （`ToolRegistry::assemble` + `build_session_tools`，输入全是
-//! kernel 级共享件），权限走 `Checker`（基于 `input_bus`，Agent 阻塞
-//! 不影响弹卡审批），结果**不落 transcript**（孤儿 Tool 消息会破坏
-//! assistant→tool 链完整性），只发事件——"stream is reality" 由
-//! `parent_tool_call_id` 串联的事件流承担。
+//! （`assemble_session_tools`，输入全是 kernel 级共享件），权限走
+//! `Checker`（基于 `input_bus`，Agent 阻塞不影响弹卡审批），结果
+//! **不落 transcript、也不发事件**（2026-12-23 hrli 拍板：嵌套调用是
+//! 脚本的实现细节，事件流/卡片只呈现模型直调），只回给调用方脚本。
 
 use crate::comms::EventBusHandle;
-use crate::event::{Envelope, Event, ToolEvent};
 use crate::permission::{Checker, PermissionState};
-use crate::tools::executor::{
-    build_tool_result, execute_single_tool, spill_tool_output, tool_outputs_dir, ToolResultParams,
-};
+use crate::tools::executor::{execute_single_tool, spill_tool_output, tool_outputs_dir};
 use crate::tools::helper::truncate::{truncate_keep_edges, TRUNCATION_MESSAGE};
 use crate::tools::tool_search::ToolSearchContext;
 use crate::tools::{ToolExecCtx, ToolFlags, ToolRegistry, ToolRegistryConfig};
@@ -25,12 +21,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use std::time::Instant;
 
 /// 原始输出预算（内存安全闸）：工具自截断（`ctx.max_tool_output_length`）
-/// 与 End 事件块截断（build_tool_result）共用的上限。给宽是因为信封层
-/// 还会按 [`ENVELOPE_TEXT_BUDGET`] 精修，两层职责不同——内层防 OOM
-/// 与事件总线洪峰，外层给程序精确语义。
+/// 的上限。给宽是因为信封层还会按 [`ENVELOPE_TEXT_BUDGET`] 精修——
+/// 内层防 OOM，外层给程序精确语义。嵌套执行无事件面（2026-12-23
+/// hrli 拍板静默），此预算只约束回给脚本的内存占用。
 const RAW_OUTPUT_BUDGET: usize = 4 * 1024 * 1024;
 
 /// 信封文本预算（pi 同款 1 MiB）：程序可见的文本上限。超出保留首尾 +
@@ -85,7 +80,6 @@ impl crate::kernel::Kernel {
         session_id: &str,
         tool_name: &str,
         arguments: Value,
-        parent_tool_call_id: Option<String>,
     ) -> Result<ToolCallEnvelope> {
         let sid = SessionId::from(session_id);
         let session_info = self
@@ -131,9 +125,8 @@ impl crate::kernel::Kernel {
             crate::tools::ext::scan(data_dir).await,
         );
         // 子代理必须对话顶层调用：嵌套路径（脚本文）里 spawn 子代理会把
-        // 一次完整 LLM 运行的成本藏进脚本循环。event 流可见性在嵌套
-        // 路径上仍在，但成本逐项可见的原则要求此处硬拒（sdk 黑名单只是
-        // 同一约束的 UX 层）。
+        // 一次完整 LLM 运行的成本藏进脚本循环。成本逐项可见的原则要求
+        // 此处硬拒（sdk 黑名单只是同一约束的 UX 层）。
         if tool_name == crate::tools::subagent::SUBAGENT_TOOL_NAME {
             return Ok(ToolCallEnvelope::failure(
                 "denied",
@@ -149,13 +142,6 @@ impl crate::kernel::Kernel {
 
         let call_id = format!("tc_{}", ulid::Ulid::new());
         let message_id = MessageId::default();
-        let emit = |event: Event| {
-            if let Err(e) = event_tx.try_send(Envelope::new(sid.clone(), event)) {
-                // try_send 失败（通道满）即丢事件——checker 用 send().await，
-                // 这里不能阻塞执行管线，退而求其次留痕。
-                tracing::warn!(session = %sid.0, "nested tool event dropped: {e}");
-            }
-        };
 
         // 权限：优先 live session 的 PermissionState（「remember」记忆
         // 对嵌套调用同样生效），不在跑则按 session 记录重建。
@@ -195,42 +181,14 @@ impl crate::kernel::Kernel {
             }
         };
         if !permitted {
-            // deny 也要在事件流留痕（stream is reality）：Start+End 一对，
-            // 与 agent 路径对 denied 调用发事件的做法一致。
-            emit(Event::Tool(ToolEvent::Start {
-                message_id: message_id.clone(),
-                tool_id: call_id.clone(),
-                tool_name: tool_name.to_string(),
-                arguments: serde_json::to_string(&arguments).ok(),
-                parent_tool_call_id: parent_tool_call_id.clone(),
-            }));
-            emit(Event::Tool(ToolEvent::End {
-                message_id: message_id.clone(),
-                tool_id: call_id.clone(),
-                tool_name: tool_name.to_string(),
-                content_blocks: vec![crate::types::ToolOutputBlock::Text {
-                    text: format!(
-                        "Error: permission denied: {tool_name} (level {level:?}) not approved"
-                    ),
-                }],
-                elapsed_ms: 0,
-                is_error: true,
-                parent_tool_call_id: parent_tool_call_id.clone(),
-            }));
+            // 嵌套调用全程静默（无事件、无 transcript），deny 也一样——
+            // 调用方脚本从信封 error_kind="denied" 自感知。
             return Ok(ToolCallEnvelope::failure(
                 "denied",
                 format!("permission denied: {tool_name} (level {level:?}) not approved"),
                 schema,
             ));
         }
-
-        emit(Event::Tool(ToolEvent::Start {
-            message_id: message_id.clone(),
-            tool_id: call_id.clone(),
-            tool_name: tool_name.to_string(),
-            arguments: serde_json::to_string(&arguments).ok(),
-            parent_tool_call_id: parent_tool_call_id.clone(),
-        }));
 
         let mut ctx = ToolExecCtx::new(&call_id, working_dir, sid.0.clone());
         ctx.cancel_token = Some(cancel);
@@ -241,11 +199,9 @@ impl crate::kernel::Kernel {
             unlocked: BTreeSet::new(),
         }));
 
-        let started = Instant::now();
         // 与 agent 路径 execute_call_guarded 同款 containment：RPC 分发
         // 在连接读循环内联执行，工具 panic 甩出去会炸掉整条连接上的
         // 在途 RPC——「工具 panic-safe」是愿望不是事实。
-        let self_manages_truncation = tool.self_manages_truncation();
         let output = match std::panic::AssertUnwindSafe(execute_single_tool(tool, arguments, ctx))
             .catch_unwind()
             .await
@@ -257,34 +213,8 @@ impl crate::kernel::Kernel {
                 ToolOutput::error(format!("Tool panicked: {msg}"))
             }
         };
-        let elapsed_ms = started.elapsed().as_millis() as u64;
 
-        let envelope = build_envelope(data_dir, &sid, &call_id, &message_id, &output, schema).await;
-
-        // End 事件走 build_tool_result 收口：与 agent 路径同一截断策略，
-        // 非自截断工具（MCP/ext）的大输出不会全量进事件总线。
-        let (mut end, _message) = build_tool_result(
-            &ToolResultParams {
-                call_id: call_id.clone(),
-                tool_name: tool_name.to_string(),
-                message_id: message_id.clone(),
-                max_output_len: RAW_OUTPUT_BUDGET,
-                self_manages_truncation,
-            },
-            &output,
-            elapsed_ms,
-            None,
-        );
-        if let ToolEvent::End {
-            parent_tool_call_id: parent,
-            ..
-        } = &mut end
-        {
-            *parent = parent_tool_call_id.clone();
-        }
-        emit(Event::Tool(end));
-
-        Ok(envelope)
+        Ok(build_envelope(data_dir, &sid, &call_id, &message_id, &output, schema).await)
     }
 
     /// Extract a human-readable string from a panic payload

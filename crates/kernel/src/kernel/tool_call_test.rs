@@ -128,24 +128,3 @@ async fn base64_image_data_url_spills_to_file() {
             .len()
     );
 }
-
-#[test]
-fn tool_event_parent_field_is_wire_compatible() {
-    // 旧 daemon/TUI 发出的事件没有 parent_tool_call_id 字段——必须能反序列化。
-    let old_json = serde_json::json!({
-        "start": {
-            "message_id": "m1",
-            "tool_id": "tc_1",
-            "tool_name": "read",
-            "arguments": "{}"
-        }
-    });
-    let event: crate::event::ToolEvent = serde_json::from_value(old_json).unwrap();
-    match event {
-        crate::event::ToolEvent::Start {
-            parent_tool_call_id,
-            ..
-        } => assert!(parent_tool_call_id.is_none()),
-        _ => panic!("expected start"),
-    }
-}

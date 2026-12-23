@@ -21,17 +21,38 @@ pub const SPAWN_CONTRACT_VERSION: u32 = 1;
 /// 指定入口；不设则按平台回退链探测）。
 pub const YOMI_SHELL: &str = crate::env_name!("SHELL");
 
-/// 嵌套工具调用的父调用标识：shell 工具 spawn 子进程时注入（值为该
-/// 次 shell 调用的 `tool_call_id`），`yomi tool call` 子命令读取并经
-/// wire 带回，daemon 执行时写进 `ToolEvent::parent_tool_call_id`——
-/// 事件流上嵌套调用挂到父调用下，"stream is reality" 不破例。
-pub const YOMI_PARENT_TOOL_CALL_ID: &str = crate::env_name!("PARENT_TOOL_CALL_ID");
-
 /// daemon 自身的可执行路径：所有 daemon spawn 的子进程（shell 工具、
 /// cron、hook、外挂 tool）经此拿到「同版本 yomi CLI」——脚本/编排 sdk
 /// 里调 `yomi` 时不靠 PATH 解析（PATH 可能指向旧版 GUI app 或 brew
 /// 副本，版本错配时子命令静默缺失）。
+///
+/// 注意 GUI 形态：current_exe 是 .app bundle 里的 `yomi-gui`（GUI
+/// 入口，跑 `tool call` 这类 CLI 子命令 stdout 恒空）。注入前解析同
+/// 目录的 CLI 兄弟（Tauri sidecar 布局：`yomi-gui` 与 `yomi` 同目录），
+/// 找不到才退回原值——指错入口比不指更难查（2026-12-23 hrli 实机
+/// 踩坑：sdk 全挂，stdout 为空解不出 JSON）。
 pub const YOMI_EXE: &str = crate::env_name!("EXE");
+
+/// `current_exe` → 应注入的 CLI 路径：`*-gui` 命名（macOS 无扩展名、
+/// Windows 为 `.exe`）解析同目录去 `-gui` 后缀的兄弟；其余原样返回。
+fn cli_exe_for(exe: &std::path::Path) -> std::path::PathBuf {
+    let Some(stem) = exe.file_stem().map(|s| s.to_string_lossy().into_owned())
+    else {
+        return exe.to_path_buf();
+    };
+    let Some(base) = stem.strip_suffix("-gui") else {
+        return exe.to_path_buf();
+    };
+    let sibling = match exe.extension() {
+        Some(ext) => exe.with_file_name(format!("{base}.{}", ext.to_string_lossy())),
+        None => exe.with_file_name(base),
+    };
+    if sibling.is_file() {
+        sibling
+    } else {
+        exe.to_path_buf()
+    }
+}
 
 /// 给 tokio `Command` 注入 yomi 标准环境变量，返回 `&mut` 便于链式。
 /// `None` 的项会被**显式移除**而非保留继承值：父进程自身可能带着这些
@@ -45,9 +66,10 @@ pub fn inject_child_env<'a>(
     data_dir: Option<&std::path::Path>,
     session_id: Option<&str>,
 ) -> &'a mut tokio::process::Command {
-    // 同版本 CLI 保证（与 PATH 解析解耦，见 YOMI_EXE 注释）。
+    // 同版本 CLI 保证（与 PATH 解析解耦，见 YOMI_EXE 注释）；GUI 形态
+    // 解析同目录 CLI 兄弟，不把 yomi-gui 指给脚本。
     if let Ok(exe) = std::env::current_exe() {
-        cmd.env(YOMI_EXE, exe);
+        cmd.env(YOMI_EXE, cli_exe_for(&exe));
     }
     match data_dir {
         Some(dir) => {

@@ -64,16 +64,19 @@ fi
 YOMI_SESSION_ID=$SID "$YOMI" tool call cron '{"action":42}' >/dev/null 2>&1
 [ $? -eq 1 ] && ok "校验失败 exit 1" || bad "校验失败 exit" "exit=$?"
 
+# 嵌套调用静默：脚本/CLI 经 yomi tool call 的执行不发 tool event
+#（2026-12-23 hrli 拍板——事件流只呈现模型直调）。捕获窗口内只有
+# 这一次嵌套调用在跑，出现任何 tool start 事件即违规。
 "$YOMI" events --all > "$E2E/events.ndjson" 2>&1 &
 EVPID=$!
 sleep 0.5
-YOMI_SESSION_ID=$SID YOMI_PARENT_TOOL_CALL_ID=tc_outer_demo "$YOMI" tool call cron '{"action":"list"}' >/dev/null
+YOMI_SESSION_ID=$SID "$YOMI" tool call cron '{"action":"list"}' >/dev/null
 sleep 0.5
 kill $EVPID 2>/dev/null
-if grep -q '"parent_tool_call_id":"tc_outer_demo"' "$E2E/events.ndjson"; then
-  ok "事件流 parent_tool_call_id"
+if grep -q '"start":{' "$E2E/events.ndjson"; then
+  bad "嵌套静默" "嵌套调用发了 tool event: $(grep '"start":{' "$E2E/events.ndjson" | head -c 120)"
 else
-  bad "parent 链" "events 里无 parent_tool_call_id"
+  ok "嵌套调用不发 tool event"
 fi
 
 prompt='用 shell 工具（command 参数）执行，不要直接调用其他工具：运行 `yomi tool call cron "{\"action\":\"list\"}" --format json`，告诉我 exit code 和输出第一行。'

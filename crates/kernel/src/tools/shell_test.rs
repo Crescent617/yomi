@@ -894,7 +894,6 @@ fn build_command_python_mode_prepends_pythonpath() {
     let dir = tempfile::tempdir().unwrap();
     let sdk = dir.path().join("yomi-sdk");
     let opts = super::SpawnOpts {
-        parent_tool_call_id: None,
         python_sdk: Some(&sdk),
     };
     let cmd = ShellTool::build_command("x", Path::new("/tmp"), "sess_test", None, &opts);

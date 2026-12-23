@@ -185,7 +185,7 @@ impl Tool for ShellTool {
 
         tracing::debug!("Executing shell command");
 
-        let opts = SpawnOpts::nested(ctx.tool_call_id);
+        let opts = SpawnOpts::default();
         self.dispatch(
             command.to_string(),
             None,
@@ -200,13 +200,10 @@ impl Tool for ShellTool {
 
 /// 子进程 spawn 选项：`build_command` 的工具调用方上下文。
 ///
-/// 两个正交维度各一个字段——嵌套调用链标识（任何模式都可能有）与
-/// python 模式的 sdk 注入；`Default` 即「裸 default 模式」，测试与
-/// cron 等非工具调用路径用它。
+/// 单一正交字段：python 模式的 sdk 注入；`Default` 即「裸 default
+/// 模式」，测试与 cron 等非工具调用路径用它。
 #[derive(Default)]
 pub(crate) struct SpawnOpts<'a> {
-    /// 嵌套调用链：子进程 `yomi tool call` 带回的外层调用 id。
-    pub parent_tool_call_id: Option<&'a str>,
     /// python 模式：sdk 包父目录（`yomi` 包的上级），前置进 PYTHONPATH。
     pub python_sdk: Option<&'a std::path::Path>,
 }
@@ -291,11 +288,10 @@ fn ensure_python_sdk(data_dir: &std::path::Path) -> Result<std::path::PathBuf> {
 }
 
 impl<'a> SpawnOpts<'a> {
-    /// default 模式 + 嵌套调用链（常规 shell 工具执行）。
-    fn nested(parent_tool_call_id: &'a str) -> Self {
+    /// python 模式：sdk 注入置位、无嵌套链的构造助手。
+    fn python(sdk_dir: &'a std::path::Path) -> Self {
         Self {
-            parent_tool_call_id: Some(parent_tool_call_id),
-            python_sdk: None,
+            python_sdk: Some(sdk_dir),
         }
     }
 }
@@ -370,17 +366,6 @@ impl ShellTool {
             .env("EDITOR", "true")
             .kill_on_drop(true);
         crate::utils::env::inject_child_env(&mut cmd, data_dir, Some(session_id));
-        // 嵌套调用链：子进程里的 `yomi tool call` 经此把外层调用 id 带回
-        // daemon（写进 ToolEvent::parent_tool_call_id）。显式移除 None——
-        // 父进程可能带着残留值（daemon 从 shell 工具里被拉起）。
-        match opts.parent_tool_call_id {
-            Some(id) => {
-                cmd.env(crate::utils::env::YOMI_PARENT_TOOL_CALL_ID, id);
-            }
-            None => {
-                cmd.env_remove(crate::utils::env::YOMI_PARENT_TOOL_CALL_ID);
-            }
-        }
         // python 模式的 sdk 注入：PYTHONPATH 前置 sdk 包父目录（保留继承值）。
         // join_paths 处理平台分隔符（unix `:` / windows `;`）与转义——
         // 硬编码 `:` 会让 Windows 上整个串变成非法条目、sdk 静默失效。
@@ -584,8 +569,7 @@ impl ShellTool {
             self.data_dir()
                 .ok_or_else(|| KernelError::tool("run_code needs a data dir (kernel context)"))?,
         )?;
-        let mut opts = SpawnOpts::nested(ctx.tool_call_id);
-        opts.python_sdk = Some(sdk_dir.as_path());
+        let opts = SpawnOpts::python(sdk_dir.as_path());
         let snippet = write_python_snippet(source)?;
         // 路径加引号：temp 目录含空格时（Windows 用户目录常见）裸拼接必挂
         // ——snippet 方案初衷就是免引号问题。
