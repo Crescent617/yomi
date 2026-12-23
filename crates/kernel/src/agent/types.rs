@@ -249,7 +249,11 @@ impl Default for AgentConfig {
             enable_subagent: true,
             system_prompt: DEFAULT_SYSTEM_PROMPT.to_string(),
             tool_blocklist: Vec::new(),
-            defer_tools: Vec::new(),
+            // cron 默认 deferred：交互低频 + schema 体积最大（常驻数千
+            // token），model 需要时经 tool_search 发现（激活后下轮声明），
+            // 脚本编排经 `yomi tool call cron` 不受声明态影响。显式配置
+            // defer_tools 会整体覆盖此默认（把自己的列表写上 cron）。
+            defer_tools: vec!["cron".to_string()],
             compactor: Compactor::default(),
             max_tool_output_length: crate::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
             grep_max_files: crate::tools::grep::DEFAULT_GREP_MAX_FILES,
