@@ -335,6 +335,24 @@ impl ToolRegistry {
         registry
     }
 
+    /// 会话工具表组装的唯一入口：`assemble` + `build_session_tools`
+    /// 序列只此一份（Agent spawn / conductor btw / `yomi tool call`
+    /// 三处共用）。blocklist、defer_tools、ext 撞名让位在此收口——
+    /// 这是跨安全边界的维度，新调用点不可能漏同步。flags/ext_tools
+    /// 由调用方供给（btw 与 spawn 经 SessionContext 共享同一次 ext
+    /// 扫描，不进此函数重复扫）。
+    #[must_use]
+    pub fn assemble_session_tools(
+        config: &ToolRegistryConfig<'_>,
+        defer_tools: &[String],
+        ext_tools: Vec<Arc<dyn Tool>>,
+    ) -> crate::tools::tool_search::SessionToolSet {
+        let blocklist = config.tool_blocklist.clone();
+        let catalogs = config.shared.tool_catalogs.clone();
+        let base = Self::assemble(config, ext_tools);
+        crate::tools::tool_search::build_session_tools(base, &blocklist, defer_tools, catalogs)
+    }
+
     pub fn list(&self) -> Vec<String> {
         self.tools.keys().cloned().collect()
     }
@@ -496,6 +514,15 @@ pub struct ToolFlags {
 }
 
 impl ToolFlags {
+    /// 会话级工具开关的唯一收口：sub 会话不 spawn 子代理、不管 cron
+    /// （conductor 的 SessionContext 与 `yomi tool call` 两处同一策略，
+    /// 曾各写一遍）。
+    pub fn for_session(agent: &crate::agent::AgentConfig, sid: &crate::types::SessionId) -> Self {
+        let is_sub_agent = sid.starts_with(crate::types::SUB_PREFIX);
+        Self::new(agent.enable_subagent && !is_sub_agent)
+            .with_cron(agent.enable_cron_tool && !is_sub_agent)
+    }
+
     /// Create flags for an agent, enabling subagent and reminder by default.
     pub fn new(enable_subagent: bool) -> Self {
         Self {

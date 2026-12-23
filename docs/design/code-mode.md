@@ -165,8 +165,4 @@ sdk 形态（`crates/kernel/sdk/`）：
 
 ## 落地清单（2026-12-23，main）
 
-`yomi tool call` → `parent_tool_call_id` → 工具描述编排指引 →
-run_code 工具 + sdk（评测信号触发；同日评审后从 shell interpreter
-参数拆出）→ tools.map / 信封契约 / 报错去包装（对比评测修复）→
-cron 默认 defer + desc 瘦身（常驻瘦身线，详见 CONFIG.md）。
-evals/ 下有三个 E2E 脚本可回归。
+placeholder

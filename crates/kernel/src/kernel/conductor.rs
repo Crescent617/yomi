@@ -990,11 +990,9 @@ impl Conductor {
         })
         .await;
 
-        // Resolve tool flags here — session-level policy lives in the
-        // conductor, not the agent: sub-agent sessions must not spawn
-        // further sub-agents, nor manage cron jobs.
-        let tool_flags = crate::tools::ToolFlags::new(cfg.agent.enable_subagent && !is_sub_agent)
-            .with_cron(cfg.agent.enable_cron_tool && !is_sub_agent);
+        // Resolve tool flags via the shared policy: sub-agent sessions
+        // must not spawn further sub-agents, nor manage cron jobs.
+        let tool_flags = crate::tools::ToolFlags::for_session(&cfg.agent, sid);
 
         // tools/ 目录外挂（现场扫描快照）：代理工具的收口与内建一致
         // （blocklist 与撞名让位在 `ToolRegistry::assemble` 收口）。
@@ -1182,7 +1180,7 @@ impl Conductor {
             // 工具表与主 loop 同一组装函数（含 add-only 动态工具、
             // tool_search 注册与静态 namespace 段），保 prompt cache 同源。
             let event_bus_handle = self.event_bus.handle(sid.clone());
-            let base_registry = crate::tools::ToolRegistry::assemble(
+            let session_tools = crate::tools::ToolRegistry::assemble_session_tools(
                 &crate::tools::ToolRegistryConfig {
                     shared: &ctx.base_clone,
                     event_bus: &event_bus_handle,
@@ -1192,13 +1190,8 @@ impl Conductor {
                     tool_blocklist: ctx.tool_blocklist.clone(),
                     flags: ctx.tool_flags,
                 },
-                ctx.ext_tools.clone(),
-            );
-            let session_tools = crate::tools::tool_search::build_session_tools(
-                base_registry,
-                &ctx.tool_blocklist,
                 &ctx.cfg.agent.defer_tools,
-                ctx.base_clone.tool_catalogs.clone(),
+                ctx.ext_tools.clone(),
             );
             let defer_active = session_tools.defer_active;
             let system_prompt = crate::prompt::SystemPromptBuilder::new()

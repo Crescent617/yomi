@@ -18,7 +18,7 @@ use crate::tools::executor::{
     ToolResultParams,
 };
 use crate::tools::helper::truncate::{truncate_keep_edges, TRUNCATION_MESSAGE};
-use crate::tools::tool_search::{build_session_tools, ToolSearchContext};
+use crate::tools::tool_search::ToolSearchContext;
 use crate::tools::{ToolExecCtx, ToolFlags, ToolRegistry, ToolRegistryConfig};
 use crate::types::{KernelError, MessageId, Result, SessionId, ToolCall, ToolOutput};
 use futures::FutureExt;
@@ -116,11 +116,9 @@ impl crate::kernel::Kernel {
         // 与 spawn 同款的现场组装（conductor::gather 的窄版）：执行只看
         // 「工具存在 + permission 定级」，不看 prompt 声明态——
         // Direct/Deferred 均可脚本调用，Hidden 由 registry 直接拒名。
-        let is_sub_agent = sid.0.starts_with(crate::types::SUB_PREFIX);
         let tool_blocklist = cfg.agent.tool_blocklist.clone();
-        let flags = ToolFlags::new(cfg.agent.enable_subagent && !is_sub_agent)
-            .with_cron(cfg.agent.enable_cron_tool && !is_sub_agent);
-        let base_registry = ToolRegistry::assemble(
+        let flags = ToolFlags::for_session(&cfg.agent, &sid);
+        let session_tools = ToolRegistry::assemble_session_tools(
             &ToolRegistryConfig {
                 shared: &self.agent_shared,
                 event_bus: &event_tx,
@@ -130,13 +128,8 @@ impl crate::kernel::Kernel {
                 tool_blocklist: tool_blocklist.clone(),
                 flags,
             },
-            crate::tools::ext::scan(data_dir).await,
-        );
-        let session_tools = build_session_tools(
-            base_registry,
-            &tool_blocklist,
             &cfg.agent.defer_tools,
-            self.agent_shared.tool_catalogs.clone(),
+            crate::tools::ext::scan(data_dir).await,
         );
         // 子代理必须对话顶层调用：嵌套路径（脚本文）里 spawn 子代理会把
         // 一次完整 LLM 运行的成本藏进脚本循环。event 流可见性在嵌套

@@ -203,7 +203,7 @@ impl Agent {
         let defer_tools = args.defer_tools.clone();
 
         let shared = shared.clone();
-        let base_registry = ToolRegistry::assemble(
+        let session_tools = ToolRegistry::assemble_session_tools(
             &ToolRegistryConfig {
                 shared: &shared,
                 event_bus: &event_bus,
@@ -213,13 +213,8 @@ impl Agent {
                 tool_blocklist: tool_blocklist.clone(),
                 flags: args.tool_flags,
             },
-            args.ext_tools.clone(),
-        );
-        let session_tools = crate::tools::tool_search::build_session_tools(
-            base_registry,
-            &tool_blocklist,
             &defer_tools,
-            shared.tool_catalogs.clone(),
+            args.ext_tools.clone(),
         );
 
         let system_prompt = SystemPromptBuilder::new()
