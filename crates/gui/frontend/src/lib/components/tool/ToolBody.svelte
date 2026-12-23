@@ -12,6 +12,7 @@
     runCodeLineCount,
   } from "./tool-utils";
   import CodeBlock from "../chat/CodeBlock.svelte";
+  import TextBlock from "../chat/TextBlock.svelte";
 
   let { tool, embedded = false }: { tool: ToolCall; embedded?: boolean } =
     $props();
@@ -193,8 +194,14 @@
         <span class="font-medium opacity-60">Output:</span>
         {@render copyButton("output", tool.output)}
       </div>
-      <pre
-        class="bg-code-bg rounded px-2 py-1 whitespace-pre-wrap overflow-x-auto">{tool.output}</pre>
+      <!-- run_code 的 stdout 常是脚本打印的 markdown（表格/列表/围栏块），
+           按 markdown 渲染；其余工具输出保持纯文本 pre -->
+      {#if runCodeArgs}
+        <TextBlock content={tool.output} isStreaming={false} />
+      {:else}
+        <pre
+          class="bg-code-bg rounded px-2 py-1 whitespace-pre-wrap overflow-x-auto">{tool.output}</pre>
+      {/if}
     </div>
   {/if}
 
