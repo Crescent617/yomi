@@ -137,7 +137,13 @@ fn finish(envelope: &ToolCallEnvelope, format: OutputFormat) -> i32 {
         }
         OutputFormat::Text => {
             if !envelope.output_text.is_empty() {
-                println!("{}", envelope.output_text);
+                // 管道契约是「stdout 原样输出」：print 直写，仅在缺尾
+                // 换行时补一个——println 会给无尾换行的输出静默添字符、
+                // 给有尾换行的加成双换行，checksum/重定向类场景是数据失真。
+                print!("{}", envelope.output_text);
+                if !envelope.output_text.ends_with('\n') {
+                    println!();
+                }
             }
             if let Some(image) = &envelope.output_image {
                 eprintln!("[image: {}]", image.path);

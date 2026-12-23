@@ -241,8 +241,9 @@ fn write_python_snippet(source: &str) -> Result<std::path::PathBuf> {
 /// sdk 包（`from yomi import tools`）的惰性物化：源码打进 binary
 ///（`crates/kernel/sdk/`，可审查、随版本走），首次 python 模式调用
 /// 时落到 `<data_dir>/lib/yomi-sdk/yomi/__init__.py`（tmp + 原子 rename），
-/// 返回包父目录（PYTHONPATH 前置项）。每次调用都重写——文件小
-/// （~4KB），换来「升级 daemon 即升级 sdk」的无缓存语义。
+/// 返回包父目录（PYTHONPATH 前置项）。内容一致跳过重写：文件小
+///（~4KB）但调用可能并发，「升级 daemon 即升级 sdk」的无缓存语义
+/// 由版本变化时必重写保住，稳态零 IO 且竞态窗口最小。
 fn ensure_python_sdk(data_dir: &std::path::Path) -> Result<std::path::PathBuf> {
     /// (相对 sdk 根的文件, 内嵌源码)。两处都打进 binary：sitecustomize
     /// 是零 import 直用 `tools.xxx` 的注入钩子（PYTHONPATH 上 site 阶段
@@ -261,6 +262,14 @@ fn ensure_python_sdk(data_dir: &std::path::Path) -> Result<std::path::PathBuf> {
     let root = data_dir.join("lib").join("yomi-sdk");
     for (rel, content) in FILES {
         let target = root.join(rel);
+        // 内容一致跳过重写：稳态零 IO，也把「另一进程正 import 时被
+        // rename 覆盖」的竞态窗口（Windows 会因此失败）收敛到升级后
+        // 首调。读失败按不一致处理，走重写路径自愈。
+        if let Ok(existing) = std::fs::read_to_string(&target) {
+            if existing == *content {
+                continue;
+            }
+        }
         let parent = target.parent().expect("rel path has parent");
         std::fs::create_dir_all(parent).map_err(|e| {
             KernelError::tool(format!("cannot create sdk dir {}: {e}", parent.display()))
@@ -383,7 +392,12 @@ impl ShellTool {
             if let Ok(merged) = std::env::join_paths(paths) {
                 cmd.env("PYTHONPATH", merged);
             } else {
-                tracing::warn!("PYTHONPATH join failed; sdk injection skipped");
+                // 跑了但没注入比直接报错更难查（脚本在 tools.xxx 处吃
+                // NameError），warn 里带路径详情定位继承值问题。
+                tracing::warn!(
+                    sdk_dir = %sdk_dir.display(),
+                    "PYTHONPATH join failed (check inherited value for the platform separator); sdk injection skipped"
+                );
             }
         }
 
@@ -602,8 +616,18 @@ impl ShellTool {
         };
         if background {
             // 后台模式：snippet 文件生命周期交给 OS 临时目录回收（进程
-            // 组可能跑到调用方早已离场，这里不追着删）。
-            self.exec_async(&command, &rc).await
+            // 组可能跑到调用方早已离场，这里不追着删）。但拉起失败
+            // （无 input_bus、log 建不了、spawn 失败）时进程根本没起，
+            // 删掉——与同步分支「失败也清理」同口径。
+            let out = self.exec_async(&command, &rc).await;
+            if out.is_err() {
+                if let Some(path) = &snippet {
+                    if let Err(e) = std::fs::remove_file(path) {
+                        tracing::debug!(path = %path.display(), "snippet cleanup: {e}");
+                    }
+                }
+            }
+            out
         } else {
             let out = self.exec_sync(&command, &rc).await;
             // 同步路径：结果到手，snippet 使命完成。解释器启动时已

@@ -13,20 +13,25 @@
 use crate::comms::EventBusHandle;
 use crate::event::{Envelope, Event, ToolEvent};
 use crate::permission::{Checker, PermissionState};
-use crate::tools::executor::{execute_single_tool, spill_tool_output, tool_outputs_dir};
+use crate::tools::executor::{
+    build_tool_result, execute_single_tool, spill_tool_output, tool_outputs_dir,
+    ToolResultParams,
+};
 use crate::tools::helper::truncate::{truncate_keep_edges, TRUNCATION_MESSAGE};
 use crate::tools::tool_search::{build_session_tools, ToolSearchContext};
 use crate::tools::{ToolExecCtx, ToolFlags, ToolRegistry, ToolRegistryConfig};
 use crate::types::{KernelError, MessageId, Result, SessionId, ToolCall, ToolOutput};
+use futures::FutureExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// 原始输出预算（内存安全闸）：工具经 `ctx.max_tool_output_length`
-/// 自截断的上限。给宽是因为信封层还会按 [`ENVELOPE_TEXT_BUDGET`] 精修，
-/// 两层职责不同——内层防 OOM，外层给程序精确语义。
+/// 原始输出预算（内存安全闸）：工具自截断（`ctx.max_tool_output_length`）
+/// 与 End 事件块截断（build_tool_result）共用的上限。给宽是因为信封层
+/// 还会按 [`ENVELOPE_TEXT_BUDGET`] 精修，两层职责不同——内层防 OOM
+/// 与事件总线洪峰，外层给程序精确语义。
 const RAW_OUTPUT_BUDGET: usize = 4 * 1024 * 1024;
 
 /// 信封文本预算（pi 同款 1 MiB）：程序可见的文本上限。超出保留首尾 +
@@ -155,7 +160,7 @@ impl crate::kernel::Kernel {
         let emit = |event: Event| {
             if let Err(e) = event_tx.try_send(Envelope::new(sid.clone(), event)) {
                 // try_send 失败（通道满）即丢事件——checker 用 send().await，
-                // 这里不能阻塞执行管线，退而求其次留痕（评审：静默丢事件）。
+                // 这里不能阻塞执行管线，退而求其次留痕。
                 tracing::warn!(session = %sid.0, "nested tool event dropped: {e}");
             }
         };
@@ -187,7 +192,37 @@ impl crate::kernel::Kernel {
         };
         let schema = tool.schema();
         let cancel = tokio_util::sync::CancellationToken::new();
-        if !checker.check_permission(&call, level, &cancel).await? {
+        let permitted = match checker.check_permission(&call, level, &cancel).await {
+            Ok(p) => p,
+            Err(e) => {
+                // 与 agent 路径同语义：checker 的 Err（唯一来源是审批请求
+                // 发送失败）归 denied，而不是「调用不成立」——掩盖执行
+                // 中途失败会误导排障。
+                tracing::warn!(session = %sid.0, "nested permission check failed: {e}");
+                false
+            }
+        };
+        if !permitted {
+            // deny 也要在事件流留痕（stream is reality）：Start+End 一对，
+            // 与 agent 路径对 denied 调用发事件的做法一致。
+            emit(Event::Tool(ToolEvent::Start {
+                message_id: message_id.clone(),
+                tool_id: call_id.clone(),
+                tool_name: tool_name.to_string(),
+                arguments: serde_json::to_string(&arguments).ok(),
+                parent_tool_call_id: parent_tool_call_id.clone(),
+            }));
+            emit(Event::Tool(ToolEvent::End {
+                message_id: message_id.clone(),
+                tool_id: call_id.clone(),
+                tool_name: tool_name.to_string(),
+                content_blocks: vec![crate::types::ToolOutputBlock::Text {
+                    text: format!("Error: permission denied: {tool_name} (level {level:?}) not approved"),
+                }],
+                elapsed_ms: 0,
+                is_error: true,
+                parent_tool_call_id: parent_tool_call_id.clone(),
+            }));
             return Ok(ToolCallEnvelope::failure(
                 "denied",
                 format!("permission denied: {tool_name} (level {level:?}) not approved"),
@@ -213,34 +248,75 @@ impl crate::kernel::Kernel {
         }));
 
         let started = Instant::now();
-        let output = execute_single_tool(tool, arguments, ctx).await;
+        // 与 agent 路径 execute_call_guarded 同款 containment：RPC 分发
+        // 在连接读循环内联执行，工具 panic 甩出去会炸掉整条连接上的
+        // 在途 RPC——「工具 panic-safe」是愿望不是事实。
+        let self_manages_truncation = tool.self_manages_truncation();
+        let output = match std::panic::AssertUnwindSafe(execute_single_tool(tool, arguments, ctx))
+            .catch_unwind()
+            .await
+        {
+            Ok(out) => out,
+            Err(payload) => {
+                let msg = Self::panic_message(&payload);
+                tracing::error!("nested tool '{tool_name}' panicked: {msg}");
+                ToolOutput::error(format!("Tool panicked: {msg}"))
+            }
+        };
         let elapsed_ms = started.elapsed().as_millis() as u64;
 
         let envelope = build_envelope(data_dir, &sid, &call_id, &message_id, &output, schema).await;
 
-        emit(Event::Tool(ToolEvent::End {
-            message_id,
-            tool_id: call_id,
-            tool_name: tool_name.to_string(),
-            content_blocks: output.contents.clone(),
+        // End 事件走 build_tool_result 收口：与 agent 路径同一截断策略，
+        // 非自截断工具（MCP/ext）的大输出不会全量进事件总线。
+        let (mut end, _message) = build_tool_result(
+            &ToolResultParams {
+                call_id: call_id.clone(),
+                tool_name: tool_name.to_string(),
+                message_id: message_id.clone(),
+                max_output_len: RAW_OUTPUT_BUDGET,
+                self_manages_truncation,
+            },
+            &output,
             elapsed_ms,
-            is_error: !output.success(),
-            parent_tool_call_id,
-        }));
+            None,
+        );
+        if let ToolEvent::End {
+            parent_tool_call_id: parent,
+            ..
+        } = &mut end
+        {
+            *parent = parent_tool_call_id.clone();
+        }
+        emit(Event::Tool(end));
 
         Ok(envelope)
+    }
+
+    /// Extract a human-readable string from a panic payload
+    /// （tool_exec::execute_call_guarded 同款）。
+    fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+        if let Some(s) = payload.downcast_ref::<&str>() {
+            return s.to_string();
+        }
+        if let Some(s) = payload.downcast_ref::<String>() {
+            return s.clone();
+        }
+        "unknown panic".to_string()
     }
 
     fn session_event_handle(&self, sid: &SessionId) -> EventBusHandle {
         self.agent_shared.event_bus.as_ref().map_or_else(
             || {
-                // 静默退化会让 PermissionRequest 发进真空、checker 空等至
-                // 超时 deny——行为 fail-closed 安全但调试困难，必须留痕。
+                // fail-closed 的两条路径别混：自建 bus 在闭包结束即
+                // drop，checker 发送立即失败 → 上面的 Err→denied 分支；
+                // 共享 bus 无 listener 时才真「空等超时 deny」。两种都
+                // 安全，调试方向不同。
                 tracing::warn!(
                     session = %sid.0,
                     "no event bus configured; nested tool events and permission requests go nowhere"
                 );
-                Arc::new(crate::comms::EventBus::new()).handle(sid.clone())
+                crate::comms::EventBus::new().handle(sid.clone())
             },
             |eb| eb.handle(sid.clone()),
         )
@@ -277,7 +353,7 @@ async fn build_envelope(
     let (visible_text, truncated, full_output_path) = if text.len() > ENVELOPE_TEXT_BUDGET {
         let spill = spill_tool_output(data_dir, &sid.0, call_id, message_id, &text).await;
         if spill.is_none() {
-            // 落盘失败只剩有损截断——程序侧必须留痕（评审：静默数据丢失）。
+            // 落盘失败只剩有损截断——程序侧必须留痕。
             tracing::warn!(
                 session = %sid.0,
                 call = call_id,
@@ -377,14 +453,23 @@ async fn first_image(
                     return None;
                 }
             };
-            let ext = mime.rsplit_once('/').map_or("img", |(_, s)| s);
+            let ext = match mime.rsplit_once('/') {
+                Some((_, s)) => crate::tools::executor::sanitize_path_component(s, 16),
+                None => "img".to_string(),
+            };
             let path = tool_outputs_dir(data_dir)
                 .join(crate::tools::executor::sanitize_path_component(&sid.0, 128))
                 .join(format!("{call_id}.{ext}"));
             if let Some(parent) = path.parent() {
-                tokio::fs::create_dir_all(parent).await.ok()?;
+                if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                    tracing::warn!(session = %sid.0, path = %parent.display(), "image dir create failed: {e}");
+                    return None;
+                }
             }
-            tokio::fs::write(&path, &bytes).await.ok()?;
+            if let Err(e) = tokio::fs::write(&path, &bytes).await {
+                tracing::warn!(session = %sid.0, path = %path.display(), "image write failed: {e}");
+                return None;
+            }
             Some(EnvelopeImage {
                 path: path.to_string_lossy().into_owned(),
                 mime: Some(mime.to_string()),

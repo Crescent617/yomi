@@ -79,7 +79,7 @@ async fn over_budget_keeps_edges_spills_and_nukes_output_json() {
 #[tokio::test]
 async fn failure_error_is_clean_of_kernel_wrappers() {
     // 信封的 error 必须只带原文——kernel 内部包装前缀在产生处剥掉
-    //（评审发现：跨层 substring 契约会随文案改动静默失效）。
+    //（为什么不用 substring 匹配：跨层 substring 契约会随文案改动静默失效）。
     let (_dir, env) = envelope_of(&fail_text(
         "Tool execution error: Tool error: name is required",
     ))
@@ -130,7 +130,7 @@ async fn base64_image_data_url_spills_to_file() {
 }
 
 #[test]
-fn toold_event_parent_field_is_wire_compatible() {
+fn tool_event_parent_field_is_wire_compatible() {
     // 旧 daemon/TUI 发出的事件没有 parent_tool_call_id 字段——必须能反序列化。
     let old_json = serde_json::json!({
         "start": {
