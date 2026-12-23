@@ -521,16 +521,12 @@ impl Tool for CronTool {
 
     fn desc(&self) -> &'static str {
         r"Manage cron jobs: scheduled jobs that send a message to a session (waking its agent) or run a shell command.
-Actions: list (summaries, page via limit/offset until short), get (full detail by id or name), create, update, delete, trigger (run once now).
-Schedule: local timezone, 5 fields ('0 9 * * 1-5'), 6 with leading seconds, or 7 with leading seconds and year; day-of-week 0/7=Sun … 6=Sat, mon/tue/... accepted.
+Actions: list (summaries, page via limit/offset until short), get (full detail by id or name), create, update, delete, trigger (run once now; bypasses precheck).
+Schedule: local timezone, 5 fields ('0 9 * * 1-5'), 6 with leading seconds, 7 with seconds and year; day-of-week 0/7=Sun..6=Sat, mon/tue/... accepted.
 Job names are unique: create with an existing name returns that job unchanged (created=false); use update to modify it.
-update: status accepts only active/paused; other settings update directly; pass null to clear max_runs/expires_at/precheck ('' also clears precheck). Resuming a non-active job to active recomputes next_run_at from now or the new schedule with no catch-up for runs missed while paused, clears last_error, and resets run_count to 0 when max_runs > 0 and run_count >= max_runs.
-send_message: omit session_id for a fresh session per run (inherits creator working_dir/project; kept; default model), or pass one for a fixed session; update rebinds on string and switches to per-run on null. Job type is immutable. Each run clears last_error before the action, then run_count increments on enqueue. Enqueue failure records its error with no async receipt; enqueue success keeps any failure receipt that already arrived. Receipts: a failure receipt writes last_error and flips completed to failed only when max_runs > 0 and run_count >= max_runs. A success receipt clears last_error, except a failed job not meeting that max_runs condition keeps its reason and stays failed; a failed job meeting it also flips back to completed. Concurrent runs of the same job apply receipts in arrival order, last write wins. No auto-retry.
-Shell jobs: failure/timeout writes last_error when the run finishes and success clears it. A scheduled shell run failing on its last run ends failed with next_run_at cleared, not completed. Exit 42 self-retires as completed (scheduled runs only, not trigger).
-Manual trigger: runs now and bypasses precheck. It does not change run_count, last_run_at, status, or last_error, but a send_message trigger's async receipt still follows the receipt rules above.
-One-shot missed runs (max_runs=1, checked after daemon downtime at startup load): a never-started run late by <=15m fires once immediately; late by >15m is marked failed with last_error and next_run_at cleared, not deferred to a later cycle. Runs interrupted mid-execution by shutdown are marked failed, not re-run.
-45-day rule: date-pinned one-shots (day and month contain none of * ? / , - and no explicit 4-digit year, including @yearly/@annually) whose next fire is >45 days away are rejected on create, when schedule or max_runs is passed on update, or when status=active is passed, even same-value or already active. Exempt with a 7-field 4-digit year, e.g. '0 18 9 2 9 * 2027'.
-precheck: shell gate before each scheduled trigger (timeout and stdout budget in schema). Exit 0 proceeds. Non-zero exit, timeout, or exec failure skips without running and without changing run_count or last_error, recording last_skipped_at and last_skip_reason. Non-zero exit reason carries exit/signal code plus stderr summary within a 200-byte budget (omitted when stderr is empty); timeout/exec failure carries its reason text. A max_runs=1 job skipped by precheck ends as completed with next_run_at cleared (reason kept in last_skip_reason)."
+update: status accepts only active/paused; other settings update directly; pass null to clear max_runs/expires_at/precheck. Resuming recomputes next_run_at from now (no catch-up for paused period).
+send_message: omit session_id for a fresh session per run (inherits creator working_dir/project), or pass one for a fixed session; job type is immutable.
+Edge semantics — missed one-shot runs, async receipt bookkeeping, the 45-day rule for date-pinned one-shots, precheck gate details, shell exit 42 self-retire: read `yomi doc cron` when your task involves them."
     }
 
     fn schema(&self) -> Value {
@@ -587,11 +583,11 @@ precheck: shell gate before each scheduled trigger (timeout and stdout budget in
                 },
                 "working_dir": {
                     "type": "string",
-                    "description": "Shell cwd for type=shell only (ignored on create for send_message, rejected on update); default daemon process cwd, NOT session cwd — pass an absolute path"
+                    "description": "Shell cwd for type=shell only; default daemon cwd, NOT session cwd — pass an absolute path (rules in tool desc / `yomi doc cron`)"
                 },
                 "max_runs": {
                     "type": ["integer", "null"],
-                    "description": "Stop after N runs (0 or omitted: unlimited; pass null or 0 on update to clear a limit). 1 = one-shot (see tool desc for missed-run and 45-day rules)"
+                    "description": "Stop after N runs (0/omitted: unlimited; null or 0 on update clears). 1 = one-shot; missed-run/45-day rules: `yomi doc cron`"
                 },
                 "expires_at": {
                     "type": ["string", "null"],
@@ -599,7 +595,7 @@ precheck: shell gate before each scheduled trigger (timeout and stdout budget in
                 },
                 "precheck": {
                     "type": ["string", "null"],
-                    "description": "Sensor gate shell command before scheduled trigger (60s fixed timeout; cwd = job working_dir or session template cwd, else daemon cwd — use absolute paths). exit 0 non-empty stdout is trimmed and capped to 2048-byte budget, then appended to send_message text; skip behavior is in tool desc"
+                    "description": "Shell gate before each scheduled trigger (manual trigger bypasses); exit 0 proceeds (non-empty stdout capped 2048B and appended to the message), non-zero/timeout skips the run. 60s timeout; cwd = job working_dir else daemon cwd — absolute paths. Skip bookkeeping: `yomi doc cron`"
                 }
             }
         })

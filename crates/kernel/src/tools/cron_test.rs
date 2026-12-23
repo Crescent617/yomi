@@ -1303,45 +1303,48 @@ async fn one_shot_far_future_date_rejected_on_create_and_update() {
 }
 
 #[tokio::test]
-async fn cron_desc_and_schema_state_rules_once_without_stale_phrases() {
+async fn cron_desc_and_schema_state_rules_split_with_doc() {
     let f = fixture(false, false).await;
     let desc = f.tool.desc();
-    assert_eq!(
-        desc.matches("send_message:").count(),
-        1,
-        "send_message: must have exactly one section"
-    );
+    // 日常契约留在 desc（激活后每次调用都要用）：幂等创建、update
+    // 核心语义、schedule 格式、边缘语义指针。
     for needed in [
-        "after daemon downtime at startup load",
-        "not deferred to a later cycle",
-        "interrupted mid-execution by shutdown are marked failed, not re-run",
-        "0 18 9 2 9 * 2027",
-        "* ? / , -",
-        "@yearly/@annually",
-        "even same-value or already active",
-        "resets run_count to 0",
-        "200-byte budget",
-        "A max_runs=1 job skipped by precheck ends as completed with next_run_at cleared",
-        "Manual trigger: runs now and bypasses precheck",
-        "does not change run_count, last_run_at, status, or last_error",
-        "not meeting that max_runs condition keeps its reason",
-        "apply receipts in arrival order, last write wins",
+        "created=false",
+        "status accepts only active/paused",
+        "6 with leading seconds",
+        "yomi doc cron",
     ] {
-        let in_desc = desc.contains(needed);
-        let in_schema = f.tool.schema().to_string().contains(needed);
-        assert!(in_desc || in_schema, "desc/schema missing '{needed}'");
+        assert!(desc.contains(needed), "desc missing '{needed}'");
+    }
+    // 边缘语义细节不再常驻 desc（瘦身：归 doc 按需 read）
+    for moved in [
+        "after daemon downtime at startup load",
+        "200-byte budget",
+        "apply receipts in arrival order",
+    ] {
+        assert!(
+            !desc.contains(moved),
+            "desc still carries edge detail '{moved}'"
+        );
+    }
+    // 边缘语义的唯一事实源：yomi doc cron 的内容（crates/cli/docs/cron.md）。
+    let doc = include_str!("../../../cli/docs/cron.md");
+    for needed in ["45 天规则", "0 18 9 2 9 * 2027", "15 分钟", "回执"] {
+        assert!(doc.contains(needed), "yomi doc cron missing '{needed}'");
     }
 
+    // schema：日常字段契约保留，细节同样指向 doc。
     let schema = f.tool.schema();
     let props = &schema["properties"];
     let precheck_desc = props["precheck"]["description"].as_str().unwrap();
-    assert!(precheck_desc.contains("60s fixed timeout"));
-    assert!(precheck_desc.contains("non-empty stdout is trimmed and capped to 2048-byte budget"));
+    assert!(precheck_desc.contains("60s timeout"));
+    assert!(precheck_desc.contains("yomi doc cron"));
     let id_desc = props["id"]["description"].as_str().unwrap();
     assert_eq!(
         id_desc,
         "Job id. Required for update/delete/trigger; get accepts id or name"
     );
+    // 关键语义在 desc+schema 里只出现一次（doc 是它们的家，不重复计费）
     let schema_text = props
         .as_object()
         .unwrap()
@@ -1350,7 +1353,7 @@ async fn cron_desc_and_schema_state_rules_once_without_stale_phrases() {
         .collect::<Vec<_>>()
         .join("\n");
     let combined = format!("{desc}\n{schema_text}");
-    for once in ["created=false", "rebinds", "60s"] {
+    for once in ["created=false", "60s"] {
         assert_eq!(
             combined.matches(once).count(),
             1,
