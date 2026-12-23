@@ -118,6 +118,40 @@ function firstText(value: unknown): string {
   return typeof value === "string" ? value.replace(/\s+/g, " ").trim() : "";
 }
 
+/// run_code 的 arguments 解析（模式同 parseWriteArgs）。source 是
+/// python 源码，展示走专用通道（代码块/摘要行），不走 JSON 兜底。
+export interface RunCodeArgs {
+  source: string;
+  background: boolean;
+  timeout: number | null;
+}
+
+export function parseRunCodeArgs(args: string): RunCodeArgs | null {
+  const parsed = parseArgs(args);
+  if (!parsed || typeof parsed.source !== "string") return null;
+  return {
+    source: parsed.source,
+    background: parsed.background === true,
+    timeout: typeof parsed.timeout === "number" ? parsed.timeout : null,
+  };
+}
+
+/// 源码摘要：第一条非空、非注释行（代码折叠态的 target）。压成单行、
+/// 截断——完整源码看展开态的代码块。
+export function runCodeSummary(source: string): string {
+  for (const line of source.split("\n")) {
+    const t = line.trim();
+    if (t && !t.startsWith("#")) {
+      return t.length > 100 ? `${t.slice(0, 100)}…` : t;
+    }
+  }
+  return "";
+}
+
+export function runCodeLineCount(source: string): number {
+  return source.split("\n").length;
+}
+
 export function extractTarget(tool_name: string, args: string): string {
   const parsed = parseArgs(args);
   if (!parsed) return "";
@@ -132,6 +166,11 @@ export function extractTarget(tool_name: string, args: string): string {
     case "glob":
     case "grep":
       return firstText(name === "shell" ? parsed.command : parsed.pattern);
+    case "runcode": {
+      return typeof parsed.source === "string"
+        ? runCodeSummary(parsed.source)
+        : "";
+    }
     case "websearch":
       return firstText(parsed.query);
     case "skill":
@@ -179,6 +218,11 @@ export function extraMeta(tool_name: string, args: string): string {
     ) {
       extras.push(`timeout ${parsed.timeout}s`);
     }
+  } else if (name === "runcode") {
+    if (typeof parsed.source === "string") {
+      extras.push(`${runCodeLineCount(parsed.source)} lines`);
+    }
+    if (parsed.background) extras.push("async");
   } else if (name === "glob") {
     if (parsed.path) extras.push(firstText(parsed.path));
   } else if (name === "grep") {

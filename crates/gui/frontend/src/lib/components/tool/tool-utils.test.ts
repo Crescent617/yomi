@@ -4,7 +4,10 @@ import {
   extraMeta,
   humanizeToolName,
   parsePostMessageArgs,
+  parseRunCodeArgs,
   postMessageSessionTarget,
+  runCodeLineCount,
+  runCodeSummary,
   toolLabel,
 } from "./tool-utils";
 
@@ -154,6 +157,64 @@ describe("post_message tool rendering", () => {
 
   test("rejects incomplete arguments", () => {
     expect(parsePostMessageArgs('{"agent_id":"sub_123"}')).toBeNull();
+  });
+});
+
+describe("run_code tool rendering", () => {
+  const source = [
+    "# probe the daemon",
+    "",
+    "import json",
+    "result = yomi_tool_call('lark.cli', ['im', 'list'])",
+    "print(json.dumps(result))",
+  ].join("\n");
+  const argumentsJson = JSON.stringify({
+    source,
+    background: true,
+    timeout: 120,
+  });
+
+  test("summarizes the first code line", () => {
+    expect(extractTarget("run_code", argumentsJson)).toBe("import json");
+    expect(
+      extractTarget(
+        "run_code",
+        JSON.stringify({
+          source: ["# note", "yomi_tool_call('cron', ['list'])"].join("\n"),
+        }),
+      ),
+    ).toBe("yomi_tool_call('cron', ['list'])");
+  });
+
+  test("skips comments and empty lines", () => {
+    expect(runCodeSummary("# only a comment\n")).toBe("");
+    expect(runCodeSummary("  \n# note\nprint(1)")).toBe("print(1)");
+  });
+
+  test("truncates long lines", () => {
+    const long = "x = " + "1".repeat(200);
+    const summary = runCodeSummary(long);
+    expect(summary.length).toBe(101);
+    expect(summary.endsWith("…")).toBe(true);
+  });
+
+  test("counts source lines", () => {
+    expect(runCodeLineCount(source)).toBe(5);
+  });
+
+  test("shows line count and async metadata", () => {
+    expect(extraMeta("run_code", argumentsJson)).toBe("5 lines · async");
+    expect(extraMeta("run_code", JSON.stringify({ source }))).toBe("5 lines");
+  });
+
+  test("parses the source and flags", () => {
+    expect(parseRunCodeArgs(argumentsJson)).toEqual({
+      source,
+      background: true,
+      timeout: 120,
+    });
+    expect(parseRunCodeArgs(JSON.stringify({ background: true }))).toBeNull();
+    expect(parseRunCodeArgs("not json")).toBeNull();
   });
 });
 

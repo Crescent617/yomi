@@ -7,14 +7,22 @@
     diffLines,
     parseEditArgs,
     parsePostMessageArgs,
+    parseRunCodeArgs,
     parseWriteArgs,
+    runCodeLineCount,
   } from "./tool-utils";
+  import CodeBlock from "../chat/CodeBlock.svelte";
 
   let { tool, embedded = false }: { tool: ToolCall; embedded?: boolean } =
     $props();
 
   const editArgs = $derived(parseEditArgs(tool.arguments ?? ""));
   const writeArgs = $derived(parseWriteArgs(tool.arguments ?? ""));
+  const runCodeArgs = $derived(
+    tool.tool_name === "run_code"
+      ? parseRunCodeArgs(tool.arguments ?? "")
+      : null,
+  );
   const postMessageArgs = $derived(
     tool.tool_name.toLowerCase().replace(/[_-]/g, "") === "postmessage"
       ? parsePostMessageArgs(tool.arguments ?? "")
@@ -115,6 +123,20 @@
       {/if}
       <pre
         class="bg-code-bg rounded px-2.5 py-2 whitespace-pre-wrap overflow-x-auto text-[11px] leading-relaxed font-mono text-foreground/80">{writeArgs.content}</pre>
+    </div>
+
+    <!-- run_code tool: python source as a highlighted code block -->
+  {:else if runCodeArgs}
+    <div class="text-xs">
+      {#if !embedded}
+        <div class="mb-0.5 flex items-center justify-between gap-2 opacity-60">
+          <span class="font-medium"
+            >Python · {runCodeLineCount(runCodeArgs.source)} lines</span
+          >
+          {@render copyButton("source", runCodeArgs.source)}
+        </div>
+      {/if}
+      <CodeBlock language="python" code={runCodeArgs.source} />
     </div>
 
     <!-- Post message tool: recipient, subject, and body -->
