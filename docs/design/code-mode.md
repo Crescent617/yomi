@@ -1,9 +1,13 @@
 # Code Mode（程序式工具编排）设计
 
-> 状态（2026-12-23）：第二轮调研与设计收敛完成。**最小集与触发候选
-> （interpreter + sdk）均已落地**；token 效率三臂 eval 实测：
-> sdk 臂较直调逐轮 prompt 12.6×↓、模型轮数 10.5×↓、墙钟 7.5×↓
-> （evals/yomi-token-eval.sh，n=1）。本文是唯一事实源。
+> 状态（2026-12-23）：**全部设计已落地并两轮评测收敛**——最小集
+> （`yomi tool call`）、interpreter+sdk、tools.map 并发均在 main；
+> pi codemode 矩阵对比 7 场景产物打平（外部断言 7/7）。
+> token 效率实测：sdk 臂较直调逐轮 prompt 12.6×↓、轮数 10.5×↓、
+> 墙钟 7.5×↓（evals/yomi-token-eval.sh，n=1）。
+> 已知边界：常驻 context 比 pi 大 ~0.7-1.3k/轮（skills 清单 3.4k
+> 是主项，重设计挂起中）；cron 已默认 defer（CONFIG.md）。
+> 本文是唯一事实源。
 
 ## 两轮决策史料
 
@@ -79,37 +83,39 @@ exit code 语义 0/1/2/3/4；`ActiveAgent.permission_state` 已有字段
      必须为 null（半截 JSON 是静默数据损坏）；图像只给
      `{path, mime}` 不进信封。外层（脚本输出→模型）沿用 shell 现有
      紧截断。
-   - 失败分类 `denied | timeout | error`；参数校验失败时错误体带
-     `input_schema`（模型一轮自纠，pi 同款）。
+   - 失败分类 `denied | error`（审批超时并入 denied——checker 返回值
+     不区分两者，要区分得动 Checker 返回类型，留待真需求）；参数校验
+     失败时错误体带 `input_schema`（模型一轮自纠，pi 同款）。
    - checker 非交互等待超时 → deny。
 2. **`parent_tool_call_id` 上 ToolEvent/wire**：嵌套调用事件流可见，
    "stream is reality" 不破例，conductor 看得见每个嵌套调用。
 3. **shell 工具描述补编排指引**：适用判据（批量/多跳/大输出才编排，
-   零星调用直接调工具，引 Pydantic 边界数据）；python-first；
-   附 subprocess 封装示例（`yomi tool call --format json` + 信封取
-   `output_json`），模型现场照抄。
+   零星调用直接调工具）；default 模式写明 `yomi tool call` 用法与
+   信封 output_json 语义；python 模式写明零 import、返回规则与
+   tools.map。评测证实指引足够模型一次写对（矩阵 7/7）。
 4. ~~shell 注入 `YOMI_SESSION_ID`~~——已由 `inject_child_env` 覆盖，划掉。
 
-### 触发候选（信号出现后按此规格动工）
+### interpreter + sdk（2026-12-23 已落地，曾 defer、评测信号触发）
 
-**shell `interpreter` 参数 + `yomi` sdk**（取代曾讨论的 run_code
-独立工具——同一能力挂到最高频工具上，工具列表/审批面/desc 零新增）：
+shell 工具 `interpreter?: "default" | "python"` 参数（default =
+detect() 现有行为，零变化）。`python` 模式：command 当 python 源码，
+落临时文件 + spawn python3（9-30 结论：临时文件优于 -c），整条
+sync/background/日志/截断管线复用；注入 `PYTHONPATH`（sdk 物化于
+`<data_dir>/lib/yomi-sdk`，打进 binary、每次重写=升级即更新）。
 
-```
-shell(
-  command: string,
-  interpreter?: "default" | "python",   # default = detect() 现有行为（bash→pwsh 回退），零变化
-)
-```
-
-- `python` 模式：落临时文件 + spawn python3（复用 9-30 结论），注入
-  `PYTHONPATH`（sdk 置 `YOMI_DATA_DIR` 下）+ 既有 `YOMI_SESSION_ID`。
-- sdk 形态：`from yomi import tools`——import 包（不玩 builtins 魔法），
-  `tools.*` 惰性代理（`__getattr__` 接动态工具名），同步顺序调用，
-  内部走 `yomi tool call --format json` + 信封；黑名单 `{agent}`
-  （子代理必须顶层调用，保成本逐项可见；报错提示可用工具列表）。
-- 工具间语义：信任级=shell；模型 spawn 的子进程同样吃到 PYTHONPATH
-  （可接受）；desc 写明 python 模式适用判据。
+sdk 形态（`crates/kernel/sdk/`）：
+- **零 import 直用**：`sitecustomize.py` 门控 `YOMI_SESSION_ID` 注进
+  builtins（pi codemode 同款 DX）；`from yomi import tools` 仍可用
+  （sdk 包与注入无关）；`python -S` 跳过 site 时退回显式 import。
+- `tools.<name>(**kwargs)` 惰性代理（`__getattr__` 接动态工具名），
+  内部走 `yomi tool call --format json` + 信封；docstring 含信封
+  契约与常见工具返回形状表。
+- 失败带 `input_schema` 一轮自纠；kernel 包装前缀在 ToolError 剥掉。
+- 黑名单 `{agent}`：子代理必须顶层调用（保成本逐项可见）。
+- `tools.map(call, items, concurrency=4)`：线程池宽扇出，只用于
+  独立无序批量（评测信号：10 次顺序 RPC ~5s → map 0.12s）。
+- CLI 解析：`YOMI_EXE` 注入（daemon 自身路径）优先于 PATH——防
+  PATH 上的旧版 GUI app 被调到。
 
 ### 已论证不做（重提时直接引用）
 
@@ -119,9 +125,8 @@ shell(
   （多用户/不可信代码），QuickJS 是唯一候选，届时另立 `run_js`。
 - **run_code 独立工具**：与 shell+interpreter 能力等价，仅多一个
   工具定义；被 interpreter 形态取代。
-- **脚本内并发（Promise.all/call_all）**：并发省墙钟不省 token，
-  顺序调用在 120s 超时内无压力；并发是故障放大器。将来疼了再加
-  （线程池十行）。
+- **默认并发**：曾论证「顺序为默认」，评测后升级——`tools.map`
+  已提供受限并发（独立无序批量专用）；不限并发池、不做 asyncio。
 - **store/load**：pi 的 store 是「无文件系统时的文件系统」；yomi
   脚本自带真文件系统，scratch 落 `.yomi/` 即可。
 - **classify / model_call**：pi 的模型目录是产品化资产，yomi 无此
@@ -138,8 +143,9 @@ shell(
   候选）;
 - 多用户/不可信代码执行需求（→ QuickJS/run_js 单独立项）。
 
-## 实施顺序（触发后）
+## 落地清单（2026-12-23，main）
 
-`yomi tool call` 先行（纯增量、无决策遗留）→ `parent_tool_call_id`
-→ shell desc 指引 →（信号继续）interpreter 参数 + sdk →
-（信任模型变化）run_js 另立项。
+`yomi tool call` → `parent_tool_call_id` → shell desc 指引 →
+interpreter + sdk（评测信号触发）→ tools.map / 信封契约 / 报错去
+包装（对比评测修复）→ cron 默认 defer + desc 瘦身（常驻瘦身线，
+详见 CONFIG.md）。evals/ 下有三个 E2E 脚本可回归。
