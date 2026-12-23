@@ -11,6 +11,14 @@
     error_kind    str    — 失败时："denied"（权限拒绝/审批超时）| "error"
     input_schema  object — 失败时带上，改参数重试用
 
+常见工具返回形状（tools.<name> 的返回值；拿不准时按「JSON→解析值，
+否则→str」推，或故意少传参数看报错里的 schema）：
+    read(path=...)        str      文件文本
+    grep/glob             结构化   匹配清单（JSON 解析值）
+    cron(action="list")   list     job dict 列表（字段见报错 schema/文档）
+    write/edit            str      结果说明文本
+    tool_search(query=)   str      名字+首行描述清单（激活下轮生效）
+
 设计约束（docs/design/code-mode.md）：
 - `tools.<name>(**kwargs)` 同步调用；宽扇出用
   `tools.map(call, items, concurrency=4)`（线程池，顺序无关的结果集）；
