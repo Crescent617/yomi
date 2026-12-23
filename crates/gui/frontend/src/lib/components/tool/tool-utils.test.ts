@@ -200,6 +200,9 @@ describe("run_code tool rendering", () => {
 
   test("counts source lines", () => {
     expect(runCodeLineCount(source)).toBe(5);
+    // 与 Rust lines() 同口径：trailing newline 不多计
+    expect(runCodeLineCount(source + "\n")).toBe(5);
+    expect(runCodeLineCount("")).toBe(0);
   });
 
   test("shows line count and async metadata", () => {
@@ -207,12 +210,8 @@ describe("run_code tool rendering", () => {
     expect(extraMeta("run_code", JSON.stringify({ source }))).toBe("5 lines");
   });
 
-  test("parses the source and flags", () => {
-    expect(parseRunCodeArgs(argumentsJson)).toEqual({
-      source,
-      background: true,
-      timeout: 120,
-    });
+  test("parses the source", () => {
+    expect(parseRunCodeArgs(argumentsJson)).toEqual({ source });
     expect(parseRunCodeArgs(JSON.stringify({ background: true }))).toBeNull();
     expect(parseRunCodeArgs("not json")).toBeNull();
   });

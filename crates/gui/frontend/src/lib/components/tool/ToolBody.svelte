@@ -5,6 +5,7 @@
   import AssetImage from "../ui/AssetImage.svelte";
   import {
     diffLines,
+    normalizeToolName,
     parseEditArgs,
     parsePostMessageArgs,
     parseRunCodeArgs,
@@ -20,7 +21,7 @@
   const editArgs = $derived(parseEditArgs(tool.arguments ?? ""));
   const writeArgs = $derived(parseWriteArgs(tool.arguments ?? ""));
   const runCodeArgs = $derived(
-    tool.tool_name === "run_code"
+    normalizeToolName(tool.tool_name) === "runcode"
       ? parseRunCodeArgs(tool.arguments ?? "")
       : null,
   );

@@ -122,18 +122,12 @@ function firstText(value: unknown): string {
 /// python 源码，展示走专用通道（代码块/摘要行），不走 JSON 兜底。
 export interface RunCodeArgs {
   source: string;
-  background: boolean;
-  timeout: number | null;
 }
 
 export function parseRunCodeArgs(args: string): RunCodeArgs | null {
   const parsed = parseArgs(args);
   if (!parsed || typeof parsed.source !== "string") return null;
-  return {
-    source: parsed.source,
-    background: parsed.background === true,
-    timeout: typeof parsed.timeout === "number" ? parsed.timeout : null,
-  };
+  return { source: parsed.source };
 }
 
 /// 源码摘要：第一条非空、非注释行（代码折叠态的 target）。压成单行、
@@ -148,8 +142,14 @@ export function runCodeSummary(source: string): string {
   return "";
 }
 
+/// 与 Rust `str::lines()` 同口径：trailing newline 不多计一行
+///（TUI 的行数 metadata 用 lines().count()，两端须一致）。
 export function runCodeLineCount(source: string): number {
-  return source.split("\n").length;
+  const lines = source.split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") {
+    lines.pop();
+  }
+  return lines.length;
 }
 
 export function extractTarget(tool_name: string, args: string): string {
