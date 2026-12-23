@@ -38,7 +38,7 @@ const TOPICS: &[Topic] = &[
     Topic {
         name: "code-mode",
         aliases: &["codemode", "python", "orchestration"],
-        summary: "程序式工具编排：shell interpreter=python、零 import tools.*、yomi tool call 信封与 exit code、tools.map",
+        summary: "程序式工具编排：run_code 工具（python + 零 import tools.*）、yomi tool call 信封与 exit code、tools.map",
         content: include_str!("../../docs/code-mode.md"),
     },
     Topic {

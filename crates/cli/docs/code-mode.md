@@ -2,19 +2,19 @@
 
 相关：`yomi doc cron`、`yomi doc sessions`。
 
-shell 工具写脚本批量编排 registry 工具（内核/ext/MCP）的参考。设计全文见仓库 `docs/design/code-mode.md`；本文是使用者视角的速查。
+shell/run_code 工具写脚本批量编排 registry 工具（内核/ext/MCP）的参考。设计全文见仓库 `docs/design/code-mode.md`；本文是使用者视角的速查。
 
 ## 什么时候编排
 
 批量/多跳/大输出才写脚本（中间结果不过 model context）；一两次调用直接调工具更省（脚本本身的成本对小任务是负收益）。
 
-## shell 工具 python 模式
+## run_code 工具
 
 ```json
-{"command": "<python 源码>", "interpreter": "python"}
+{"source": "<python 源码>"}
 ```
 
-- 源码落临时文件后由系统 python3 执行；stdout/stderr/超时/后台与 default 模式同一套语义。
+- 源码落临时文件后由系统 python3 执行；stdout/stderr/超时/后台与 shell 工具同一套语义，信任级也相同（无沙箱）。
 - registry 工具**零 import 注入**：`tools.<name>(**kwargs)` 直用（`from yomi import tools` 等价）；`python -S` 会跳过注入，需显式 import。
 - 黑名单：`tools.agent` 被禁——子代理必须对话顶层调用（成本逐项可见）。
 

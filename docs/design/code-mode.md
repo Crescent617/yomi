@@ -1,7 +1,7 @@
 # Code Mode（程序式工具编排）设计
 
 > 状态（2026-12-23）：**全部设计已落地并两轮评测收敛**——最小集
-> （`yomi tool call`）、interpreter+sdk、tools.map 并发均在 main；
+> （`yomi tool call`）、run_code 工具 + sdk、tools.map 并发均在 main；
 > pi codemode 矩阵对比 7 场景产物打平（外部断言 7/7）。
 > token 效率实测：sdk 臂较直调逐轮 prompt 12.6×↓、轮数 10.5×↓、
 > 墙钟 7.5×↓（evals/yomi-token-eval.sh，n=1）。
@@ -89,19 +89,27 @@ exit code 语义 0/1/2/3/4；`ActiveAgent.permission_state` 已有字段
    - checker 非交互等待超时 → deny。
 2. **`parent_tool_call_id` 上 ToolEvent/wire**：嵌套调用事件流可见，
    "stream is reality" 不破例，conductor 看得见每个嵌套调用。
-3. **shell 工具描述补编排指引**：适用判据（批量/多跳/大输出才编排，
-   零星调用直接调工具）；default 模式写明 `yomi tool call` 用法与
-   信封 output_json 语义；python 模式写明零 import、返回规则与
+3. **工具描述补编排指引**：适用判据（批量/多跳/大输出才编排，
+   零星调用直接调工具）；shell desc 指向 run_code 工具与
+   `yomi doc code-mode`；run_code desc 写明零 import、返回规则与
    tools.map。评测证实指引足够模型一次写对（矩阵 7/7）。
 4. ~~shell 注入 `YOMI_SESSION_ID`~~——已由 `inject_child_env` 覆盖，划掉。
 
-### interpreter + sdk（2026-12-23 已落地，曾 defer、评测信号触发）
+### run_code 工具 + sdk（2026-12-23 已落地，曾 defer、评测信号触发）
 
-shell 工具 `interpreter?: "default" | "python"` 参数（default =
-detect() 现有行为，零变化）。`python` 模式：command 当 python 源码，
-落临时文件 + spawn python3（9-30 结论：临时文件优于 -c），整条
-sync/background/日志/截断管线复用；注入 `PYTHONPATH`（sdk 物化于
+`run_code` 是 python 编排的专属工具（`{source, timeout?,
+background?}`）：source 当 python 源码，落临时文件 + spawn python3
+（9-30 结论：临时文件优于 -c），**整条 sync/background/日志/截断
+管线复用 shell**——实现上是组合（持有 ShellTool 实例调
+`exec_python`），不是复制。注入 `PYTHONPATH`（sdk 物化于
 `<data_dir>/lib/yomi-sdk`，打进 binary、每次重写=升级即更新）。
+权限定级与 shell 同一套 dangerous-pattern 扫描，只是文本取自
+`source`（子串命中可能误伤源码字面量，保守方向，只影响审批级别）。
+
+> 形态史：同日先以 `interpreter=python` 参数寄居 shell 工具落地，
+> 评审后同日拆为独立工具——interpreter 让 ~700 字符的编排段常驻
+> 最高频工具 desc，拆出后 shell desc 回到纯命令执行，编排文案只在
+> 用到时才进 context（触发信号驱动的形态修正，见「已论证不做」）。
 
 sdk 形态（`crates/kernel/sdk/`）：
 - **零 import 直用**：`sitecustomize.py` 门控 `YOMI_SESSION_ID` 注进
@@ -123,8 +131,11 @@ sdk 形态（`crates/kernel/sdk/`）：
   沙箱收益为零（隔壁 shell 全开）；Lua 语料少无正则，LLM 编排语言
   死路；嵌入式 Python 要么不能沙箱要么能力残缺。若将来信任模型收紧
   （多用户/不可信代码），QuickJS 是唯一候选，届时另立 `run_js`。
-- **run_code 独立工具**：与 shell+interpreter 能力等价，仅多一个
-  工具定义；被 interpreter 形态取代。
+- **run_code 独立工具**：~~与 shell+interpreter 能力等价，仅多一个
+  工具定义；被 interpreter 形态取代。~~ **2026-12-23 同日反转**：
+  评审证据（编排段常驻最高频工具 desc）支持拆出，interpreter 参数
+  移除（未发版，无兼容负担），run_code 落地。原论证记录在案：
+  能力等价时少一个工具定义更省——该论证忽略了 desc 常驻成本。
 - **默认并发**：曾论证「顺序为默认」，评测后升级——`tools.map`
   已提供受限并发（独立无序批量专用）；不限并发池、不做 asyncio。
 - **store/load**：pi 的 store 是「无文件系统时的文件系统」；yomi
@@ -133,19 +144,21 @@ sdk 形态（`crates/kernel/sdk/`）：
   infra；将来真需要时做通用 `model_call`（复用模型注册表 +
   `resolve_model`），一个工具覆盖 classify/图像判断/生成。
 - **第四级 exposure（codemode-only）**：三级已闭合（脚本不看声明态）。
-- **解释器枚举/自定义路径**：9-30 已否，不借尸还魂。
+- **解释器枚举/自定义路径**：9-30 已否，不借尸还魂（run_code 只支持
+  系统 python3，不加枚举参数）。
 
 ### 触发信号（满足任一即上马最小集或候选）
 
 - session 记录里模型烧 10+ 轮机械工具往返（心疼 token 时刻）；
 - ext/MCP 工具需要被脚本循环编排（真实任务出现）;
-- 模型反复手写 subprocess 样板或该编排没编排（→ interpreter 参数
+- 模型反复手写 subprocess 样板或该编排没编排（→ run_code 工具
   候选）;
 - 多用户/不可信代码执行需求（→ QuickJS/run_js 单独立项）。
 
 ## 落地清单（2026-12-23，main）
 
-`yomi tool call` → `parent_tool_call_id` → shell desc 指引 →
-interpreter + sdk（评测信号触发）→ tools.map / 信封契约 / 报错去
-包装（对比评测修复）→ cron 默认 defer + desc 瘦身（常驻瘦身线，
-详见 CONFIG.md）。evals/ 下有三个 E2E 脚本可回归。
+`yomi tool call` → `parent_tool_call_id` → 工具描述编排指引 →
+run_code 工具 + sdk（评测信号触发；同日评审后从 shell interpreter
+参数拆出）→ tools.map / 信封契约 / 报错去包装（对比评测修复）→
+cron 默认 defer + desc 瘦身（常驻瘦身线，详见 CONFIG.md）。
+evals/ 下有三个 E2E 脚本可回归。

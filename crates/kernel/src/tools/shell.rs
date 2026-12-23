@@ -77,6 +77,7 @@ impl ShellToolCtx {
     }
 }
 
+#[derive(Clone)]
 pub struct ShellTool {
     ctx: Option<ShellToolCtx>,
 }
@@ -126,7 +127,7 @@ static DESC: LazyLock<String> = LazyLock::new(|| {
             "stdout and stderr are captured together; stderr lines are prefixed `[stderr] `. Set `background: true` only when you don't need the result now (servers, unknown-duration scripts). A synchronous call waits at most {}s, then detaches to the background — the result arrives later as a notification. ",
             "{}",
             " To stop a background shell, kill its whole process group: `kill -TERM -- -<pid>` (unix) or `taskkill /T /F /PID <pid>` (Windows) — a bare `kill <pid>` orphans children.",
-            " Batch orchestration: for tasks needing many tool calls (loops over files, multi-hop data flows, filtering large outputs) use interpreter=python — registry tools are pre-injected as tools.<name>(**kwargs), no import needed (`from yomi import tools` also works); each call returns the tool's parsed JSON output, or its raw text when the output is not JSON; invalid args raise with the tool's input_schema; wide independent fan-out: tools.map(tools.<name>, [kwargs, ...], concurrency=4). In default mode the same works via `yomi tool call <tool> '<json>' --format json` (parse the envelope's output_json). For one or two quick calls, call the tools directly instead; wrapping tiny tasks in a script costs more than it saves. Full reference: `yomi doc code-mode`.",
+            " For batch orchestration over registry tools (loops over files, multi-hop data flows, filtering large outputs) use the run_code tool instead — it runs Python with the tools pre-injected as an sdk. Full reference: `yomi doc code-mode`.",
             " Print `yomi://image/<path>` alone on a line to attach that image file to the result."
         ),
         FRONT_WAIT.as_secs(),
@@ -168,12 +169,6 @@ impl Tool for ShellTool {
                     "type": "boolean",
                     "description": "Run command in background. When true, returns immediately with a shell id, pid, and output file path. Output will be sent via notification when complete.",
                     "default": false
-                },
-                "interpreter": {
-                    "type": "string",
-                    "enum": ["default", "python"],
-                    "description": "default: run `command` in the platform shell (bash/pwsh). python: `command` is Python source — run it with the system python3 (snippet file + injected yomi sdk; registry tools pre-injected as tools.<name>, no import needed). Use python only for batch/multi-hop orchestration, not for one or two quick calls.",
-                    "default": "default"
                 }
             },
             "required": ["command"]
@@ -188,64 +183,19 @@ impl Tool for ShellTool {
             .as_u64()
             .and_then(|s| if s > 0 { Some(s) } else { None });
         let background = args["background"].as_bool().unwrap_or(false);
-        let interpreter = args["interpreter"].as_str().unwrap_or("default");
 
-        tracing::debug!(interpreter, "Executing shell command");
+        tracing::debug!("Executing shell command");
 
-        let cancel_token = ctx.cancel_token.clone();
-        let mut opts = SpawnOpts::nested(ctx.tool_call_id);
-        // python 模式：command 是 python 源码，落临时文件后交给平台
-        // python 解释器跑——sync/background/日志/截断整条管线复用，
-        // 只是 shell 命令行变成 `python3 <file>`（9-30 结论：临时文件
-        // 优于 -c，免引号转义与平台差异）。
-        let sdk_dir;
-        let (command, snippet) = match interpreter {
-            "default" => (command.to_string(), None),
-            "python" => {
-                sdk_dir =
-                    ensure_python_sdk(self.data_dir().ok_or_else(|| {
-                        KernelError::tool("python interpreter needs a data dir")
-                    })?)?;
-                opts.python_sdk = Some(sdk_dir.as_path());
-                let snippet = write_python_snippet(command)?;
-                let runner = python_bin();
-                tracing::debug!(snippet = %snippet.display(), runner, "python mode");
-                // 路径加引号：temp 目录含空格时（Windows 用户目录常见）
-                // 裸拼接必挂——snippet 方案初衷就是免引号问题。
-                (format!("{} \"{}\"", runner, snippet.display()), Some(snippet))
-            }
-            other => {
-                return Err(KernelError::tool(format!(
-                    "unknown interpreter: {other} (expected default|python)"
-                )));
-            }
-        };
-        let command = &command;
-
-        let rc = ShellRunCtx {
-            working_dir: &ctx.working_dir,
-            session_id: &ctx.session_id,
+        let opts = SpawnOpts::nested(ctx.tool_call_id);
+        self.dispatch(
+            command.to_string(),
+            None,
+            &opts,
             timeout_secs,
-            cancel_token,
-            max_tool_output_length: ctx.max_tool_output_length,
-            opts: &opts,
-        };
-        let result = if background {
-            // 后台模式：snippet 文件生命周期交给 OS 临时目录回收（进程
-            // 组可能跑到调用方早已离场，这里不追着删）。
-            self.exec_async(command, &rc).await
-        } else {
-            let out = self.exec_sync(command, &rc).await;
-            // 同步路径：结果到手，snippet 使命完成。解释器启动时已
-            // 打开文件描述符，此刻删除无竞态。
-            if let Some(path) = snippet {
-                if let Err(e) = std::fs::remove_file(&path) {
-                    tracing::debug!(path = %path.display(), "snippet cleanup: {e}");
-                }
-            }
-            out
-        };
-        result
+            background,
+            &ctx,
+        )
+        .await
     }
 }
 
@@ -606,6 +556,68 @@ impl ShellTool {
         }
     }
 
+    /// python 编排入口（run_code 工具）：`source` 是 python 源码，
+    /// 落临时文件后交给平台 python 解释器跑——sync/background/日志/
+    /// 截断整条管线与 shell 共用（`dispatch`），只是命令行变成
+    /// `python3 <file>`（临时文件优于 `-c`：免引号转义与平台差异）。
+    pub(crate) async fn exec_python(
+        &self,
+        source: &str,
+        timeout_secs: Option<u64>,
+        background: bool,
+        ctx: &ToolExecCtx<'_>,
+    ) -> Result<ToolOutput> {
+        let sdk_dir = ensure_python_sdk(
+            self.data_dir()
+                .ok_or_else(|| KernelError::tool("run_code needs a data dir (kernel context)"))?,
+        )?;
+        let mut opts = SpawnOpts::nested(ctx.tool_call_id);
+        opts.python_sdk = Some(sdk_dir.as_path());
+        let snippet = write_python_snippet(source)?;
+        // 路径加引号：temp 目录含空格时（Windows 用户目录常见）裸拼接必挂
+        // ——snippet 方案初衷就是免引号问题。
+        let command = format!("{} \"{}\"", python_bin(), snippet.display());
+        tracing::debug!(snippet = %snippet.display(), "python mode");
+        self.dispatch(command, Some(snippet), &opts, timeout_secs, background, ctx)
+            .await
+    }
+
+    /// exec 与 exec_python 共用的执行尾段：ShellRunCtx 组装 +
+    /// sync/background 分派 + snippet 生命周期。
+    async fn dispatch(
+        &self,
+        command: String,
+        snippet: Option<std::path::PathBuf>,
+        opts: &SpawnOpts<'_>,
+        timeout_secs: Option<u64>,
+        background: bool,
+        ctx: &ToolExecCtx<'_>,
+    ) -> Result<ToolOutput> {
+        let rc = ShellRunCtx {
+            working_dir: &ctx.working_dir,
+            session_id: &ctx.session_id,
+            timeout_secs,
+            cancel_token: ctx.cancel_token.clone(),
+            max_tool_output_length: ctx.max_tool_output_length,
+            opts,
+        };
+        if background {
+            // 后台模式：snippet 文件生命周期交给 OS 临时目录回收（进程
+            // 组可能跑到调用方早已离场，这里不追着删）。
+            self.exec_async(&command, &rc).await
+        } else {
+            let out = self.exec_sync(&command, &rc).await;
+            // 同步路径：结果到手，snippet 使命完成。解释器启动时已
+            // 打开文件描述符，此刻删除无竞态。
+            if let Some(path) = snippet {
+                if let Err(e) = std::fs::remove_file(&path) {
+                    tracing::debug!(path = %path.display(), "snippet cleanup: {e}");
+                }
+            }
+            out
+        }
+    }
+
     /// Execute command synchronously: wait in the foreground, and detach to
     /// the background if it outlives [`FRONT_WAIT`].
     async fn exec_sync(&self, command: &str, rc: &ShellRunCtx<'_>) -> Result<ToolOutput> {
@@ -783,8 +795,7 @@ const FRONT_WAIT: Duration = Duration::from_mins(5);
 
 /// sync 未显式给 `timeout` 时的寿命上限。失控命令总要有个回收点——没有
 /// 它，一条死循环会一直活到会话删除或 daemon 停机。
-const SYNC_DEFAULT_LIFETIME: Duration = Duration::from_hours(1);
-
+pub(crate) const SYNC_DEFAULT_LIFETIME: Duration = Duration::from_hours(1);
 /// 一次已经拉起并开始记录的运行：进程、日志与完成句柄。sync 与
 /// background 共用同一条管线，区别只在调用方等不等它。
 ///

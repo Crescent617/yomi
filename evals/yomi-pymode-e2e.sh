@@ -29,11 +29,11 @@ echo "session: $SID"
 out=$("$YOMI" rpc send_message "{\"session_id\":\"$SID\",\"blocks\":[{\"type\":\"text\",\"text\":\"占位\"}]}" >/dev/null 2>&1; true)
 # 直接经 RPC 调 shell 工具更确定性——用 tool_call RPC 本身不行（那是本特性）。
 # 用真模型驱动更真实，但先用 yomi run 的确定性变体：让模型跑一次 python 模式。
-prompt='用 shell 工具，interpreter 参数设为 python，command 是：
+prompt='用 run_code 工具，source 是：
 from yomi import tools
 jobs = tools.cron(action="list")
 print("COUNT=" + str(len(jobs)))
-把这次 shell 调用的输出原样告诉我。'
+把这次调用的输出原样告诉我。'
 result=$(cd "$E2E" && "$YOMI" run "$prompt" 2>&1 | tail -20)
 if echo "$result" | grep -q "COUNT=0"; then
   ok "python 模式 + from yomi import tools（COUNT=0 正确，无 cron）"
@@ -49,7 +49,7 @@ else
 fi
 
 # 3. 黑名单：agent 必须顶层调用
-prompt2='用 shell 工具，interpreter 设为 python，command 是：
+prompt2='用 run_code 工具，source 是：
 from yomi import tools
 try:
     tools.agent(instruction="x", description="x")

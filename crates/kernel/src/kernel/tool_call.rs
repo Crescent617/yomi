@@ -232,15 +232,18 @@ impl crate::kernel::Kernel {
     }
 
     fn session_event_handle(&self, sid: &SessionId) -> EventBusHandle {
-        self.agent_shared.event_bus.as_ref().map_or_else(|| {
-            // 静默退化会让 PermissionRequest 发进真空、checker 空等至
-            // 超时 deny——行为 fail-closed 安全但调试困难，必须留痕。
-            tracing::warn!(
-                session = %sid.0,
-                "no event bus configured; nested tool events and permission requests go nowhere"
-            );
-            Arc::new(crate::comms::EventBus::new()).handle(sid.clone())
-        }, |eb| eb.handle(sid.clone()))
+        self.agent_shared.event_bus.as_ref().map_or_else(
+            || {
+                // 静默退化会让 PermissionRequest 发进真空、checker 空等至
+                // 超时 deny——行为 fail-closed 安全但调试困难，必须留痕。
+                tracing::warn!(
+                    session = %sid.0,
+                    "no event bus configured; nested tool events and permission requests go nowhere"
+                );
+                Arc::new(crate::comms::EventBus::new()).handle(sid.clone())
+            },
+            |eb| eb.handle(sid.clone()),
+        )
     }
 }
 
@@ -364,17 +367,16 @@ async fn first_image(
     match (mime, data) {
         // base64 data URL → 落盘给路径（信封不背 base64 体积）
         (Some(mime), Some(data)) => {
-            let bytes =
-                match base64::Engine::decode(
-                    &base64::engine::general_purpose::STANDARD,
-                    data.as_bytes(),
-                ) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        tracing::warn!(session = %sid.0, "image data URL decode failed: {e}");
-                        return None;
-                    }
-                };
+            let bytes = match base64::Engine::decode(
+                &base64::engine::general_purpose::STANDARD,
+                data.as_bytes(),
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(session = %sid.0, "image data URL decode failed: {e}");
+                    return None;
+                }
+            };
             let ext = mime.rsplit_once('/').map_or("img", |(_, s)| s);
             let path = tool_outputs_dir(data_dir)
                 .join(crate::tools::executor::sanitize_path_component(&sid.0, 128))

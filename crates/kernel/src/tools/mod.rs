@@ -18,6 +18,7 @@ pub mod helper;
 pub mod post_message;
 pub mod read;
 pub mod reminder;
+pub mod run_code;
 pub mod search_rank;
 pub mod shell;
 pub mod sleep;
@@ -41,6 +42,7 @@ pub use grep::{GrepTool, GREP_TOOL_NAME};
 pub use post_message::{PostMessageTool, POST_MESSAGE_TOOL_NAME};
 pub use read::{ReadTool, READ_TOOL_NAME};
 pub use reminder::{ReminderTool, REMINDER_TOOL_NAME};
+pub use run_code::{RunCodeTool, RUN_CODE_TOOL_NAME};
 pub use shell::{ShellTool, ShellToolCtx, SHELL_TOOL_NAME};
 pub use sleep::{SleepTool, SLEEP_TOOL_NAME};
 pub use subagent::{SubagentTool, SUBAGENT_TOOL_NAME};
@@ -353,6 +355,9 @@ impl ToolRegistry {
             config.shared.data_dir.clone(),
         );
         let bash_tool = ShellTool::new().with_ctx(bash_ctx);
+        // run_code 与 shell 共享同一条执行管线（组合而非复制），
+        // 编排能力从 shell desc 拆出后的专属入口。
+        self.register(RunCodeTool::new(bash_tool.clone()));
         self.register(bash_tool);
 
         self.register(ReadTool::new());

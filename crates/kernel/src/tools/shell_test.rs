@@ -861,7 +861,7 @@ async fn markers_from_log_dedupes_repeated_markers() {
     );
 }
 
-// ── python 模式（interpreter 参数 + sdk）──────────────────────────
+// ── python 管线（snippet + sdk，供 run_code 工具复用）──────────────
 
 #[test]
 fn python_snippet_roundtrip() {
@@ -911,15 +911,23 @@ fn build_command_python_mode_prepends_pythonpath() {
 }
 
 #[tokio::test]
-async fn unknown_interpreter_errors() {
+async fn exec_ignores_removed_interpreter_arg() {
+    // interpreter 参数已拆去 run_code 工具：遗留该参数的调用按
+    // default 模式执行（args 里多出的键不影响），而不是报错。
     let tool = ShellTool::new();
-    let ctx = crate::tools::ToolExecCtx::new("tc_t", Path::new("/tmp"), "sess_test");
+    let dir = tempfile::TempDir::new().unwrap();
+    let ctx = crate::tools::ToolExecCtx::new("tc_t", dir.path(), "sess_test");
     let out = tool
         .exec(
-            serde_json::json!({"command": "x", "interpreter": "ruby"}),
+            serde_json::json!({"command": "echo legacy", "interpreter": "python"}),
             ctx,
         )
         .await
-        .unwrap_err();
-    assert!(out.to_string().contains("unknown interpreter"), "{out}");
+        .unwrap();
+    assert!(out.success(), "{}", out.text_content());
+    assert!(
+        out.text_content().contains("legacy"),
+        "{}",
+        out.text_content()
+    );
 }

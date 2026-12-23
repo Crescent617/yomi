@@ -1,4 +1,4 @@
-"""yomi 编排 sdk：shell 工具 python 模式（`interpreter="python"`）下注入，
+"""yomi 编排 sdk：run_code 工具（及 shell 里手调 yomi tool call）下注入，
 让编排脚本以 `tools.<name>(**kwargs)` 直接调用 registry 工具（内核/ext/MCP）。
 
 信封契约（`yomi tool call --format json` 的返回，tools.* 已按此处理）：
@@ -71,7 +71,7 @@ def _call(tool: str, kwargs: dict) -> Any:
             tool,
             "error",
             "YOMI_SESSION_ID not set — the yomi sdk only works inside a "
-            "yomi shell tool run (interpreter='python')",
+            "yomi run_code tool call",
         )
     # 同版本 CLI 优先（daemon 注入的自身路径）；PATH 解析作回退——
     # 但 PATH 上的 yomi 可能是旧版 GUI app，子命令缺失时错误信息会

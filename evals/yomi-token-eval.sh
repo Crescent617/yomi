@@ -50,6 +50,6 @@ run_arm "A_direct" "$COMMON 要求：逐个用 read 工具读取每个文件（�
 
 run_arm "B_shell"  "$COMMON 要求：写一个 bash 脚本用 shell 工具（default 模式）执行——脚本里在循环中用 yomi tool call read '{\"path\":...}' --format json 逐文件读取（session 已注入），python3 或 jq 解析汇总。"
 
-run_arm "C_python" "$COMMON 要求：用 shell 工具、interpreter 参数设为 python——from yomi import tools，循环 tools.read(path=...) 逐文件读取并汇总，print 结果。"
+run_arm "C_python" "$COMMON 要求：用 run_code 工具——from yomi import tools，循环 tools.read(path=...) 逐文件读取并汇总，print 结果。"
 
 echo "E2E dir: $E2E"
