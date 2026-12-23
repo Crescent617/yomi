@@ -213,6 +213,7 @@ KIMI_AGENT_API_KEY = "sk-..."
 | `all` | 开启所有未被单项覆盖的 feature | `false` |
 | `update_session_title` | 模型自动生成会话标题 | 继承 `all` |
 | `cron_tool` | 暴露 cron 工具（定时任务） | 继承 `all` |
+| `run_code` | code mode：`run_code` 工具（python 编排 + 注入式 `tools.*` sdk）。**不受 `all` 覆盖**，显式 opt-in（代码执行是独立信任面）；也可用 `YOMI_ENABLE_RUN_CODE=true` 开 | `false` |
 | `attachments` | 教 agent `<yomi_attachments>` 附件语法 | `true`（不受 `all` 影响） |
 
 ---

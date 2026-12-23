@@ -106,13 +106,14 @@ exit code 语义 0/1/2/3/4；`ActiveAgent.permission_state` 已有字段
 ### run_code 工具 + sdk（2026-12-23 已落地，曾 defer、评测信号触发）
 
 `run_code` 是 python 编排的专属工具（`{source, timeout?,
-background?}`）：source 当 python 源码，落临时文件 + spawn python3
-（9-30 结论：临时文件优于 -c），**整条 sync/background/日志/截断
-管线复用 shell**——实现上是组合（持有 ShellTool 实例调
-`exec_python`），不是复制。注入 `PYTHONPATH`（sdk 物化于
-`<data_dir>/lib/yomi-sdk`，打进 binary、每次重写=升级即更新）。
-权限定级与 shell 同一套 dangerous-pattern 扫描，只是文本取自
-`source`（子串命中可能误伤源码字面量，保守方向，只影响审批级别）。
+background?}`）——**显式信任开关**：`[features] run_code = true` 或
+`YOMI_ENABLE_RUN_CODE=true` 才注册，不受 `features.all` 覆盖。source 当
+python 源码，落临时文件 + spawn python3（9-30 结论：临时文件优于 -c），
+**整条 sync/background/日志/截断管线复用 shell**——实现上是组合（持有
+ShellTool 实例调 `exec_python`），不是复制。注入 `PYTHONPATH`（sdk 物化于
+`<data_dir>/lib/yomi-sdk`，打进 binary、内容一致跳过重写=升级即更新）。
+权限定级与 shell 同一套 dangerous-pattern 扫描，只是文本取自 `source`
+（子串命中可能误伤源码字面量，保守方向，只影响审批级别）。
 
 > 形态史：同日先以 `interpreter=python` 参数寄居 shell 工具落地，
 > 评审后同日拆为独立工具——interpreter 让 ~700 字符的编排段常驻

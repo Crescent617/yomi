@@ -10,6 +10,8 @@ shell/run_code 工具写脚本批量编排 registry 工具（内核/ext/MCP）�
 
 ## run_code 工具
 
+显式信任开关：`[features] run_code = true` 或 `YOMI_ENABLE_RUN_CODE=true` 才注册（不受 `features.all` 覆盖）。开关只隔离本工具——`yomi tool call` CLI 是通用原语，不受此门控。
+
 ```json
 {"source": "<python 源码>"}
 ```

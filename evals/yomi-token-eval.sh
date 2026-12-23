@@ -15,6 +15,8 @@ awk '/^\[\[channels\]\]/ { skip=1; next }
      skip && /^\[/ && $0 !~ /^\[channels[.\]]/ { skip=0 }
      !skip { print }' "$REAL_CONFIG" > "$E2E/config.toml"
 export YOMI_DATA_DIR="$DATA" YOMI_CONFIG="$E2E/config.toml" YOMI_SOCKET="unix://$SOCK"
+# code mode 是显式信任开关（不受 features.all 覆盖），eval 显式打开
+export YOMI_ENABLE_RUN_CODE=true
 DB="$DATA/yomi.db"
 WD="$E2E/work"; mkdir -p "$WD"
 

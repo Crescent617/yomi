@@ -49,6 +49,11 @@ pub struct AgentConfig {
     /// in `build_agent_config`; not settable via the `[agent]` section.
     #[serde(skip)]
     pub enable_cron_tool: bool,
+    /// Enable the `run_code` tool (code mode). Plumbed from `[features]
+    /// run_code` in `build_agent_config`; deliberately not covered by
+    /// `features.all` — explicit opt-in only. Not settable via `[agent]`.
+    #[serde(skip)]
+    pub enable_run_code: bool,
     /// Teach agents the attachments syntax. Plumbed from `[features]
     /// attachments` in `build_agent_config` (default: on); not settable via
     /// the `[agent]` section.
@@ -259,6 +264,7 @@ impl Default for AgentConfig {
             grep_max_files: crate::tools::grep::DEFAULT_GREP_MAX_FILES,
             grep_max_bytes: crate::tools::grep::DEFAULT_GREP_MAX_BYTES,
             enable_cron_tool: false,
+            enable_run_code: false,
             enable_attachments: true,
         }
     }

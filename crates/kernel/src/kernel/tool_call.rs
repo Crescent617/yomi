@@ -14,8 +14,7 @@ use crate::comms::EventBusHandle;
 use crate::event::{Envelope, Event, ToolEvent};
 use crate::permission::{Checker, PermissionState};
 use crate::tools::executor::{
-    build_tool_result, execute_single_tool, spill_tool_output, tool_outputs_dir,
-    ToolResultParams,
+    build_tool_result, execute_single_tool, spill_tool_output, tool_outputs_dir, ToolResultParams,
 };
 use crate::tools::helper::truncate::{truncate_keep_edges, TRUNCATION_MESSAGE};
 use crate::tools::tool_search::ToolSearchContext;
@@ -210,7 +209,9 @@ impl crate::kernel::Kernel {
                 tool_id: call_id.clone(),
                 tool_name: tool_name.to_string(),
                 content_blocks: vec![crate::types::ToolOutputBlock::Text {
-                    text: format!("Error: permission denied: {tool_name} (level {level:?}) not approved"),
+                    text: format!(
+                        "Error: permission denied: {tool_name} (level {level:?}) not approved"
+                    ),
                 }],
                 elapsed_ms: 0,
                 is_error: true,
