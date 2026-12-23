@@ -127,7 +127,6 @@ static DESC: LazyLock<String> = LazyLock::new(|| {
             "stdout and stderr are captured together; stderr lines are prefixed `[stderr] `. Set `background: true` only when you don't need the result now (servers, unknown-duration scripts). A synchronous call waits at most {}s, then detaches to the background — the result arrives later as a notification. ",
             "{}",
             " To stop a background shell, kill its whole process group: `kill -TERM -- -<pid>` (unix) or `taskkill /T /F /PID <pid>` (Windows) — a bare `kill <pid>` orphans children.",
-            " For batch orchestration over registry tools (loops over files, multi-hop data flows, filtering large outputs) use the run_code tool instead — it runs Python with the tools pre-injected as an sdk. Full reference: `yomi doc code-mode`.",
             " Print `yomi://image/<path>` alone on a line to attach that image file to the result."
         ),
         FRONT_WAIT.as_secs(),

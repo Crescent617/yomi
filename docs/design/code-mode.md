@@ -90,9 +90,10 @@ exit code 语义 0/1/2/3/4；`ActiveAgent.permission_state` 已有字段
 2. **`parent_tool_call_id` 上 ToolEvent/wire**：嵌套调用事件流可见，
    "stream is reality" 不破例，conductor 看得见每个嵌套调用。
 3. **工具描述补编排指引**：适用判据（批量/多跳/大输出才编排，
-   零星调用直接调工具）；shell desc 指向 run_code 工具与
-   `yomi doc code-mode`；run_code desc 写明零 import、返回规则与
-   tools.map。评测证实指引足够模型一次写对（矩阵 7/7）。
+   零星调用直接调工具）与零 import/返回规则/tools.map 全由
+   run_code desc 承载；**shell desc 保持原样**（2026-12-23 hrli 拍板：
+   最开始的简洁状态，不提 run_code、不提 code-mode——编排发现走
+   工具列表本身）。评测证实指引足够模型一次写对（矩阵 7/7）。
 4. ~~shell 注入 `YOMI_SESSION_ID`~~——已由 `inject_child_env` 覆盖，划掉。
 
 ### run_code 工具 + sdk（2026-12-23 已落地，曾 defer、评测信号触发）

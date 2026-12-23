@@ -233,6 +233,10 @@ fn desc_is_platform_independent() {
     assert!(desc.contains("shell command"), "desc: {desc}");
     assert!(desc.contains("background"), "desc: {desc}");
     assert!(!desc.contains("interpreter:"), "desc: {desc}");
+    // 编排指引归 run_code 工具 desc，shell desc 保持纯命令执行
+    // （2026-12-23 hrli 拍板「shell 保持原样，最开始的简洁状态」）。
+    assert!(!desc.contains("run_code"), "desc: {desc}");
+    assert!(!desc.contains("code-mode"), "desc: {desc}");
     assert!(
         desc.contains(crate::tools::ASYNC_LAUNCH_GUIDE),
         "desc: {desc}"
