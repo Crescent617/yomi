@@ -36,9 +36,9 @@ print("COUNT=" + str(len(jobs)))
 把这次调用的输出原样告诉我。'
 result=$(cd "$E2E" && "$YOMI" run "$prompt" 2>&1 | tail -20)
 if echo "$result" | grep -q "COUNT=0"; then
-  ok "python 模式 + from yomi import tools（COUNT=0 正确，无 cron）"
+  ok "run_code 工具 + from yomi import tools（COUNT=0 正确，无 cron）"
 else
-  bad "python 模式 sdk" "$(echo "$result" | tail -5 | head -c 300)"
+  bad "run_code sdk" "$(echo "$result" | tail -5 | head -c 300)"
 fi
 
 # 2. sdk 物化检查
