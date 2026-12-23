@@ -40,7 +40,7 @@ fn test_update_subagent_tool_event() {
         tool_id: "tc_1".to_string(),
         message_id: kernel::types::MessageId::new(),
         arguments: Some("{}".to_string()),
-            });
+    });
     cv.update_subagent("call_01", event);
 
     if let HistoryMessage::Tool {
@@ -142,7 +142,7 @@ fn test_update_subagent_no_match() {
         tool_id: "tc_1".to_string(),
         message_id: kernel::types::MessageId::new(),
         arguments: Some("{}".to_string()),
-            });
+    });
     cv.update_subagent("nonexistent", event);
 
     // Subagent should remain unchanged

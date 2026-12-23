@@ -193,6 +193,24 @@ fn cron_metadata_summarizes_args() {
 }
 
 #[test]
+fn run_code_summarizes_source() {
+    let args = r##"{"source":"# probe\n\nimport json\nprint(1)","background":true}"##;
+    let summary = super::tool_header_summary("run_code", Some(args));
+    assert_eq!(summary.label, "RunCode");
+    assert_eq!(summary.target.as_deref(), Some("import json"));
+    assert_eq!(summary.metadata.as_deref(), Some("4 lines · async"));
+
+    let no_flags = super::tool_header_summary("run_code", Some(r#"{"source":"x = 1"}"#));
+    assert_eq!(no_flags.target.as_deref(), Some("x = 1"));
+    assert_eq!(no_flags.metadata.as_deref(), Some("1 lines"));
+    assert_eq!(super::tool_icon("run_code"), super::tool_icon("shell"));
+    assert_eq!(super::tool_verb("run_code"), "Running");
+
+    let comments_only = super::tool_header_summary("run_code", Some(r##"{"source":"# note\n"}"##));
+    assert_eq!(comments_only.target, None);
+}
+
+#[test]
 fn agent_metadata_shows_template_and_sync() {
     let summary = super::tool_header_summary(
         "agent",
