@@ -15,6 +15,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.30] - 2026-12-23
+
+### Added
+
+- code mode（程序式工具编排）：新增 `run_code` 工具，用 python 源码批量编排 registry 工具（内核/ext/MCP）——循环、多跳数据流、大输出过滤只回汇总，中间结果不进上下文；registry 工具零 import 直用 `tools.<name>(**kwargs)`，宽扇出用 `tools.map(tools.<name>, [kwargs, ...], concurrency=4)`，失败报错带参数 schema 一轮自纠；完整参考 `yomi doc code-mode`。
+- 新增 `yomi tool call <tool> '<json>'` 命令：在 Agent 循环外代表当前会话执行单个工具，供脚本与管道调用；`--format json` 输出信封（成功/解析后的 JSON 输出/截断标记/全文落盘路径/失败分类与参数 schema），text 模式用退出码区分成功、工具错误、权限拒绝、截断与调用不成立；权限审批照常走，无会话可挂时拒绝执行。
+- 新增配置项 `[features] run_code`（默认 `false`，不受 `all` 覆盖）与环境变量 `YOMI_ENABLE_RUN_CODE`：code mode 显式开关，关闭时 `run_code` 工具不出现。
+
+### Changed
+
+- cron 工具改为默认不直接声明（deferred）：需要时由模型经 `tool_search` 发现激活，首轮常驻体积下降约 1.5k token；脚本编排经 `yomi tool call cron` 不受影响。
+- cron 工具描述精简：日常语义保留，边缘规则（45 天规则、错过排期、回执、precheck 细节等）归位 `yomi doc cron` 唯一事实源。
+
 ## [0.13.29] - 2026-12-22
 
 ### Changed
