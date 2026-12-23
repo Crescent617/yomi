@@ -132,8 +132,9 @@ sdk 形态（`crates/kernel/sdk/`）：
 - 黑名单 `{agent}`：子代理必须顶层调用（保成本逐项可见）。
 - `tools.map(call, items, concurrency=4)`：线程池宽扇出，只用于
   独立无序批量（评测信号：10 次顺序 RPC ~5s → map 0.12s）。
-- CLI 解析：`YOMI_EXE` 注入（daemon 自身路径）优先于 PATH——防
-  PATH 上的旧版 GUI app 被调到。
+- CLI 解析：`YOMI_EXE` 注入（daemon 自身路径；GUI 形态先解析同目录
+  CLI 兄弟——`yomi-gui` 跑 CLI 子命令 stdout 恒空，2026-12-23 实机踩坑）
+  优先于 PATH——防 PATH 上的旧版 GUI app 被调到。
 
 ### 已论证不做（重提时直接引用）
 
