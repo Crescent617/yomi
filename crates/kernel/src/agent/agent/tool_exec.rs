@@ -342,7 +342,7 @@ impl Agent {
                 tool_id: call.id.clone(),
                 tool_name: call.name.clone(),
                 arguments: args_str,
-                            }));
+            }));
         }
     }
 

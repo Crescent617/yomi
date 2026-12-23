@@ -741,7 +741,7 @@ fn event_is_droppable_classification() {
             tool_id: "t".into(),
             tool_name: "n".into(),
             arguments: None,
-                    }),
+        }),
         Event::Tool(ToolEvent::Metadata {
             message_id: mid(),
             tool_id: "t".into(),
@@ -754,7 +754,7 @@ fn event_is_droppable_classification() {
             content_blocks: vec![],
             elapsed_ms: 1,
             is_error: false,
-                    }),
+        }),
         Event::Model(ModelEvent::Compacting { active: true }),
         Event::Model(ModelEvent::Compacted {
             summary: "s".into(),

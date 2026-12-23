@@ -36,8 +36,7 @@ pub const YOMI_EXE: &str = crate::env_name!("EXE");
 /// `current_exe` → 应注入的 CLI 路径：`*-gui` 命名（macOS 无扩展名、
 /// Windows 为 `.exe`）解析同目录去 `-gui` 后缀的兄弟；其余原样返回。
 fn cli_exe_for(exe: &std::path::Path) -> std::path::PathBuf {
-    let Some(stem) = exe.file_stem().map(|s| s.to_string_lossy().into_owned())
-    else {
+    let Some(stem) = exe.file_stem().map(|s| s.to_string_lossy().into_owned()) else {
         return exe.to_path_buf();
     };
     let Some(base) = stem.strip_suffix("-gui") else {

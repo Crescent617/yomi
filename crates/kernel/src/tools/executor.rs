@@ -277,7 +277,7 @@ pub(crate) fn build_tool_result(
         content_blocks: blocks,
         elapsed_ms,
         is_error,
-            };
+    };
 
     let message = Message {
         id: params.message_id.clone(),

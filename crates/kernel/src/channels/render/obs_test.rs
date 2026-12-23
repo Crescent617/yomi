@@ -190,7 +190,7 @@ fn tool_start_id(tool_id: &str, name: &str) -> Event {
         tool_id: tool_id.to_string(),
         tool_name: name.to_string(),
         arguments: None,
-            })
+    })
 }
 
 fn tool_end(name: &str, elapsed_ms: u64, is_error: bool) -> Event {
@@ -205,7 +205,7 @@ fn tool_end_id(tool_id: &str, name: &str, elapsed_ms: u64, is_error: bool) -> Ev
         content_blocks: vec![],
         elapsed_ms,
         is_error,
-            })
+    })
 }
 
 fn header_title(card_json: &str) -> String {
@@ -2048,7 +2048,7 @@ fn tool_start_with_args(name: &str, args: &str) -> Event {
         tool_id: "t1".to_string(),
         tool_name: name.to_string(),
         arguments: Some(args.to_string()),
-            })
+    })
 }
 
 fn end_with_text(text: &str) -> Event {
@@ -4273,7 +4273,7 @@ fn tool_start_args_id(tool_id: &str, name: &str, args: &str) -> Event {
         tool_id: tool_id.to_string(),
         tool_name: name.to_string(),
         arguments: Some(args.to_string()),
-            })
+    })
 }
 
 #[tokio::test]
