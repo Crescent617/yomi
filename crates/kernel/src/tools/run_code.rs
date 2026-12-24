@@ -1,13 +1,8 @@
-//! run_code 工具：Python 编排的专属入口。
-//!
-//! 2026-12 拆分背景：python 编排能力原以 `interpreter=python` 参数寄居
-//! shell 工具，评审结论是「编排段常驻最高频工具 desc」不划算——shell
-//! desc 因此常年背着 ~700 字符的编排文案，而多数调用根本用不到。拆出
-//! 独立工具后：shell desc 回到纯命令执行，编排判据与 sdk 说明由本工具
-//! 自带 desc 承载（一次性，用到才看）。执行层零分叉：本工具组合
-//! [`ShellTool`] 的 `exec_python` 管线（snippet + sdk 注入 +
-//! sync/background/截断），权限定级与 shell 一致（resolver 同一条
-//! dangerous-pattern 扫描，只是文本取自 `source`）。
+//! run_code 工具：Python 编排的专属入口（与 shell 分立的原因与
+//! 形态史见 docs/design/code-mode.md——编排文案不能常驻最高频工具的
+//! desc）。执行层零分叉：组合 [`ShellTool`] 的 `exec_python` 管线
+//! （snippet + sdk 注入 + sync/background/截断），权限定级与 shell
+//! 一致（同一条 dangerous-pattern 扫描，文本取自 `source`）。
 
 use super::shell::{ShellTool, SYNC_DEFAULT_LIFETIME};
 use crate::tools::{Tool, ToolExecCtx};

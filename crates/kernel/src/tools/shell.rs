@@ -231,20 +231,90 @@ const fn python_bin() -> &'static str {
 const PYTHON_PRELUDE: &str =
     "import json, os, re, subprocess, sys, time\nfrom pathlib import Path\n\n";
 
-/// run_code snippet 组装：python 要求 `from __future__ import ...` 在
-/// 一切其他语句之前——模型源码若带了，整段提到预导入前，否则
-/// SyntaxError 白跑一次编排。
+/// run_code snippet 组装。python 要求 `from __future__ import ...` 在
+/// 一切其他语句之前（前导注释/空行/单行 docstring 允许）——模型源码
+/// 若带了，把它连同前导部分提到预导入前；认不出安全提法的（多行
+/// docstring 在前、反斜杠续行）干脆不拼 prelude：脚本少了预导入但
+/// 仍能跑，比 SyntaxError 白跑一次编排强。
 fn assemble_snippet(source: &str) -> String {
-    let trimmed = source.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("from __future__ import") {
-        // 单行 __future__（模型脚本里的实际形态）提到最前。
-        let line_end = source.len() - trimmed.len()
-            + "from __future__ import".len()
-            + rest.find('\n').unwrap_or(rest.len());
-        let (future, body_src) = source.split_at(line_end);
-        format!("{future}\n{PYTHON_PRELUDE}{body_src}")
-    } else {
-        format!("{PYTHON_PRELUDE}{source}")
+    match hoist_future_imports(source) {
+        FutureHoist::Hoisted { head, rest } => format!("{head}\n{PYTHON_PRELUDE}{rest}"),
+        FutureHoist::NoFuture => format!("{PYTHON_PRELUDE}{source}"),
+        FutureHoist::Unsafe => source.to_string(),
+    }
+}
+
+enum FutureHoist {
+    /// future 行及其前导部分提到最前，其余源码为 rest。
+    Hoisted { head: String, rest: String },
+    /// 没有 future import，prelude 直接前置。
+    NoFuture,
+    /// 有 future import 但无法安全提取：放弃 prelude。
+    Unsafe,
+}
+
+fn hoist_future_imports(source: &str) -> FutureHoist {
+    let lines: Vec<&str> = source.lines().collect();
+    let mut i = 0;
+
+    // 前导空行/注释/单行 docstring 允许先于 future import。
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if t.is_empty() || t.starts_with('#') {
+            i += 1;
+            continue;
+        }
+        let single_doc = ["\"\"\"", "'''"]
+            .iter()
+            .any(|q| t.starts_with(q) && t.len() > q.len() * 2 && t[q.len()..].contains(q));
+        if single_doc {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    // 多行 docstring 开路：提取会把它拆到 future 之后，放弃。
+    if i < lines.len() {
+        let t = lines[i].trim();
+        if t.starts_with("\"\"\"") || t.starts_with("'''") {
+            return FutureHoist::Unsafe;
+        }
+    }
+
+    // 收集连续的 future import 行（含圆括号多行形式；反斜杠续行放弃）。
+    let start = i;
+    let mut paren: i32 = 0;
+    let mut started = false;
+    while i < lines.len() {
+        let t = lines[i].trim();
+        if !started {
+            let Some(after) = t.strip_prefix("from __future__ import") else {
+                break;
+            };
+            started = true;
+            paren = after.matches('(').count() as i32 - after.matches(')').count() as i32;
+            if t.ends_with('\\') {
+                return FutureHoist::Unsafe;
+            }
+            i += 1;
+        } else {
+            // 圆括号续行。
+            paren += lines[i].matches('(').count() as i32;
+            paren -= lines[i].matches(')').count() as i32;
+            i += 1;
+        }
+        if paren <= 0 {
+            break;
+        }
+    }
+    if !started {
+        return FutureHoist::NoFuture;
+    }
+    // 用字节偏移切片而非 lines().join()：保留原始换行（含结尾）。
+    let split_at = lines[..i].iter().map(|l| l.len() + 1).sum::<usize>();
+    FutureHoist::Hoisted {
+        head: source[..split_at].trim_end_matches('\n').to_string(),
+        rest: source[split_at..].to_string(),
     }
 }
 

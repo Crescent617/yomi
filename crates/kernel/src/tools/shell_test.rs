@@ -886,6 +886,31 @@ fn python_snippet_future_import_stays_first() {
 }
 
 #[test]
+fn python_snippet_future_with_leading_comments_and_paren_form() {
+    // 前导注释 + 圆括号多行形式：整个前导块提到 prelude 之前。
+    let src =
+        "# note\n\nfrom __future__ import (\n    annotations,\n    generator_stop,\n)\nimport os\n";
+    let content = super::assemble_snippet(src);
+    assert!(
+        content.starts_with(
+            "# note\n\nfrom __future__ import (\n    annotations,\n    generator_stop,\n)\n"
+        ),
+        "leading block hoisted verbatim: {content:?}"
+    );
+    assert!(content.contains(super::PYTHON_PRELUDE));
+    assert!(content.ends_with("import os\n"));
+}
+
+#[test]
+fn python_snippet_multiline_docstring_falls_back_without_prelude() {
+    // 多行 docstring 开路：提取会拆乱顺序，放弃 prelude 保证能跑。
+    let src = "\"\"\"module doc\nmore\"\"\"\nfrom __future__ import annotations\n";
+    let content = super::assemble_snippet(src);
+    assert_eq!(content, src, "unsafe: source unchanged");
+    assert!(!content.contains(super::PYTHON_PRELUDE));
+}
+
+#[test]
 fn ensure_python_sdk_materializes_package() {
     let dir = tempfile::tempdir().unwrap();
     let root = super::ensure_python_sdk(dir.path()).unwrap();

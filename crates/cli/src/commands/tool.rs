@@ -11,10 +11,8 @@
 //! - `text`（默认）：stdout 原样吐工具输出，exit code 表成败
 //!   （0 ok / 1 工具错误 / 2 权限拒绝 / 3 输出截断 / 4 调用不成立），
 //!   失败原因走 stderr——Unix CLI 惯例，管道友好；
-//! - `json`：完整信封（`ok/output_text/output_json/output_image/
-//!   truncated/full_output_path/error_kind/error/input_schema`），
-//!   脚本编排用；stdout 恰为 JSON 时 `output_json` 是解析结果，
-//!   截断时为 null（半截 JSON 是静默数据损坏）。
+//! - `json`：完整信封（字段契约见 docs/design/code-mode.md「信封
+//!   契约」）；截断时 `output_json` 为 null（半截 JSON 是静默数据损坏）。
 //!
 //! `serve`：常驻模式，给编排 sdk 的透明加速通道用——stdin 逐行
 //! JSON 请求（`{"name","arguments"}`）、stdout 逐行 JSON 信封，整条
