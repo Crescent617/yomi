@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.35] - 2026-12-25
+
+### Added
+
+- 模型配置 `provider` 新增 `gemini`：直连 Google Gemini 原生协议（`generateContent` / `streamGenerateContent`），`endpoint` 可指向支持 Gemini 协议的兼容中转；支持原生工具调用与思考模型（thought 摘要回放、`thinking` 配置映射）。
+
 ## [0.13.34] - 2026-12-24
 
 ### Changed
