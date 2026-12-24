@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.34] - 2026-12-24
+
 ### Changed
 
 - 编排脚本（`run_code` 源码或嵌套 `yomi tool call`）里的工具输出改为脚本契约：文件查找返回结构化结果（绝对路径列表、总数、是否截断），默认不限量（硬顶十万）；定时任务列表一次拉全不再默认只给 50 条；工具检索直接按名调用、不再谎称"已加载"。模型直调的展示输出不变。
