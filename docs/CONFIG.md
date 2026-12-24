@@ -56,7 +56,7 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。只�
 | 字段 | 类型 | 说明 | 默认值 |
 |---|---|---|---|
 | `name` | string | 模型标识名 | `"default"` |
-| `provider` | string | `openai` / `anthropic` / `openai_response` | `"openai"` |
+| `provider` | string | `openai` / `anthropic` / `openai_response` / `gemini` | `"openai"` |
 | `model_id` | string | 实际 API 模型 ID | 空（需配置） |
 | `endpoint` | string | API 基础地址 | 空（需配置） |
 | `api_key` | string | API 密钥 | 空（需配置） |
@@ -71,6 +71,7 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。只�
 | `openai` | Chat Completions API，兼容 Kimi 等 OpenAI 协议服务 |
 | `openai_response` | Responses API，适用 GPT-5 / o 系列推理模型 |
 | `anthropic` | Messages API |
+| `gemini` | Gemini 原生 `generateContent` API（`streamGenerateContent?alt=sse`，`x-goog-api-key` 认证；`endpoint` 可指向支持 Gemini 协议的中转） |
 
 ### `tool_support` 增量声明格式
 

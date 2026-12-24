@@ -388,6 +388,11 @@
           "const": "openai_response",
           "description": "`OpenAI` Responses API (`/v1/responses`), for GPT-5 / o-series reasoning models",
           "type": "string"
+        },
+        {
+          "const": "gemini",
+          "description": "Google Gemini native API (`generateContent` / `streamGenerateContent`)",
+          "type": "string"
         }
       ]
     },

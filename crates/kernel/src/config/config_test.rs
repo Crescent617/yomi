@@ -12,6 +12,7 @@ mod test_helpers {
             ModelProvider::OpenAI => "gpt-4".to_string(),
             ModelProvider::OpenAIResponse => "gpt-5".to_string(),
             ModelProvider::Anthropic => "claude-3-5-sonnet-20241022".to_string(),
+            ModelProvider::Gemini => "gemini-2.5-flash".to_string(),
         }
     }
 
@@ -21,6 +22,7 @@ mod test_helpers {
                 "https://api.openai.com/v1".to_string()
             }
             ModelProvider::Anthropic => "https://api.anthropic.com".to_string(),
+            ModelProvider::Gemini => "https://generativelanguage.googleapis.com".to_string(),
         }
     }
 }
@@ -170,6 +172,14 @@ fn test_provider_parse() {
         "OpenAI-Response".parse::<ModelProvider>().unwrap(),
         ModelProvider::OpenAIResponse
     );
+    assert_eq!(
+        "gemini".parse::<ModelProvider>().unwrap(),
+        ModelProvider::Gemini
+    );
+    assert_eq!(
+        "Gemini".parse::<ModelProvider>().unwrap(),
+        ModelProvider::Gemini
+    );
 }
 
 #[test]
@@ -177,6 +187,7 @@ fn test_provider_display() {
     assert_eq!(ModelProvider::OpenAI.to_string(), "openai");
     assert_eq!(ModelProvider::Anthropic.to_string(), "anthropic");
     assert_eq!(ModelProvider::OpenAIResponse.to_string(), "openai_response");
+    assert_eq!(ModelProvider::Gemini.to_string(), "gemini");
 }
 
 #[test]
@@ -185,6 +196,7 @@ fn test_provider_serde_roundtrip() {
         ModelProvider::OpenAI,
         ModelProvider::Anthropic,
         ModelProvider::OpenAIResponse,
+        ModelProvider::Gemini,
     ] {
         let json = serde_json::to_string(&provider).unwrap();
         let parsed: ModelProvider = serde_json::from_str(&json).unwrap();
@@ -202,6 +214,10 @@ fn test_provider_serde_roundtrip() {
     assert_eq!(
         serde_json::to_string(&ModelProvider::OpenAIResponse).unwrap(),
         "\"openai_response\""
+    );
+    assert_eq!(
+        serde_json::to_string(&ModelProvider::Gemini).unwrap(),
+        "\"gemini\""
     );
 }
 

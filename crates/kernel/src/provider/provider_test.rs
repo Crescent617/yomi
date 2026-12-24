@@ -466,6 +466,8 @@ async fn create_provider_for_model_shares_tool_fallback_cache_across_instances()
                             .is_some_and(|c| c.iter().any(|b| b["type"] == "tool_addition"))
                     })
                 }),
+                // Gemini only has TopLevel; nothing is incremental.
+                ModelProvider::Gemini => false,
             };
             if incremental {
                 error_400("incremental rejected")
@@ -536,6 +538,8 @@ async fn create_provider_for_model_shares_tool_fallback_cache_across_instances()
                     .as_array()
                     .is_some_and(|c| c.iter().any(|b| b["type"] == "tool_addition"))
             }),
+            // Gemini only has TopLevel; nothing is incremental.
+            ModelProvider::Gemini => false,
         };
         assert!(
             !has_incr,

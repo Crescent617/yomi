@@ -205,6 +205,8 @@ pub fn resolve_tool_wire_mode(config: &ModelConfig) -> ToolWireMode {
                 ToolWireMode::TopLevel
             }
         }
+        // Gemini only supports top-level `tools` declarations.
+        ModelProvider::Gemini => ToolWireMode::TopLevel,
     }
 }
 

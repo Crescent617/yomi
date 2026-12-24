@@ -57,7 +57,9 @@ pub use kernel::CreateSessionInput;
 pub use kernel::Kernel;
 pub use permission::{Checker, Level, ToolLevelResolver};
 pub use prompt::SystemPromptBuilder;
-pub use provider::{AnthropicProvider, NoKeyProvider, OpenAIProvider, OpenAIResponseProvider};
+pub use provider::{
+    AnthropicProvider, GeminiProvider, NoKeyProvider, OpenAIProvider, OpenAIResponseProvider,
+};
 pub use provider::{
     HttpError, ModelConfig, ModelStream, ModelStreamItem, Provider, ThinkingConfig, ToolCallRequest,
 };
@@ -134,6 +136,7 @@ pub fn create_provider_for_model(model: &ModelConfig) -> Result<Arc<dyn Provider
             AnthropicProvider::new()?
                 .with_tool_fallback(crate::provider::tool_mode::ToolProjectionFallback::shared()),
         )),
+        ModelProvider::Gemini => Ok(Arc::new(GeminiProvider::new()?)),
     }
 }
 

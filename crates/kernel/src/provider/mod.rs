@@ -7,6 +7,7 @@ use std::pin::Pin;
 use thiserror::Error;
 
 pub mod anthropic;
+pub mod gemini;
 pub mod openai;
 pub mod openai_response;
 #[cfg(test)]
@@ -15,6 +16,7 @@ pub mod tool_mode;
 pub mod tool_wire;
 
 pub use anthropic::AnthropicProvider;
+pub use gemini::GeminiProvider;
 pub use openai::OpenAIProvider;
 pub use openai_response::OpenAIResponseProvider;
 pub use tool_mode::{ToolSupportConfig, ToolWireMode};
@@ -269,10 +271,14 @@ pub(crate) fn is_unsupported_param(body: &str, params: &[&str]) -> bool {
 
 fn is_unrecognized_param_message(message: &str, params: &[&str]) -> bool {
     let lower = message.to_ascii_lowercase();
-    params.iter().any(|p| lower.contains(p))
+    params
+        .iter()
+        .any(|p| lower.contains(&p.to_ascii_lowercase()))
         && (lower.contains("unrecognized request argument")
             || lower.contains("unknown parameter")
-            || lower.contains("unsupported parameter"))
+            || lower.contains("unsupported parameter")
+            || lower.contains("unknown name")
+            || lower.contains("cannot find field"))
 }
 
 impl Default for ThinkingConfig {
@@ -342,10 +348,14 @@ impl ModelConfig {
     }
 
     /// Provider-enforced thinking budget that `max_tokens` must strictly exceed
-    /// (Anthropic extended thinking). Used by both request budgeting and the
+    /// (Anthropic extended thinking; Gemini `thinkingBudget` must likewise stay
+    /// below `maxOutputTokens`). Used by both request budgeting and the
     /// compactor's trigger reserve so the constraint lives in one place.
     pub fn thinking_budget(&self) -> Option<u32> {
-        (self.provider == crate::config::ModelProvider::Anthropic && self.thinking.enabled)
+        (matches!(
+            self.provider,
+            crate::config::ModelProvider::Anthropic | crate::config::ModelProvider::Gemini
+        ) && self.thinking.enabled)
             .then_some(self.thinking.budget_tokens)
     }
 }

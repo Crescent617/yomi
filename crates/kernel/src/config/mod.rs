@@ -123,6 +123,8 @@ pub enum ModelProvider {
     /// `OpenAI` Responses API (`/v1/responses`), for GPT-5 / o-series reasoning models
     #[serde(rename = "openai_response")]
     OpenAIResponse,
+    /// Google Gemini native API (`generateContent` / `streamGenerateContent`)
+    Gemini,
 }
 
 impl ModelProvider {
@@ -140,12 +142,14 @@ impl std::str::FromStr for ModelProvider {
             b"openai" | b"OPENAI" | b"OpenAI" => Ok(Self::OpenAI),
             b"anthropic" | b"ANTHROPIC" | b"Anthropic" => Ok(Self::Anthropic),
             b"openai_response" | b"openai-response" => Ok(Self::OpenAIResponse),
+            b"gemini" | b"GEMINI" | b"Gemini" => Ok(Self::Gemini),
             _ => {
                 // Slow path: lowercase and compare
                 match s.to_lowercase().as_str() {
                     "openai" => Ok(Self::OpenAI),
                     "anthropic" => Ok(Self::Anthropic),
                     "openai_response" | "openai-response" => Ok(Self::OpenAIResponse),
+                    "gemini" => Ok(Self::Gemini),
                     _ => Err(format!("Unknown provider: {s}")),
                 }
             }
@@ -160,6 +164,7 @@ impl std::fmt::Display for ModelProvider {
             Self::OpenAI => f.write_str("openai"),
             Self::Anthropic => f.write_str("anthropic"),
             Self::OpenAIResponse => f.write_str("openai_response"),
+            Self::Gemini => f.write_str("gemini"),
         }
     }
 }
