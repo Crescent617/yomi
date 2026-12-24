@@ -224,9 +224,33 @@ const fn python_bin() -> &'static str {
 /// python 模式的源码落盘：OS 临时目录 + ulid 文件名（与 run log 同
 /// 目录同风格，排查时按时间相邻）。调用方负责生命周期：同步路径
 /// 结果到手即删；后台路径交给 OS 回收。
+/// run_code snippet 头部预导入：编排脚本 90% 会写的标准库一次给到，
+/// 免模型每次重写、免忘 import 的 NameError。只进 snippet 文件——不
+/// 走 sitecustomize builtins，不泄漏到 yomi 子进程里的其它 python
+/// 程序（MCP server / hook / cron 脚本）。重复 import 无害（sys.modules）。
+const PYTHON_PRELUDE: &str =
+    "import json, os, re, subprocess, sys, time\nfrom pathlib import Path\n\n";
+
+/// run_code snippet 组装：python 要求 `from __future__ import ...` 在
+/// 一切其他语句之前——模型源码若带了，整段提到预导入前，否则
+/// SyntaxError 白跑一次编排。
+fn assemble_snippet(source: &str) -> String {
+    let trimmed = source.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("from __future__ import") {
+        // 单行 __future__（模型脚本里的实际形态）提到最前。
+        let line_end = source.len() - trimmed.len()
+            + "from __future__ import".len()
+            + rest.find('\n').unwrap_or(rest.len());
+        let (future, body_src) = source.split_at(line_end);
+        format!("{future}\n{PYTHON_PRELUDE}{body_src}")
+    } else {
+        format!("{PYTHON_PRELUDE}{source}")
+    }
+}
+
 fn write_python_snippet(source: &str) -> Result<std::path::PathBuf> {
     let path = std::env::temp_dir().join(format!("yomi_snippet_{}.py", ulid::Ulid::new()));
-    std::fs::write(&path, source).map_err(|e| {
+    std::fs::write(&path, assemble_snippet(source)).map_err(|e| {
         KernelError::tool(format!(
             "cannot write python snippet {}: {e}",
             path.display()

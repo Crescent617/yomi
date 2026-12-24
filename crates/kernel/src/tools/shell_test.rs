@@ -863,9 +863,26 @@ async fn markers_from_log_dedupes_repeated_markers() {
 
 #[test]
 fn python_snippet_roundtrip() {
-    let path = super::write_python_snippet("print('hi')\n").unwrap();
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "print('hi')\n");
+    let path = super::write_python_snippet("print(os.getcwd())\n").unwrap();
+    let content = std::fs::read_to_string(&path).unwrap();
+    // 头部预导入标准库（免模型每次重写），源码本体保持原样在后。
+    assert!(
+        content.starts_with(super::PYTHON_PRELUDE),
+        "prelude first: {content:?}"
+    );
+    assert!(content.ends_with("print(os.getcwd())\n"));
     std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn python_snippet_future_import_stays_first() {
+    let src = "from __future__ import annotations\nimport os\n";
+    let content = super::assemble_snippet(src);
+    assert!(
+        content.starts_with("from __future__ import annotations\n"),
+        "__future__ must precede the prelude: {content:?}"
+    );
+    assert!(content.contains(super::PYTHON_PRELUDE));
 }
 
 #[test]

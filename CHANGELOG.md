@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `run_code` 脚本免写标准库 import：`os`、`sys`、`re`、`json`、`subprocess`、`time`、`pathlib.Path` 自动可用；工具描述同步精简。
+
 ## [0.13.32] - 2026-12-24
 
 ### Added

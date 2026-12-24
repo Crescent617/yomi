@@ -140,6 +140,19 @@ sdk 形态（`crates/kernel/sdk/`）：
   JSON，任何语言可用），通道死后一次性降级 subprocess（契约一致，
   实测 3 连发 14ms vs 39ms）；`tools.map` 恒走多进程并发——通道是
   顺序一问一答，并发只能来自进程并行。`YOMI_TOOL_SERVE=off` 禁用。
+- snippet 头部预导入（2026-12-24）：`json/os/re/subprocess/sys/time/
+  pathlib.Path` 由 kernel 拼进临时文件——免模型每次重写、免忘
+  import；只影响 snippet，不泄漏其它 python 子进程；源码自带
+  `from __future__` 时自动让位（语法要求最前）。
+- 真实 case 评测（2026-12-24，隔离 daemon + 生产 daemon 各一轮）：
+  模型对 CLI 可达的任务**默认选 shell**——包括自己 `yomi cron
+  --help` 探索出 CLI 后用 bash 循环删 94 条 cron（28 调用 0 次
+  run_code）；shell 单管道能解决的聚合任务（git log | sort | uniq）
+  直调与编排无差。run_code 被自然选中的场景是 **python 表达力胜
+  bash 的结构化处理**（55 个 md 提取标题：1 次 run_code 一轮搞定）。
+  结论：PTC 的真实差异面 = 结构化信封数据流（免解析表格输出）+
+  registry 独占工具（MCP/ext，本机暂无）+ 复杂数据处理，不是「批量」
+  本身——shell 批量已经很能打。
 
 ### 已论证不做（重提时直接引用）
 

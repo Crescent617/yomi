@@ -34,9 +34,9 @@ static DESC: LazyLock<String> = LazyLock::new(|| {
     format!(
         concat!(
             "Run Python source with the session's registry tools pre-injected as tools.<name>(**kwargs) — no import needed (`from yomi import tools` also works). ",
-            "Use for batch orchestration that would need many tool calls: loops over files, multi-hop data flows, filtering large outputs. For one or two quick calls, call the tools directly instead — wrapping tiny tasks in a script costs more than it saves.\n\n",
-            "Each call returns the tool's parsed JSON output, or its raw text when the output is not JSON; invalid args raise with the tool's input_schema. Wide independent fan-out: tools.map(tools.<name>, [kwargs, ...], concurrency=4). The agent tool is blocked. ",
-            "Runs on the system python (python3 on unix, python on Windows; source goes to a temp snippet file with the yomi sdk injected via PYTHONPATH). sync/background/timeout semantics are identical to the shell tool and the trust level is the same as shell — no sandbox. Full reference: `yomi doc code-mode`.",
+            "Use for loops over files, multi-hop data flows, or filtering large tool outputs; for one or two calls, call the tools directly instead. ",
+            "Each call returns the tool's parsed JSON output, or its raw text when not JSON; invalid args raise with the tool's input_schema. Wide independent fan-out: tools.map(tools.<name>, [kwargs, ...], concurrency=4). ",
+            "The agent tool is blocked. Same trust level as shell — no sandbox. Details: `yomi doc code-mode`. ",
             "{}",
         ),
         crate::tools::ASYNC_LAUNCH_GUIDE,
