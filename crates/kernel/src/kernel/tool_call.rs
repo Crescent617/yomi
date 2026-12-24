@@ -176,6 +176,7 @@ impl crate::kernel::Kernel {
         ctx.cancel_token = Some(cancel);
         ctx.message_id = message_id.clone();
         ctx.max_tool_output_length = RAW_OUTPUT_BUDGET;
+        ctx.for_script = true;
         ctx.tool_search_context = Some(Arc::new(ToolSearchContext {
             registry: session_tools.registry.clone(),
             unlocked: BTreeSet::new(),

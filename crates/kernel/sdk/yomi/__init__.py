@@ -200,7 +200,9 @@ def _call_subprocess(tool: str, kwargs: dict, yomi: str | None = None) -> Any:
             tool,
             "error",
             f"yomi tool call exited {proc.returncode} without a JSON envelope: "
-            f"stdout={proc.stdout.strip()[:300]!r} stderr={proc.stderr.strip()[:300]!r}",
+            f"stdout={proc.stdout.strip()[:300]!r} stderr={proc.stderr.strip()[:300]!r}"
+            " — this is an infrastructure failure, not a tool rejection; "
+            "retrying with the same arguments is safe",
         ) from None
     return _unwrap(tool, envelope)
 
@@ -222,7 +224,23 @@ def _unwrap(tool: str, envelope: dict) -> Any:
         # output_json 为 null = 输出不是 JSON 或已截断：回退 output_text。
         # 绝不把 null 当合法业务值（静默全 0 类错误的根因防线）。
         if envelope.get("output_json") is not None:
-            return envelope["output_json"]
+            payload = envelope["output_json"]
+            # 业务负载自带 truncated 标记（glob 的 script 契约）时，
+            # 截断子集对程序同样是数据损坏，与信封层同一原则。只认
+            # glob：MCP/ext 工具可能把 truncated 当普通业务字段。
+            if (
+                tool == "glob"
+                and isinstance(payload, dict)
+                and payload.get("truncated") is True
+            ):
+                raise ToolError(
+                    tool,
+                    "error",
+                    "tool returned truncated=true: the payload is an "
+                    "incomplete subset — narrow the call (limit/path/pattern) "
+                    "and retry",
+                )
+            return payload
         return envelope.get("output_text", "")
     kind = envelope.get("error_kind") or "error"
     detail = envelope.get("error") or "unknown failure"

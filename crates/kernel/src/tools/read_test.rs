@@ -455,3 +455,74 @@ async fn test_read_corrupt_gif_strict_unsupported() {
     assert!(result.is_error);
     assert!(result.error_text().contains("Unsupported image"));
 }
+
+#[tokio::test]
+async fn test_read_preserves_trailing_newline_on_full_read() {
+    let temp_dir = TempDir::new().unwrap();
+    let base_path = temp_dir.path();
+
+    // 原文以 \n 结尾：整读必须原样带回（bytes 级一致，cat 口径）
+    tokio::fs::write(base_path.join("nl.txt"), "line1\nline2\n")
+        .await
+        .unwrap();
+    // 原文无尾换行：不得凭空补
+    tokio::fs::write(base_path.join("no_nl.txt"), "line1\nline2")
+        .await
+        .unwrap();
+
+    let tool = ReadTool::new();
+
+    let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
+    let result = tool
+        .exec(serde_json::json!({"path": "nl.txt"}), ctx)
+        .await
+        .unwrap();
+    assert_eq!(result.text_content(), "line1\nline2\n");
+
+    let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
+    let result = tool
+        .exec(serde_json::json!({"path": "no_nl.txt"}), ctx)
+        .await
+        .unwrap();
+    assert_eq!(result.text_content(), "line1\nline2");
+}
+
+#[tokio::test]
+async fn test_read_partial_range_does_not_gain_trailing_newline() {
+    let temp_dir = TempDir::new().unwrap();
+    let base_path = temp_dir.path();
+
+    tokio::fs::write(base_path.join("test.txt"), "line1\nline2\nline3\n")
+        .await
+        .unwrap();
+
+    let tool = ReadTool::new();
+    let args = serde_json::json!({"path": "test.txt", "limit": 2});
+
+    let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
+    let result = tool.exec(args, ctx).await.unwrap();
+
+    // 只读到第 2 行（未到文件尾）：注记前的正文不该把文件尾的 \n 补进来
+    let text = result.text_content();
+    let body = text.split("\n\n[Stopped at line").next().unwrap();
+    assert_eq!(body, "line1\nline2");
+}
+
+#[tokio::test]
+async fn test_read_limit_landing_on_last_line_keeps_trailing_newline() {
+    let temp_dir = TempDir::new().unwrap();
+    let base_path = temp_dir.path();
+
+    tokio::fs::write(base_path.join("test.txt"), "line1\nline2\nline3\n")
+        .await
+        .unwrap();
+
+    let tool = ReadTool::new();
+    // limit 恰好读到文件尾：与整读同等待遇，补回文件尾换行
+    let args = serde_json::json!({"path": "test.txt", "limit": 3});
+
+    let ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
+    let result = tool.exec(args, ctx).await.unwrap();
+
+    assert_eq!(result.text_content(), "line1\nline2\nline3\n");
+}

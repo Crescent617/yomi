@@ -1397,3 +1397,51 @@ async fn skip_fields_serialization_matches_list_and_get_contract() {
     );
     assert!(get_v["last_skipped_at"].is_string());
 }
+
+#[tokio::test]
+async fn list_script_path_auto_pages_beyond_single_page() {
+    let f = fixture(false, false).await;
+    // 直接灌 205 条：超过 store.list 单页 200 的上限，验证脚本路径
+    // 自动翻页拉全，不再默认 50 条静默错子集。
+    for i in 0..205 {
+        let job = crate::cron::CronJob {
+            last_skipped_at: None,
+            last_skip_reason: None,
+            id: CronJobId::new(),
+            name: format!("bulk-{i:03}"),
+            schedule: "0 9 * * *".to_string(),
+            action: CronAction::Shell {
+                command: "true".to_string(),
+                working_dir: None,
+            },
+            status: CronJobStatus::Active,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            next_run_at: None,
+            last_run_at: None,
+            run_count: 0,
+            max_runs: 0,
+            expires_at: crate::cron::NEVER_EXPIRES,
+            last_error: None,
+            precheck: None,
+        };
+        f.cron_store.create(&job).await.unwrap();
+    }
+
+    // 展示路径：默认 limit 50 的分页契约不变
+    let out = exec(&f.tool, json!({"action": "list"})).await.unwrap();
+    let jobs: Value = serde_json::from_str(&output_text(&out)).unwrap();
+    assert_eq!(jobs.as_array().unwrap().len(), 50);
+
+    // 脚本路径：一次拉全 205 条
+    let mut ctx = ctx();
+    ctx.for_script = true;
+    let out = f.tool.exec(json!({"action": "list"}), ctx).await.unwrap();
+    let jobs: Value = serde_json::from_str(&output_text(&out)).unwrap();
+    let arr = jobs.as_array().unwrap();
+    assert_eq!(arr.len(), 205);
+    let mut names: Vec<&str> = arr.iter().map(|j| j["name"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), 205, "no duplicates across auto-pages");
+}

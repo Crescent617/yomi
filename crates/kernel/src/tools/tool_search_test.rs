@@ -590,3 +590,26 @@ fn build_session_tools_main_and_btw_parity() {
     let gate1 = gate_declared_names(&s1.policy, &s1.registry, &msgs);
     assert_eq!(gate1, names1.iter().map(|s| (*s).to_string()).collect());
 }
+
+#[tokio::test]
+async fn search_script_path_is_honest_and_meta_free() {
+    let mut reg = ToolRegistry::new();
+    reg.register(FakeMcpTool {
+        name: "mcp__mock__echo_text",
+        desc: "Echo text back to the caller\nsecond line",
+        exposure: ToolExposure::Deferred,
+    });
+    let policy = ToolExposurePolicy::new(Vec::new(), Vec::new());
+    let tool = ToolSearchTool::new(policy);
+
+    let mut c = ts_ctx(&reg, &[]);
+    c.for_script = true;
+    let out = tool.exec(json!({"query": "echo"}), c).await.unwrap();
+    assert!(out.success(), "{}", out.text_content());
+    // 脚本路径：无激活承诺、无 _meta（嵌套调用每次独立上下文，激活本就不生效）
+    assert_eq!(
+        out.text_content(),
+        "Top 1 match (call any of these directly by name in your script — no activation needed):\n- mcp__mock__echo_text: Echo text back to the caller"
+    );
+    assert!(out.metadata.is_none());
+}

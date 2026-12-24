@@ -160,6 +160,19 @@ sdk 形态（`crates/kernel/sdk/`）：
   结论：PTC 的真实差异面 = 结构化信封数据流（免解析表格输出）+
   registry 独占工具（MCP/ext，本机暂无）+ 复杂数据处理，不是「批量」
   本身——shell 批量已经很能打。
+- A 组真实翻车反馈与修复（2026-12-24，PTC 跑分 session）：脚本路径
+  （`ctx.for_script`，嵌套调用置位）与展示路径的输出契约分离——
+  展示文本给模型看（相对路径、"Found N files" 头、分页提示），脚本
+  要的是结构化数据。具体：glob script 路径返回 `{"files": [绝对路径],
+  "total", "truncated"}` dict，limit=0=不限（硬顶 100k），带 +1 探针
+  修掉「恰好等于上限误报截断」；cron list script 路径自动翻页拉全
+  （205 条实测）；tool_search script 路径无 _meta、文案诚实（嵌套每次
+  独立上下文，激活本就不生效）；sdk 对 `truncated: true` 的 dict
+  负载按数据损坏原则 raise。配套：read 整读补回文件尾换行
+  （lines/join 重构丢了，bytes 级一致）；sitecustomize 并列注入
+  `builtins.ToolError`（except 零 import）；infra 失败（无 JSON 信封）
+  明示「同参数重试安全」。审计过同类面：task 系列不在 registry
+  （wire 层）无同病；grep limit=0 已是不限语义。
 
 ### 已论证不做（重提时直接引用）
 

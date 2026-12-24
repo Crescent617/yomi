@@ -136,7 +136,16 @@ impl ReadTool {
         }
 
         let end = limit.map_or(total_lines, |l| start + l).min(total_lines);
-        let text = lines[start..end].join("\n");
+        let mut text = lines[start..end].join("\n");
+
+        // lines()/join("\n") reconstruction drops the file's trailing
+        // newline; restore it when the read reaches the last line so a
+        // full read matches `cat` byte-for-byte for LF files (checksum
+        // comparisons and heredocs depend on it; CRLF loses \r either
+        // way — pre-existing lines() behavior).
+        if end == total_lines && content.ends_with('\n') {
+            text.push('\n');
+        }
 
         let output = if line_numbers {
             add_line_numbers(&text, offset)

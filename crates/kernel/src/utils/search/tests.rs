@@ -285,6 +285,7 @@ async fn test_websearch_tool_live() {
         turn: None,
         turn_origin: None,
         max_tool_output_length: 40_000,
+        for_script: false,
         tool_search_context: None,
     };
 

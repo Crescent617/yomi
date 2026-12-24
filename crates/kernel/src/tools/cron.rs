@@ -83,7 +83,7 @@ impl CronTool {
         }
     }
 
-    async fn handle_list(&self, args: &Value) -> Result<ToolOutput> {
+    async fn handle_list(&self, args: &Value, ctx: &ToolExecCtx<'_>) -> Result<ToolOutput> {
         let status = match args["status"].as_str() {
             Some(s) => Some(
                 s.parse::<CronJobStatus>()
@@ -91,14 +91,39 @@ impl CronTool {
             ),
             None => None,
         };
-        let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
-        let offset = args["offset"].as_u64().unwrap_or(0) as usize;
 
-        let jobs = self
-            .store
-            .list(status, limit, offset)
-            .await
-            .map_err(|e| KernelError::tool(format!("failed to list cron jobs: {e}")))?;
+        let jobs = if ctx.for_script {
+            // Script path: page until a short page (or the safety ceiling) so a
+            // script never sees a silent subset — the failure mode behind the
+            // "default 50, no has_more" trap.
+            const PAGE: usize = 200;
+            const MAX_JOBS: usize = 100_000;
+            let mut all = Vec::new();
+            let mut offset = 0usize;
+            loop {
+                let page = self
+                    .store
+                    .list(status, PAGE, offset)
+                    .await
+                    .map_err(|e| KernelError::tool(format!("failed to list cron jobs: {e}")))?;
+                let short = page.len() < PAGE;
+                all.extend(page);
+                if short || all.len() >= MAX_JOBS {
+                    break;
+                }
+                offset += PAGE;
+            }
+            all
+        } else {
+            // Display path keeps explicit pagination (desc documents
+            // limit/offset paging).
+            let limit = args["limit"].as_u64().unwrap_or(50).clamp(1, 200) as usize;
+            let offset = args["offset"].as_u64().unwrap_or(0) as usize;
+            self.store
+                .list(status, limit, offset)
+                .await
+                .map_err(|e| KernelError::tool(format!("failed to list cron jobs: {e}")))?
+        };
         let out: Vec<Value> = jobs.iter().map(job_summary).collect();
         Ok(ToolOutput::text(serde_json::to_string(&out)?))
     }
@@ -521,7 +546,7 @@ impl Tool for CronTool {
 
     fn desc(&self) -> &'static str {
         r"Manage cron jobs: scheduled jobs that send a message to a session (waking its agent) or run a shell command.
-Actions: list (summaries, page via limit/offset until short), get (full detail by id or name), create, update, delete, trigger (run once now; bypasses precheck).
+Actions: list (summaries; display path pages via limit/offset, nested script calls auto-pull every page), get (full detail by id or name), create, update, delete, trigger (run once now; bypasses precheck).
 Schedule: local timezone, 5 fields ('0 9 * * 1-5'), 6 with leading seconds, 7 with seconds and year; day-of-week 0/7=Sun..6=Sat, mon/tue/... accepted.
 Job names are unique: create with an existing name returns that job unchanged (created=false); use update to modify it.
 update: status accepts only active/paused; other settings update directly; pass null to clear max_runs/expires_at/precheck. Resuming recomputes next_run_at from now (no catch-up for paused period).
@@ -551,11 +576,11 @@ Edge semantics — missed one-shot runs, async receipt bookkeeping, the 45-day r
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "For list: page size (default 50)"
+                    "description": "For list: page size (default 50); ignored on the nested-script path (auto-pages the full set)"
                 },
                 "offset": {
                     "type": "integer",
-                    "description": "For list: jobs to skip (default 0)"
+                    "description": "For list: jobs to skip (default 0); ignored on the nested-script path"
                 },
                 "name": {
                     "type": "string",
@@ -608,7 +633,7 @@ Edge semantics — missed one-shot runs, async receipt bookkeeping, the 45-day r
             .ok_or_else(|| KernelError::tool("action is required"))?;
 
         match action {
-            "list" => self.handle_list(&args).await,
+            "list" => self.handle_list(&args, &ctx).await,
             "get" => self.handle_get(&args).await,
             "create" => self.handle_create(&args, &ctx).await,
             "update" => self.handle_update(&args, &ctx).await,

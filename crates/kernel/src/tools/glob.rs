@@ -7,7 +7,12 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 pub const GLOB_TOOL_NAME: &str = "glob";
+/// Default/display cap on returned matches.
 pub const MAX_RESULTS: usize = 100;
+/// Script-path hard cap on returned matches. The walk collects matches
+/// before this cap applies, so this bounds the returned list (and its
+/// sort), not walk memory — "unlimited" stays finite, not free.
+pub const MAX_RESULTS_SCRIPT: usize = 100_000;
 
 pub struct GlobTool;
 
@@ -127,7 +132,7 @@ impl Tool for GlobTool {
     }
 
     fn desc(&self) -> &'static str {
-        "Find files matching a glob pattern. Supports patterns like '**/*.rs' or 'src/**/*.ts'. Respects .gitignore files by default. Returns a newline-separated string of matching file paths."
+        "Find files matching a glob pattern (e.g. '**/*.rs', 'src/**/*.ts'). Respects .gitignore by default. Default output: newline-separated paths relative to cwd under a 'Found N files' header, with a truncation note when applicable. limit caps results (0 = unlimited, hard cap 100000). Nested `yomi tool call` instead returns JSON {\"files\": [absolute paths], \"total\": N, \"truncated\": bool}, unlimited by default."
     }
 
     fn schema(&self) -> Value {
@@ -149,6 +154,10 @@ impl Tool for GlobTool {
                 "include_hidden": {
                     "type": "boolean",
                     "description": "Whether to include hidden files (starting with .). Default: true"
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max results to return (default 100). 0 = unlimited"
                 }
             },
             "required": ["pattern"]
@@ -197,8 +206,24 @@ impl Tool for GlobTool {
             search_dir.display()
         );
 
+        let limit_arg = args["limit"].as_u64().map(|n| n as usize);
+
+        // Fetch one extra so `truncated` means "more exist", not "hit the cap
+        // exactly" — a false positive when matches == cap is a silent lie to
+        // the caller either way.
+        let (cap, extra) = match (ctx.for_script, limit_arg) {
+            // Script path: limit=0/absent → unlimited (hard cap), absolute paths.
+            (true, Some(0)) | (true, None) => (MAX_RESULTS_SCRIPT, 1),
+            (true, Some(n)) => (n.min(MAX_RESULTS_SCRIPT), 1),
+            // Display path: preserve the historical 100 default.
+            (false, None) => (MAX_RESULTS, 1),
+            (false, Some(0)) => (MAX_RESULTS_SCRIPT, 1),
+            (false, Some(n)) => (n.max(1), 1),
+        };
+        let fetch = cap.saturating_add(extra);
+
         // Search files using ignore crate
-        let files = tokio::select! {
+        let mut files = tokio::select! {
             biased;
             () = ctx.cancelled() => return Err(KernelError::cancelled("glob cancelled")),
             res = self.search_files(
@@ -206,13 +231,31 @@ impl Tool for GlobTool {
                 pattern.to_string(),
                 include_ignored,
                 include_hidden,
-                MAX_RESULTS,
+                fetch,
                 ctx.cancel_token.clone(),
             ) => res?,
         };
 
-        let truncated = files.len() >= MAX_RESULTS;
+        let truncated = files.len() > cap;
+        if truncated {
+            files.truncate(cap);
+        }
         let total_files = files.len();
+
+        if ctx.for_script {
+            let files: Vec<String> = files
+                .into_iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            return Ok(ToolOutput::text(
+                serde_json::json!({
+                    "files": files,
+                    "total": total_files,
+                    "truncated": truncated,
+                })
+                .to_string(),
+            ));
+        }
 
         // Convert to relative paths
         let filenames: Vec<String> = files

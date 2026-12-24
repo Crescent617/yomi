@@ -242,3 +242,155 @@ async fn test_glob_tool_cancelled() {
         .expect_err("cancelled glob must error");
     assert!(err.is_cancelled(), "unexpected error: {err}");
 }
+
+#[tokio::test]
+async fn test_glob_script_path_returns_structured_json() {
+    let temp_dir = TempDir::new().unwrap();
+    let base_path = temp_dir.path();
+
+    for name in ["a.rs", "b.rs"] {
+        let mut f = std::fs::File::create(base_path.join(name)).unwrap();
+        writeln!(f, "content").unwrap();
+    }
+
+    let ctx = {
+        let mut ctx = ToolExecCtx::new("test_tool_call", base_path, "test-session");
+        ctx.for_script = true;
+        ctx
+    };
+    let result = GlobTool::new()
+        .exec(serde_json::json!({"pattern": "*.rs"}), ctx)
+        .await
+        .unwrap();
+    assert!(result.success());
+    let payload: Value = serde_json::from_str(&result.text_content()).unwrap();
+    assert_eq!(payload["total"], 2);
+    assert_eq!(payload["truncated"], false);
+    // 脚本路径给绝对路径，且不带展示层的 "Found N files" 头
+    let files = payload["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    for f in files {
+        let p = std::path::Path::new(f.as_str().unwrap());
+        assert!(p.is_absolute(), "script path must be absolute: {p:?}");
+    }
+    assert!(!result.text_content().contains("Found "));
+}
+
+#[tokio::test]
+async fn test_glob_script_path_limit_and_truncated_flag() {
+    let temp_dir = TempDir::new().unwrap();
+    let base_path = temp_dir.path();
+
+    // 3 个匹配文件，limit=2 → truncated=true 且恰好返回 2 个
+    for name in ["a.rs", "b.rs", "c.rs"] {
+        std::fs::File::create(base_path.join(name)).unwrap();
+    }
+
+    let run = |extra: Value| {
+        let base = base_path.to_path_buf();
+        async move {
+            let mut ctx = ToolExecCtx::new("test_tool_call", base, "test-session");
+            ctx.for_script = true;
+            let mut args = serde_json::json!({"pattern": "*.rs"});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            GlobTool::new().exec(args, ctx).await.unwrap()
+        }
+    };
+
+    let result = run(serde_json::json!({"limit": 2})).await;
+    let payload: Value = serde_json::from_str(&result.text_content()).unwrap();
+    assert_eq!(payload["total"], 2);
+    assert_eq!(payload["truncated"], true);
+
+    // limit=0 = 不限：全部返回且不谎报截断
+    let result = run(serde_json::json!({"limit": 0})).await;
+    let payload: Value = serde_json::from_str(&result.text_content()).unwrap();
+    assert_eq!(payload["total"], 3);
+    assert_eq!(payload["truncated"], false);
+
+    // limit 恰好等于匹配数：不得误报截断（+1 探针的用途）
+    let result = run(serde_json::json!({"limit": 3})).await;
+    let payload: Value = serde_json::from_str(&result.text_content()).unwrap();
+    assert_eq!(payload["total"], 3);
+    assert_eq!(payload["truncated"], false);
+}
+
+#[tokio::test]
+async fn test_glob_display_limit_zero_is_unlimited() {
+    let temp_dir = TempDir::new().unwrap();
+    let base_path = temp_dir.path();
+
+    // 默认展示上限 100；造 105 个文件验证 limit=0 突破默认且 truncated 准确
+    for i in 0..105 {
+        std::fs::File::create(base_path.join(format!("f{i:03}.rs"))).unwrap();
+    }
+
+    let run = |extra: Value| {
+        let base = base_path.to_path_buf();
+        async move {
+            let mut args = serde_json::json!({"pattern": "*.rs"});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            GlobTool::new()
+                .exec(
+                    args,
+                    ToolExecCtx::new("test_tool_call", base, "test-session"),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // 默认：截到 100，截断注记出现
+    let result = run(serde_json::json!({})).await;
+    let text = result.text_content();
+    assert!(text.contains("Results are truncated"), "{text}");
+
+    // limit=0：全量 105 个，无截断注记
+    let result = run(serde_json::json!({"limit": 0})).await;
+    let text = result.text_content();
+    assert!(!text.contains("truncated"), "{text}");
+    assert!(text.contains("f104.rs"), "{text}");
+}
+
+#[tokio::test]
+async fn test_glob_display_explicit_limit() {
+    let temp_dir = TempDir::new().unwrap();
+    let base_path = temp_dir.path();
+
+    for i in 0..3 {
+        std::fs::File::create(base_path.join(format!("f{i}.rs"))).unwrap();
+    }
+
+    let run = |extra: Value| {
+        let base = base_path.to_path_buf();
+        async move {
+            let mut args = serde_json::json!({"pattern": "*.rs"});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            GlobTool::new()
+                .exec(
+                    args,
+                    ToolExecCtx::new("test_tool_call", base, "test-session"),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    // 展示路径显式 limit：生效且少于匹配数时带截断注记
+    let result = run(serde_json::json!({"limit": 2})).await;
+    let text = result.text_content();
+    assert!(text.contains("Results are truncated"), "{text}");
+    assert!(!text.contains("f2.rs"), "{text}");
+
+    // 展示路径 limit 恰好等于匹配数：不误报截断
+    let result = run(serde_json::json!({"limit": 3})).await;
+    let text = result.text_content();
+    assert!(!text.contains("truncated"), "{text}");
+    assert!(text.contains("f2.rs"), "{text}");
+}

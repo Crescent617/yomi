@@ -133,6 +133,57 @@ else
   bad "tools.help" "$(echo "$out" | head -c 300)"
 fi
 
+# 本轮 fix 批次的脚本契约（嵌套调用 for_script 路径）：
+# - glob 返回结构化 dict（files/total/truncated），绝对路径，无展示层头部
+# - read 整读保留文件尾换行（bytes 级一致）
+# - ToolError 是裸全局名（sitecustomize 注入），except 零 import
+# - glob truncated=true 按数据损坏 raise；infra 失败明示同参数重试安全
+cat > "$E2E/script_contract.py" << 'PY'
+import os, tempfile, pathlib
+
+# infra 失败（CLI 无 JSON 信封）：明示「同参数重试安全」，不误读为参数错。
+# 关掉 serve 通道 + 指到必然失败的二进制，确保走 subprocess 降级路径。
+os.environ["YOMI_TOOL_SERVE"] = "off"
+os.environ["YOMI_EXE"] = "/usr/bin/false"
+try:
+    tools.cron(action="list")
+    raise SystemExit("expected ToolError for infra failure")
+except ToolError as e:
+    assert "retrying with the same arguments is safe" in str(e), e
+os.environ.pop("YOMI_EXE")
+os.environ.pop("YOMI_TOOL_SERVE")
+
+d = tempfile.mkdtemp()
+pathlib.Path(d, "a.txt").write_text("x\n")
+pathlib.Path(d, "b.txt").write_text("y\n")
+r = tools.glob(pattern="*.txt", path=d)
+assert isinstance(r, dict), f"glob script output must be a dict: {r!r}"
+assert r["total"] == 2 and r["truncated"] is False, r
+assert all(os.path.isabs(p) for p in r["files"]), r["files"]
+assert not any("Found " in p for p in r["files"])
+# truncated=true = 不完整子集：按数据损坏 raise，不许静默进汇总
+try:
+    tools.glob(pattern="*.txt", path=d, limit=1)
+    raise SystemExit("expected ToolError for truncated glob")
+except ToolError as e:
+    assert "truncated" in str(e), e
+c = tools.read(path=os.path.join(d, "a.txt"))
+assert c == "x\n", repr(c)
+try:
+    tools.cron(action=42)
+    raise SystemExit("expected ToolError")
+except ToolError:
+    pass
+print("script contract e2e ok")
+PY
+src_json=$(python3 -c 'import json,sys;print(json.dumps(open(sys.argv[1]).read()))' "$E2E/script_contract.py")
+out=$(YOMI_SESSION_ID=$SID "$YOMI" tool call run_code "{\"source\": $src_json, \"timeout\": 120}" --format json 2>&1)
+if echo "$out" | grep -q "script contract e2e ok"; then
+  ok "for_script 契约（glob 结构化/read 尾换行/ToolError 裸名）"
+else
+  bad "for_script 契约" "$(echo "$out" | head -c 300)"
+fi
+
 prompt='用 shell 工具（command 参数）执行，不要直接调用其他工具：运行 `yomi tool call cron "{\"action\":\"list\"}" --format json`，告诉我 exit code 和输出第一行。'
 result=$(cd "$E2E" && "$YOMI" run "$prompt" 2>&1 | tail -30)
 if echo "$result" | grep -qi "exit code.*0\|exit.*0.*{"; then

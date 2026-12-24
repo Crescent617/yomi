@@ -99,6 +99,9 @@ pub struct ToolExecCtx<'a> {
     pub turn_origin: Option<crate::types::InputOrigin>,
     /// Maximum tool output length in bytes
     pub max_tool_output_length: usize,
+    /// 嵌套调用（脚本编排）路径：工具给出结构化输出/免分页的
+    /// 脚本契约，而不是给模型看的展示文本。
+    pub for_script: bool,
     /// `tool_search` per-batch context (registry snapshot + unlocked set).
     pub tool_search_context: Option<std::sync::Arc<crate::tools::tool_search::ToolSearchContext>>,
 }
@@ -119,6 +122,7 @@ impl<'a> ToolExecCtx<'a> {
             turn: None,
             turn_origin: None,
             max_tool_output_length: crate::tools::DEFAULT_MAX_TOOL_OUTPUT_LENGTH,
+            for_script: false,
             tool_search_context: None,
         }
     }

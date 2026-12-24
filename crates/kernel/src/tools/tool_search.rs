@@ -16,7 +16,7 @@ const MAX_TOOL_SEARCH_LIMIT: usize = 50;
 const FIRST_LINE_MAX_CHARS: usize = 160;
 
 /// Fixed description (never lists tools or namespaces, so it never drifts).
-pub const TOOL_SEARCH_DESCRIPTION: &str = "Search deferred tools by keyword and load matching ones for the next model request. Loaded tools cannot be called in the same batch. Tools already declared upfront do not need searching.";
+pub const TOOL_SEARCH_DESCRIPTION: &str = "Search deferred tools by keyword and load matching ones for the next model request. Loaded tools cannot be called in the same batch. Tools already declared upfront do not need searching. Nested script calls: matches are called directly by name; activation does not apply.";
 
 /// Assembled per-session tool registry, exposure policy and static namespace index.
 pub struct SessionToolSet {
@@ -243,6 +243,24 @@ impl Tool for ToolSearchTool {
         }
 
         let ranked = rank_documents(query, &all_docs, all_docs.len());
+        // Script path (nested `yomi tool call`): every nested call gets a fresh
+        // context with an empty unlocked set, and the script registry already
+        // contains every deferred tool — "activation" never takes effect here.
+        // Return the ranked matches with honest wording and no _meta hint.
+        if ctx.for_script {
+            let names: Vec<String> = ranked.into_iter().take(limit).collect();
+            if names.is_empty() {
+                return Ok(ToolOutput::text("No matching tools found."));
+            }
+            let lines = Self::summary_lines(&ts_ctx.registry, &names);
+            return Ok(ToolOutput::text(format!(
+                "Top {} match{} (call any of these directly by name in your script — no activation needed):\n{}",
+                names.len(),
+                if names.len() == 1 { "" } else { "es" },
+                lines.join("\n")
+            )));
+        }
+
         let (loaded, unloaded): (Vec<String>, Vec<String>) = ranked
             .into_iter()
             .partition(|name| ts_ctx.unlocked.contains(name));

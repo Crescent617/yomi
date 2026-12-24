@@ -22,8 +22,11 @@ if os.environ.get("YOMI_SESSION_ID"):
     try:
         import builtins
 
+        from yomi import ToolError
         from yomi import tools as _tools
 
         builtins.tools = _tools
+        # 与 tools 并列注入：脚本里 `except ToolError` 零 import 直用。
+        builtins.ToolError = ToolError
     except Exception:
         pass
