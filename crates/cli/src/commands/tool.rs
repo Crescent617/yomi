@@ -1,6 +1,5 @@
 //! `yomi tool call` / `yomi tool serve` — 代表 session 在 Agent 循环外
-//! 执行工具调用，code mode 的编排面（见 `docs/design/code-mode.md`
-//! 最小集）。
+//! 执行工具调用（脚本编排面，参考 `yomi doc tool-call`）。
 //!
 //! Session 绑定 fail-closed：`--session` 或 `$YOMI_SESSION_ID` 必须
 //! 其一存在（后者由 shell 工具注入，嵌套调用零配置）。嵌套调用完全
@@ -11,17 +10,11 @@
 //! - `text`（默认）：stdout 原样吐工具输出，exit code 表成败
 //!   （0 ok / 1 工具错误 / 2 权限拒绝 / 3 输出截断 / 4 调用不成立），
 //!   失败原因走 stderr——Unix CLI 惯例，管道友好；
-//! - `json`：完整信封（字段契约见 docs/design/code-mode.md「信封
-//!   契约」）；截断时 `output_json` 为 null（半截 JSON 是静默数据损坏）。
+//! - `json`：完整信封（字段契约见 `yomi doc tool-call`）；截断时
+//!   `output_json` 为 null（半截 JSON 是静默数据损坏）。
 //!
-//! `serve`：常驻模式，给编排 sdk 的透明加速通道用——stdin 逐行
-//! JSON 请求（`{"name","arguments"}`）、stdout 逐行 JSON 信封，整条
-//! 脚本复用一次进程与 wire 连接（顺序执行，逐请求握手由连接复用
-//! 省掉）。EOF 即退出。协议即行 JSON：任何语言拿 subprocess + 管道
-//! 都能用，不只 python sdk。
-//!
-//! 内层截断预算 1 MiB（程序可见，超出保留首尾 + 全文落盘），比模型
-//! 直调工具的预算宽——对程序截断是数据损坏，对模型只是省 context。
+//! - 内层截断预算 1 MiB（程序可见，超出保留首尾 + 全文落盘），比模型
+//!   直调工具的预算宽——对程序截断是数据损坏，对模型只是省 context。
 
 use anyhow::Result;
 use clap::{Args, Subcommand, ValueEnum};
@@ -32,11 +25,11 @@ use kernel::wire::ReqMethod;
 pub enum ToolArgs {
     /// 代表 session 执行单次工具调用
     Call(CallArgs),
-    /// 查询工具的输入 schema 与描述（编排脚本写主逻辑前查返回
-    /// 形状；sdk 对应 tools.help(name)）
+    /// 查询工具的输入 schema 与描述（脚本写主逻辑前查返回
+    /// 形状）
     Describe(DescribeArgs),
     /// 常驻模式：stdin 逐行 {"name","arguments"} 请求，stdout 逐行
-    /// JSON 信封（编排 sdk 的连接复用通道，见模块头注释）
+    /// JSON 信封（脚本复用单进程与连接，行 JSON 协议任何语言可用）
     Serve(ServeArgs),
 }
 

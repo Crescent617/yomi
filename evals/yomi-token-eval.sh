@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# token 效率三臂 eval：同一批任务、同模型、三策略（直调逐轮 / shell 裸编排 / python sdk）
+# token 效率两臂 eval：同一批任务、同模型、两策略（直调逐轮 / shell 裸编排）
 # 正确性不对脚本断言：各臂答案对 GROUND_TRUTH 人工核验（token 数是主指标）。
 set -uo pipefail
 ROOT="$HOME/repos/yomi"
@@ -15,8 +15,6 @@ awk '/^\[\[channels\]\]/ { skip=1; next }
      skip && /^\[/ && $0 !~ /^\[channels[.\]]/ { skip=0 }
      !skip { print }' "$REAL_CONFIG" > "$E2E/config.toml"
 export YOMI_DATA_DIR="$DATA" YOMI_CONFIG="$E2E/config.toml" YOMI_SOCKET="unix://$SOCK"
-# code mode 是显式信任开关（不受 features.all 覆盖），eval 显式打开
-export YOMI_ENABLE_RUN_CODE=true
 DB="$DATA/yomi.db"
 WD="$E2E/work"; mkdir -p "$WD"
 
@@ -52,7 +50,5 @@ COMMON='工作目录里有 data_01.txt 到 data_20.txt 共 20 个文件，每个
 run_arm "A_direct" "$COMMON 要求：逐个用 read 工具读取每个文件（一次一个文件，不要用 shell、不要写脚本）。"
 
 run_arm "B_shell"  "$COMMON 要求：写一个 bash 脚本用 shell 工具（default 模式）执行——脚本里在循环中用 yomi tool call read '{\"path\":...}' --format json 逐文件读取（session 已注入），python3 或 jq 解析汇总。"
-
-run_arm "C_python" "$COMMON 要求：用 run_code 工具——from yomi import tools，循环 tools.read(path=...) 逐文件读取并汇总，print 结果。"
 
 echo "E2E dir: $E2E"

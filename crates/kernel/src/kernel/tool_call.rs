@@ -1,5 +1,5 @@
 //! `yomi tool call` 的 daemon 侧执行器：代表 live session 在 **Agent
-//! 循环外**执行单次工具调用（`docs/design/code-mode.md` 最小集）。
+//! 循环外**执行单次工具调用。
 //!
 //! 为什么不在 Agent 循环里执行：嵌套调用的典型发起方是正在跑的
 //! shell 工具脚本——Agent 的并发池正被它占着，进循环执行就是死锁。
@@ -14,7 +14,7 @@ use crate::permission::{Checker, PermissionState};
 use crate::tools::executor::{execute_single_tool, spill_tool_output, tool_outputs_dir};
 use crate::tools::helper::truncate::{truncate_keep_edges, TRUNCATION_MESSAGE};
 use crate::tools::tool_search::ToolSearchContext;
-use crate::tools::{ToolExecCtx, ToolFlags, ToolRegistry, ToolRegistryConfig};
+use crate::tools::{ToolExecCtx, ToolRegistry, ToolRegistryConfig};
 use crate::types::{KernelError, MessageId, Result, SessionId, ToolCall, ToolOutput};
 use futures::FutureExt;
 use serde::{Deserialize, Serialize};

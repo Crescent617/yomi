@@ -18,7 +18,6 @@ pub mod helper;
 pub mod post_message;
 pub mod read;
 pub mod reminder;
-pub mod run_code;
 pub mod search_rank;
 pub mod shell;
 pub mod sleep;
@@ -42,7 +41,6 @@ pub use grep::{GrepTool, GREP_TOOL_NAME};
 pub use post_message::{PostMessageTool, POST_MESSAGE_TOOL_NAME};
 pub use read::{ReadTool, READ_TOOL_NAME};
 pub use reminder::{ReminderTool, REMINDER_TOOL_NAME};
-pub use run_code::{RunCodeTool, RUN_CODE_TOOL_NAME};
 pub use shell::{ShellTool, ShellToolCtx, SHELL_TOOL_NAME};
 pub use sleep::{SleepTool, SLEEP_TOOL_NAME};
 pub use subagent::{SubagentTool, SUBAGENT_TOOL_NAME};
@@ -377,12 +375,6 @@ impl ToolRegistry {
             config.shared.data_dir.clone(),
         );
         let bash_tool = ShellTool::new().with_ctx(bash_ctx);
-        // run_code 与 shell 共享同一条执行管线（组合而非复制），
-        // 编排能力从 shell desc 拆出后的专属入口。code mode 是显式
-        // 信任开关（[features] run_code，不受 all 覆盖），关即不注册。
-        if config.flags.run_code {
-            self.register(RunCodeTool::new(bash_tool.clone()));
-        }
         self.register(bash_tool);
 
         self.register(ReadTool::new());
@@ -518,22 +510,16 @@ pub struct ToolFlags {
     pub reminder: bool,
     /// Enable cron tool for managing scheduled jobs.
     pub cron: bool,
-    /// Enable the run_code tool (code mode). Deliberately opt-in and not
-    /// covered by any "enable all" — code execution is a distinct trust
-    /// surface.
-    pub run_code: bool,
 }
 
 impl ToolFlags {
     /// 会话级工具开关的唯一收口：sub 会话不 spawn 子代理、不管 cron
     /// （conductor 的 SessionContext 与 `yomi tool call` 两处同一策略，
-    /// 曾各写一遍）。run_code 不受 sub 限制——它与 shell 同信任级，
-    /// 子代理编排是正当用途。
+    /// 曾各写一遍）。
     pub fn for_session(agent: &crate::agent::AgentConfig, sid: &crate::types::SessionId) -> Self {
         let is_sub_agent = sid.starts_with(crate::types::SUB_PREFIX);
         Self::new(agent.enable_subagent && !is_sub_agent)
             .with_cron(agent.enable_cron_tool && !is_sub_agent)
-            .with_run_code(agent.enable_run_code)
     }
 
     /// Create flags for an agent, enabling subagent and reminder by default.
@@ -542,7 +528,6 @@ impl ToolFlags {
             subagent: enable_subagent,
             reminder: false,
             cron: false,
-            run_code: false,
         }
     }
 
@@ -550,13 +535,6 @@ impl ToolFlags {
     #[must_use]
     pub const fn with_cron(mut self, enabled: bool) -> Self {
         self.cron = enabled;
-        self
-    }
-
-    /// Set the run_code tool flag (code mode).
-    #[must_use]
-    pub const fn with_run_code(mut self, enabled: bool) -> Self {
-        self.run_code = enabled;
         self
     }
 }

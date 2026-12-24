@@ -260,39 +260,6 @@ fn features_default_to_disabled() {
 }
 
 #[test]
-fn run_code_is_explicit_opt_in_and_not_covered_by_all() {
-    // `all = true` must NOT sweep run_code in: code execution is a
-    // distinct trust surface and opts in explicitly.
-    let parsed: Config = toml::from_str(
-        r"
-[features]
-all = true
-",
-    )
-    .unwrap();
-    assert!(!parsed.features.run_code_enabled());
-
-    let parsed: Config = toml::from_str(
-        r"
-[features]
-all = true
-run_code = true
-",
-    )
-    .unwrap();
-    assert!(parsed.features.run_code_enabled());
-
-    let parsed: Config = toml::from_str(
-        r"
-[features]
-run_code = false
-",
-    )
-    .unwrap();
-    assert!(!parsed.features.run_code_enabled());
-}
-
-#[test]
 fn attachments_default_on_and_explicitly_disableable() {
     // `all` does not affect attachments in either direction.
     let parsed: Config = toml::from_str(

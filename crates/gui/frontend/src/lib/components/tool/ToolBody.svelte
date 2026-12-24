@@ -5,26 +5,16 @@
   import AssetImage from "../ui/AssetImage.svelte";
   import {
     diffLines,
-    normalizeToolName,
     parseEditArgs,
     parsePostMessageArgs,
-    parseRunCodeArgs,
     parseWriteArgs,
-    runCodeLineCount,
   } from "./tool-utils";
-  import CodeBlock from "../chat/CodeBlock.svelte";
-  import TextBlock from "../chat/TextBlock.svelte";
 
   let { tool, embedded = false }: { tool: ToolCall; embedded?: boolean } =
     $props();
 
   const editArgs = $derived(parseEditArgs(tool.arguments ?? ""));
   const writeArgs = $derived(parseWriteArgs(tool.arguments ?? ""));
-  const runCodeArgs = $derived(
-    normalizeToolName(tool.tool_name) === "runcode"
-      ? parseRunCodeArgs(tool.arguments ?? "")
-      : null,
-  );
   const postMessageArgs = $derived(
     tool.tool_name.toLowerCase().replace(/[_-]/g, "") === "postmessage"
       ? parsePostMessageArgs(tool.arguments ?? "")
@@ -127,20 +117,6 @@
         class="bg-code-bg rounded px-2.5 py-2 whitespace-pre-wrap overflow-x-auto text-[11px] leading-relaxed font-mono text-foreground/80">{writeArgs.content}</pre>
     </div>
 
-    <!-- run_code tool: python source as a highlighted code block -->
-  {:else if runCodeArgs}
-    <div class="text-xs">
-      {#if !embedded}
-        <div class="mb-0.5 flex items-center justify-between gap-2 opacity-60">
-          <span class="font-medium"
-            >Python · {runCodeLineCount(runCodeArgs.source)} lines</span
-          >
-          {@render copyButton("source", runCodeArgs.source)}
-        </div>
-      {/if}
-      <CodeBlock language="python" code={runCodeArgs.source} />
-    </div>
-
     <!-- Post message tool: recipient, subject, and body -->
   {:else if postMessageArgs}
     <div class="rounded border border-info/20 bg-info/5 px-2.5 py-2 text-xs">
@@ -195,14 +171,8 @@
         <span class="font-medium opacity-60">Output:</span>
         {@render copyButton("output", tool.output)}
       </div>
-      <!-- run_code 的 stdout 常是脚本打印的 markdown（表格/列表/围栏块），
-           按 markdown 渲染；其余工具输出保持纯文本 pre -->
-      {#if runCodeArgs}
-        <TextBlock content={tool.output} isStreaming={false} />
-      {:else}
-        <pre
-          class="bg-code-bg rounded px-2 py-1 whitespace-pre-wrap overflow-x-auto">{tool.output}</pre>
-      {/if}
+      <pre
+        class="bg-code-bg rounded px-2 py-1 whitespace-pre-wrap overflow-x-auto">{tool.output}</pre>
     </div>
   {/if}
 

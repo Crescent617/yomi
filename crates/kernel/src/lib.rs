@@ -149,7 +149,6 @@ pub async fn build_agent_config(config: &Config) -> AgentConfig {
     // channel, …) only exist at session spawn, where `prompt::template`
     // renders it (including `{{name}}`).
     agent.enable_cron_tool = config.features.cron_tool_enabled();
-    agent.enable_run_code = config.features.run_code_enabled();
     agent.enable_attachments = config.features.attachments_enabled();
     agent
 }

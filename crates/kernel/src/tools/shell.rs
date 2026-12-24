@@ -185,208 +185,8 @@ impl Tool for ShellTool {
 
         tracing::debug!("Executing shell command");
 
-        let opts = SpawnOpts::default();
-        self.dispatch(
-            command.to_string(),
-            None,
-            &opts,
-            timeout_secs,
-            background,
-            &ctx,
-        )
-        .await
-    }
-}
-
-/// 子进程 spawn 选项：`build_command` 的工具调用方上下文。
-///
-/// 单一正交字段：python 模式的 sdk 注入；`Default` 即「裸 default
-/// 模式」，测试与 cron 等非工具调用路径用它。
-#[derive(Default)]
-pub(crate) struct SpawnOpts<'a> {
-    /// python 模式：sdk 包父目录（`yomi` 包的上级），前置进 PYTHONPATH。
-    pub python_sdk: Option<&'a std::path::Path>,
-}
-
-/// python 模式的平台解释器命令（`python3` 是 unix 事实标准；Windows
-/// 官方安装只保证 `python` 在 PATH）。
-#[cfg(windows)]
-const fn python_bin() -> &'static str {
-    "python"
-}
-
-/// python 模式的平台解释器命令。
-#[cfg(not(windows))]
-const fn python_bin() -> &'static str {
-    "python3"
-}
-
-/// python 模式的源码落盘：OS 临时目录 + ulid 文件名（与 run log 同
-/// 目录同风格，排查时按时间相邻）。调用方负责生命周期：同步路径
-/// 结果到手即删；后台路径交给 OS 回收。
-/// run_code snippet 头部预导入：编排脚本 90% 会写的标准库一次给到，
-/// 免模型每次重写、免忘 import 的 NameError。只进 snippet 文件——不
-/// 走 sitecustomize builtins，不泄漏到 yomi 子进程里的其它 python
-/// 程序（MCP server / hook / cron 脚本）。重复 import 无害（sys.modules）。
-const PYTHON_PRELUDE: &str =
-    "import json, os, re, subprocess, sys, time\nfrom pathlib import Path\n\n";
-
-/// run_code snippet 组装。python 要求 `from __future__ import ...` 在
-/// 一切其他语句之前（前导注释/空行/单行 docstring 允许）——模型源码
-/// 若带了，把它连同前导部分提到预导入前；认不出安全提法的（多行
-/// docstring 在前、反斜杠续行）干脆不拼 prelude：脚本少了预导入但
-/// 仍能跑，比 SyntaxError 白跑一次编排强。
-fn assemble_snippet(source: &str) -> String {
-    match hoist_future_imports(source) {
-        FutureHoist::Hoisted { head, rest } => format!("{head}\n{PYTHON_PRELUDE}{rest}"),
-        FutureHoist::NoFuture => format!("{PYTHON_PRELUDE}{source}"),
-        FutureHoist::Unsafe => source.to_string(),
-    }
-}
-
-enum FutureHoist {
-    /// future 行及其前导部分提到最前，其余源码为 rest。
-    Hoisted { head: String, rest: String },
-    /// 没有 future import，prelude 直接前置。
-    NoFuture,
-    /// 有 future import 但无法安全提取：放弃 prelude。
-    Unsafe,
-}
-
-fn hoist_future_imports(source: &str) -> FutureHoist {
-    let lines: Vec<&str> = source.lines().collect();
-    let mut i = 0;
-
-    // 前导空行/注释/单行 docstring 允许先于 future import。
-    while i < lines.len() {
-        let t = lines[i].trim();
-        if t.is_empty() || t.starts_with('#') {
-            i += 1;
-            continue;
-        }
-        let single_doc = ["\"\"\"", "'''"]
-            .iter()
-            .any(|q| t.starts_with(q) && t.len() > q.len() * 2 && t[q.len()..].contains(q));
-        if single_doc {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    // 多行 docstring 开路：提取会把它拆到 future 之后，放弃。
-    if i < lines.len() {
-        let t = lines[i].trim();
-        if t.starts_with("\"\"\"") || t.starts_with("'''") {
-            return FutureHoist::Unsafe;
-        }
-    }
-
-    // 收集连续的 future import 行（含圆括号多行形式；反斜杠续行放弃）。
-    let start = i;
-    let mut paren: i32 = 0;
-    let mut started = false;
-    while i < lines.len() {
-        let t = lines[i].trim();
-        if !started {
-            let Some(after) = t.strip_prefix("from __future__ import") else {
-                break;
-            };
-            started = true;
-            paren = after.matches('(').count() as i32 - after.matches(')').count() as i32;
-            if t.ends_with('\\') {
-                return FutureHoist::Unsafe;
-            }
-            i += 1;
-        } else {
-            // 圆括号续行。
-            paren += lines[i].matches('(').count() as i32;
-            paren -= lines[i].matches(')').count() as i32;
-            i += 1;
-        }
-        if paren <= 0 {
-            break;
-        }
-    }
-    if !started {
-        return FutureHoist::NoFuture;
-    }
-    // 用字节偏移切片而非 lines().join()：保留原始换行（含结尾）。
-    let split_at = lines[..i].iter().map(|l| l.len() + 1).sum::<usize>();
-    FutureHoist::Hoisted {
-        head: source[..split_at].trim_end_matches('\n').to_string(),
-        rest: source[split_at..].to_string(),
-    }
-}
-
-fn write_python_snippet(source: &str) -> Result<std::path::PathBuf> {
-    let path = std::env::temp_dir().join(format!("yomi_snippet_{}.py", ulid::Ulid::new()));
-    std::fs::write(&path, assemble_snippet(source)).map_err(|e| {
-        KernelError::tool(format!(
-            "cannot write python snippet {}: {e}",
-            path.display()
-        ))
-    })?;
-    Ok(path)
-}
-
-/// sdk 包（`from yomi import tools`）的惰性物化：源码打进 binary
-///（`crates/kernel/sdk/`，可审查、随版本走），首次 python 模式调用
-/// 时落到 `<data_dir>/lib/yomi-sdk/yomi/__init__.py`（tmp + 原子 rename），
-/// 返回包父目录（PYTHONPATH 前置项）。内容一致跳过重写：文件小
-///（~4KB）但调用可能并发，「升级 daemon 即升级 sdk」的无缓存语义
-/// 由版本变化时必重写保住，稳态零 IO 且竞态窗口最小。
-fn ensure_python_sdk(data_dir: &std::path::Path) -> Result<std::path::PathBuf> {
-    /// (相对 sdk 根的文件, 内嵌源码)。两处都打进 binary：sitecustomize
-    /// 是零 import 直用 `tools.xxx` 的注入钩子（PYTHONPATH 上 site 阶段
-    /// 自动执行），yomi/__init__.py 是 sdk 本体；显式
-    /// `from yomi import tools` 与裸 `tools.xxx` 等价。
-    const FILES: &[(&str, &str)] = &[
-        (
-            "sitecustomize.py",
-            include_str!("../../sdk/sitecustomize.py"),
-        ),
-        (
-            "yomi/__init__.py",
-            include_str!("../../sdk/yomi/__init__.py"),
-        ),
-    ];
-    let root = data_dir.join("lib").join("yomi-sdk");
-    for (rel, content) in FILES {
-        let target = root.join(rel);
-        // 内容一致跳过重写：稳态零 IO，也把「另一进程正 import 时被
-        // rename 覆盖」的竞态窗口（Windows 会因此失败）收敛到升级后
-        // 首调。读失败按不一致处理，走重写路径自愈。
-        if let Ok(existing) = std::fs::read_to_string(&target) {
-            if existing == *content {
-                continue;
-            }
-        }
-        let parent = target.parent().expect("rel path has parent");
-        std::fs::create_dir_all(parent).map_err(|e| {
-            KernelError::tool(format!("cannot create sdk dir {}: {e}", parent.display()))
-        })?;
-        let tmp = parent.join(format!(
-            "{}.{}.tmp",
-            target
-                .file_name()
-                .expect("rel path has name")
-                .to_string_lossy(),
-            ulid::Ulid::new()
-        ));
-        std::fs::write(&tmp, content)
-            .map_err(|e| KernelError::tool(format!("cannot write sdk: {e}")))?;
-        std::fs::rename(&tmp, &target)
-            .map_err(|e| KernelError::tool(format!("cannot install sdk: {e}")))?;
-    }
-    Ok(root)
-}
-
-impl<'a> SpawnOpts<'a> {
-    /// python 模式：sdk 注入置位、无嵌套链的构造助手。
-    fn python(sdk_dir: &'a std::path::Path) -> Self {
-        Self {
-            python_sdk: Some(sdk_dir),
-        }
+        self.dispatch(command.to_string(), timeout_secs, background, &ctx)
+            .await
     }
 }
 
@@ -398,7 +198,6 @@ struct ShellRunCtx<'a> {
     timeout_secs: Option<u64>,
     cancel_token: Option<tokio_util::sync::CancellationToken>,
     max_tool_output_length: usize,
-    opts: &'a SpawnOpts<'a>,
 }
 
 impl ShellTool {
@@ -421,7 +220,6 @@ impl ShellTool {
         working_dir: &std::path::Path,
         session_id: &str,
         data_dir: Option<&std::path::Path>,
-        opts: &SpawnOpts<'_>,
     ) -> Command {
         Self::build_command_with_shell(
             crate::utils::shell::detect(),
@@ -429,7 +227,6 @@ impl ShellTool {
             working_dir,
             session_id,
             data_dir,
-            opts,
         )
     }
 
@@ -441,7 +238,6 @@ impl ShellTool {
         working_dir: &std::path::Path,
         session_id: &str,
         data_dir: Option<&std::path::Path>,
-        opts: &SpawnOpts<'_>,
     ) -> Command {
         let wrapped = shell.wrap_command(command);
         let mut cmd = Command::new(&shell.path);
@@ -460,25 +256,6 @@ impl ShellTool {
             .env("EDITOR", "true")
             .kill_on_drop(true);
         crate::utils::env::inject_child_env(&mut cmd, data_dir, Some(session_id));
-        // python 模式的 sdk 注入：PYTHONPATH 前置 sdk 包父目录（保留继承值）。
-        // join_paths 处理平台分隔符（unix `:` / windows `;`）与转义——
-        // 硬编码 `:` 会让 Windows 上整个串变成非法条目、sdk 静默失效。
-        if let Some(sdk_dir) = opts.python_sdk {
-            let mut paths = vec![sdk_dir.to_path_buf()];
-            if let Some(existing) = std::env::var_os("PYTHONPATH") {
-                paths.extend(std::env::split_paths(&existing));
-            }
-            if let Ok(merged) = std::env::join_paths(paths) {
-                cmd.env("PYTHONPATH", merged);
-            } else {
-                // 跑了但没注入比直接报错更难查（脚本在 tools.xxx 处吃
-                // NameError），warn 里带路径详情定位继承值问题。
-                tracing::warn!(
-                    sdk_dir = %sdk_dir.display(),
-                    "PYTHONPATH join failed (check inherited value for the platform separator); sdk injection skipped"
-                );
-            }
-        }
 
         // BatchMode makes ssh fail instead of prompting (host-key confirm,
         // passphrase). Only set when the user hasn't configured their own,
@@ -525,7 +302,6 @@ impl ShellTool {
         data_dir: Option<&std::path::Path>,
         lifetime_secs: Option<u64>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
-        opts: &SpawnOpts<'_>,
     ) -> Result<ShellRun> {
         let task_id = Self::gen_task_id();
         let output_path = Self::log_path(&task_id);
@@ -538,7 +314,7 @@ impl ShellTool {
                 ))
             })?;
 
-        let mut cmd = Self::build_command(command, working_dir, session_id, data_dir, opts);
+        let mut cmd = Self::build_command(command, working_dir, session_id, data_dir);
         let (child, tree) = crate::utils::process::spawn_in_new_tree(&mut cmd)?;
         let pid = child.id().unwrap_or(0);
         let done = tokio::spawn(wait_for_child(
@@ -648,38 +424,10 @@ impl ShellTool {
         }
     }
 
-    /// python 编排入口（run_code 工具）：`source` 是 python 源码，
-    /// 落临时文件后交给平台 python 解释器跑——sync/background/日志/
-    /// 截断整条管线与 shell 共用（`dispatch`），只是命令行变成
-    /// `python3 <file>`（临时文件优于 `-c`：免引号转义与平台差异）。
-    pub(crate) async fn exec_python(
-        &self,
-        source: &str,
-        timeout_secs: Option<u64>,
-        background: bool,
-        ctx: &ToolExecCtx<'_>,
-    ) -> Result<ToolOutput> {
-        let sdk_dir = ensure_python_sdk(
-            self.data_dir()
-                .ok_or_else(|| KernelError::tool("run_code needs a data dir (kernel context)"))?,
-        )?;
-        let opts = SpawnOpts::python(sdk_dir.as_path());
-        let snippet = write_python_snippet(source)?;
-        // 路径加引号：temp 目录含空格时（Windows 用户目录常见）裸拼接必挂
-        // ——snippet 方案初衷就是免引号问题。
-        let command = format!("{} \"{}\"", python_bin(), snippet.display());
-        tracing::debug!(snippet = %snippet.display(), "python mode");
-        self.dispatch(command, Some(snippet), &opts, timeout_secs, background, ctx)
-            .await
-    }
-
-    /// exec 与 exec_python 共用的执行尾段：ShellRunCtx 组装 +
-    /// sync/background 分派 + snippet 生命周期。
+    /// exec 的执行尾段：ShellRunCtx 组装 + sync/background 分派。
     async fn dispatch(
         &self,
         command: String,
-        snippet: Option<std::path::PathBuf>,
-        opts: &SpawnOpts<'_>,
         timeout_secs: Option<u64>,
         background: bool,
         ctx: &ToolExecCtx<'_>,
@@ -690,32 +438,11 @@ impl ShellTool {
             timeout_secs,
             cancel_token: ctx.cancel_token.clone(),
             max_tool_output_length: ctx.max_tool_output_length,
-            opts,
         };
         if background {
-            // 后台模式：snippet 文件生命周期交给 OS 临时目录回收（进程
-            // 组可能跑到调用方早已离场，这里不追着删）。但拉起失败
-            // （无 input_bus、log 建不了、spawn 失败）时进程根本没起，
-            // 删掉——与同步分支「失败也清理」同口径。
-            let out = self.exec_async(&command, &rc).await;
-            if out.is_err() {
-                if let Some(path) = &snippet {
-                    if let Err(e) = std::fs::remove_file(path) {
-                        tracing::debug!(path = %path.display(), "snippet cleanup: {e}");
-                    }
-                }
-            }
-            out
+            self.exec_async(&command, &rc).await
         } else {
-            let out = self.exec_sync(&command, &rc).await;
-            // 同步路径：结果到手，snippet 使命完成。解释器启动时已
-            // 打开文件描述符，此刻删除无竞态。
-            if let Some(path) = snippet {
-                if let Err(e) = std::fs::remove_file(&path) {
-                    tracing::debug!(path = %path.display(), "snippet cleanup: {e}");
-                }
-            }
-            out
+            self.exec_sync(&command, &rc).await
         }
     }
 
@@ -728,7 +455,6 @@ impl ShellTool {
             timeout_secs,
             cancel_token,
             max_tool_output_length,
-            opts,
         } = rc;
         let timeout_secs = *timeout_secs;
         let max_tool_output_length = *max_tool_output_length;
@@ -741,7 +467,6 @@ impl ShellTool {
             self.data_dir(),
             Some(lifetime),
             cancel_token,
-            opts,
         )
         .await?;
         let ShellRun {
@@ -814,7 +539,6 @@ impl ShellTool {
             timeout_secs,
             cancel_token,
             max_tool_output_length,
-            opts,
         } = rc;
         let timeout_secs = *timeout_secs;
         let max_tool_output_length = *max_tool_output_length;
@@ -835,7 +559,6 @@ impl ShellTool {
             Some(&ctx.data_dir),
             timeout_secs,
             cancel_token,
-            opts,
         )
         .await?;
         let text = format!(

@@ -45,45 +45,6 @@ impl Tool for DescTool {
     }
 }
 
-#[tokio::test]
-async fn run_code_registration_is_gated_by_tool_flags() {
-    // code mode 是显式信任开关：flags.run_code 关即不注册，shell 不受影响。
-    let shared = Arc::new(crate::agent::AgentShared::new(
-        Default::default(),
-        String::new(),
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Vec::new(),
-        None,
-    ));
-    let session_id = "sess_run_code_gate";
-    let mk = |flags: ToolFlags| {
-        let event_bus = Arc::new(crate::comms::EventBus::new());
-        let cfg = ToolRegistryConfig {
-            shared: &shared,
-            event_bus: &event_bus.handle(crate::types::SessionId::from(session_id.to_string())),
-            session_id,
-            input_bus: None,
-            mailbox: None,
-            tool_blocklist: Vec::new(),
-            flags,
-        };
-        ToolRegistry::new().with_standard_tools(&cfg)
-    };
-
-    let off = mk(ToolFlags::new(false));
-    assert!(!off.has(crate::tools::RUN_CODE_TOOL_NAME));
-    assert!(off.has(crate::tools::SHELL_TOOL_NAME));
-
-    let on = mk(ToolFlags::new(false).with_run_code(true));
-    assert!(on.has(crate::tools::RUN_CODE_TOOL_NAME));
-    assert!(on.has(crate::tools::SHELL_TOOL_NAME));
-}
-
 #[test]
 fn register_arc_if_absent_and_sync_preserve_existing() {
     let mut reg = ToolRegistry::new();

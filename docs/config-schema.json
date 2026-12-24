@@ -242,13 +242,6 @@
             "null"
           ]
         },
-        "run_code": {
-          "description": "Programmatic tool orchestration: the `run_code` tool (python source +\ninjected `tools.*` sdk). Deliberately **not** covered by `all` —\ncode execution is a distinct trust surface and opts in explicitly.",
-          "type": [
-            "boolean",
-            "null"
-          ]
-        },
         "update_session_title": {
           "description": "Generate a session title with a model, once, while the session still has\nno title (existing titles are never regenerated or overwritten).",
           "type": [

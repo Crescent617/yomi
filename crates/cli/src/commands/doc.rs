@@ -36,10 +36,10 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../../docs/mcp.md"),
     },
     Topic {
-        name: "code-mode",
-        aliases: &["codemode", "python", "orchestration"],
-        summary: "程序式工具编排：run_code 工具（python + 零 import tools.*）、yomi tool call 信封与 exit code、tools.map",
-        content: include_str!("../../docs/code-mode.md"),
+        name: "tool-call",
+        aliases: &["toolcall", "orchestration"],
+        summary: "程序式工具调用：yomi tool call 信封与 exit code、describe、serve 常驻通道、嵌套静默语义",
+        content: include_str!("../../docs/tool-call.md"),
     },
     Topic {
         name: "channels",

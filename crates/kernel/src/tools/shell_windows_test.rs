@@ -41,13 +41,7 @@ fn detect_finds_working_shell() {
 /// 默认探测到的 shell 能跑通完整链路（detect → wrap → spawn → 输出）。
 #[tokio::test]
 async fn default_shell_executes_echo() {
-    let mut cmd = ShellTool::build_command(
-        "echo hello",
-        Path::new("C:\\"),
-        "sess_test",
-        None,
-        &Default::default(),
-    );
+    let mut cmd = ShellTool::build_command("echo hello", Path::new("C:\\"), "sess_test", None);
     let out = cmd.output().await.unwrap();
     assert!(
         out.status.success(),
@@ -72,7 +66,6 @@ async fn each_installed_shell_works() {
             "echo hello",
             Path::new("C:\\"),
             "sess_test",
-            &Default::default(),
         );
         let out = cmd.output().await.unwrap();
         assert!(
@@ -105,7 +98,6 @@ async fn each_installed_shell_works() {
             "echo 中文输出",
             Path::new("C:\\"),
             "sess_test",
-            &Default::default(),
         );
         let out = cmd.output().await.unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -129,7 +121,6 @@ async fn cmd_preserves_embedded_quotes() {
         r#"echo "a b""#,
         Path::new("C:\\"),
         "sess_test",
-        &Default::default(),
     );
     let out = cmd.output().await.unwrap();
     assert!(out.status.success());
@@ -159,7 +150,6 @@ async fn powershell_exit_survives_trailing_comment() {
             "cmd /c exit 7 # 模拟失败",
             Path::new("C:\\"),
             "sess_test",
-            &Default::default(),
         );
         let out = cmd.output().await.unwrap();
         assert_eq!(
@@ -194,7 +184,6 @@ async fn powershell_pipe_chinese_to_native_survives() {
             "$OutputEncoding.WebName",
             Path::new("C:\\"),
             "sess_test",
-            &Default::default(),
         );
         let out = cmd.output().await.unwrap();
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -212,13 +201,7 @@ async fn powershell_pipe_chinese_to_native_survives() {
 #[tokio::test]
 async fn detected_shell_executes_quoted_echo() {
     let shell = crate::utils::shell::detect();
-    let mut cmd = ShellTool::build_command(
-        r#"echo "quoted ok""#,
-        Path::new("C:\\"),
-        "sess_test",
-        &Default::default(),
-        &Default::default(),
-    );
+    let mut cmd = ShellTool::build_command(r#"echo "quoted ok""#, Path::new("C:\\"), "sess_test");
     let out = cmd.output().await.unwrap();
     assert!(
         out.status.success(),

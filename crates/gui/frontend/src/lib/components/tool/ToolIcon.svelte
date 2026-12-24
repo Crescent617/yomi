@@ -5,7 +5,6 @@
     FileEdit,
     FolderSearch,
     Search,
-    SquareTerminal,
     Terminal,
     Moon,
     Bell,
@@ -47,8 +46,6 @@
   <Search class={cls} />
 {:else if name === "bash" || name === "shell" || name === "command"}
   <Terminal class={cls} />
-{:else if name === "run_code" || name === "runcode"}
-  <SquareTerminal class={cls} />
 {:else if name === "sleep"}
   <Moon class={cls} />
 {:else if name === "reminder"}

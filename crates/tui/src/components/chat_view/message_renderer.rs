@@ -530,41 +530,6 @@ fn render_tool(
                     if !rendered {
                         render_raw_tool_arguments(&mut lines, args);
                     }
-                } else if kind == ToolKind::RunCode {
-                    // 展开态渲染源码逐行（替代转义的 JSON arguments）
-                    let mut rendered = false;
-                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(args) {
-                        if let Some(source) = parsed["source"].as_str() {
-                            rendered = true;
-                            lines.push(Arc::new(Line::from(vec![
-                                Span::styled(
-                                    chars::MSG_INDENT_GUIDE,
-                                    Style::default().fg(colors::text_secondary()),
-                                ),
-                                Span::styled(
-                                    "Source:",
-                                    Style::default()
-                                        .fg(colors::text_secondary())
-                                        .add_modifier(Modifier::BOLD),
-                                ),
-                            ])));
-                            for line in source.lines() {
-                                lines.push(Arc::new(Line::from(vec![
-                                    Span::styled(
-                                        chars::MSG_INDENT2_GUIDE,
-                                        Style::default().fg(colors::text_secondary()),
-                                    ),
-                                    Span::styled(
-                                        preprocess(line),
-                                        Style::default().fg(colors::text_primary()),
-                                    ),
-                                ])));
-                            }
-                        }
-                    }
-                    if !rendered {
-                        render_raw_tool_arguments(&mut lines, args);
-                    }
                 } else {
                     render_raw_tool_arguments(&mut lines, args);
                 }
@@ -1138,7 +1103,6 @@ enum ToolKind {
     Write,
     Edit,
     Shell,
-    RunCode,
     Glob,
     Grep,
     WebSearch,
@@ -1165,16 +1129,6 @@ struct ToolHeaderSummary {
     metadata: Option<String>,
 }
 
-/// run_code 折叠态的 target：源码第一条非空、非注释行。与 GUI
-/// runCodeSummary 同一口径，压成单行后由 compact 截断。
-fn run_code_first_line(source: &str) -> Option<String> {
-    source
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('#'))
-        .map(str::to_string)
-}
-
 fn normalized_tool_name(tool_name: &str) -> String {
     tool_name
         .chars()
@@ -1189,7 +1143,6 @@ fn tool_kind(tool_name: &str) -> ToolKind {
         "write" | "writefile" => ToolKind::Write,
         "edit" | "editfile" => ToolKind::Edit,
         "shell" | "bash" | "command" => ToolKind::Shell,
-        "runcode" => ToolKind::RunCode,
         "glob" | "globsearch" => ToolKind::Glob,
         "grep" | "grepsearch" => ToolKind::Grep,
         "websearch" => ToolKind::WebSearch,
@@ -1220,11 +1173,6 @@ fn tool_header_summary(tool_name: &str, args: Option<&str>) -> ToolHeaderSummary
         ToolKind::Read | ToolKind::Edit => text("path").map(compact),
         ToolKind::Write => text("file_path").map(compact),
         ToolKind::Shell => text("command").map(compact),
-        ToolKind::RunCode => value
-            .as_ref()
-            .and_then(|v| v["source"].as_str())
-            .and_then(|source| run_code_first_line(source))
-            .map(|line| compact(&line)),
         ToolKind::Glob | ToolKind::Grep => text("pattern").map(compact),
         ToolKind::WebSearch => text("query").map(compact),
         ToolKind::Skill => text("name").or_else(|| text("path")).map(compact),
@@ -1290,18 +1238,6 @@ fn tool_header_summary(tool_name: &str, args: Option<&str>) -> ToolHeaderSummary
                 if background || timeout != 60 {
                     metadata.push(format!("timeout {timeout}s"));
                 }
-            }
-        }
-        ToolKind::RunCode => {
-            if let Some(source) = text("source") {
-                metadata.push(format!("{} lines", source.lines().count()));
-            }
-            if value
-                .as_ref()
-                .and_then(|v| v["background"].as_bool())
-                .unwrap_or(false)
-            {
-                metadata.push("async".to_string());
             }
         }
         ToolKind::Glob => {
@@ -1453,7 +1389,6 @@ pub fn tool_verb(tool_name: &str) -> &'static str {
         ToolKind::Write => "Writing",
         ToolKind::Edit => "Editing",
         ToolKind::Shell => "Running",
-        ToolKind::RunCode => "Running",
         ToolKind::Glob | ToolKind::Grep | ToolKind::WebSearch => "Searching",
         ToolKind::Agent => "Delegating",
         ToolKind::Sleep => "Sleeping",
@@ -1467,7 +1402,6 @@ fn tool_label(tool_name: &str) -> String {
         ToolKind::Write => "Write",
         ToolKind::Edit => "Edit",
         ToolKind::Shell => "Shell",
-        ToolKind::RunCode => "RunCode",
         ToolKind::Glob => "Glob",
         ToolKind::Grep => "Grep",
         ToolKind::WebSearch => "WebSearch",
@@ -1495,7 +1429,6 @@ pub fn tool_icon(tool_name: &str) -> &'static str {
         ToolKind::Read => " ",
         ToolKind::Write | ToolKind::Edit => " ",
         ToolKind::Shell => " ",
-        ToolKind::RunCode => " ",
         ToolKind::Glob => "󰱼 ",
         ToolKind::Grep => "󰑑 ",
         ToolKind::Skill => "⚡",

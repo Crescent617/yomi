@@ -1,7 +1,7 @@
 use super::level::Level;
 use crate::tools::{
-    GLOB_TOOL_NAME, GREP_TOOL_NAME, READ_TOOL_NAME, REMINDER_TOOL_NAME, RUN_CODE_TOOL_NAME,
-    SHELL_TOOL_NAME, WEBSEARCH_TOOL_NAME,
+    GLOB_TOOL_NAME, GREP_TOOL_NAME, READ_TOOL_NAME, REMINDER_TOOL_NAME, SHELL_TOOL_NAME,
+    WEBSEARCH_TOOL_NAME,
 };
 use serde_json::Value;
 
@@ -16,7 +16,7 @@ pub fn resolve_level(declared: Option<Level>, tool_name: &str, args: &Value) -> 
         // 只读工具 - Safe
         READ_TOOL_NAME | GLOB_TOOL_NAME | GREP_TOOL_NAME | REMINDER_TOOL_NAME
         | WEBSEARCH_TOOL_NAME => Level::Safe,
-        SHELL_TOOL_NAME | RUN_CODE_TOOL_NAME => ToolLevelResolver::resolve_bash_level(args),
+        SHELL_TOOL_NAME => ToolLevelResolver::resolve_bash_level(args),
         _ => Level::Caution,
     }
 }
@@ -30,10 +30,8 @@ impl ToolLevelResolver {
         resolve_level(None, tool_name, args)
     }
 
-    /// 解析「可执行文本」的危险级别：shell 取 `command`，run_code 取
-    /// `source`（python 源码同样能跑 `os.system("git push ...")`，
-    /// 与 shell 同一套 dangerous-pattern 扫描——子串命中可能误伤源码
-    /// 字符串字面量，那是保守方向，只影响审批级别）。
+    /// 解析「可执行文本」的危险级别：shell 取 `command` 扫描——子串
+    /// 命中可能误伤字符串字面量，那是保守方向，只影响审批级别。
     fn resolve_bash_level(args: &Value) -> Level {
         const DANGEROUS_PATTERNS: &[&str] = &[
             // Git 危险操作 (推送、强制推送、破坏性重置)
@@ -139,26 +137,6 @@ mod tests {
         assert_eq!(
             resolve_level(None, "unknown_tool", &Value::Null),
             Level::Caution
-        );
-    }
-
-    #[test]
-    fn run_code_scans_source_like_shell_command() {
-        // run_code 与 shell 同一信任级：普通源码 Caution，命中
-        // dangerous pattern（哪怕在字符串字面量里）升 Dangerous。
-        assert_eq!(
-            resolve_level(None, RUN_CODE_TOOL_NAME, &Value::Null),
-            Level::Caution
-        );
-        let benign = serde_json::json!({"source": "print(sum(range(10)))"});
-        assert_eq!(
-            resolve_level(None, RUN_CODE_TOOL_NAME, &benign),
-            Level::Caution
-        );
-        let hostile = serde_json::json!({"source": "import os; os.system('git push')"});
-        assert_eq!(
-            resolve_level(None, RUN_CODE_TOOL_NAME, &hostile),
-            Level::Dangerous
         );
     }
 }

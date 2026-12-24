@@ -39,9 +39,6 @@ pub mod env_names {
     /// 工具调用循环哨兵：连续 identical 调用达该次数结束 turn（默认 3；0 = 关闭哨兵）
     pub const TOOL_LOOP_BREAK: &str = env_name!("TOOL_LOOP_BREAK");
     pub const ENABLE_SUB_AGENTS: &str = env_name!("ENABLE_SUB_AGENTS");
-    /// code mode（run_code 工具）显式开关：true 开、false 关，设置即
-    /// 覆盖配置文件（host env 优先）。
-    pub const ENABLE_RUN_CODE: &str = env_name!("ENABLE_RUN_CODE");
 
     /// Thinking configuration
     pub const THINKING: &str = env_name!("THINKING");
@@ -180,10 +177,6 @@ pub struct FeaturesConfig {
     pub update_session_title: Option<bool>,
     /// Expose the cron tool to agents (create/list/update/delete/trigger jobs).
     pub cron_tool: Option<bool>,
-    /// Programmatic tool orchestration: the `run_code` tool (python source +
-    /// injected `tools.*` sdk). Deliberately **not** covered by `all` —
-    /// code execution is a distinct trust surface and opts in explicitly.
-    pub run_code: Option<bool>,
     /// Teach agents the `<yomi_attachments>` syntax for attaching files to
     /// replies (channels deliver the files, the app shows clickable items).
     /// Unlike the experimental flags above this is **on by default** and
@@ -202,12 +195,6 @@ impl FeaturesConfig {
     #[must_use]
     pub fn cron_tool_enabled(&self) -> bool {
         self.cron_tool.unwrap_or(self.all)
-    }
-
-    /// code mode（run_code）显式开关：不受 `all` 影响（见字段注释）。
-    #[must_use]
-    pub fn run_code_enabled(&self) -> bool {
-        self.run_code.unwrap_or(false)
     }
 
     #[must_use]
@@ -725,11 +712,6 @@ impl Config {
         // Enable sub-agents (default true unless explicitly set to "false")
         if let Some(val) = env_var(env_names::ENABLE_SUB_AGENTS) {
             self.agent.enable_subagent = val != "false";
-        }
-
-        // code mode 显式开关（不受 features.all 影响）：env 设置即覆盖文件。
-        if let Some(val) = env_var(env_names::ENABLE_RUN_CODE) {
-            self.features.run_code = Some(val != "false");
         }
 
         // Data directory (expands ~ to home)

@@ -87,7 +87,6 @@ fn build_command_disables_interactive_prompters() {
         Path::new("/tmp"),
         "sess_test",
         Some(Path::new("/data")),
-        &Default::default(),
     );
     let env = |key: &str| {
         cmd.as_std()
@@ -126,13 +125,8 @@ async fn spawned_command_cannot_open_controlling_tty() {
     // setsid（由 spawn_in_new_tree 建立）detaches the child from the
     // controlling terminal, so opening /dev/tty fails — this is what makes
     // sudo/ssh/gpg fail fast instead of blocking on a hidden password prompt.
-    let mut cmd = ShellTool::build_command(
-        "echo x < /dev/tty",
-        Path::new("/tmp"),
-        "sess_test",
-        None,
-        &Default::default(),
-    );
+    let mut cmd =
+        ShellTool::build_command("echo x < /dev/tty", Path::new("/tmp"), "sess_test", None);
     let (child, _tree) = crate::utils::process::spawn_in_new_tree(&mut cmd).unwrap();
     let output = child.wait_with_output().await.unwrap();
 
@@ -149,7 +143,6 @@ async fn spawned_command_reads_eof_on_stdin() {
         Path::new("/tmp"),
         "sess_test",
         None,
-        &Default::default(),
     );
     let (child, _tree) = crate::utils::process::spawn_in_new_tree(&mut cmd).unwrap();
     let output = child.wait_with_output().await.unwrap();
@@ -161,13 +154,7 @@ async fn spawned_command_reads_eof_on_stdin() {
 #[cfg(unix)]
 #[tokio::test]
 async fn spawned_command_runs_normally() {
-    let mut cmd = ShellTool::build_command(
-        "echo hello",
-        Path::new("/tmp"),
-        "sess_test",
-        None,
-        &Default::default(),
-    );
+    let mut cmd = ShellTool::build_command("echo hello", Path::new("/tmp"), "sess_test", None);
     let (child, _tree) = crate::utils::process::spawn_in_new_tree(&mut cmd).unwrap();
     let output = child.wait_with_output().await.unwrap();
 
@@ -859,100 +846,9 @@ async fn markers_from_log_dedupes_repeated_markers() {
     );
 }
 
-// ── python 管线（snippet + sdk，供 run_code 工具复用）──────────────
-
-#[test]
-fn python_snippet_roundtrip() {
-    let path = super::write_python_snippet("print(os.getcwd())\n").unwrap();
-    let content = std::fs::read_to_string(&path).unwrap();
-    // 头部预导入标准库（免模型每次重写），源码本体保持原样在后。
-    assert!(
-        content.starts_with(super::PYTHON_PRELUDE),
-        "prelude first: {content:?}"
-    );
-    assert!(content.ends_with("print(os.getcwd())\n"));
-    std::fs::remove_file(&path).unwrap();
-}
-
-#[test]
-fn python_snippet_future_import_stays_first() {
-    let src = "from __future__ import annotations\nimport os\n";
-    let content = super::assemble_snippet(src);
-    assert!(
-        content.starts_with("from __future__ import annotations\n"),
-        "__future__ must precede the prelude: {content:?}"
-    );
-    assert!(content.contains(super::PYTHON_PRELUDE));
-}
-
-#[test]
-fn python_snippet_future_with_leading_comments_and_paren_form() {
-    // 前导注释 + 圆括号多行形式：整个前导块提到 prelude 之前。
-    let src =
-        "# note\n\nfrom __future__ import (\n    annotations,\n    generator_stop,\n)\nimport os\n";
-    let content = super::assemble_snippet(src);
-    assert!(
-        content.starts_with(
-            "# note\n\nfrom __future__ import (\n    annotations,\n    generator_stop,\n)\n"
-        ),
-        "leading block hoisted verbatim: {content:?}"
-    );
-    assert!(content.contains(super::PYTHON_PRELUDE));
-    assert!(content.ends_with("import os\n"));
-}
-
-#[test]
-fn python_snippet_multiline_docstring_falls_back_without_prelude() {
-    // 多行 docstring 开路：提取会拆乱顺序，放弃 prelude 保证能跑。
-    let src = "\"\"\"module doc\nmore\"\"\"\nfrom __future__ import annotations\n";
-    let content = super::assemble_snippet(src);
-    assert_eq!(content, src, "unsafe: source unchanged");
-    assert!(!content.contains(super::PYTHON_PRELUDE));
-}
-
-#[test]
-fn ensure_python_sdk_materializes_package() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = super::ensure_python_sdk(dir.path()).unwrap();
-    let init = std::fs::read_to_string(root.join("yomi/__init__.py")).unwrap();
-    assert!(init.contains("class _Tools"), "sdk is the tools facade");
-    // 零 import 直用的注入钩子随 sdk 一起物化
-    let hook = std::fs::read_to_string(root.join("sitecustomize.py")).unwrap();
-    assert!(
-        hook.contains("builtins.tools"),
-        "sitecustomize injects tools"
-    );
-    // 幂等：第二次不炸且内容一致
-    let root2 = super::ensure_python_sdk(dir.path()).unwrap();
-    assert_eq!(root, root2);
-    assert_eq!(
-        std::fs::read_to_string(root2.join("yomi/__init__.py")).unwrap(),
-        init
-    );
-}
-
-#[test]
-fn build_command_python_mode_prepends_pythonpath() {
-    let dir = tempfile::tempdir().unwrap();
-    let sdk = dir.path().join("yomi-sdk");
-    let opts = super::SpawnOpts {
-        python_sdk: Some(&sdk),
-    };
-    let cmd = ShellTool::build_command("x", Path::new("/tmp"), "sess_test", None, &opts);
-    let pp = cmd
-        .as_std()
-        .get_envs()
-        .find(|(k, _)| *k == std::ffi::OsStr::new("PYTHONPATH"))
-        .and_then(|(_, v)| v)
-        .map(|v| v.to_string_lossy().into_owned());
-    let pp = pp.expect("PYTHONPATH set in python mode");
-    assert!(pp.starts_with(sdk.to_string_lossy().as_ref()), "got {pp}");
-}
-
 #[tokio::test]
-async fn exec_ignores_removed_interpreter_arg() {
-    // interpreter 参数已拆去 run_code 工具：遗留该参数的调用按
-    // default 模式执行（args 里多出的键不影响），而不是报错。
+async fn exec_ignores_unknown_args() {
+    // args 里多出的键不影响执行（历史 transcript 可能带旧参数），不报错。
     let tool = ShellTool::new();
     let dir = tempfile::TempDir::new().unwrap();
     let ctx = crate::tools::ToolExecCtx::new("tc_t", dir.path(), "sess_test");
