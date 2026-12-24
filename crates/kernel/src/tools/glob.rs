@@ -127,7 +127,7 @@ impl Tool for GlobTool {
     }
 
     fn desc(&self) -> &'static str {
-        "Find files matching a glob pattern. Supports patterns like '**/*.rs' or 'src/**/*.ts'. Respects .gitignore files by default."
+        "Find files matching a glob pattern. Supports patterns like '**/*.rs' or 'src/**/*.ts'. Respects .gitignore files by default. Returns a newline-separated string of matching file paths."
     }
 
     fn schema(&self) -> Value {

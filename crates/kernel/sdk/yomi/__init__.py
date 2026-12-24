@@ -244,6 +244,39 @@ class _Tools:
     名字不存在时 yomi tool call 的报错会带可用线索，模型一轮自纠。
     """
 
+    def help(self, name: str) -> dict:
+        """查工具契约：返回 {"name", "description", "input_schema"}——
+        写主逻辑前先看返回形状与参数（pi codemode describeTool 同款
+        发现模式）。未知工具抛 ToolError。"""
+        session = os.environ.get("YOMI_SESSION_ID")
+        if not session:
+            raise ToolError(
+                name,
+                "error",
+                "YOMI_SESSION_ID not set — the yomi sdk only works inside a "
+                "yomi run_code tool call",
+            )
+        yomi = os.environ.get("YOMI_EXE") or "yomi"
+        try:
+            proc = subprocess.run(
+                [yomi, "tool", "describe", name],
+                capture_output=True,
+                text=True,
+            )
+        except OSError as e:
+            raise ToolError(name, "error", f"cannot run `{yomi} tool describe`: {e}") from None
+        try:
+            info = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            raise ToolError(
+                name,
+                "error",
+                f"yomi tool describe failed: {proc.stderr.strip()[:300]!r}",
+            ) from None
+        if info.get("name") != name or "description" not in info:
+            raise ToolError(name, "error", f"unexpected describe response: {str(info)[:200]}")
+        return info
+
     def map(
         self,
         call: Callable[..., Any],

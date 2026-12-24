@@ -127,7 +127,9 @@ sdk 形态（`crates/kernel/sdk/`）：
   （sdk 包与注入无关）；`python -S` 跳过 site 时退回显式 import。
 - `tools.<name>(**kwargs)` 惰性代理（`__getattr__` 接动态工具名），
   内部走 `yomi tool call --format json` + 信封；docstring 含信封
-  契约与常见工具返回形状表。
+  契约。拿不准工具的返回形状与参数时先 `tools.help(name)`——
+  返回 {"name", "description", "input_schema"}（pi codemode
+  describeTool 同款发现模式）。
 - 失败带 `input_schema` 一轮自纠；kernel 包装前缀在 ToolError 剥掉。
 - 黑名单 `{agent}`：子代理必须顶层调用（保成本逐项可见）。
 - `tools.map(call, items, concurrency=4)`：线程池宽扇出，只用于
@@ -144,6 +146,11 @@ sdk 形态（`crates/kernel/sdk/`）：
   pathlib.Path` 由 kernel 拼进临时文件——免模型每次重写、免忘
   import；只影响 snippet，不泄漏其它 python 子进程；源码自带
   `from __future__` 时自动让位（语法要求最前）。
+- 契约发现（2026-12-24）：`yomi tool describe <名>` / 脚本内
+  `tools.help(name)` 返回 {description, input_schema}——编排写主逻辑
+  前查返回形状（pi codemode describeTool 同款；wire 纯增量变体
+  ToolDescribe）。核心工具 desc 补 Returns 行（cron/read/grep/glob），
+  输出形状对模型不再是黑盒。
 - 真实 case 评测（2026-12-24，隔离 daemon + 生产 daemon 各一轮）：
   模型对 CLI 可达的任务**默认选 shell**——包括自己 `yomi cron
   --help` 探索出 CLI 后用 bash 循环删 94 条 cron（28 调用 0 次

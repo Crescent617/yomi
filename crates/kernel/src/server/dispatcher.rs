@@ -548,6 +548,10 @@ impl KernelServer {
                     .execute_tool_call(&session_id, &name, arguments)
                     .await,
             ),
+            ReqMethod::ToolDescribe { session_id, name } => rpc_body(
+                "tool_describe_failed",
+                self.kernel.describe_tool(&session_id, &name).await,
+            ),
             ReqMethod::DeleteSession { session_id } => {
                 let sid = SessionId::from(session_id);
                 let result = self

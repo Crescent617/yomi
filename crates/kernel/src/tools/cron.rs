@@ -526,6 +526,7 @@ Schedule: local timezone, 5 fields ('0 9 * * 1-5'), 6 with leading seconds, 7 wi
 Job names are unique: create with an existing name returns that job unchanged (created=false); use update to modify it.
 update: status accepts only active/paused; other settings update directly; pass null to clear max_runs/expires_at/precheck. Resuming recomputes next_run_at from now (no catch-up for paused period).
 send_message: omit session_id for a fresh session per run (inherits creator working_dir/project), or pass one for a fixed session; job type is immutable.
+Returns: list → JSON array of job summaries (id, name, type, schedule, status, next_run_at, last_run_at, run_count, last_error, ...); get → one full job object; create/update/trigger/delete → a result object (fields vary by action).
 Edge semantics — missed one-shot runs, async receipt bookkeeping, the 45-day rule for date-pinned one-shots, precheck gate details, shell exit 42 self-retire: read `yomi doc cron` when your task involves them."
     }
 

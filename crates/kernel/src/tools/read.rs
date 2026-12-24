@@ -172,7 +172,7 @@ impl Tool for ReadTool {
     }
 
     fn desc(&self) -> &'static str {
-        "Read a file from the local filesystem. Use this instead of cat/head/tail. Supports reading specific line ranges with offset and limit. Also supports reading image files (PNG, JPEG, GIF, WebP) which will be displayed as images; animated GIFs are flattened to their first frame (extract more frames with shell tools). Other binary files are unsupported - inspect them with shell tools instead."
+        "Read a file from the local filesystem. Use this instead of cat/head/tail. Supports reading specific line ranges with offset and limit. Also supports reading image files (PNG, JPEG, GIF, WebP) which will be displayed as images; animated GIFs are flattened to their first frame (extract more frames with shell tools). Other binary files are unsupported - inspect them with shell tools instead. Returns the file content as a string."
     }
 
     fn schema(&self) -> Value {

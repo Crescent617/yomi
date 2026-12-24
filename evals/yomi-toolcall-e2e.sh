@@ -111,6 +111,28 @@ else
   bad "serve 通道" "$(echo "$out" | head -c 300)"
 fi
 
+# tools.help：编排脚本的契约发现面（desc + input_schema），未知工具
+# 报错不伪装。
+cat > "$E2E/help_check.py" << 'PY'
+from yomi import tools, ToolError
+h = tools.help("cron")
+assert isinstance(h, dict) and "description" in h and "input_schema" in h
+assert "action" in h["input_schema"]["required"]
+try:
+    tools.help("no_such_tool")
+    raise SystemExit("unknown tool did not raise")
+except ToolError:
+    pass
+print("help e2e ok")
+PY
+src_json=$(python3 -c 'import json,sys;print(json.dumps(open(sys.argv[1]).read()))' "$E2E/help_check.py")
+out=$(YOMI_SESSION_ID=$SID "$YOMI" tool call run_code "{\"source\": $src_json, \"timeout\": 120}" --format json 2>&1)
+if echo "$out" | grep -q "help e2e ok"; then
+  ok "tools.help 契约发现"
+else
+  bad "tools.help" "$(echo "$out" | head -c 300)"
+fi
+
 prompt='用 shell 工具（command 参数）执行，不要直接调用其他工具：运行 `yomi tool call cron "{\"action\":\"list\"}" --format json`，告诉我 exit code 和输出第一行。'
 result=$(cd "$E2E" && "$YOMI" run "$prompt" 2>&1 | tail -30)
 if echo "$result" | grep -qi "exit code.*0\|exit.*0.*{"; then

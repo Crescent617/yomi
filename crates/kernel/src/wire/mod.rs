@@ -386,6 +386,14 @@ pub enum ReqMethod {
         #[schemars(with = "serde_json::Value")]
         arguments: serde_json::Value,
     },
+    /// 查询工具的输入 schema 与描述（`yomi tool describe` / sdk
+    /// `tools.help(name)` 的 RPC 面）：编排脚本写主逻辑前查契约
+    /// （pi codemode 的 `describeTool` 同款发现模式——输出形状对
+    /// 模型不是黑盒）。纯增量变体，不单独占 wire 版本号。
+    ToolDescribe {
+        session_id: String,
+        name: String,
+    },
     GetCheckpoints {
         session_id: String,
     },

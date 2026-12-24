@@ -34,9 +34,22 @@ use kernel::wire::ReqMethod;
 pub enum ToolArgs {
     /// 代表 session 执行单次工具调用
     Call(CallArgs),
+    /// 查询工具的输入 schema 与描述（编排脚本写主逻辑前查返回
+    /// 形状；sdk 对应 tools.help(name)）
+    Describe(DescribeArgs),
     /// 常驻模式：stdin 逐行 {"name","arguments"} 请求，stdout 逐行
     /// JSON 信封（编排 sdk 的连接复用通道，见模块头注释）
     Serve(ServeArgs),
+}
+
+#[derive(Args)]
+pub struct DescribeArgs {
+    /// 工具名（registry 里的名字）
+    name: String,
+    /// Session id（缺省 `$YOMI_SESSION_ID`；两者皆无则报错——
+    /// registry 按 session 现场组装）
+    #[arg(long, short)]
+    session: Option<String>,
 }
 
 #[derive(Args)]
@@ -81,8 +94,34 @@ mod exit_code {
 pub async fn run(args: ToolArgs) -> Result<()> {
     match args {
         ToolArgs::Call(call) => run_call(call).await,
+        ToolArgs::Describe(describe) => run_describe(describe).await,
         ToolArgs::Serve(serve) => run_serve(serve).await,
     }
+}
+
+async fn run_describe(args: DescribeArgs) -> Result<()> {
+    let session = match args
+        .session
+        .or_else(|| std::env::var("YOMI_SESSION_ID").ok())
+    {
+        Some(s) if !s.is_empty() => s,
+        _ => {
+            eprintln!(
+                "yomi tool describe: no session (--session or $YOMI_SESSION_ID); \
+                 the registry is assembled per session"
+            );
+            std::process::exit(exit_code::USAGE);
+        }
+    };
+    let kernel = crate::daemon::connect_strict().await?;
+    let value = kernel
+        .call(ReqMethod::ToolDescribe {
+            session_id: session,
+            name: args.name,
+        })
+        .await?;
+    println!("{}", serde_json::to_string_pretty(&value)?);
+    Ok(())
 }
 
 async fn run_call(args: CallArgs) -> Result<()> {

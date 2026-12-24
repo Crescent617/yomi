@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- 编排脚本的工具契约发现：`yomi tool describe <名>`（或脚本内 `tools.help('<名>')`）返回工具描述与输入参数 schema——写主逻辑前可查返回形状，不再靠试错（pi codemode `describeTool` 同款发现模式）；`cron`/`read`/`grep`/`glob` 的工具描述补充了 Returns 行说明输出形状。
+
 ### Changed
 
 - `run_code` 脚本免写标准库 import：`os`、`sys`、`re`、`json`、`subprocess`、`time`、`pathlib.Path` 自动可用；工具描述同步精简。

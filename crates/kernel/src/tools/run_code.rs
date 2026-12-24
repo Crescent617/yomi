@@ -35,7 +35,7 @@ static DESC: LazyLock<String> = LazyLock::new(|| {
         concat!(
             "Run Python source with the session's registry tools pre-injected as tools.<name>(**kwargs) — no import needed (`from yomi import tools` also works). ",
             "Use for loops over files, multi-hop data flows, or filtering large tool outputs; for one or two calls, call the tools directly instead. ",
-            "Each call returns the tool's parsed JSON output, or its raw text when not JSON; invalid args raise with the tool's input_schema. Wide independent fan-out: tools.map(tools.<name>, [kwargs, ...], concurrency=4). ",
+            "Each call returns the tool's parsed JSON output, or its raw text when not JSON; invalid args raise with the tool's input_schema. Unsure what a tool returns? Call tools.help('<name>') for its contract (pi codemode describeTool pattern). Wide independent fan-out: tools.map(tools.<name>, [kwargs, ...], concurrency=4). ",
             "The agent tool is blocked. Same trust level as shell — no sandbox. Details: `yomi doc code-mode`. ",
             "{}",
         ),

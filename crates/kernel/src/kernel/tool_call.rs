@@ -105,25 +105,7 @@ impl crate::kernel::Kernel {
                 .map(std::path::PathBuf::from),
         );
         let event_tx = self.session_event_handle(&sid);
-
-        // 与 spawn 同款的现场组装（conductor::gather 的窄版）：执行只看
-        // 「工具存在 + permission 定级」，不看 prompt 声明态——
-        // Direct/Deferred 均可脚本调用，Hidden 由 registry 直接拒名。
-        let tool_blocklist = cfg.agent.tool_blocklist.clone();
-        let flags = ToolFlags::for_session(&cfg.agent, &sid);
-        let session_tools = ToolRegistry::assemble_session_tools(
-            &ToolRegistryConfig {
-                shared: &self.agent_shared,
-                event_bus: &event_tx,
-                session_id: &sid.0,
-                input_bus: Some(&self.input_bus),
-                mailbox: None,
-                tool_blocklist: tool_blocklist.clone(),
-                flags,
-            },
-            &cfg.agent.defer_tools,
-            crate::tools::ext::scan(data_dir).await,
-        );
+        let session_tools = self.assemble_script_tools(&cfg, &sid, &event_tx).await?;
         // 子代理必须对话顶层调用：嵌套路径（脚本文）里 spawn 子代理会把
         // 一次完整 LLM 运行的成本藏进脚本循环。成本逐项可见的原则要求
         // 此处硬拒（sdk 黑名单只是同一约束的 UX 层）。
@@ -244,6 +226,61 @@ impl crate::kernel::Kernel {
             },
             |eb| eb.handle(sid.clone()),
         )
+    }
+
+    /// 脚本路径的 registry 现场组装（`execute_tool_call` 与
+    /// `describe_tool` 共用）：执行与查询看同一份「工具存在」真值。
+    async fn assemble_script_tools(
+        &self,
+        cfg: &crate::config::Snapshot,
+        sid: &SessionId,
+        event_tx: &EventBusHandle,
+    ) -> Result<crate::tools::tool_search::SessionToolSet> {
+        let flags = crate::tools::ToolFlags::for_session(&cfg.agent, sid);
+        Ok(ToolRegistry::assemble_session_tools(
+            &ToolRegistryConfig {
+                shared: &self.agent_shared,
+                event_bus: event_tx,
+                session_id: &sid.0,
+                input_bus: Some(&self.input_bus),
+                mailbox: None,
+                tool_blocklist: cfg.agent.tool_blocklist.clone(),
+                flags,
+            },
+            &cfg.agent.defer_tools,
+            crate::tools::ext::scan(&self.agent_shared.data_dir).await,
+        ))
+    }
+
+    /// 查询工具的输入 schema 与描述（`yomi tool describe` / sdk
+    /// `tools.help(name)` 的 daemon 面）：编排脚本写主逻辑前查契约，
+    /// 返回形状对模型不再是黑盒（pi codemode `describeTool` 同款）。
+    /// 与执行同一条 fail-closed：session 必须存在，未知工具是 RPC 错。
+    pub async fn describe_tool(&self, session_id: &str, name: &str) -> Result<Value> {
+        let sid = SessionId::from(session_id);
+        self.agent_shared
+            .session_store
+            .as_ref()
+            .ok_or_else(|| KernelError::Storage("session store unavailable".into()))?
+            .get(&sid)
+            .await?
+            .ok_or_else(|| {
+                KernelError::Session(crate::types::SessionError::NotFound {
+                    session_id: session_id.to_string(),
+                })
+            })?;
+        let cfg = self.config_store.get();
+        let event_tx = self.session_event_handle(&sid);
+        let session_tools = self.assemble_script_tools(&cfg, &sid, &event_tx).await?;
+        let tool = session_tools
+            .registry
+            .get(name)
+            .ok_or_else(|| KernelError::Tool(format!("unknown tool: {name}")))?;
+        Ok(serde_json::json!({
+            "name": name,
+            "description": tool.desc(),
+            "input_schema": tool.schema(),
+        }))
     }
 }
 
