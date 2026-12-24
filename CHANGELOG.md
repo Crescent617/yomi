@@ -15,9 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.36] - 2026-12-25
+
 ### Removed
 
-- 移除 `run_code` 工具（code mode）与配套的 `[features] run_code` 开关、`YOMI_ENABLE_RUN_CODE` 环境变量、python 编排 sdk：上线两天实际使用率零——shell 内嵌套 `yomi tool call` 已覆盖程序式编排。`yomi tool call` / `yomi tool describe` / `yomi tool serve` 不受影响，参考 `yomi doc tool-call`。
+- 移除 `run_code` 工具（code mode）与配套的 `[features] run_code` 开关、`YOMI_ENABLE_RUN_CODE` 环境变量、python 编排 sdk：上线后真实使用为零——shell 内嵌套 `yomi tool call` 已覆盖程序式编排。`yomi tool call` / `yomi tool describe` / `yomi tool serve` 不受影响，参考 `yomi doc tool-call`。
 
 ## [0.13.35] - 2026-12-25
 
