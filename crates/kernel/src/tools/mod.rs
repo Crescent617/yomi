@@ -373,6 +373,7 @@ impl ToolRegistry {
             config.input_bus.cloned(),
             Arc::clone(&config.shared.background_tasks),
             config.shared.data_dir.clone(),
+            config.mailbox.clone(),
         );
         let bash_tool = ShellTool::new().with_ctx(bash_ctx);
         self.register(bash_tool);

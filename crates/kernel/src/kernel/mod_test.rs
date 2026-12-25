@@ -3303,6 +3303,7 @@ async fn kernel_stop_keeps_shell_log_and_persists_note_to_jsonl() {
         Some(kernel.input_bus.clone()),
         tracker.clone(),
         tmp.path().to_path_buf(),
+        None,
     ));
 
     for (sid, marker) in [(&sid_a, "alpha-marker"), (&sid_b, "beta-marker")] {

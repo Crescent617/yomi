@@ -333,6 +333,7 @@ async fn exec_sync_detaches_to_background_after_front_wait() {
         Some(crate::comms::InputBus::new()),
         Arc::clone(&tracker),
         std::env::temp_dir(),
+        None,
     ));
 
     let mut ctx = crate::tools::ToolExecCtx::new("call_1", "/tmp", "sess_detach");
@@ -354,6 +355,132 @@ async fn exec_sync_detaches_to_background_after_front_wait() {
             BackgroundTaskKind::Shell
         ),
         1
+    );
+}
+
+/// sync 前台等待期收到 user steer：立即转后台，工具返回「moved to
+/// background」；命令继续跑，结果稍后以 steer 送回会话。内部 steer
+/// （后台结果回信等非用户消息）不触发转后台。
+#[tokio::test]
+async fn exec_sync_hands_off_on_user_steer() {
+    use crate::agent::{AgentInput, BackgroundTaskKind};
+    use crate::comms::Mailbox;
+    use crate::types::{ContentBlock, SessionId};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let tracker = Arc::new(crate::agent::BgTaskTracker::default());
+    let bus = crate::comms::InputBus::new();
+    let session = SessionId::from("sess_steer_handoff".to_string());
+    let mut subscriber = bus.subscribe_all();
+    let mailbox = Arc::new(Mailbox::new());
+    let tool = ShellTool::new().with_ctx(super::ShellToolCtx::new(
+        Some(bus.clone()),
+        Arc::clone(&tracker),
+        std::env::temp_dir(),
+        Some(mailbox.clone()),
+    ));
+
+    let mut ctx = crate::tools::ToolExecCtx::new("call_1", "/tmp", session.as_str());
+    ctx.max_tool_output_length = 1000;
+    let tool_a = tool.clone();
+    let exec = tokio::spawn(async move {
+        crate::tools::Tool::exec(
+            &tool_a,
+            serde_json::json!({"command": "sleep 2; echo steer-done"}),
+            ctx,
+        )
+        .await
+    });
+
+    // 等工具进入前台等待，先投一条内部 steer：不得触发转后台。
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    mailbox
+        .push(AgentInput::steer(vec![ContentBlock::Text {
+            text: "internal note".into(),
+        }]))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !exec.is_finished(),
+        "non-user steer must not hand off sync shell"
+    );
+
+    mailbox
+        .push(AgentInput::user_steer(vec![ContentBlock::Text {
+            text: "user urgent".into(),
+        }]))
+        .await;
+
+    let out = tokio::time::timeout(Duration::from_secs(10), exec)
+        .await
+        .expect("user steer must release sync wait")
+        .unwrap()
+        .unwrap();
+    let text = out.text_content();
+    assert!(
+        text.contains("moved to background on a user steer"),
+        "{text}"
+    );
+    assert_eq!(tracker.count(&session, BackgroundTaskKind::Shell), 1);
+
+    // 命令继续跑完，结果以普通 steer 送回（真实时间的 sleep，兜一层超时）。
+    let (target, input) = tokio::time::timeout(Duration::from_secs(10), subscriber.recv())
+        .await
+        .expect("result steer must arrive")
+        .unwrap();
+    assert_eq!(target, session);
+    let AgentInput::Steer { content, .. } = input else {
+        panic!("expected result steer");
+    };
+    let result_text: String = content.iter().filter_map(|b| b.as_text()).collect();
+    assert!(
+        result_text.contains("steer-done"),
+        "result steer must carry command output: {result_text}"
+    );
+
+    // 显式短寿命（< 前台等待上限）也不挡 steer 转后台：插话就该立刻让出前台，
+    // 剩余寿命内命令跑完照样回投结果。
+    let mut ctx = crate::tools::ToolExecCtx::new("call_2", "/tmp", session.as_str());
+    ctx.max_tool_output_length = 1000;
+    let tool = tool.clone();
+    let exec = tokio::spawn(async move {
+        crate::tools::Tool::exec(
+            &tool,
+            serde_json::json!({"command": "sleep 2; echo short-done", "timeout": 60}),
+            ctx,
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    mailbox
+        .push(AgentInput::user_steer(vec![ContentBlock::Text {
+            text: "user urgent again".into(),
+        }]))
+        .await;
+    let out = tokio::time::timeout(Duration::from_secs(10), exec)
+        .await
+        .expect("user steer must release sync wait on short lifetime")
+        .unwrap()
+        .unwrap();
+    assert!(
+        out.text_content()
+            .contains("moved to background on a user steer"),
+        "{}",
+        out.text_content()
+    );
+    let (target, input) = tokio::time::timeout(Duration::from_secs(10), subscriber.recv())
+        .await
+        .expect("short-lifetime result steer must arrive")
+        .unwrap();
+    assert_eq!(target, session);
+    let AgentInput::Steer { content, .. } = input else {
+        panic!("expected result steer");
+    };
+    let result_text: String = content.iter().filter_map(|b| b.as_text()).collect();
+    assert!(
+        result_text.contains("short-done"),
+        "result steer must carry command output: {result_text}"
     );
 }
 
@@ -482,6 +609,7 @@ async fn exec_sync_detach_delivers_result_as_steer() {
         Some(Arc::clone(&bus)),
         tracker,
         std::env::temp_dir(),
+        None,
     ));
 
     let mut ctx = crate::tools::ToolExecCtx::new("call_1", "/tmp", "sess_steer");
@@ -748,21 +876,24 @@ async fn read_log_tail_starts_at_a_line_boundary() {
 /// detach 文案带最后一段输出，且整体不超输出预算。
 #[test]
 fn detach_notice_includes_tail_within_budget() {
+    use super::DetachReason;
+
     let path = Path::new("/tmp/yomi_sh-task.log");
-    let notice = super::detach_notice("sh-1", 42, path, Some("building 9/10\n"), 4000);
+    let notice =
+        DetachReason::FrontWaitElapsed.notice("sh-1", 42, path, Some("building 9/10\n"), 4000);
     assert!(notice.contains("detached to background"), "{notice}");
     assert!(notice.contains("building 9/10"), "{notice}");
 
     // 没有输出时不硬凑一个空小节。
-    let plain = super::detach_notice("sh-1", 42, path, None, 4000);
+    let plain = DetachReason::FrontWaitElapsed.notice("sh-1", 42, path, None, 4000);
     assert!(!plain.contains("last output"), "{plain}");
-    let blank = super::detach_notice("sh-1", 42, path, Some("  \n"), 4000);
+    let blank = DetachReason::FrontWaitElapsed.notice("sh-1", 42, path, Some("  \n"), 4000);
     assert!(!blank.contains("last output"), "{blank}");
 
     // 预算连正文都放不下时不塞尾部：回给模型的是完整正文（含去处与提示），
     // 而不是半截输出。
     let tail = "x".repeat((super::DETACH_TAIL_BYTES).min(1000));
-    let squeezed = super::detach_notice("sh-1", 42, path, Some(&tail), 300);
+    let squeezed = DetachReason::FrontWaitElapsed.notice("sh-1", 42, path, Some(&tail), 300);
     assert!(
         !squeezed.contains("last output"),
         "got {} bytes",
@@ -771,9 +902,17 @@ fn detach_notice_includes_tail_within_budget() {
     assert!(squeezed.contains("Output file:"), "{squeezed}");
 
     // 预算够时整条 notice 受上限约束（正文 + 分隔行 + 尾部）。
-    let roomy = super::detach_notice("sh-1", 42, path, Some(&tail), 2000);
+    let roomy = DetachReason::FrontWaitElapsed.notice("sh-1", 42, path, Some(&tail), 2000);
     assert!(roomy.len() <= 2000, "got {} bytes", roomy.len());
     assert!(roomy.contains("last output"), "{roomy}");
+
+    // steer 场景口径：事实行 + 引导模型先处理用户消息。
+    let steer = DetachReason::UserSteer.notice("sh-1", 42, path, None, 4000);
+    assert!(
+        steer.contains("moved to background on a user steer"),
+        "{steer}"
+    );
+    assert!(steer.contains("Handle the user's message now"), "{steer}");
 }
 
 /// 日志读不出来（被外部删、temp 不可写）时如实说明，不当成「没有输出」。

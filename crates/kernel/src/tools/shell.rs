@@ -61,6 +61,9 @@ pub struct ShellToolCtx {
     input_bus: Option<Arc<InputBus>>,
     background_tasks: Arc<crate::agent::BgTaskTracker>,
     data_dir: std::path::PathBuf,
+    /// 会话收件箱：sync 前台等待时据此在 user steer 到达后提前转后台
+    /// （与 subagent 的 `wait_for_completion` 同一判定）。
+    mailbox: Option<Arc<crate::comms::Mailbox>>,
 }
 
 impl ShellToolCtx {
@@ -68,11 +71,13 @@ impl ShellToolCtx {
         input_bus: Option<Arc<InputBus>>,
         background_tasks: Arc<crate::agent::BgTaskTracker>,
         data_dir: std::path::PathBuf,
+        mailbox: Option<Arc<crate::comms::Mailbox>>,
     ) -> Self {
         Self {
             input_bus,
             background_tasks,
             data_dir,
+            mailbox,
         }
     }
 }
@@ -124,7 +129,7 @@ static DESC: LazyLock<String> = LazyLock::new(|| {
     format!(
         concat!(
             "Execute a shell command; use it only when genuinely needed — prefer read, edit, and grep for file work. Do not run dangerous operations (e.g. git push, rm -rf) unless the user asked. Commands run non-interactively (stdin closed, no terminal): sudo/password/ssh-confirmation prompts fail immediately.\n\n",
-            "stdout and stderr are captured together; stderr lines are prefixed `[stderr] `. Set `background: true` only when you don't need the result now (servers, unknown-duration scripts). A synchronous call waits at most {}s, then detaches to the background — the result arrives later as a notification. ",
+            "stdout and stderr are captured together; stderr lines are prefixed `[stderr] `. Set `background: true` only when you don't need the result now (servers, unknown-duration scripts). A synchronous call waits at most {}s, then detaches to the background — a user steer during the wait also detaches it immediately. Either way the result arrives later as a notification. ",
             "{}",
             " To stop a background shell, kill its whole process group: `kill -TERM -- -<pid>` (unix) or `taskkill /T /F /PID <pid>` (Windows) — a bare `kill <pid>` orphans children.",
             " Print `yomi://image/<path>` alone on a line to attach that image file to the result."
@@ -198,6 +203,9 @@ struct ShellRunCtx<'a> {
     timeout_secs: Option<u64>,
     cancel_token: Option<tokio_util::sync::CancellationToken>,
     max_tool_output_length: usize,
+    /// 当前轮输入来源：前台等待期据此判定哪些 user steer 属于当前轮
+    /// （与 subagent/sleep 的 steer 判定同口径）。
+    turn_origin: Option<&'a crate::types::InputOrigin>,
 }
 
 impl ShellTool {
@@ -438,6 +446,7 @@ impl ShellTool {
             timeout_secs,
             cancel_token: ctx.cancel_token.clone(),
             max_tool_output_length: ctx.max_tool_output_length,
+            turn_origin: ctx.turn_origin.as_ref(),
         };
         if background {
             self.exec_async(&command, &rc).await
@@ -447,7 +456,8 @@ impl ShellTool {
     }
 
     /// Execute command synchronously: wait in the foreground, and detach to
-    /// the background if it outlives [`FRONT_WAIT`].
+    /// the background if it outlives [`FRONT_WAIT`] or a user steer arrives
+    /// while waiting.
     async fn exec_sync(&self, command: &str, rc: &ShellRunCtx<'_>) -> Result<ToolOutput> {
         let ShellRunCtx {
             working_dir,
@@ -455,10 +465,12 @@ impl ShellTool {
             timeout_secs,
             cancel_token,
             max_tool_output_length,
+            turn_origin,
         } = rc;
         let timeout_secs = *timeout_secs;
         let max_tool_output_length = *max_tool_output_length;
         let cancel_token = cancel_token.clone();
+        let turn_origin = *turn_origin;
         let lifetime = timeout_secs.unwrap_or(SYNC_DEFAULT_LIFETIME.as_secs());
         let run = Self::start_run(
             command,
@@ -476,59 +488,92 @@ impl ShellTool {
             mut done,
         } = run;
 
-        // 有通知通道、且寿命长于前台等待，才有可交接的余量。subagent 也有
-        // 自己的 InputBus：结果以「新一轮 turn」的形式到达，再由 conductor
-        // 转运给 parent（与 `background: true` 同一套路径）。
-        let handoff = self
-            .ctx
-            .as_ref()
-            .and_then(|ctx| ctx.input_bus.clone())
-            .filter(|_| lifetime > FRONT_WAIT.as_secs());
-        let Some(input_bus) = handoff else {
+        // 转后台靠 Steer 投递结果：没有 InputBus 的调用方（嵌入式、测试）
+        // 无处投递，只能原地等完。subagent 也有自己的 InputBus：结果以
+        // 「新一轮 turn」的形式到达，再由 conductor 转运给 parent（与
+        // `background: true` 同一套路径）。
+        let Some(input_bus) = self.ctx.as_ref().and_then(|ctx| ctx.input_bus.clone()) else {
             let joined = done.await;
             return Self::finish_sync(working_dir, &output_path, joined, max_tool_output_length)
                 .await;
         };
+        let mailbox = self.ctx.as_ref().and_then(|ctx| ctx.mailbox.clone());
 
-        match timeout(FRONT_WAIT, &mut done).await {
-            Ok(joined) => {
-                Self::finish_sync(working_dir, &output_path, joined, max_tool_output_length).await
-            }
-            Err(_) => {
-                // 还在跑：交接给后台跟踪，结果以 Steer 通知送回。进程与
-                // 日志都还在，输出不丢；调用方立刻拿到 task 信息。
-                let ctx = self
-                    .ctx
-                    .as_ref()
-                    .ok_or_else(|| KernelError::tool("Shell tool context missing"))?;
-                tracing::info!(task = %task_id, pid, "shell command detached after front wait");
-                // 附上最后一段输出：模型据此判断是「构建到 80%，继续等」
-                // 还是「卡住了，停掉」。
-                let tail = read_log_tail(&output_path, DETACH_TAIL_BYTES).await;
-                let text = detach_notice(
-                    &task_id,
-                    pid,
-                    &output_path,
-                    tail.as_deref(),
-                    max_tool_output_length,
-                );
-                Self::hand_off(
-                    ctx,
-                    input_bus,
-                    session_id,
-                    command,
-                    ShellRun {
-                        task_id,
-                        pid,
-                        output_path,
-                        done,
-                    },
+        let reason = tokio::select! {
+            biased;
+            joined = &mut done => {
+                return Self::finish_sync(
                     working_dir,
+                    &output_path,
+                    joined,
                     max_tool_output_length,
-                );
-                Ok(ToolOutput::text(text))
+                )
+                .await;
             }
-        }
+            // 用户 steer 臂：与 subagent 同一判定（mailbox 里当前轮可消费的
+            // user_initiated steer 入队即醒，内部 steer/后台结果不误触发）。
+            () = steer_watch(mailbox.as_deref(), turn_origin) => DetachReason::UserSteer,
+            // 寿命短于前台等待的命令到点先被寿命上限收掉（done 臂以 TimedOut
+            // 收场），这条臂自然赢不了，无需额外守卫。
+            () = tokio::time::sleep(FRONT_WAIT) => DetachReason::FrontWaitElapsed,
+        };
+        self.detach(
+            command,
+            ShellRun {
+                task_id,
+                pid,
+                output_path,
+                done,
+            },
+            reason,
+            input_bus,
+            rc,
+        )
+        .await
+    }
+
+    /// sync 转后台的尾段：登记 tracker（决定会话删除/daemon 停机时收谁），
+    /// 命令继续跑，完成后结果作为 Steer 投递；调用方立刻拿到带日志尾部的
+    /// detach 说明。进程与日志都还在，输出不丢。
+    async fn detach(
+        &self,
+        command: &str,
+        run: ShellRun,
+        reason: DetachReason,
+        input_bus: Arc<InputBus>,
+        rc: &ShellRunCtx<'_>,
+    ) -> Result<ToolOutput> {
+        let ctx = self
+            .ctx
+            .as_ref()
+            .ok_or_else(|| KernelError::tool("Shell tool context missing"))?;
+        let ShellRun {
+            task_id,
+            pid,
+            output_path,
+            ..
+        } = &run;
+        tracing::info!(task = %task_id, pid, reason = reason.as_str(), "shell command detached");
+        // 附上最后一段输出：模型据此判断是「构建到 80%，继续等」
+        // 还是「卡住了，停掉」。
+        let tail = read_log_tail(output_path, DETACH_TAIL_BYTES).await;
+        let text = reason.notice(
+            task_id,
+            *pid,
+            output_path,
+            tail.as_deref(),
+            rc.max_tool_output_length,
+        );
+        Self::hand_off(
+            ctx,
+            input_bus,
+            rc.session_id,
+            command,
+            run,
+            rc.working_dir,
+            rc.max_tool_output_length,
+        );
+        Ok(ToolOutput::text(text))
     }
 
     /// Execute command in background and send its completion as a steer message.
@@ -539,6 +584,7 @@ impl ShellTool {
             timeout_secs,
             cancel_token,
             max_tool_output_length,
+            ..
         } = rc;
         let timeout_secs = *timeout_secs;
         let max_tool_output_length = *max_tool_output_length;
@@ -581,8 +627,8 @@ impl ShellTool {
     }
 
     /// 交给后台：登记 tracker（决定会话删除/daemon 停机时收谁），完成
-    /// 后把结果作为 Steer 投递。`background: true` 与 sync 转后台共用
-    /// 这一条尾段。
+    /// 后把结果作为 Steer 投递。`background: true` 与 sync 的两种 detach
+    /// （前台等待到期/用户 steer）共用这一条尾段。
     fn hand_off(
         ctx: &ShellToolCtx,
         input_bus: Arc<InputBus>,
@@ -610,6 +656,89 @@ impl ShellTool {
             max_tool_output_length,
             guard,
         ));
+    }
+}
+
+/// 等当前轮可消费的用户 steer（判定与 sync 子代理转后台同口径：mailbox
+/// 里 `user_initiated` 且当前轮可消费的 steer 入队即醒，内部 steer/后台
+/// 结果不误触发）。无 mailbox 的调用方（脚本编排等）永远 pending——steer
+/// 转后台对他们不存在，select! 里这条臂自然淘汰。
+async fn steer_watch(
+    mailbox: Option<&crate::comms::Mailbox>,
+    turn_origin: Option<&crate::types::InputOrigin>,
+) {
+    match mailbox {
+        Some(mailbox) => mailbox.wait_for_user_steer(turn_origin).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// sync 前台等待被转后台的触发原因：决定回给模型的 detach 文案口径。
+enum DetachReason {
+    /// 等待期来了当前轮可消费的用户 steer（判定与 sync 子代理转后台同口径）。
+    UserSteer,
+    /// 前台等待到期（[`FRONT_WAIT`]）而命令还活着。
+    FrontWaitElapsed,
+}
+
+impl DetachReason {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::UserSteer => "user_steer",
+            Self::FrontWaitElapsed => "front_wait",
+        }
+    }
+
+    /// detach 说明全文：发生了什么（headline）+ 任务信息 + 接下来该怎么
+    /// 做（guide）+ 日志尾部。尾部只是「还在跑、大概跑到哪」，不替代最终
+    /// 结果。
+    fn notice(
+        &self,
+        task_id: &str,
+        pid: u32,
+        output_path: &std::path::Path,
+        tail: Option<&str>,
+        max_tool_output_length: usize,
+    ) -> String {
+        let head = format!(
+            "{}\nOutput file: {}\n{}",
+            self.headline(task_id, pid),
+            output_path.display(),
+            self.guide(),
+        );
+        let Some(tail) = tail.filter(|tail| !tail.trim().is_empty()) else {
+            return head;
+        };
+        // 分隔行也算在预算里：整条 notice 不该超过调用方给的输出上限。
+        const SEP: &str = "\n\n--- last output (may be incomplete) ---\n";
+        let budget = max_tool_output_length.saturating_sub(head.len() + SEP.len());
+        if budget == 0 {
+            return head;
+        }
+        format!("{head}{SEP}{}", format_stream(tail, budget))
+    }
+
+    /// 首行：发生了什么。
+    fn headline(&self, task_id: &str, pid: u32) -> String {
+        match self {
+            Self::UserSteer => format!(
+                "Background shell {task_id} moved to background on a user steer (PID: {pid})."
+            ),
+            Self::FrontWaitElapsed => format!(
+                "Background shell {task_id} still running after {}s — detached to background (PID: {pid}).",
+                FRONT_WAIT.as_secs()
+            ),
+        }
+    }
+
+    /// 接下来该怎么做。steer 场景模型要接着处理用户消息（与 subagent 转
+    /// 后台同一口径）；到点场景引导结束本轮等通知（与 `background: true`
+    /// 启动消息同一引导）。
+    fn guide(&self) -> &'static str {
+        match self {
+            Self::UserSteer => "Handle the user's message now — do not sleep, poll, or re-launch. The result will be sent automatically when complete.",
+            Self::FrontWaitElapsed => crate::tools::ASYNC_LAUNCH_GUIDE,
+        }
     }
 }
 
@@ -806,33 +935,6 @@ async fn read_log_body(path: &std::path::Path, budget: usize) -> Option<(String,
 
 /// detach 时回给模型的进展上限。够看清「跑到哪一步」，又不挤占结果预算。
 const DETACH_TAIL_BYTES: usize = 2 * 1024;
-
-/// detach 的返回文案：任务信息 + 日志尾部。尾部只是「还在跑、大概跑到
-/// 哪」，不替代最终结果。
-fn detach_notice(
-    task_id: &str,
-    pid: u32,
-    output_path: &std::path::Path,
-    tail: Option<&str>,
-    max_tool_output_length: usize,
-) -> String {
-    let head = format!(
-        "Background shell {task_id} still running after {}s — detached to background (PID: {pid}).\nOutput file: {}\n{}\nThe result will be sent as a notification when it finishes.",
-        FRONT_WAIT.as_secs(),
-        output_path.display(),
-        crate::tools::ASYNC_LAUNCH_GUIDE
-    );
-    let Some(tail) = tail.filter(|tail| !tail.trim().is_empty()) else {
-        return head;
-    };
-    // 分隔行也算在预算里：整条 notice 不该超过调用方给的输出上限。
-    const SEP: &str = "\n\n--- last output (may be incomplete) ---\n";
-    let budget = max_tool_output_length.saturating_sub(head.len() + SEP.len());
-    if budget == 0 {
-        return head;
-    }
-    format!("{head}{SEP}{}", format_stream(tail, budget))
-}
 
 /// 读日志末尾最多 `max_bytes` 字节（从中间切进去时丢掉被截断的首行）。
 async fn read_log_tail(path: &std::path::Path, max_bytes: usize) -> Option<String> {

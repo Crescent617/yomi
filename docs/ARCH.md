@@ -249,7 +249,7 @@ graph TD
 - **subagent 树随父取消**：conductor spawn 子 agent 时，其 cancel token 派生自父 agent token（`child_token()`），父取消级联整棵子树；级联覆盖 spawn 时父仍在 active 的子——prepare 竞态窗口内幸存的子由 conductor 孤儿转运兜底（async 取消路径主动移除 `subagent_claims` 放行转运，答案不蒸发；sync 转后台取消见下条）。
 - **sync 子代理遇用户 steer 转后台**：`wait_for_completion: true` 等待期间，可消费的用户 steer（`user_initiated=true`，由 `send_steer`/`steer_mailbox_item` 产生）使子代理转后台继续跑、工具立即返回说明，父轮在紧接着的模型调用前注入该 steer（`DuringTurn` 优先挑 `user_initiated` 占名额、批内按原 FIFO 合并，溢出项留后续批次）；完成后结果以普通 steer（`user_initiated=false`）回传父会话，claim 仍由 conductor `Stopped` 臂消费跳过孤儿转运。父轮取消（含 `/stop`）时 continuation 只撤后台计数退出并保留 claim，本次结果不回投、不重唤醒父会话（与上条 async 取消后靠孤儿转运兜底不同）。
 - **后台 shell / 异步 subagent 属会话但不属 turn**：后台 = 活得比当前 turn 长，是有意设计；计数与展示走 `BgTaskTracker`。daemon 退出时：普通 shell 由 `kill_on_drop` 兜底，后台 shell 已脱离句柄（独立进程组），靠显式 `terminate_tree` / OS 回收兜底。
-- **sync shell 可以转后台**：前台等待上限 300s（`shell::FRONT_WAIT`），到点命令未死即登记进 `BgTaskTracker` 继续跑、结果以 Steer 送回——所以一次 sync 调用也可能活得比 turn 长。`timeout` 只表示命令寿命（sync 默认 3600s，background 不传则无限）。
+- **sync shell 可以转后台**：前台等待上限 300s（`shell::FRONT_WAIT`），到点命令未死即登记进 `BgTaskTracker` 继续跑、结果以 Steer 送回——所以一次 sync 调用也可能活得比 turn 长。前台等待期间来了当前轮可消费的用户 steer（判定与 sync 子代理转后台同口径）也会立即转后台、工具先返回说明。`timeout` 只表示命令寿命（sync 默认 3600s，background 不传则无限）。
 - **会话删除 = 该会话的一切不要了**：`delete_session` 先 cancel 在跑 run（级联子树）+ 杀掉该会话全部后台 shell 进程树，再删 store 行。
 - **cron job 归 daemon/调度器**：跨会话存活、跨重启恢复是特性，与任何会话的生命周期无关。
 
