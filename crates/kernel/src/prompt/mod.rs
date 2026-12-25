@@ -7,6 +7,20 @@ use std::sync::Arc;
 pub(crate) mod template;
 
 /// Builder for system prompts with skill integration
+///
+/// Splits the spawn-time prompt into two parts for prompt-cache efficiency:
+///
+/// - [`build`](Self::build): the **static** system prompt — base template,
+///   project memory/instruction, extension snippets, memory pointer, deferred
+///   tool namespaces. Byte-identical across sessions on the same machine, so
+///   provider prefix caches share it.
+/// - [`build_env_message`](Self::build_env_message) and
+///   [`build_skills_message`](Self::build_skills_message): the
+///   **per-session** tail (`# Environment` block: date, CWD, OS, shell,
+///   session id; then the skills index). The caller inserts them as two
+///   fixed user messages right after the system message — env first,
+///   skills second — so a skill change only invalidates the cache suffix
+///   from the skills message onward.
 #[derive(Debug, Default)]
 pub struct SystemPromptBuilder<'a> {
     base_prompt: Option<&'a str>,
@@ -51,6 +65,51 @@ const SKILL_SECTION_HEADER: &str = "# Skills\nIMPORTANT: before replying, you mu
 /// 落点。只给全局层一个推荐路径，不罗列三层目录（2026-09-25 hrli：精简优先）。
 const SKILL_EMPTY_HINT: &str =
     "# Skills\nNone installed. To add one, create `<name>/SKILL.md` under `~/.agents/skills/` (see `yomi doc skills`).\n\n";
+
+/// First line of the session-environment user message (date, CWD, OS,
+/// shell, session id). Marks the message so spawn can recognize and refresh
+/// it on session resume instead of stacking a duplicate.
+pub const SESSION_ENV_MARKER: &str = "<!-- yomi:session-env -->";
+
+/// First line of the session-skills user message (skills index). Sits after
+/// the env message: a skill install/remove only invalidates the cache from
+/// here onward, the SP + env stay cached.
+pub const SESSION_SKILLS_MARKER: &str = "<!-- yomi:session-skills -->";
+
+fn is_marked_user_message(m: &crate::types::Message, marker: &str) -> bool {
+    m.role == crate::types::Role::User
+        && m.content
+            .first()
+            .and_then(|c| c.as_text())
+            .is_some_and(|t| t.starts_with(marker))
+}
+
+/// Whether `m` is the session-environment message produced by
+/// [`SystemPromptBuilder::build_env_message`].
+pub fn is_session_env_message(m: &crate::types::Message) -> bool {
+    is_marked_user_message(m, SESSION_ENV_MARKER)
+}
+
+/// Whether `m` is the session-skills message produced by
+/// [`SystemPromptBuilder::build_skills_message`].
+pub fn is_session_skills_message(m: &crate::types::Message) -> bool {
+    is_marked_user_message(m, SESSION_SKILLS_MARKER)
+}
+
+/// Insert or refresh the two fixed session messages at the head of a
+/// history whose system messages are already filtered out: env first,
+/// skills second. Any pre-existing copies (resume, tampered storage,
+/// compacted tails) are removed first, so the pair always appears exactly
+/// once, at the head.
+pub fn upsert_session_messages(
+    history: &mut Vec<Arc<crate::types::Message>>,
+    env_message: crate::types::Message,
+    skills_message: crate::types::Message,
+) {
+    history.retain(|m| !is_session_env_message(m) && !is_session_skills_message(m));
+    history.insert(0, Arc::new(skills_message));
+    history.insert(0, Arc::new(env_message));
+}
 
 /// Legacy control token from the removed end-of-turn marker feature. It is
 /// no longer taught in prompts nor honored by the agent loop; display layers
@@ -307,8 +366,13 @@ impl<'a> SystemPromptBuilder<'a> {
         self
     }
 
-    /// Build system prompt, loading project memory from `working_dir` if set
-    pub async fn build(self) -> String {
+    /// Build the **static** system prompt: base template, project memory and
+    /// instruction, extension snippets, memory pointer, deferred tool
+    /// namespaces. Everything per-session (skills index, `# Environment`)
+    /// is excluded — see `build_env_message`/`build_skills_message`.
+    /// Byte-identical across
+    /// sessions on the same machine so provider prefix caches share the bulk.
+    pub async fn build(&self) -> String {
         let base = self
             .base_prompt
             .unwrap_or("You are a helpful AI coding assistant.")
@@ -342,8 +406,8 @@ impl<'a> SystemPromptBuilder<'a> {
         // Extension package snippets: installed conventions (e.g. the
         // memory system's rules) injected verbatim, extension name as the
         // section title. Positioned after project memory — conventions
-        // precede the capability list (skills index comes later, after
-        // the # Memory pointer section).
+        // precede the capability list (skills index lives in the
+        // session-skills user message, see `build_skills_message`).
         // Zero cost when no extension ships snippets (existence gated).
         if let Some(dir) = self.data_dir {
             // TTL 缓存 + 并发单飞（对齐 skills 的 SkillLoader）；TTL 即
@@ -379,30 +443,22 @@ impl<'a> SystemPromptBuilder<'a> {
             }
         }
 
-        prompt.push_str("\n\n");
-
-        if self.skills.is_empty() {
-            prompt.push_str(SKILL_EMPTY_HINT);
-        } else {
-            prompt.push_str(SKILL_SECTION_HEADER);
-            prompt.push_str("## Available Skills\n");
-            for skill in self.skills {
-                let _ = write!(
-                    prompt,
-                    "name: {}\ndescription: {}\npath: {}\n\n",
-                    skill.name,
-                    skill.description,
-                    skill.source_path.display()
-                );
-            }
-        }
-
         if !self.tool_namespaces.is_empty() {
-            prompt.push_str(&render_tool_namespaces_section(&self.tool_namespaces));
             prompt.push_str("\n\n");
+            prompt.push_str(&render_tool_namespaces_section(&self.tool_namespaces));
         }
 
-        prompt.push_str("# Environment\n");
+        prompt
+    }
+
+    /// Build the **per-session environment** user message: [`SESSION_ENV_MARKER`]
+    /// first line, then the `# Environment` block (date, CWD, OS, shell,
+    /// session id). Fixed position right after the system message keeps the
+    /// provider prefix cache valid; a new day only invalidates the cache
+    /// from this small message onward, not the whole system prompt.
+    pub fn build_env_message(&self) -> String {
+        let mut prompt = String::from(SESSION_ENV_MARKER);
+        prompt.push_str("\n# Environment\n");
         // 手册入口一行带过：说明书正文不进 prompt（成本按 turn 计），
         // `yomi doc`（编进二进制、版本锁死）是权威文档源。
         let _ = write!(
@@ -430,6 +486,31 @@ impl<'a> SystemPromptBuilder<'a> {
         let _ = write!(prompt, "\nShell: {} ({shell_kind})", shell.path.display());
         if let Some(session_id) = self.session_id {
             let _ = write!(prompt, "\nSession: {session_id}");
+        }
+        prompt
+    }
+
+    /// Build the **session-skills** user message: [`SESSION_SKILLS_MARKER`]
+    /// first line, then the skills index (or the empty-state install hint).
+    /// Sits after the env message so a skill change invalidates only the
+    /// cache suffix from here on.
+    pub fn build_skills_message(&self) -> String {
+        let mut prompt = String::from(SESSION_SKILLS_MARKER);
+        prompt.push_str("\n");
+        if self.skills.is_empty() {
+            prompt.push_str(SKILL_EMPTY_HINT);
+        } else {
+            prompt.push_str(SKILL_SECTION_HEADER);
+            prompt.push_str("## Available Skills\n");
+            for skill in self.skills {
+                let _ = write!(
+                    prompt,
+                    "name: {}\ndescription: {}\npath: {}\n\n",
+                    skill.name,
+                    skill.description,
+                    skill.source_path.display()
+                );
+            }
         }
         prompt
     }

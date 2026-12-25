@@ -970,13 +970,43 @@ async fn preview_system_prompt_matches_spawn() {
         )
         .await
         .expect("preview ok");
-    assert!(
-        preview.contains("parity-skill"),
-        "preview must assemble the skills table"
-    );
+    let (preview_system, preview_tail) = preview
+        .split_once("\n\n--- env (user message) ---\n\n")
+        .expect("preview separates the static SP from the user messages");
     assert_eq!(
-        spawn_system, preview,
-        "preview_system_prompt 必须与真实 spawn 的 system prompt 逐字一致"
+        spawn_system, preview_system,
+        "preview_system_prompt 的 SP 部分必须与真实 spawn 的 system message 逐字一致"
+    );
+    assert!(
+        preview_tail.contains("parity-skill"),
+        "skills 表在 preview 的 user message 部分：\n{preview}"
+    );
+    assert!(
+        !spawn_system.contains("parity-skill"),
+        "static SP carries no skills table (cache-shared across sessions)"
+    );
+    // 真实请求里 skills 表由固定 user 消息携带（紧跟 system 之后）。
+    let skills_user = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .any(|m| {
+            let text: String = m["content"]
+                .as_array()
+                .map(|blocks| {
+                    blocks
+                        .iter()
+                        .filter_map(|b| b["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("")
+                })
+                .unwrap_or_default();
+            text.contains(crate::prompt::SESSION_SKILLS_MARKER) && text.contains("parity-skill")
+        });
+    assert!(
+        skills_user,
+        "request carries the skills table in a marked user message"
     );
 
     kernel.stop().await;
@@ -1139,8 +1169,12 @@ async fn preview_system_prompt_with_deferred_namespaces_matches_spawn() {
         .expect("preview ok");
     assert!(preview.contains("# Deferred tool namespaces"), "{preview}");
     assert!(preview.contains("- mcp__nsdemo:"), "{preview}");
+    let preview_system = preview
+        .split_once("\n\n--- env (user message) ---\n\n")
+        .map(|(sp, _)| sp)
+        .expect("preview separates the static SP from the user messages");
     assert_eq!(
-        spawn_system, preview,
+        spawn_system, preview_system,
         "preview_system_prompt 与 spawn 在 deferred 命名空间段上必须逐字一致"
     );
 

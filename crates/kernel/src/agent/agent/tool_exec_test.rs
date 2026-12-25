@@ -480,7 +480,9 @@ async fn identical_call_loop_warns_then_breaks_turn() {
             .message_buffer
             .messages()
             .iter()
-            .any(|m| m.role == Role::User),
+            .any(|m| m.role == Role::User
+                && !crate::prompt::is_session_env_message(m)
+                && !crate::prompt::is_session_skills_message(m)),
         "first call must not trigger a warning"
     );
 
@@ -491,7 +493,11 @@ async fn identical_call_loop_warns_then_breaks_turn() {
         .message_buffer
         .messages()
         .iter()
-        .filter(|m| m.role == Role::User)
+        .filter(|m| {
+            m.role == Role::User
+                && !crate::prompt::is_session_env_message(m)
+                && !crate::prompt::is_session_skills_message(m)
+        })
         .map(|m| match m.content.first() {
             Some(crate::types::ContentBlock::Text { text }) => text.clone(),
             other => panic!("expected text content, got {other:?}"),
@@ -507,7 +513,11 @@ async fn identical_call_loop_warns_then_breaks_turn() {
         .message_buffer
         .messages()
         .iter()
-        .find(|m| m.role == Role::User)
+        .find(|m| {
+            m.role == Role::User
+                && !crate::prompt::is_session_env_message(m)
+                && !crate::prompt::is_session_skills_message(m)
+        })
         .expect("warning message");
     assert_eq!(
         warn_msg
@@ -626,7 +636,9 @@ async fn fresh_results_do_not_trip_the_guard() {
             .message_buffer
             .messages()
             .iter()
-            .any(|m| m.role == Role::User),
+            .any(|m| m.role == Role::User
+                && !crate::prompt::is_session_env_message(m)
+                && !crate::prompt::is_session_skills_message(m)),
         "no warning for fresh results"
     );
 }

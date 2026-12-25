@@ -477,8 +477,7 @@ mod tests {
         // 名单里留着已经改名或删掉的主题，提示里说有、实际读不到。
         let prompt = kernel::SystemPromptBuilder::new()
             .base_prompt("base")
-            .build()
-            .await;
+            .build_env_message();
         let listed = prompt
             .lines()
             .find(|line| line.contains("yomi doc [topic]"))

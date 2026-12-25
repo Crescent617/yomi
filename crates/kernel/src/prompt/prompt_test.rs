@@ -48,7 +48,9 @@ async fn environment_section_names_detected_shell() {
     // shell 工具 desc 平台无关，解释器种类/路径由 Environment 段告知。
     // kind 映射在此独立复制一份——impl 的三臂若写错（方言标错，Windows
     // 上模型会按错误方言写命令），本断言才会红。
-    let prompt = SystemPromptBuilder::new().base_prompt("base").build().await;
+    let prompt = SystemPromptBuilder::new()
+        .base_prompt("base")
+        .build_env_message();
     let shell = crate::utils::shell::detect();
     let kind = match shell.kind {
         crate::utils::shell::ShellKind::Posix => "posix",
@@ -62,7 +64,9 @@ async fn environment_section_names_detected_shell() {
 #[tokio::test]
 async fn environment_section_points_to_builtin_manual() {
     // 一行指针覆盖"手册在哪"的盲区；说明书正文不进 SP，权威源是 `yomi doc`。
-    let prompt = SystemPromptBuilder::new().base_prompt("base").build().await;
+    let prompt = SystemPromptBuilder::new()
+        .base_prompt("base")
+        .build_env_message();
     assert!(prompt.contains("manual: `yomi doc [topic]`"));
     assert!(prompt.contains(
         "skills, config, mcp, channels, sessions, cron, tasks, daemon, extensions, debug"
@@ -152,8 +156,7 @@ async fn skill_section_indexes_only_top_level_skills() {
     let prompt = SystemPromptBuilder::new()
         .base_prompt("base")
         .with_skills(&skills)
-        .build()
-        .await;
+        .build_skills_message();
 
     assert!(prompt.contains("name: suite\n"));
     assert!(prompt.contains("parent router"));
@@ -166,7 +169,9 @@ async fn skill_section_indexes_only_top_level_skills() {
 #[tokio::test]
 async fn empty_skill_section_hints_install_location() {
     // 无 skill 时条目级 path 线索缺席，必须显式给出安装落点。
-    let prompt = SystemPromptBuilder::new().base_prompt("base").build().await;
+    let prompt = SystemPromptBuilder::new()
+        .base_prompt("base")
+        .build_skills_message();
 
     assert!(prompt.contains("# Skills"));
     assert!(prompt.contains("~/.agents/skills"));
@@ -591,11 +596,12 @@ async fn builder_appends_extension_snippets_after_memory() {
 
     let mem_pos = prompt.find("project conventions").unwrap();
     let snip_pos = prompt.find("# Extension: demo").unwrap();
-    let skills_pos = prompt.find("# Skills").unwrap();
     assert!(
-        mem_pos < snip_pos && snip_pos < skills_pos,
-        "order: memory < snippets < skills\n{prompt}"
+        mem_pos < snip_pos,
+        "order: memory < snippets (skills live in the session user message)\n{prompt}"
     );
+    assert!(!prompt.contains("# Skills"), "skills moved out of the SP");
+    assert!(!prompt.contains("# Environment"), "env moved out of the SP");
     assert!(prompt[snip_pos..].contains("remember the rules"));
 
     // 无 data_dir（如未接线调用方）：零 snippet 成本。
@@ -703,13 +709,11 @@ fn tool_namespaces_section_sorted_capped_and_deduped() {
             description: Some("duplicate ignored".to_string()),
         },
     ];
-    let prompt = rt.block_on(SystemPromptBuilder::new().with_tool_namespaces(ns).build());
+    let builder = SystemPromptBuilder::new().with_tool_namespaces(ns);
+    let prompt = rt.block_on(builder.build());
     assert!(prompt.contains("# Deferred tool namespaces"));
     assert!(prompt.contains("\n\n# Deferred tool namespaces"));
     assert!(!prompt.contains("\n\n\n# Deferred"));
-    assert!(prompt.contains("\n\n# Environment\n"));
-    assert!(!prompt.contains("\n\n\n# Environment"));
-    assert!(prompt.lines().any(|l| l == "# Environment"));
     assert!(prompt.contains("- mcp__alpha: alpha server description"));
     let alpha_pos = prompt.find("mcp__alpha:").unwrap();
     let zeta_pos = prompt.find("mcp__zeta:").unwrap();
@@ -791,26 +795,24 @@ async fn deferred_namespaces_spacing_with_and_without_skills() {
         source_path: std::path::PathBuf::from("/tmp/s1/SKILL.md"),
     };
     for skills in [Vec::new(), vec![std::sync::Arc::new(skill)]] {
-        let prompt = SystemPromptBuilder::new()
+        let builder = SystemPromptBuilder::new()
             .base_prompt("BASE")
             .with_skills(&skills)
-            .with_tool_namespaces(ns.clone())
-            .build()
-            .await;
-        assert!(prompt.contains("\n\n# Deferred tool namespaces\n"));
-        assert!(prompt.contains("\n\n# Environment\n"), "{prompt}");
+            .with_tool_namespaces(ns.clone());
+        let prompt = builder.build().await;
+        assert!(
+            prompt.contains("\n\n# Deferred tool namespaces\n"),
+            "{prompt}"
+        );
         assert!(!prompt.contains("\n\n\n# Deferred"), "{prompt}");
-        assert!(!prompt.contains("\n\n\n# Environment"), "{prompt}");
-        assert!(prompt.lines().any(|l| l == "# Environment"));
-        let d = prompt.find("# Deferred tool namespaces").unwrap();
-        let e = prompt.find("# Environment\n").unwrap();
-        assert!(d < e);
+        let env = builder.build_env_message();
+        assert!(env.lines().any(|l| l == "# Environment"), "{env}");
     }
 
-    // Also verify no-namespace case has exact single blank line before Environment.
+    // Also verify the no-namespace SP has no dangling section header.
     let prompt = SystemPromptBuilder::new().base_prompt("BASE").build().await;
-    assert!(prompt.contains("\n\n# Environment\n"));
-    assert!(!prompt.contains("\n\n\n# Environment"));
+    assert!(!prompt.contains("# Environment"));
+    assert!(!prompt.contains("# Skills"));
 }
 
 #[tokio::test]
@@ -869,7 +871,6 @@ async fn blocklisted_tool_search_omits_deferred_namespace_guidance() {
         .await;
     assert!(!prompt.contains("# Deferred tool namespaces"), "{prompt}");
     assert!(!prompt.contains("tool_search"), "{prompt}");
-    assert!(prompt.contains("\n\n# Environment\n"));
 
     // Control: without blocklist, namespaces and guidance are present and well-spaced.
     let set = build_session_tools(
@@ -885,5 +886,148 @@ async fn blocklisted_tool_search_omits_deferred_namespace_guidance() {
         .build()
         .await;
     assert!(prompt.contains("\n\n# Deferred tool namespaces\n"));
-    assert!(prompt.contains("\n\n# Environment\n"));
+    assert!(
+        !prompt.contains("# Environment"),
+        "env lives in the user message"
+    );
+}
+
+// ---- session message split (env / skills as fixed user messages) ----
+
+use std::sync::Arc;
+
+#[tokio::test]
+async fn sp_excludes_session_sections() {
+    // Static SP must not carry per-session bytes: skills index, env block,
+    // session id. Those live in the two fixed user messages so the SP stays
+    // byte-identical across sessions for prompt caching.
+    let builder = SystemPromptBuilder::new().base_prompt("base");
+    let prompt = builder.build().await;
+    assert!(!prompt.contains("# Skills"), "skills moved out:\n{prompt}");
+    assert!(
+        !prompt.contains("# Environment"),
+        "env moved out:\n{prompt}"
+    );
+    assert!(
+        !prompt.contains("Session:"),
+        "session id moved out:\n{prompt}"
+    );
+    assert!(!prompt.contains("Date:"), "date moved out:\n{prompt}");
+}
+
+#[test]
+fn env_message_carries_marker_and_environment() {
+    let prompt = SystemPromptBuilder::new()
+        .base_prompt("base")
+        .with_session_id("sess_x")
+        .build_env_message();
+    assert!(
+        prompt.starts_with(super::SESSION_ENV_MARKER),
+        "marker first line:\n{prompt}"
+    );
+    assert!(prompt.contains("# Environment"));
+    assert!(prompt.contains("Session: sess_x"));
+    assert!(prompt.contains("Date:"));
+}
+
+#[test]
+fn skills_message_carries_marker_and_index() {
+    let prompt = SystemPromptBuilder::new()
+        .base_prompt("base")
+        .build_skills_message();
+    assert!(
+        prompt.starts_with(super::SESSION_SKILLS_MARKER),
+        "marker first line:\n{prompt}"
+    );
+    assert!(prompt.contains("# Skills"));
+    assert!(prompt.contains("~/.agents/skills"));
+}
+
+#[test]
+fn upsert_inserts_into_empty_history() {
+    let mut history = Vec::new();
+    super::upsert_session_messages(
+        &mut history,
+        crate::types::Message::user(format!(
+            "{}
+# Environment",
+            super::SESSION_ENV_MARKER
+        )),
+        crate::types::Message::user(format!(
+            "{}
+# Skills",
+            super::SESSION_SKILLS_MARKER
+        )),
+    );
+    assert_eq!(history.len(), 2);
+    assert!(super::is_session_env_message(&history[0]));
+    assert!(super::is_session_skills_message(&history[1]));
+}
+
+#[test]
+fn upsert_refreshes_marked_messages_in_place() {
+    let mut history = vec![
+        Arc::new(crate::types::Message::user(format!(
+            "{}\n# Environment\nSession: old",
+            super::SESSION_ENV_MARKER
+        ))),
+        Arc::new(crate::types::Message::user(format!(
+            "{}\n# Skills",
+            super::SESSION_SKILLS_MARKER
+        ))),
+        Arc::new(crate::types::Message::user("real question")),
+    ];
+    super::upsert_session_messages(
+        &mut history,
+        crate::types::Message::user(format!(
+            "{}\n# Environment\nSession: new",
+            super::SESSION_ENV_MARKER
+        )),
+        crate::types::Message::user(format!("{}\n# Skills", super::SESSION_SKILLS_MARKER)),
+    );
+    assert_eq!(
+        history.len(),
+        3,
+        "refresh must not duplicate the fixed messages"
+    );
+    assert!(super::is_session_env_message(&history[0]));
+    assert!(super::is_session_skills_message(&history[1]));
+    assert!(
+        history[0]
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .is_some_and(|t| t.contains("Session: new")),
+        "env refreshed with new content"
+    );
+    assert_eq!(
+        history[2].content,
+        crate::types::Message::user("real question").content
+    );
+}
+
+#[test]
+fn upsert_inserts_ahead_of_unmarked_history() {
+    // Compacted summaries / pre-change sessions have no marked messages:
+    // the fixed pair goes to the head, restored content untouched.
+    let mut history = vec![
+        Arc::new(crate::types::Message::user("older question")),
+        Arc::new(crate::types::Message::assistant("older answer")),
+    ];
+    super::upsert_session_messages(
+        &mut history,
+        crate::types::Message::user(format!("{}\n# Environment", super::SESSION_ENV_MARKER)),
+        crate::types::Message::user(format!("{}\n# Skills", super::SESSION_SKILLS_MARKER)),
+    );
+    assert_eq!(history.len(), 4);
+    assert!(super::is_session_env_message(&history[0]));
+    assert!(super::is_session_skills_message(&history[1]));
+    assert_eq!(
+        history[2].content,
+        crate::types::Message::user("older question").content
+    );
+    assert_eq!(
+        history[3].content,
+        crate::types::Message::assistant("older answer").content
+    );
 }

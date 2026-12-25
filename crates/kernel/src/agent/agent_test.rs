@@ -325,14 +325,22 @@ async fn handle_clear_keeps_system_prompt() {
     };
     let mut agent = Agent::new(&shared, args).await;
 
-    // Sanity: assembled system prompt + two history messages.
-    assert_eq!(agent.message_buffer.len(), 3);
+    // Sanity: system + fixed pair + two history messages.
+    assert_eq!(agent.message_buffer.len(), 5);
 
     agent.handle_clear().await;
 
     let messages = agent.message_buffer.messages();
-    assert_eq!(messages.len(), 1);
+    assert_eq!(messages.len(), 3, "clear keeps system + env + skills");
     assert_eq!(messages[0].role, Role::System);
+    assert!(
+        crate::prompt::is_session_env_message(&messages[1]),
+        "env fixture survives clear"
+    );
+    assert!(
+        crate::prompt::is_session_skills_message(&messages[2]),
+        "skills fixture survives clear"
+    );
     let prompt_text = messages[0]
         .content
         .iter()
@@ -457,8 +465,17 @@ async fn apply_compacted_messages_keeps_system_prompt() {
 
     assert!(rewritten);
     let messages = agent.message_buffer.messages();
-    assert_eq!(messages.len(), 3);
+    // [system, env, skills] fixtures survive ahead of the compacted content.
+    assert_eq!(messages.len(), 5);
     assert_eq!(messages[0].role, Role::System);
+    assert!(
+        crate::prompt::is_session_env_message(&messages[1]),
+        "env fixture survives compaction"
+    );
+    assert!(
+        crate::prompt::is_session_skills_message(&messages[2]),
+        "skills fixture survives compaction"
+    );
     let prompt_text = messages[0]
         .content
         .iter()
@@ -468,7 +485,8 @@ async fn apply_compacted_messages_keeps_system_prompt() {
         })
         .expect("system prompt has text");
     assert!(prompt_text.contains("BASE_PROMPT_MARKER"));
-    assert_eq!(messages[1].role, Role::User);
+    assert_eq!(messages[3].role, Role::User);
+    assert_eq!(messages[4].role, Role::User);
 }
 
 /// `/compact` 的事件契约：手动 compact（无 run 包裹）必须发出
@@ -6203,4 +6221,225 @@ mod release_defer_lifecycle_tests {
             }
         }
     }
+}
+
+/// Spawn-time fixed session messages: the buffer must start with
+/// [system, env(user, marked), skills(user, marked)] — fresh on new spawns,
+/// refreshed in place on resume (no duplicates), inserted ahead of
+/// pre-change/compacted histories.
+#[tokio::test]
+async fn spawn_orders_fixed_session_messages_after_system() {
+    use crate::agent::{Agent, AgentShared, AgentSpawnArgs};
+    use crate::provider::ModelConfig;
+    use crate::storage::UsageStore;
+    use crate::types::SessionId;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    crate::storage::migrations::run_migrations(&pool)
+        .await
+        .unwrap();
+    let usage_store: Arc<dyn UsageStore> = Arc::new(crate::storage::SqliteUsageStore::new(pool));
+
+    let model_config = ModelConfig {
+        name: "test".to_string(),
+        model_id: "test-id".to_string(),
+        ..ModelConfig::default()
+    };
+    let mut models = BTreeMap::new();
+    models.insert("test".to_string(), model_config.clone());
+    let shared = Arc::new(AgentShared::new(
+        Arc::new(models),
+        "test".to_string(),
+        None,
+        None,
+        None,
+        None,
+        Some(usage_store),
+        None,
+        Vec::new(),
+        None,
+    ));
+
+    let spawn = |history: Vec<Arc<crate::types::Message>>| {
+        let shared = Arc::clone(&shared);
+        let session_id = SessionId::new().to_string();
+        let dir = tempfile::tempdir().unwrap();
+        let args = AgentSpawnArgs {
+            defer_tools: Vec::new(),
+            base_prompt: "test".to_string(),
+            skills: Vec::new(),
+            history,
+            session_id,
+            parent_session_id: None,
+            max_iterations: 1,
+            tool_loop_guard: crate::agent::LoopGuard::default(),
+            working_dir: dir.path().to_path_buf(),
+            cancel_token: None,
+            tool_flags: crate::tools::ToolFlags::new(false),
+            tool_blocklist: Vec::new(),
+            max_tool_output_length: 1024,
+            mailbox: Arc::new(crate::comms::Mailbox::new()),
+            input_bus: None,
+            ext_tools: Vec::new(),
+            project_instruction: None,
+        };
+        async move { (Agent::new(&shared, args).await, dir) }
+    };
+
+    // Fresh spawn: system + env + skills.
+    let (agent, _dir) = spawn(Vec::new()).await;
+    let msgs = agent.message_buffer.messages();
+    assert_eq!(msgs.len(), 3, "fresh spawn: [system, env, skills]");
+    assert_eq!(msgs[0].role, crate::types::Role::System);
+    assert!(crate::prompt::is_session_env_message(&msgs[1]));
+    assert!(crate::prompt::is_session_skills_message(&msgs[2]));
+    assert!(
+        !msgs[0]
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .is_some_and(|t| t.contains("# Environment") || t.contains("# Skills")),
+        "static SP carries no env/skills sections"
+    );
+
+    // Resume with marked messages (stored pair + one user turn): refreshed
+    // in place, no duplicate.
+    let stored_env = Arc::new(crate::types::Message::user(format!(
+        "{}\n# Environment\nDate: 2000-01-01",
+        crate::prompt::SESSION_ENV_MARKER
+    )));
+    let stored_skills = Arc::new(crate::types::Message::user(format!(
+        "{}\n# Skills",
+        crate::prompt::SESSION_SKILLS_MARKER
+    )));
+    let (agent, _dir) = spawn(vec![
+        Arc::clone(&stored_env),
+        Arc::clone(&stored_skills),
+        Arc::new(crate::types::Message::user("earlier question")),
+    ])
+    .await;
+    let msgs = agent.message_buffer.messages();
+    assert_eq!(msgs.len(), 4, "resume: system + refreshed pair + history");
+    assert_eq!(msgs[0].role, crate::types::Role::System);
+    assert!(crate::prompt::is_session_env_message(&msgs[1]));
+    assert!(crate::prompt::is_session_skills_message(&msgs[2]));
+    assert!(
+        !msgs[1]
+            .content
+            .first()
+            .and_then(|c| c.as_text())
+            .is_some_and(|t| t.contains("2000-01-01")),
+        "stale env replaced with fresh content"
+    );
+
+    // Pre-change history (no markers): pair inserted ahead of content.
+    let (agent, _dir) = spawn(vec![Arc::new(crate::types::Message::user("old question"))]).await;
+    let msgs = agent.message_buffer.messages();
+    assert_eq!(msgs.len(), 4);
+    assert!(crate::prompt::is_session_env_message(&msgs[1]));
+    assert!(crate::prompt::is_session_skills_message(&msgs[2]));
+    assert_eq!(
+        msgs[3].content,
+        crate::types::Message::user("old question").content
+    );
+}
+
+/// Compaction must not strip the fixed session messages: after a full
+/// compact the buffer keeps [system, env, skills] ahead of the summary —
+/// otherwise the model loses its environment/skills index for the rest of
+/// the run (pre-change these lived inside the system message and survived).
+#[tokio::test]
+async fn compact_keeps_fixed_session_messages() {
+    use crate::agent::{Agent, AgentShared, AgentSpawnArgs};
+    use crate::provider::ModelConfig;
+    use crate::storage::UsageStore;
+    use crate::types::SessionId;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    crate::storage::migrations::run_migrations(&pool)
+        .await
+        .unwrap();
+    let usage_store: Arc<dyn UsageStore> = Arc::new(crate::storage::SqliteUsageStore::new(pool));
+    let model_config = ModelConfig {
+        name: "test".to_string(),
+        model_id: "test-id".to_string(),
+        ..ModelConfig::default()
+    };
+    let mut models = BTreeMap::new();
+    models.insert("test".to_string(), model_config);
+    let shared = Arc::new(AgentShared::new(
+        Arc::new(models),
+        "test".to_string(),
+        None,
+        None,
+        None,
+        None,
+        Some(usage_store),
+        None,
+        Vec::new(),
+        None,
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        base_prompt: "test".to_string(),
+        skills: Vec::new(),
+        history: vec![
+            Arc::new(crate::types::Message::user("q1")),
+            Arc::new(crate::types::Message::assistant("a1")),
+        ],
+        session_id: SessionId::new().to_string(),
+        parent_session_id: None,
+        max_iterations: 1,
+        tool_loop_guard: crate::agent::LoopGuard::default(),
+        working_dir: dir.path().to_path_buf(),
+        cancel_token: None,
+        tool_flags: crate::tools::ToolFlags::new(false),
+        tool_blocklist: Vec::new(),
+        max_tool_output_length: 1024,
+        mailbox: Arc::new(crate::comms::Mailbox::new()),
+        input_bus: None,
+        ext_tools: Vec::new(),
+        project_instruction: None,
+    };
+    let mut agent = Agent::new(&shared, args).await;
+    // Sanity: [system, env, skills, q1, a1].
+    assert_eq!(agent.message_buffer.len(), 5);
+
+    let summary = Arc::new(crate::types::Message::user(
+        "[conversation summary] q1 -> a1",
+    ));
+    assert!(agent.apply_compacted_messages(vec![summary]).await);
+
+    let msgs = agent.message_buffer.messages();
+    assert_eq!(
+        msgs.len(),
+        4,
+        "[system, env, skills, summary] — fixtures survive compaction"
+    );
+    assert_eq!(msgs[0].role, crate::types::Role::System);
+    assert!(
+        crate::prompt::is_session_env_message(&msgs[1]),
+        "env fixture survives compaction"
+    );
+    assert!(
+        crate::prompt::is_session_skills_message(&msgs[2]),
+        "skills fixture survives compaction"
+    );
+    assert_eq!(
+        msgs[3].content,
+        crate::types::Message::user("[conversation summary] q1 -> a1").content
+    );
 }

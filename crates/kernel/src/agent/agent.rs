@@ -217,20 +217,31 @@ impl Agent {
             args.ext_tools.clone(),
         );
 
-        let system_prompt = SystemPromptBuilder::new()
+        let prompt_builder = SystemPromptBuilder::new()
             .base_prompt(&args.base_prompt)
             .with_skills(&args.skills)
             .with_working_dir(&args.working_dir)
             .with_session_id(&args.session_id)
             .with_project_instruction(args.project_instruction.as_deref())
             .with_data_dir(&shared.data_dir)
-            .with_tool_namespaces(session_tools.namespaces)
-            .build()
-            .await;
+            .with_tool_namespaces(session_tools.namespaces.clone());
+        // Static SP (system message) + two fixed per-session user messages
+        // (env, then skills) right after it: the SP stays byte-identical
+        // across sessions/turns for prompt caching; skills changes only
+        // invalidate the cache suffix from the skills message onward.
+        let system_prompt = prompt_builder.build().await;
+        let env_message = Message::user(prompt_builder.build_env_message());
+        let skills_message = Message::user(prompt_builder.build_skills_message());
 
         tracing::debug!("spawning with system prompt: {}", system_prompt);
         let mut messages: Vec<Arc<Message>> = vec![Arc::new(Message::system(system_prompt))];
-        messages.extend(args.history.into_iter().filter(|m| m.role != Role::System));
+        let mut history: Vec<Arc<Message>> = args
+            .history
+            .into_iter()
+            .filter(|m| m.role != Role::System)
+            .collect();
+        crate::prompt::upsert_session_messages(&mut history, env_message, skills_message);
+        messages.extend(history);
         let message_buffer = MessageBuffer::from_arc_messages(&messages);
 
         let crate::tools::tool_search::SessionToolSet {
@@ -338,18 +349,25 @@ impl Agent {
     pub(crate) async fn handle_clear(&mut self) {
         tracing::info!("clearing agent context");
 
-        // 1. Keep system prompt (first message if it's system role)
-        let system_msg = self
+        // 1. Keep the system prompt and the two fixed session messages
+        // (env, skills) — they are session fixtures, not conversation.
+        let head: Vec<Arc<Message>> = self
             .message_buffer
             .messages()
-            .first()
-            .filter(|m| m.role == Role::System)
-            .cloned();
+            .iter()
+            .take(3)
+            .filter(|m| {
+                m.role == Role::System
+                    || crate::prompt::is_session_env_message(m)
+                    || crate::prompt::is_session_skills_message(m)
+            })
+            .cloned()
+            .collect();
 
-        // 2. Clear message buffer and push system prompt back
+        // 2. Clear message buffer and push the kept head back
         self.message_buffer.clear();
-        if let Some(sys) = system_msg {
-            self.message_buffer.push_arc(sys.clone());
+        for m in head {
+            self.message_buffer.push_arc(m);
         }
 
         // 3. Clear todo storage
@@ -1574,8 +1592,8 @@ impl Agent {
     /// `pre_compact` 通知钩子（fail-open，同步 await）：在改写历史前给
     /// 脚本一次把任务状态落盘兜底的机会。token 与阈值口径与
     /// `Compactor::should_compact` 一致（provider 视角的净化历史）。
-    /// 空会话（仅 System/Internal）直接跳过；无钩子时由 `run_session_notify`
-    /// 在锁内扫目录后跳过负载构造。
+    /// 空会话（仅 System/Internal/两条固定会话消息）直接跳过；无钩子时由
+    /// `run_session_notify` 在锁内扫目录后跳过负载构造。
     async fn run_pre_compact_hook(
         &self,
         trigger: crate::hook::CompactTrigger,
@@ -1584,10 +1602,11 @@ impl Agent {
         model_config: &crate::provider::ModelConfig,
     ) {
         let messages = self.message_buffer.messages();
-        if !messages
-            .iter()
-            .any(|m| !matches!(m.role, Role::System | Role::Internal))
-        {
+        if !messages.iter().any(|m| {
+            !matches!(m.role, Role::System | Role::Internal)
+                && !crate::prompt::is_session_env_message(m)
+                && !crate::prompt::is_session_skills_message(m)
+        }) {
             return;
         }
         crate::hook::run_session_notify(
@@ -1742,6 +1761,11 @@ impl Agent {
 
     /// Apply compacted messages and persist every actual history rewrite.
     async fn apply_compacted_messages(&mut self, messages: Vec<Arc<Message>>) -> bool {
+        // Keep the system message and the two fixed session messages
+        // (env, skills) from the old buffer head — a compaction must not
+        // strip the session of its environment/skills index for the rest of
+        // the run. Their copies inside `messages` (partial-compact tails)
+        // are dropped since the preserved head copies take their place.
         let new_messages: Vec<Arc<Message>> = self
             .message_buffer
             .messages()
@@ -1750,9 +1774,23 @@ impl Agent {
             .take(1)
             .cloned()
             .chain(
+                self.message_buffer
+                    .messages()
+                    .iter()
+                    .filter(|m| {
+                        crate::prompt::is_session_env_message(m)
+                            || crate::prompt::is_session_skills_message(m)
+                    })
+                    .cloned(),
+            )
+            .chain(
                 messages
                     .iter()
-                    .filter(|message| !matches!(message.role, Role::System | Role::Internal))
+                    .filter(|message| {
+                        !matches!(message.role, Role::System | Role::Internal)
+                            && !crate::prompt::is_session_env_message(message)
+                            && !crate::prompt::is_session_skills_message(message)
+                    })
                     .cloned(),
             )
             .collect();

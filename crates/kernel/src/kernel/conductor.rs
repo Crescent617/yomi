@@ -1136,16 +1136,22 @@ impl Conductor {
             &cfg.agent.defer_tools,
             &self.agent_shared.tool_catalogs,
         );
-        Ok(crate::prompt::SystemPromptBuilder::new()
+        let builder = crate::prompt::SystemPromptBuilder::new()
             .base_prompt(&composed)
             .with_skills(&skills)
             .with_working_dir(&cwd)
             .with_session_id(effective_sid.unwrap_or("preview"))
             .with_project_instruction(project_instruction.as_deref())
             .with_data_dir(&self.data_dir)
-            .with_tool_namespaces(defer_plan.namespaces)
-            .build()
-            .await)
+            .with_tool_namespaces(defer_plan.namespaces);
+        // Preview shows what the model sees: static SP, then the two fixed
+        // session user messages (env, skills), separated by explicit markers.
+        let system = builder.build().await;
+        let env = builder.build_env_message();
+        let skills = builder.build_skills_message();
+        Ok(format!(
+            "{system}\n\n--- env (user message) ---\n\n{env}\n\n--- skills (user message) ---\n\n{skills}"
+        ))
     }
 
     /// 应答一条旁问（`AgentInput::Btw` 的唯一归宿）：只读公共源冻结
@@ -1194,18 +1200,28 @@ impl Conductor {
                 ctx.ext_tools.clone(),
             );
             let defer_active = session_tools.defer_active;
-            let system_prompt = crate::prompt::SystemPromptBuilder::new()
+            let builder = crate::prompt::SystemPromptBuilder::new()
                 .base_prompt(&ctx.base_prompt)
                 .with_skills(&ctx.skills)
                 .with_working_dir(&ctx.cwd)
                 .with_session_id(&sid.0)
                 .with_project_instruction(ctx.project_instruction.as_deref())
                 .with_data_dir(&self.data_dir)
-                .with_tool_namespaces(session_tools.namespaces.clone())
-                .build()
-                .await;
+                .with_tool_namespaces(session_tools.namespaces.clone());
+            let system_prompt = builder.build().await;
+            let env_message = crate::types::Message::user(builder.build_env_message());
+            let skills_message = crate::types::Message::user(builder.build_skills_message());
+            let mut history_msgs: Vec<Arc<crate::types::Message>> = ctx
+                .history
+                .iter()
+                .filter(|m| m.role != crate::types::Role::System)
+                .cloned()
+                .collect();
+            // 旧会话（变更前 spawn）或被 compact 掉的历史里没有这两条固定
+            // 消息；补在头部，避免旁问丢失环境段与 skills 索引。
+            crate::prompt::upsert_session_messages(&mut history_msgs, env_message, skills_message);
             // 快照 = system + 历史 + 事件流半截 + 包裹问题。
-            let history = crate::kernel::btw::assemble_btw_history(system_prompt, &ctx.history);
+            let history = crate::kernel::btw::assemble_btw_history(system_prompt, &history_msgs);
             let partial = self.btw.partial_of(&sid);
             let messages = crate::kernel::btw::build_btw_snapshot(&history, partial, &question);
             let tools = session_tools
