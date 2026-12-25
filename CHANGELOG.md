@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.37] - 2026-12-25
+
+### Fixed
+
+- `gemini` provider 直连真实网关的三处协议修正：工具 schema 递归剥离 `additionalProperties`/`$schema`（此前网关 400 拒绝）；工具结果改以 `user` 角色携带 `functionResponse`（网关不认 `function` 角色）；回放历史时补回 `thoughtSignature`（思考模型强制校验，缺了直接拒）。
+
 ## [0.13.36] - 2026-12-25
 
 ### Removed
