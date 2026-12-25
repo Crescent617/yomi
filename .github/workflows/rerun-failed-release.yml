@@ -1,0 +1,37 @@
+# release 失败自愈：失败 job 含 cancelled（GitHub 托管 runner 排队超时
+# 弃杀、runner 被回收等基础设施原因，非代码问题）时自动 rerun --failed，
+# 省去人工盯梢重试。真构建错误（编译/测试红）重跑通常同样失败，代价
+# 仅是一次重跑；仍设尝试上限防无限循环（run_attempt 达 3 后停手交给人）。
+name: rerun-failed-release
+
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  rerun-cancelled:
+    if: >-
+      ${{
+        github.event.workflow_run.conclusion == 'failure'
+        && github.event.workflow_run.run_attempt < 3
+      }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Rerun when a job was cancelled (infra flake, not a real build error)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          cancelled=$(gh run view "$RUN_ID" --json jobs \
+            --jq '[.jobs[] | select(.conclusion == "cancelled")] | length')
+          if [ "$cancelled" -gt 0 ]; then
+            echo "found $cancelled cancelled job(s); rerunning failed jobs"
+            gh run rerun "$RUN_ID" --failed
+          else
+            echo "no cancelled jobs; leaving the failure visible for humans"
+          fi

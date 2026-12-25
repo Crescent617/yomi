@@ -181,7 +181,12 @@ jobs:
   build-osx:
     name: Build macOS (DMG + CLI)
     needs: [check-precondition, create-release]
-    runs-on: macos-latest
+    # 自托管 runner（hrli 的常开 Mac，ARM64 原生目标）：GitHub
+    # macos-latest（ARM64）池容量紧张时，排队 job 约 15 分钟拿不到
+    # runner 会被平台自动放弃（社区讨论 211885），发布频繁期屡发；
+    # 自有 runner 免排队、签名 secret 仍由 Actions 运行时注入，workflow
+    # 其余步骤零改动。labels: [self-hosted, yomi-mac]。
+    runs-on: [self-hosted, yomi-mac]
     permissions:
       contents: write
     steps:
