@@ -14,6 +14,7 @@ fn batch(id_tag: &str, name: &str, args: Value) -> Arc<Message> {
         id: format!("call-{id_tag}"),
         name: name.to_string(),
         arguments: args,
+        signature: None,
     }]);
     Arc::new(msg)
 }
@@ -288,11 +289,13 @@ fn multi_call_batch_blames_the_repeating_tool() {
                 id: format!("call-{tag}-a"),
                 name: "stuck".to_string(),
                 arguments: json!({}),
+                signature: None,
             },
             ToolCall {
                 id: format!("call-{tag}-b"),
                 name: "fresh".to_string(),
                 arguments: json!({"tag": tag}),
+                signature: None,
             },
         ]);
         vec![

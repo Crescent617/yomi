@@ -15,6 +15,7 @@ fn create_assistant_with_tools(tool_ids: Vec<&str>) -> Message {
                     id: tid.to_string(),
                     name: "test_tool".to_string(),
                     arguments: serde_json::json!({}),
+                    signature: None,
                 })
                 .collect(),
         ),

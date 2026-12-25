@@ -149,6 +149,7 @@ impl crate::kernel::Kernel {
             id: call_id.clone(),
             name: tool_name.to_string(),
             arguments: arguments.clone(),
+            signature: None,
         };
         let schema = tool.schema();
         let cancel = tokio_util::sync::CancellationToken::new();

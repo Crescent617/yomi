@@ -41,11 +41,13 @@ fn test_recovery_context_extracts_recent_successful_skills_and_files() {
             id: "call-skill-old".to_string(),
             name: "skill".to_string(),
             arguments: serde_json::json!({"name": "med-writing"}),
+            signature: None,
         },
         ToolCall {
             id: "call-edit-old".to_string(),
             name: "edit".to_string(),
             arguments: serde_json::json!({"path": "src/old.rs"}),
+            signature: None,
         },
     ]);
     let mut recent_calls = Message::assistant("recent work");
@@ -54,31 +56,37 @@ fn test_recovery_context_extracts_recent_successful_skills_and_files() {
             id: "call-skill-path".to_string(),
             name: "skill".to_string(),
             arguments: serde_json::json!({"name": "ignored", "path": "/skills/yomi-dev/SKILL.md"}),
+            signature: None,
         },
         ToolCall {
             id: "call-skill-dup".to_string(),
             name: "skill".to_string(),
             arguments: serde_json::json!({"name": "med-writing"}),
+            signature: None,
         },
         ToolCall {
             id: "call-skill-failed".to_string(),
             name: "skill".to_string(),
             arguments: serde_json::json!({"name": "missing-skill"}),
+            signature: None,
         },
         ToolCall {
             id: "call-edit-failed".to_string(),
             name: "edit".to_string(),
             arguments: serde_json::json!({"path": "src/rejected.rs"}),
+            signature: None,
         },
         ToolCall {
             id: "call-write".to_string(),
             name: "write".to_string(),
             arguments: serde_json::json!({"file_path": "src/new.rs"}),
+            signature: None,
         },
         ToolCall {
             id: "call-edit-dup".to_string(),
             name: "edit".to_string(),
             arguments: serde_json::json!({"path": "src/old.rs"}),
+            signature: None,
         },
     ]);
     let messages = vec![
@@ -152,21 +160,25 @@ fn test_recovery_context_extracts_skills_loaded_via_read() {
             id: "call-read-skill".to_string(),
             name: "read".to_string(),
             arguments: serde_json::json!({"path": "/home/u/.agents/skills/coding-guideline/SKILL.md"}),
+            signature: None,
         },
         ToolCall {
             id: "call-read-nested".to_string(),
             name: "read".to_string(),
             arguments: serde_json::json!({"path": "/home/u/.agents/skills/suite/child/SKILL.md"}),
+            signature: None,
         },
         ToolCall {
             id: "call-read-code".to_string(),
             name: "read".to_string(),
             arguments: serde_json::json!({"path": "src/main.rs"}),
+            signature: None,
         },
         ToolCall {
             id: "call-read-missing".to_string(),
             name: "read".to_string(),
             arguments: serde_json::json!({"path": "/home/u/.agents/skills/gone/SKILL.md"}),
+            signature: None,
         },
     ]);
     let messages = vec![
@@ -215,6 +227,7 @@ fn test_recovery_context_caps_items_at_ten() {
                 id: format!("call-{i}"),
                 name: "edit".to_string(),
                 arguments: serde_json::json!({"path": format!("src/f{i}.rs")}),
+                signature: None,
             })
             .collect(),
     );
@@ -239,6 +252,7 @@ fn test_recovery_context_excludes_permission_denied() {
         id: "call-denied".to_string(),
         name: "write".to_string(),
         arguments: serde_json::json!({"file_path": "src/secret.rs"}),
+        signature: None,
     }]);
     let messages = vec![
         Arc::new(assistant),
@@ -258,18 +272,21 @@ fn test_recovery_context_excludes_dangling_calls_and_pairs_reused_ids_per_batch(
         id: "call_1".to_string(),
         name: "edit".to_string(),
         arguments: serde_json::json!({"path": "src/retried.rs"}),
+        signature: None,
     }]);
     let mut succeeded = Message::assistant("retry with reused provider id");
     succeeded.tool_calls = Some(vec![ToolCall {
         id: "call_1".to_string(),
         name: "edit".to_string(),
         arguments: serde_json::json!({"path": "src/retried.rs"}),
+        signature: None,
     }]);
     let mut dangling = Message::assistant("crashed before dispatch");
     dangling.tool_calls = Some(vec![ToolCall {
         id: "call_dangling".to_string(),
         name: "write".to_string(),
         arguments: serde_json::json!({"file_path": "src/never_written.rs"}),
+        signature: None,
     }]);
     let messages = vec![
         Arc::new(failed),
@@ -364,6 +381,7 @@ async fn test_overflow_trimmed_round_still_contributes_to_handoff() {
         id: "call-first-skill".to_string(),
         name: "skill".to_string(),
         arguments: serde_json::json!({"name": "yomi-dev"}),
+        signature: None,
     }]);
     let mut messages = vec![
         Arc::new(Message::system("system")),
@@ -615,6 +633,7 @@ async fn test_auto_compact_honors_micro_compact_config() {
         id: "call-1".to_string(),
         name: "read".to_string(),
         arguments: serde_json::json!({}),
+        signature: None,
     }]);
     let messages = vec![
         Arc::new(Message::user("read the file")),
@@ -897,11 +916,13 @@ async fn test_full_compact_recent_suffix_keeps_tool_batch_intact() {
             id: "call-1".to_string(),
             name: "read".to_string(),
             arguments: serde_json::json!({}),
+            signature: None,
         },
         ToolCall {
             id: "call-2".to_string(),
             name: "grep".to_string(),
             arguments: serde_json::json!({}),
+            signature: None,
         },
     ]);
     let messages = vec![
@@ -939,6 +960,7 @@ async fn test_full_compact_rejects_tool_calls() {
                 id: "call-1".to_string(),
                 name: "read".to_string(),
                 arguments: serde_json::json!({}),
+                signature: None,
             }),
             ModelStreamItem::ResponseMeta {
                 response_id: Some("tool-summary".to_string()),
@@ -1457,6 +1479,7 @@ async fn recent_suffix_uses_sanitized_history_and_clears_usage() {
         id: "dangling".to_string(),
         name: "read".to_string(),
         arguments: serde_json::json!({}),
+        signature: None,
     }]);
     let empty = Message {
         role: Role::Assistant,
@@ -1507,16 +1530,19 @@ fn recovery_context_uses_structured_tool_error_flag() {
             id: "c-edit".to_string(),
             name: "edit".to_string(),
             arguments: serde_json::json!({"path": "src/a.rs"}),
+            signature: None,
         },
         ToolCall {
             id: "c-read".to_string(),
             name: "read".to_string(),
             arguments: serde_json::json!({"path": "/skills/demo/SKILL.md"}),
+            signature: None,
         },
         ToolCall {
             id: "c-legacy".to_string(),
             name: "edit".to_string(),
             arguments: serde_json::json!({"path": "src/legacy.rs"}),
+            signature: None,
         },
     ]);
     let build = |call_id: &str, tool_name: &str, output: crate::types::ToolOutput| {
@@ -1628,6 +1654,7 @@ async fn full_compact_local_overflow_in_single_huge_round_is_trimmed_and_sent() 
                 "file_path": format!("src/f{i}.rs"),
                 "content": big_content,
             }),
+            signature: None,
         }]);
         history.push(Arc::new(asst));
         history.push(Arc::new(Message::tool_result(
@@ -1699,11 +1726,13 @@ fn trim_context_for_budget_keeps_parallel_tool_batch_intact() {
             id: "t1".into(),
             name: "read".into(),
             arguments: serde_json::json!({"path": "a"}),
+            signature: None,
         },
         ToolCall {
             id: "t2".into(),
             name: "read".into(),
             arguments: serde_json::json!({"path": "b"}),
+            signature: None,
         },
     ]);
     let batch_a: Vec<Arc<Message>> = vec![
@@ -1816,6 +1845,7 @@ async fn full_compact_provider_only_overflow_shrinks_each_retry_and_succeeds() {
             id: format!("c{i}"),
             name: "write_file".to_string(),
             arguments: serde_json::json!({"path": format!("f{i}.txt"), "data": "a".repeat(12_000)}),
+            signature: None,
         }]);
         history.push(Arc::new(asst));
         history.push(Arc::new(Message::tool_result(
@@ -1922,6 +1952,7 @@ async fn full_compact_preserves_unlocked_deferred_tools_via_summary_meta() {
                 id: id.to_string(),
                 name: name.to_string(),
                 arguments: serde_json::json!({}),
+                signature: None,
             }]),
             ..Default::default()
         })
@@ -2097,6 +2128,7 @@ async fn full_compact_ignores_orphan_meta_unlocks_outside_recent() {
                 id: id.to_string(),
                 name: "tool_search".to_string(),
                 arguments: serde_json::json!({"query": "keep"}),
+                signature: None,
             }]),
             ..Default::default()
         })

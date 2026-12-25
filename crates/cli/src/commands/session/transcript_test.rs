@@ -27,6 +27,7 @@ fn assistant_with_calls(calls: &[(&str, &str)]) -> Message {
                 id: (*id).to_string(),
                 name: (*name).to_string(),
                 arguments: serde_json::json!({"command": format!("run-{id}")}),
+                signature: None,
             })
             .collect(),
     );
@@ -376,6 +377,7 @@ fn hostile_transcript(tmp: &Path) -> Transcript {
             id: format!("hc{i}"),
             name: "shell".into(),
             arguments: serde_json::json!({"command": "x".repeat(1500)}),
+            signature: None,
         });
     }
     asg.tool_calls = Some(calls);
@@ -591,6 +593,7 @@ async fn next_command_full_flags_grep_spaces_quotes_budgets_roundtrip() {
             id: format!("nq{i}"),
             name: "shell".into(),
             arguments: serde_json::json!({"command": "echo"}),
+            signature: None,
         }]);
         with_assistants.push(to_line(&am));
         let body = format!(
@@ -803,11 +806,13 @@ fn grep_matches_only_text_rendered_fields_and_keeps_needle() {
             id: "c_pt".into(),
             name: long_tool_name.clone(),
             arguments: serde_json::json!({"x": 1}),
+            signature: None,
         },
         ToolCall {
             id: "call_9f8e7d6c".into(),
             name: "agent".into(),
             arguments: serde_json::json!({"prompt": "hi"}),
+            signature: None,
         },
     ]);
     let mut internal = Message {
@@ -886,6 +891,7 @@ fn grep_keeps_matching_pending_call_under_tight_budget() {
         id: format!("pc{i}"),
         name: "shell".into(),
         arguments: serde_json::json!({"command": format!("cmd_{i} {}", if i == 39 { "LATE_PENDING_NEEDLE_99" } else { "filler" }) + &"z".repeat(300)}),
+        signature: None,
     }).collect();
     let mut am = Message::assistant("assistant with many pending");
     am.tool_calls = Some(calls);
@@ -1318,6 +1324,7 @@ async fn cat_note_re_read_roundtrips_tool_thinking_and_pending() {
         id: "tc_long".into(),
         name: "shell".into(),
         arguments: serde_json::json!({"command": "run"}),
+        signature: None,
     }]);
     let tool_res = Message::tool_result(
         MessageId::new(),
@@ -1332,6 +1339,7 @@ async fn cat_note_re_read_roundtrips_tool_thinking_and_pending() {
         id: "tc_pend".into(),
         name: "shell_long_pending".into(),
         arguments: serde_json::json!({"command": format!("{}PENDING_END_MARK", "p".repeat(2_500))}),
+        signature: None,
     }]);
     write_jsonl(
         tmp.path(),
@@ -1478,6 +1486,7 @@ fn item_bytes_zero_is_truly_uncapped_and_meta_overflow_marked() {
         id: "call_id_long_12345".into(),
         name: long_tname.clone(),
         arguments: serde_json::json!({"a": 1}),
+        signature: None,
     }]);
     let trow = Message::tool_result(MessageId::new(), "call_id_long_12345", "ok");
     // Pending with 10 meta keys, long key, long value via two Internal rows? Use single Internal with all keys.
@@ -1487,6 +1496,7 @@ fn item_bytes_zero_is_truly_uncapped_and_meta_overflow_marked() {
         id: "pc_meta".into(),
         name: "pend_name_long".into(),
         arguments: serde_json::json!({"k": "v"}),
+        signature: None,
     }]);
     let mut meta = HashMap::new();
     for i in 0..10 {
@@ -1607,6 +1617,7 @@ fn grep_and_budget_never_show_empty_or_needleless_blocks() {
         id: "pc_needle".into(),
         name: "shell".into(),
         arguments: serde_json::json!({"command": "magicneedle --flag value"}),
+        signature: None,
     }]);
     write_jsonl(tmp.path(), "sess_b2repro", &[to_line(&u), to_line(&am)]);
     let t = load(tmp.path(), "sess_b2repro").unwrap();
@@ -1695,16 +1706,19 @@ fn tool_is_error_per_row_pending_meta_last_map_and_thinking_join() {
             id: "c_dup".into(),
             name: "shell".into(),
             arguments: serde_json::json!({}),
+            signature: None,
         },
         ToolCall {
             id: "c_prefix".into(),
             name: "shell".into(),
             arguments: serde_json::json!({}),
+            signature: None,
         },
         ToolCall {
             id: "c_pend".into(),
             name: "agent".into(),
             arguments: serde_json::json!({}),
+            signature: None,
         },
     ]);
     let mut t1 = Message::tool_result(MessageId::from("m_t1".to_string()), "c_dup", "failed body");

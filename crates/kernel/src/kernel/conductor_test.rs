@@ -361,6 +361,7 @@ async fn orphan_without_text_reply_forwards_placeholder() {
                     id: "tc1".to_string(),
                     name: "read".to_string(),
                     arguments: serde_json::json!({}),
+                    signature: None,
                 }]),
                 ..Default::default()
             }],

@@ -786,6 +786,7 @@ impl ResponseAssembler {
             id: call_id,
             name,
             arguments,
+            signature: None,
         }))
     }
 

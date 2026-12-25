@@ -559,6 +559,7 @@ fn assistant_with_tool_call(call_id: &str) -> Arc<Message> {
             id: call_id.into(),
             name: "screenshot".into(),
             arguments: serde_json::json!({}),
+            signature: None,
         }]),
         ..Default::default()
     })
@@ -753,11 +754,13 @@ fn test_convert_internal_message_does_not_break_tool_run() {
                     id: "call_1".into(),
                     name: "a".into(),
                     arguments: serde_json::json!({}),
+                    signature: None,
                 },
                 ToolCall {
                     id: "call_2".into(),
                     name: "b".into(),
                     arguments: serde_json::json!({}),
+                    signature: None,
                 },
             ]),
             ..Default::default()
@@ -1005,6 +1008,7 @@ mod tool_projection {
                         id: (*id).to_string(),
                         name: (*name).to_string(),
                         arguments: json!({}),
+                        signature: None,
                     })
                     .collect(),
             ),

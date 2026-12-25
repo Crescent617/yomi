@@ -18,6 +18,7 @@ async fn test_permission_checker_auto_approve() {
         id: "test1".to_string(),
         name: "Read".to_string(),
         arguments: json!({}),
+        signature: None,
     };
 
     // Safe 工具应该自动批准（不需要发送事件）
@@ -50,6 +51,7 @@ async fn test_permission_via_input_bus() {
         id: "test1".to_string(),
         name: "Edit".to_string(),
         arguments: json!({"file_path": "test.txt"}),
+        signature: None,
     };
 
     let checker_task = tokio::spawn(async move {
@@ -105,6 +107,7 @@ async fn test_permission_remember_per_tool() {
         id: "test1".to_string(),
         name: "Edit".to_string(),
         arguments: json!({"file_path": "test.txt"}),
+        signature: None,
     };
 
     let checker_clone = Arc::clone(&checker);
@@ -147,6 +150,7 @@ async fn test_permission_remember_per_tool() {
         id: "test2".to_string(),
         name: "Edit".to_string(),
         arguments: json!({"file_path": "test2.txt"}),
+        signature: None,
     };
 
     let result = checker
@@ -187,6 +191,7 @@ async fn test_permission_cancel_resolves_promptly_and_emits_ack() {
         id: "test1".to_string(),
         name: "Shell".to_string(),
         arguments: json!({"command": "rm -rf /"}),
+        signature: None,
     };
 
     let cancel_token = tokio_util::sync::CancellationToken::new();

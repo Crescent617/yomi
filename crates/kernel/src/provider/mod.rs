@@ -176,6 +176,10 @@ pub struct ToolCallRequest {
     pub id: String,
     pub name: String,
     pub arguments: serde_json::Value,
+    /// Thought signature from the provider (Gemini `thoughtSignature` on
+    /// functionCall parts); carried into the persisted `ToolCall` for replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 /// Thinking configuration for supported models

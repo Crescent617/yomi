@@ -929,6 +929,7 @@ async fn interrupted_marker_closes_pending_tool_batch() {
         id: "call-1".to_string(),
         name: "shell".to_string(),
         arguments: serde_json::json!({"command": "brew upgrade yomi"}),
+        signature: None,
     };
     let history = vec![
         Arc::new(Message::user("升级一下")),
@@ -1049,6 +1050,7 @@ async fn pre_tool_use_hook_denies_tool_call() {
         id: "call-1".to_string(),
         name: "shell".to_string(),
         arguments: serde_json::json!({"command": "touch should_not_exist"}),
+        signature: None,
     };
     let history = vec![
         Arc::new(Message::user("跑一下")),
@@ -4629,11 +4631,13 @@ async fn deferred_gate_runs_before_hooks_and_permissions() {
                 id: "call_a".into(),
                 name: "probe_def_allowed".into(),
                 arguments: json!({}),
+                signature: None,
             },
             ToolCall {
                 id: "call_b".into(),
                 name: "probe_def_blocked".into(),
                 arguments: json!({}),
+                signature: None,
             },
         ]),
         ..Default::default()
@@ -5361,6 +5365,7 @@ async fn deferred_unlocks_roll_back_on_rewind_and_clear() {
         id: "c_search".to_string(),
         name: "tool_search".to_string(),
         arguments: serde_json::json!({"query": "probe"}),
+        signature: None,
     }]);
     let asst_search_id = asst_search.id.clone();
     let mut tr = Message::tool_result(MessageId::new(), "c_search", "loaded");
@@ -5562,6 +5567,7 @@ async fn manual_full_compact_sanitizes_orphan_meta_unlocks() {
         id: "c_search".to_string(),
         name: "tool_search".to_string(),
         arguments: serde_json::json!({"query": "keep"}),
+        signature: None,
     }]);
     let search_tr = msg_with_unlock_meta(
         Message::tool_result(MessageId::new(), "c_search", "loaded keep"),
@@ -5679,6 +5685,7 @@ async fn micro_early_return_auto_compact_sanitizes_orphan_meta_first() {
         id: "c_read".to_string(),
         name: "read".to_string(),
         arguments: serde_json::json!({}),
+        signature: None,
     }]);
     let big_tool = Message::tool_result(MessageId::new(), "c_read", "x".repeat(40_000));
     let orphan = msg_with_unlock_meta(

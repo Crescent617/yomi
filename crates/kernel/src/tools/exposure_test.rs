@@ -117,6 +117,7 @@ fn policy_declared_and_gate_agree() {
         id: "c1".into(),
         name: "mcp__s__beta".into(),
         arguments: json!({}),
+        signature: None,
     }]);
     let msgs = vec![
         Arc::new(m),

@@ -80,6 +80,7 @@ fn test_convert_assistant_with_tool_calls() {
             id: "call_abc".into(),
             name: "bash".into(),
             arguments: serde_json::json!({"cmd": "ls"}),
+            signature: None,
         }]),
         ..Default::default()
     })];
@@ -1128,6 +1129,7 @@ mod tool_projection {
                         id: (*id).to_string(),
                         name: (*name).to_string(),
                         arguments: json!({}),
+                        signature: None,
                     })
                     .collect(),
             ),

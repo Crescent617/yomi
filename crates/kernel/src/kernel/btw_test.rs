@@ -68,6 +68,7 @@ fn snapshot_drops_dangling_tool_batch() {
         id: "c1".to_string(),
         name: "shell".to_string(),
         arguments: serde_json::json!({}),
+        signature: None,
     }]);
     let history = vec![
         text_msg(Role::System, "sys"),
@@ -391,6 +392,7 @@ async fn completion_pure_tool_use_ends_with_tool_use_reason() {
             id: "c1".to_string(),
             name: "shell".to_string(),
             arguments: serde_json::json!({}),
+            signature: None,
         }),
         ModelStreamItem::Complete,
     ])

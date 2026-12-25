@@ -658,6 +658,7 @@ impl AnthropicStreamState {
                         id: tool.id,
                         name: tool.name,
                         arguments,
+                        signature: None,
                     }));
                 }
             }

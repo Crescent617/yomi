@@ -10,6 +10,7 @@ async fn preassigned_message_id_is_preserved_by_tool_result() {
         id: "tool-call".to_string(),
         name: "missing-tool".to_string(),
         arguments: json!({}),
+        signature: None,
     };
     let message_ids = assign_message_ids(std::slice::from_ref(&call));
     let message_id = message_ids[&call.id].clone();
@@ -220,16 +221,19 @@ async fn cancel_persists_cancelled_results_for_unfinished_calls() {
             id: "call-fast".to_string(),
             name: "probe_fast".to_string(),
             arguments: json!({}),
+            signature: None,
         },
         ToolCall {
             id: "call-slow-a".to_string(),
             name: "probe_slow_a".to_string(),
             arguments: json!({}),
+            signature: None,
         },
         ToolCall {
             id: "call-slow-b".to_string(),
             name: "probe_slow_b".to_string(),
             arguments: json!({}),
+            signature: None,
         },
     ]);
     agent.message_buffer.push_arc(Arc::new(assistant));
@@ -368,6 +372,7 @@ async fn closed_out_history_does_not_re_execute_batch() {
         id: "call-1".to_string(),
         name: "probe".to_string(),
         arguments: json!({}),
+        signature: None,
     }]);
     let dangling = vec![Arc::new(Message::user("go")), Arc::new(assistant)];
 
@@ -426,6 +431,7 @@ async fn identical_call_loop_warns_then_breaks_turn() {
             id: format!("call-{tag}"),
             name: "echo".to_string(),
             arguments: json!({}),
+            signature: None,
         }]);
         agent.message_buffer.push_arc(Arc::new(assistant));
         agent.handle_execute_tool().await
@@ -605,6 +611,7 @@ async fn fresh_results_do_not_trip_the_guard() {
             id: format!("call-{tag}"),
             name: "counter".to_string(),
             arguments: json!({}),
+            signature: None,
         }]);
         agent.message_buffer.push_arc(Arc::new(assistant));
         agent.handle_execute_tool().await.expect("round");
@@ -708,6 +715,7 @@ mod dispatch {
                     id: id.to_string(),
                     name: name.to_string(),
                     arguments: json!({}),
+                    signature: None,
                 })
                 .collect(),
         );
@@ -803,11 +811,13 @@ async fn edit_then_grep_same_file_observes_write() {
             id: "call-edit".into(),
             name: "edit".into(),
             arguments: json!({"path": "a.txt", "old_str": "foo", "new_str": "bar"}),
+            signature: None,
         },
         ToolCall {
             id: "call-grep".into(),
             name: "grep".into(),
             arguments: json!({"pattern": "bar", "output_mode": "content"}),
+            signature: None,
         },
     ]);
     agent.message_buffer.push_arc(Arc::new(assistant));
@@ -1048,6 +1058,7 @@ fn inline_classification_splits_local_from_pooled() {
         id: "c".to_string(),
         name: name.to_string(),
         arguments: args,
+        signature: None,
     };
     for name in ["read", "edit", "write", "grep", "glob", "reminder"] {
         assert!(
@@ -1362,6 +1373,7 @@ async fn turn_origin_reaches_tool_exec_ctx() {
         id: "call-params-origin".to_string(),
         name: "origin_probe".to_string(),
         arguments: json!({}),
+        signature: None,
     };
     let message_ids = assign_message_ids(std::slice::from_ref(&call));
     let params = agent.params_for(&call, &message_ids, &CancellationToken::new(), &None);
@@ -1478,21 +1490,25 @@ async fn declaration_gate_reason_matches_blocklist_and_tool_search_availability(
                 id: "g1".into(),
                 name: "blocked_def".into(),
                 arguments: json!({}),
+                signature: None,
             },
             ToolCall {
                 id: "g2".into(),
                 name: "plain_def".into(),
                 arguments: json!({}),
+                signature: None,
             },
             ToolCall {
                 id: "g3".into(),
                 name: "unregistered_tool".into(),
                 arguments: json!({}),
+                signature: None,
             },
             ToolCall {
                 id: "g6".into(),
                 name: "hidden_probe".into(),
                 arguments: json!({}),
+                signature: None,
             },
         ])
         .await
@@ -1524,11 +1540,13 @@ async fn declaration_gate_reason_matches_blocklist_and_tool_search_availability(
                 id: "g4".into(),
                 name: "plain_def".into(),
                 arguments: json!({}),
+                signature: None,
             },
             ToolCall {
                 id: "g5".into(),
                 name: "blocked_def".into(),
                 arguments: json!({}),
+                signature: None,
             },
         ])
         .await

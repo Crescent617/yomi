@@ -20,6 +20,7 @@ fn assistant_with_tool_call(id: &str, name: &str, args: Value) -> Arc<Message> {
         id: id.to_string(),
         name: name.to_string(),
         arguments: args,
+        signature: None,
     }]);
     Arc::new(m)
 }
@@ -81,20 +82,34 @@ fn test_tool_roundtrip_function_call_and_response() {
     assert_eq!(fc.args, Some(serde_json::json!({"cmd": "ls"})));
 
     let resp = &contents[2];
-    assert_eq!(resp.role, "function");
+    assert_eq!(
+        resp.role, "user",
+        "functionResponse travels in a user content (role function is rejected)"
+    );
     let fr = resp.parts[0]
         .function_response
         .as_ref()
         .expect("functionResponse part");
     assert_eq!(fr.name, "bash", "name resolved via tool_call_id lookup");
     assert_eq!(fr.response["result"], "file.txt");
+
+    // The functionResponse turn must not be merged into the following user
+    // message even though both are role user.
+    assert_eq!(contents[3].role, "user");
+    assert!(
+        contents[3]
+            .parts
+            .iter()
+            .all(|p| p.function_response.is_none()),
+        "follow-up user message stays its own turn"
+    );
 }
 
 #[test]
 fn test_tool_result_falls_back_when_name_unknown() {
     let messages = vec![tool_result("orphan", "out")];
     let contents = GeminiProvider::convert_contents(&messages);
-    assert_eq!(contents[0].role, "function");
+    assert_eq!(contents[0].role, "user");
     let fr = contents[0].parts[0].function_response.as_ref().unwrap();
     assert_eq!(fr.name, "tool");
 }
@@ -155,6 +170,147 @@ fn test_normalize_parameters_adds_object_type() {
     assert_eq!(normalized["type"], "OBJECT");
     assert!(normalized.get("$schema").is_none());
     assert_eq!(normalized["properties"]["x"]["type"], "string");
+}
+
+#[test]
+fn test_normalize_parameters_strips_json_schema_only_keys_recursively() {
+    let params = serde_json::json!({
+        "properties": {
+            "cmd": {"type": "string"},
+            "opts": {
+                "type": "object",
+                "additionalProperties": {"type": "string"},
+                "properties": {"x": {"type": "integer", "$schema": "http://json-schema.org/draft-07/schema#"}},
+            },
+        },
+        "additionalProperties": false,
+        "$schema": "http://json-schema.org/draft-07/schema#",
+    });
+    let normalized = normalize_parameters(&params);
+    // Gateway: 'Unknown name "additionalProperties"' — stripped at every level.
+    assert!(normalized.get("additionalProperties").is_none());
+    assert!(normalized.get("$schema").is_none());
+    assert!(normalized["properties"]["opts"]
+        .get("additionalProperties")
+        .is_none());
+    assert!(normalized["properties"]["opts"]["properties"]["x"]
+        .get("$schema")
+        .is_none());
+    assert_eq!(normalized["type"], "OBJECT");
+    assert_eq!(normalized["properties"]["opts"]["type"], "object");
+}
+
+#[test]
+fn test_replayed_function_call_carries_thought_signature() {
+    let mut m = Message::assistant("");
+    m.tool_calls = Some(vec![ToolCall {
+        id: "call_1".into(),
+        name: "write".into(),
+        arguments: serde_json::json!({"path": "a.txt"}),
+        signature: Some("sig-abc".into()),
+    }]);
+    let contents = GeminiProvider::convert_contents(&[Arc::new(m)]);
+    let part = &contents[0].parts[0];
+    assert_eq!(
+        part.thought_signature.as_deref(),
+        Some("sig-abc"),
+        "thoughtSignature must ride the same part as the replayed functionCall"
+    );
+}
+
+#[test]
+fn test_replayed_thought_carries_thought_signature() {
+    let mut m = Message::assistant("answer");
+    m.content.push(ContentBlock::Thinking {
+        thinking: "hmm".to_string(),
+        signature: Some("sig-thought".to_string()),
+    });
+    let contents = GeminiProvider::convert_contents(&[Arc::new(m)]);
+    let thought = contents[0]
+        .parts
+        .iter()
+        .find(|p| p.thought == Some(true))
+        .expect("thought part");
+    assert_eq!(thought.thought_signature.as_deref(), Some("sig-thought"));
+}
+
+#[test]
+fn test_assembler_captures_thought_signatures() {
+    let mut assembler = GeminiChunkAssembler::new();
+    assembler
+        .process(&chunk(serde_json::json!(
+            [{"text": "thinking", "thought": true, "thoughtSignature": "sig-t"}]
+        )))
+        .unwrap();
+    assembler
+        .process(
+            &serde_json::json!({
+                "candidates": [{"content": {"role": "model", "parts": []}, "finishReason": "STOP"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+    // (signature capture on thought chunks is asserted via the collector in
+    // agent tests; here we assert the functionCall path end to end)
+    let mut assembler = GeminiChunkAssembler::new();
+    assembler
+        .process(&chunk(serde_json::json!(
+            [{"functionCall": {"name": "write", "args": {"path": "a"}}, "thoughtSignature": "sig-fc"}]
+        )))
+        .unwrap();
+    assembler
+        .process(
+            &serde_json::json!({
+                "candidates": [{"content": {"role": "model", "parts": []}, "finishReason": "STOP"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let items = assembler.finish_stream("EOF").unwrap();
+    let call = items
+        .iter()
+        .find_map(|i| match i {
+            ModelStreamItem::ToolCall(c) => Some(c),
+            _ => None,
+        })
+        .expect("complete tool call");
+    assert_eq!(
+        call.signature.as_deref(),
+        Some("sig-fc"),
+        "functionCall thoughtSignature must survive into the persisted call"
+    );
+}
+
+#[test]
+fn test_assembler_parallel_calls_keep_own_signatures() {
+    let mut assembler = GeminiChunkAssembler::new();
+    assembler
+        .process(&chunk(serde_json::json!(
+            [{"functionCall": {"name": "read", "args": {"path": "a"}}, "thoughtSignature": "sig-1"},
+             {"functionCall": {"name": "write", "args": {"path": "b"}}, "thoughtSignature": "sig-2"}]
+        )))
+        .unwrap();
+    assembler
+        .process(
+            &serde_json::json!({
+                "candidates": [{"content": {"role": "model", "parts": []}, "finishReason": "STOP"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let items = assembler.finish_stream("EOF").unwrap();
+    let sigs: Vec<Option<&str>> = items
+        .iter()
+        .filter_map(|i| match i {
+            ModelStreamItem::ToolCall(c) => Some(c.signature.as_deref()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sigs,
+        vec![Some("sig-1"), Some("sig-2")],
+        "each parallel call keeps its own part-level signature"
+    );
 }
 
 #[test]

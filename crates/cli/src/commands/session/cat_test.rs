@@ -93,6 +93,7 @@ async fn cat_windows_filters_and_existence() {
         id: "tc1".into(),
         name: "shell".into(),
         arguments: serde_json::json!({"command": "echo hi"}),
+        signature: None,
     }]);
     write_log(
         tmp.path(),
@@ -307,6 +308,7 @@ async fn cat_next_command_round_trips_via_clap_parser() {
                 id: format!("rt{i}"),
                 name: "shell".into(),
                 arguments: serde_json::json!({"command": "ls"}),
+                signature: None,
             })
             .collect(),
     );

@@ -140,6 +140,7 @@ fn plan_bijection_and_safe_flush_boundaries() {
         id: "c1".into(),
         name: "core_a".into(),
         arguments: json!({}),
+        signature: None,
     }]);
     let msgs = vec![
         plain(Role::User),             // 0
@@ -334,6 +335,7 @@ fn plan_shrink_guard_forces_top_level_and_skips_internal() {
         id: "c_x".into(),
         name: "d1".into(),
         arguments: json!({}),
+        signature: None,
     }]);
     let base_msgs = vec![
         plain(Role::User),

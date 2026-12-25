@@ -175,6 +175,7 @@ fn gate_requires_meta_unlock_not_prior_tool_calls() {
         id: "c1".into(),
         name: "mcp__mock__echo_text".into(),
         arguments: json!({}),
+        signature: None,
     }]);
     let messages = vec![Arc::new(Message::user("go")), Arc::new(assistant)];
     let gate = gate_declared_names(&policy, &reg, &messages);

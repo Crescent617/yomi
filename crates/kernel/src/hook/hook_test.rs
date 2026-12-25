@@ -32,6 +32,7 @@ fn call(id: &str, name: &str) -> ToolCall {
         id: id.to_string(),
         name: name.to_string(),
         arguments: serde_json::json!({"command": "echo hi"}),
+        signature: None,
     }
 }
 

@@ -184,6 +184,7 @@ fn content_or_tool_calls_are_persistable_payload() {
             id: "call_1".into(),
             name: "bash".into(),
             arguments: serde_json::json!({}),
+            signature: None,
         }],
         ..StreamCollectionResult::default()
     };

@@ -420,6 +420,7 @@ async fn create_provider_for_model_shares_tool_fallback_cache_across_instances()
         id: "c1".into(),
         name: "base_a".into(),
         arguments: json!({}),
+        signature: None,
     }]);
     let mut tr = Message::tool_result(crate::types::MessageId::default(), "c1", "out");
     tr.metadata = Some(std::collections::HashMap::from([(

@@ -699,6 +699,7 @@ impl MsgChunkAssembler {
             id,
             name,
             arguments,
+            signature: None,
         })
     }
 }

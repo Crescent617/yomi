@@ -113,6 +113,7 @@ impl StreamCollectorState {
             id: request.id,
             name: request.name,
             arguments: request.arguments,
+            signature: request.signature,
         });
     }
 

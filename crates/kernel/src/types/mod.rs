@@ -767,6 +767,11 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub arguments: serde_json::Value,
+    /// Provider thought signature attached to the call (Gemini
+    /// `thoughtSignature` on functionCall parts of thinking models); kept so
+    /// history replay satisfies signature enforcement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 /// Tool output block - represents a piece of tool output (text or image)

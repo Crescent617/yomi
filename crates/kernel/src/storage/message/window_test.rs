@@ -53,6 +53,7 @@ fn assistant_tool_calls(id: &str, call_ids: &[String]) -> Message {
                 id: cid.clone(),
                 name: "read_file".to_string(),
                 arguments: serde_json::json!({ "path": format!("/tmp/{cid}.txt") }),
+                signature: None,
             })
             .collect(),
     );

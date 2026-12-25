@@ -371,6 +371,7 @@ async fn search_last_line_pure_command_roundtrip_and_fields() {
         id: "pc1".into(),
         name: "shell".into(),
         arguments: serde_json::json!({"command": "run UNIQUE_ARG_TOKEN"}),
+        signature: None,
     }]);
     let a_think =
         Message::assistant_with_thinking("visible answer", "THINK_ONLY_TOKEN inside thinking");
@@ -385,6 +386,7 @@ async fn search_last_line_pure_command_roundtrip_and_fields() {
         id: "pc2".into(),
         name: "shell".into(),
         arguments: serde_json::json!({"command": "echo PENDING_ARG_TOKEN"}),
+        signature: None,
     }]);
     write_jsonl(
         tmp.path(),
@@ -604,6 +606,7 @@ async fn search_b1_b2_non_ascii_space_quote_and_meta_roundtrips() {
         id: "b1c1".into(),
         name: "shell".into(),
         arguments: serde_json::json!({"cmd": "run"}),
+        signature: None,
     }]);
     let tm = Message::tool_result(MessageId::new(), "b1c1", &res);
 
@@ -619,6 +622,7 @@ async fn search_b1_b2_non_ascii_space_quote_and_meta_roundtrips() {
         id: "call_9f8e7d6c".into(),
         name: "agent".into(),
         arguments: serde_json::json!({"prompt": "plain prompt"}),
+        signature: None,
     }]);
     let mut im = Message {
         role: kernel::types::Role::Internal,

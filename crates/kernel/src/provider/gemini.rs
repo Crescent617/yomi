@@ -68,9 +68,11 @@ impl GeminiProvider {
 
     /// Convert conversation messages to Gemini `contents`.
     ///
-    /// Roles map to `user`/`model`/`function`; adjacent same-role contents are
-    /// merged because Gemini requires strict user/model alternation (function
-    /// turns pair with a preceding model `functionCall`).
+    /// Roles map to `user`/`model` (tool results ride in `user` contents as
+    /// `functionResponse` parts — the gateway rejects role `function`).
+    /// Adjacent same-role contents are merged to satisfy strict
+    /// user/model alternation, except `functionResponse`-bearing contents,
+    /// which always stay in their own turn.
     fn convert_contents(messages: &[Arc<Message>]) -> Vec<GeminiContent> {
         // tool_call_id -> tool name, for naming `functionResponse` parts.
         let mut names_by_call_id: std::collections::HashMap<&str, &str> =
@@ -97,7 +99,13 @@ impl GeminiProvider {
                 continue;
             }
             if let Some(last) = out.last_mut() {
-                if last.role == content.role {
+                // Never merge functionResponse-bearing contents into a
+                // neighbor: the gateway expects each functionResponse in its
+                // own user turn, not mixed with adjacent text.
+                let mergeable = last.role == content.role
+                    && !last.parts.iter().any(|p| p.function_response.is_some())
+                    && !content.parts.iter().any(|p| p.function_response.is_some());
+                if mergeable {
                     last.parts.extend(content.parts);
                     continue;
                 }
@@ -114,10 +122,14 @@ impl GeminiProvider {
                 ContentBlock::Text { text } if !text.is_empty() => {
                     parts.push(GeminiPart::text(text.clone()));
                 }
-                ContentBlock::Thinking { thinking, .. } if !thinking.is_empty() => {
+                ContentBlock::Thinking {
+                    thinking,
+                    signature,
+                } if !thinking.is_empty() => {
                     // Thought summaries must be replayed with `thought: true`
-                    // or Gemini rejects the follow-up request.
-                    parts.push(GeminiPart::thought(thinking.clone()));
+                    // and their thoughtSignature or thinking gateways reject
+                    // the follow-up request.
+                    parts.push(GeminiPart::thought(thinking.clone(), signature.clone()));
                 }
                 ContentBlock::ImageUrl { image_url } => {
                     if let Some((mime_type, data)) = parse_data_url(&image_url.url) {
@@ -127,6 +139,7 @@ impl GeminiProvider {
                             function_call: None,
                             function_response: None,
                             thought: None,
+                            thought_signature: None,
                         });
                     } else {
                         // Non-data URLs are not forwarded; make the drop visible.
@@ -156,6 +169,10 @@ impl GeminiProvider {
                         }),
                         function_response: None,
                         thought: None,
+                        // Thinking gateways enforce thoughtSignature on
+                        // replayed functionCall parts (same part it was
+                        // generated on).
+                        thought_signature: call.signature.clone(),
                     });
                 }
             }
@@ -205,7 +222,10 @@ impl GeminiProvider {
             .unwrap_or("tool")
             .to_string();
         GeminiContent {
-            role: "function".to_string(),
+            // Gemini's only valid roles are user/model; functionResponse
+            // parts travel inside a "user" content (verified against the
+            // gateway: role "function" is rejected).
+            role: "user".to_string(),
             parts: vec![GeminiPart {
                 text: None,
                 inline_data: None,
@@ -217,6 +237,7 @@ impl GeminiProvider {
                     }),
                 }),
                 thought: None,
+                thought_signature: None,
             }],
         }
     }
@@ -449,6 +470,9 @@ struct PartialFunctionCall {
     name: Option<String>,
     /// Latest partial args object seen for this call.
     args: Option<Value>,
+    /// `thoughtSignature` from the functionCall part (thinking gateways
+    /// enforce it on replayed history).
+    signature: Option<String>,
 }
 
 impl GeminiChunkAssembler {
@@ -528,10 +552,14 @@ impl GeminiChunkAssembler {
             // args re-arrive at the same position across chunks, and parallel
             // calls appear as multiple parts in one chunk.
             for (index, part) in content.parts.into_iter().enumerate() {
+                let part_signature = part.thought_signature.clone();
                 if let Some(function_call) = part.function_call {
                     let partial = self.partials.entry(index).or_default();
                     if let Some(name) = function_call.name.filter(|s| !s.is_empty()) {
                         partial.name = Some(name);
+                    }
+                    if part_signature.is_some() {
+                        partial.signature = part_signature;
                     }
                     if let Some(args) = function_call.args {
                         // Keep the latest partial args object; only the final
@@ -544,7 +572,7 @@ impl GeminiChunkAssembler {
                     if let Some(text) = part.text.filter(|t| !t.is_empty()) {
                         items.push(ModelStreamItem::Chunk(ContentChunk::Thinking {
                             thinking: text,
-                            signature: None,
+                            signature: part.thought_signature,
                         }));
                     }
                 } else if let Some(text) = part.text {
@@ -583,6 +611,7 @@ impl GeminiChunkAssembler {
                         id: format!("gemini-fn-{idx}"),
                         name,
                         arguments: args,
+                        signature: partial.signature,
                     }));
                 }
             }
@@ -617,17 +646,29 @@ fn parse_data_url(url: &str) -> Option<(String, String)> {
     Some((format!("image/{format}"), data.to_string()))
 }
 
-/// Gemini rejects function-declaration schemas without an explicit object type
-/// (common for MCP tools) and ignores JSON-Schema-only keys like `$schema`.
+/// Gemini rejects function-declaration schemas with JSON-Schema-only keys:
+/// `additionalProperties` and `$schema` are not fields of its Schema type
+/// (gateway: 'Unknown name "additionalProperties"'). Strip them recursively
+/// through `properties`/`items`, and ensure the top level names an object type
+/// (common for MCP tools).
 fn normalize_parameters(params: &Value) -> Value {
     let mut params = params.clone();
-    if let Some(obj) = params.as_object_mut() {
-        obj.remove("$schema");
-        if obj.get("type").is_none() {
-            obj.insert("type".to_string(), Value::String("OBJECT".to_string()));
-        }
-    }
+    strip_unsupported_schema_keys(&mut params);
     params
+}
+
+fn strip_unsupported_schema_keys(value: &mut Value) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    obj.remove("$schema");
+    obj.remove("additionalProperties");
+    if obj.get("type").is_none() && obj.contains_key("properties") {
+        obj.insert("type".to_string(), Value::String("OBJECT".to_string()));
+    }
+    for child in obj.values_mut() {
+        strip_unsupported_schema_keys(child);
+    }
 }
 
 // Gemini API wire types (camelCase per the REST reference).
@@ -664,6 +705,10 @@ struct GeminiPart {
     /// `true` marks a thought summary (2.5-pro); must be replayed as-is.
     #[serde(skip_serializing_if = "Option::is_none")]
     thought: Option<bool>,
+    /// Signature of a thought or functionCall part; thinking gateways enforce
+    /// its presence on replayed history.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thought_signature: Option<String>,
 }
 
 impl GeminiPart {
@@ -674,16 +719,18 @@ impl GeminiPart {
             function_call: None,
             function_response: None,
             thought: None,
+            thought_signature: None,
         }
     }
 
-    fn thought(text: String) -> Self {
+    fn thought(text: String, signature: Option<String>) -> Self {
         Self {
             text: Some(text),
             inline_data: None,
             function_call: None,
             function_response: None,
             thought: Some(true),
+            thought_signature: signature,
         }
     }
 }
