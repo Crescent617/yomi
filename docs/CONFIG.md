@@ -215,6 +215,7 @@ KIMI_AGENT_API_KEY = "sk-..."
 | `update_session_title` | 模型自动生成会话标题 | 继承 `all` |
 | `cron_tool` | 暴露 cron 工具（定时任务） | 继承 `all` |
 | `attachments` | 教 agent `<yomi_attachments>` 附件语法 | `true`（不受 `all` 影响） |
+| `set_cwd` | 注册 set_cwd 工具：显式切换会话工作目录，shell 与文件工具的相对路径跟随当前值 | `false`（不受 `all` 影响，须显式开启） |
 
 ---
 

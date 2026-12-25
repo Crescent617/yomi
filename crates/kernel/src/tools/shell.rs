@@ -133,7 +133,7 @@ static DESC: LazyLock<String> = LazyLock::new(|| {
             "{}",
             " To stop a background shell, kill its whole process group: `kill -TERM -- -<pid>` (unix) or `taskkill /T /F /PID <pid>` (Windows) — a bare `kill <pid>` orphans children.",
             " Print `yomi://image/<path>` alone on a line to attach that image file to the result.\n\n",
-            "Commands run in the session working directory. `cd` inside a command applies to that command only — to move the working directory for later calls, use the `set_cwd` tool."
+            "Commands run in the session working directory. `cd` inside a command applies to that command only and never carries over to the next call."
         ),
         FRONT_WAIT.as_secs(),
         crate::tools::ASYNC_LAUNCH_GUIDE,

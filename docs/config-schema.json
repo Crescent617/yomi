@@ -242,6 +242,13 @@
             "null"
           ]
         },
+        "set_cwd": {
+          "description": "注册 `set_cwd` 工具（显式切换会话工作目录，shell 与文件工具的\n相对路径跟随当前值）。**不跟随 `all`，必须显式置 `true` 开启**\n（默认关）；未开启时工具不注册、锚点注入也不发生，行为与没有\n该工具完全一致。",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "update_session_title": {
           "description": "Generate a session title with a model, once, while the session still has\nno title (existing titles are never regenerated or overwritten).",
           "type": [

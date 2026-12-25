@@ -467,11 +467,11 @@ impl<'a> SystemPromptBuilder<'a> {
             Local::now().format("%Y-%m-%d")
         );
         if let Some(cwd) = self.working_dir {
-            // `Initial` 定性：会话工作目录的起点，set_cwd 可移动它——
-            // shell 与文件工具的相对路径都跟随当前值。
+            // `Initial` 定性：会话工作目录的起点，可被移动——shell 与
+            // 文件工具的相对路径都跟随当前值（如何移动见工具列表）。
             let _ = write!(
                 prompt,
-                "\nInitial CWD: {} (session working directory at start; set_cwd moves it — shell and file tools follow)",
+                "\nInitial CWD: {} (session working directory at start; shell and file tools resolve relative paths against its current value)",
                 cwd.display()
             );
         }

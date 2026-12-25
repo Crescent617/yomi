@@ -184,6 +184,11 @@ pub struct FeaturesConfig {
     /// in history still surface when disabled — the flag only gates what
     /// agents are taught.
     pub attachments: Option<bool>,
+    /// 注册 `set_cwd` 工具（显式切换会话工作目录，shell 与文件工具的
+    /// 相对路径跟随当前值）。**不跟随 `all`，必须显式置 `true` 开启**
+    /// （默认关）；未开启时工具不注册、锚点注入也不发生，行为与没有
+    /// 该工具完全一致。
+    pub set_cwd: Option<bool>,
 }
 
 impl FeaturesConfig {
@@ -200,6 +205,12 @@ impl FeaturesConfig {
     #[must_use]
     pub fn attachments_enabled(&self) -> bool {
         self.attachments.unwrap_or(true)
+    }
+
+    /// `set_cwd` 开关：默认关，且不受 `all` 影响——必须显式开启。
+    #[must_use]
+    pub fn set_cwd_enabled(&self) -> bool {
+        self.set_cwd.unwrap_or(false)
     }
 }
 

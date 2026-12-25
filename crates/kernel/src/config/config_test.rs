@@ -257,6 +257,39 @@ fn features_default_to_disabled() {
     assert!(!features.cron_tool_enabled());
     // Attachments is the exception: a default capability, not an experiment.
     assert!(features.attachments_enabled());
+    // set_cwd is opt-in only: default off, and `all` must NOT enable it.
+    assert!(!features.set_cwd_enabled());
+}
+
+#[test]
+fn set_cwd_is_explicit_opt_in_and_ignores_all() {
+    let parsed: Config = toml::from_str(
+        r"
+[features]
+all = true
+",
+    )
+    .unwrap();
+    assert!(!parsed.features.set_cwd_enabled());
+
+    let parsed: Config = toml::from_str(
+        r"
+[features]
+set_cwd = true
+",
+    )
+    .unwrap();
+    assert!(parsed.features.set_cwd_enabled());
+
+    let parsed: Config = toml::from_str(
+        r"
+[features]
+all = true
+set_cwd = false
+",
+    )
+    .unwrap();
+    assert!(!parsed.features.set_cwd_enabled());
 }
 
 #[test]

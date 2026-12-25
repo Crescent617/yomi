@@ -446,14 +446,18 @@ impl Agent {
         message_ids: &BTreeMap<String, MessageId>,
         tool_search_ctx: Option<Arc<ToolSearchContext>>,
     ) -> Result<(), AgentError> {
-        // 有效工作目录：`set_cwd` 写入的会话 cwd 优先，回落会话工作目录。
-        // 每批解析一次快照——批内所有工具（shell 与文件工具）同一起点，
-        // 批间 set_cwd 立即生效。
-        let working_dir = self
-            .shared
-            .cwds
-            .current(&self.session_id.0, &self.working_dir)
-            .await;
+        // 有效工作目录：`set_cwd` 写入的会话 cwd 优先，回落会话工作目录
+        // （特性未开启时直接锚会话工作目录，不查库）。每批解析一次快照
+        // ——批内所有工具（shell 与文件工具）同一起点，批间 set_cwd 立即
+        // 生效。
+        let working_dir = if self.shared.config.get().file.features.set_cwd_enabled() {
+            self.shared
+                .cwds
+                .current(&self.session_id.0, &self.working_dir)
+                .await
+        } else {
+            self.working_dir.clone()
+        };
         let cancel_token = self.create_runtime_token();
         let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TOOL_CALLS));
         let mut join_set = self.spawn_pool_tasks(

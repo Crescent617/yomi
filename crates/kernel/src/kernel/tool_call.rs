@@ -104,9 +104,13 @@ impl crate::kernel::Kernel {
                 .clone()
                 .map(std::path::PathBuf::from),
         );
-        // 与会话内工具执行同锚点：`set_cwd` 写入的当前工作目录优先
-        // （脚本里的相对路径同样跟随）。
-        let working_dir = self.agent_shared.cwds.current(&sid.0, &working_dir).await;
+        // 与会话内工具执行同锚点：特性开启时 `set_cwd` 写入的当前工作
+        // 目录优先（脚本里的相对路径同样跟随）；未开启锚会话工作目录。
+        let working_dir = if cfg.file.features.set_cwd_enabled() {
+            self.agent_shared.cwds.current(&sid.0, &working_dir).await
+        } else {
+            working_dir
+        };
         let event_tx = self.session_event_handle(&sid);
         let session_tools = self.assemble_script_tools(&cfg, &sid, &event_tx).await?;
         // 子代理必须对话顶层调用：嵌套路径（脚本文）里 spawn 子代理会把

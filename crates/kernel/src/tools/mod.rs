@@ -379,7 +379,11 @@ impl ToolRegistry {
         );
         let bash_tool = ShellTool::new().with_ctx(bash_ctx);
         self.register(bash_tool);
-        self.register(SetCwdTool::new(config.shared.cwds.clone()));
+        // set_cwd 是显式 opt-in 的实验特性（[features] set_cwd，默认关、
+        // 不跟随 all）：未开启不注册，模型看不到，锚点注入也不发生。
+        if config.shared.config.get().file.features.set_cwd_enabled() {
+            self.register(SetCwdTool::new(config.shared.cwds.clone()));
+        }
 
         self.register(ReadTool::new());
         self.register(EditTool::new());

@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- 新增 `set_cwd` 工具：显式切换会话工作目录，跨工具调用保持且随会话落盘（重启后自动恢复）；shell 命令内的 `cd` 只对该命令自身生效，状态零持久化。
+- 新增 `set_cwd` 工具：显式切换会话工作目录，跨工具调用保持且随会话落盘（重启后自动恢复）；shell 命令内的 `cd` 只对该命令自身生效，状态零持久化。由新配置项 `[features] set_cwd` 控制：默认 `false` 且不跟随 `all`，显式开启后才注册该工具，未开启时一切行为与没有该工具一致。
 
 ### Changed
 
