@@ -132,7 +132,8 @@ static DESC: LazyLock<String> = LazyLock::new(|| {
             "stdout and stderr are captured together; stderr lines are prefixed `[stderr] `. Set `background: true` only when you don't need the result now (servers, unknown-duration scripts). A synchronous call waits at most {}s, then detaches to the background — a user steer during the wait also detaches it immediately. Either way the result arrives later as a notification. ",
             "{}",
             " To stop a background shell, kill its whole process group: `kill -TERM -- -<pid>` (unix) or `taskkill /T /F /PID <pid>` (Windows) — a bare `kill <pid>` orphans children.",
-            " Print `yomi://image/<path>` alone on a line to attach that image file to the result."
+            " Print `yomi://image/<path>` alone on a line to attach that image file to the result.\n\n",
+            "Commands run in the session working directory. `cd` inside a command applies to that command only — to move the working directory for later calls, use the `set_cwd` tool."
         ),
         FRONT_WAIT.as_secs(),
         crate::tools::ASYNC_LAUNCH_GUIDE,
@@ -440,6 +441,8 @@ impl ShellTool {
         background: bool,
         ctx: &ToolExecCtx<'_>,
     ) -> Result<ToolOutput> {
+        // 执行器已在批开头把会话当前工作目录（set_cwd 可移动）注入
+        // ctx.working_dir，这里直接用。
         let rc = ShellRunCtx {
             working_dir: &ctx.working_dir,
             session_id: &ctx.session_id,

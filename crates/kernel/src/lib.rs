@@ -24,6 +24,7 @@ pub mod comms;
 pub mod compactor;
 pub mod config;
 pub mod cron;
+pub mod cwd;
 pub mod daemon_lock;
 pub mod event;
 pub mod extension;

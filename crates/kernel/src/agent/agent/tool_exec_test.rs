@@ -1388,7 +1388,13 @@ async fn turn_origin_reaches_tool_exec_ctx() {
         signature: None,
     };
     let message_ids = assign_message_ids(std::slice::from_ref(&call));
-    let params = agent.params_for(&call, &message_ids, &CancellationToken::new(), &None);
+    let params = agent.params_for(
+        &call,
+        &message_ids,
+        &CancellationToken::new(),
+        &None,
+        std::path::Path::new("."),
+    );
     assert_eq!(params.turn_origin, Some(origin.clone()));
     drop(agent);
 

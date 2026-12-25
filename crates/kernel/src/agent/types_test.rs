@@ -72,6 +72,7 @@ async fn test_resolve_model_applies_context_window_override() {
         .create(NewSession {
             settings: Some(crate::storage::SessionOverrides {
                 context_window: Some(400_000),
+                ..Default::default()
             }),
             ..NewSession::new(sid.clone())
         })

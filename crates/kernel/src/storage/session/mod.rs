@@ -108,13 +108,18 @@ pub struct SessionOverrides {
     /// 展示）；`None` = 跟随模型配置。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
+    /// `set_cwd` 工具写入的工作目录（物理路径）；`None` = 锚会话初始
+    /// 工作目录。fork 与频道 thread 随袋继承（会话延续语义）；subagent
+    /// 建行不复制设置袋，天然隔离。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 impl SessionOverrides {
     /// 袋里是否一个 key 都没有（序列化为 `{}` 的等价物，存储层归一为
     /// NULL 前的判空）。
     pub fn is_empty(&self) -> bool {
-        self.context_window.is_none()
+        self.context_window.is_none() && self.cwd.is_none()
     }
 
     /// 序列化为存储字符串；空袋归一为 `None`（列存 NULL）。
@@ -238,7 +243,7 @@ pub trait SessionStore: Send + Sync {
 
     /// Set one key in the session's settings bag (atomic `json_set` —
     /// concurrent writers of DIFFERENT keys never clobber each other).
-    /// `key` 须为 kernel 侧白名单常量（当前仅 `context_window`）。
+    /// `key` 须为 kernel 侧白名单常量（当前仅 `context_window`、`cwd`）。
     async fn set_setting(&self, id: &SessionId, key: &str, value: serde_json::Value)
         -> Result<u64>;
 

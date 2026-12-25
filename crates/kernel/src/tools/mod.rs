@@ -19,6 +19,7 @@ pub mod post_message;
 pub mod read;
 pub mod reminder;
 pub mod search_rank;
+pub mod set_cwd;
 pub mod shell;
 pub mod sleep;
 pub mod subagent;
@@ -41,6 +42,7 @@ pub use grep::{GrepTool, GREP_TOOL_NAME};
 pub use post_message::{PostMessageTool, POST_MESSAGE_TOOL_NAME};
 pub use read::{ReadTool, READ_TOOL_NAME};
 pub use reminder::{ReminderTool, REMINDER_TOOL_NAME};
+pub use set_cwd::{SetCwdTool, SET_CWD_TOOL_NAME};
 pub use shell::{ShellTool, ShellToolCtx, SHELL_TOOL_NAME};
 pub use sleep::{SleepTool, SLEEP_TOOL_NAME};
 pub use subagent::{SubagentTool, SUBAGENT_TOOL_NAME};
@@ -377,6 +379,7 @@ impl ToolRegistry {
         );
         let bash_tool = ShellTool::new().with_ctx(bash_ctx);
         self.register(bash_tool);
+        self.register(SetCwdTool::new(config.shared.cwds.clone()));
 
         self.register(ReadTool::new());
         self.register(EditTool::new());

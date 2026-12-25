@@ -51,6 +51,7 @@ async fn test_fork_copies_settings_bag() {
         .create(NewSession {
             settings: Some(super::super::SessionOverrides {
                 context_window: Some(400_000),
+                ..Default::default()
             }),
             ..NewSession::new(parent.clone())
         })

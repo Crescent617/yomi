@@ -434,6 +434,9 @@ pub struct AgentShared {
     pub event_bus: Option<Arc<crate::comms::EventBus>>,
     /// Runtime tracker for asynchronous background work grouped by session.
     pub background_tasks: Arc<BgTaskTracker>,
+    /// 会话工作目录表（`set_cwd` 写入，工具执行器按批解析注入
+    /// `ToolExecCtx`）。按 `session_id` 分桶：subagent 会话天然隔离。
+    pub cwds: crate::cwd::SessionCwds,
     /// 回信所有权标记：`run_subagent` 插入，conductor `Stopped` 臂原子消费并跳过转运。
     /// 未命中（follow-up、重启恢复的无主完成）才由 conductor 转运给 parent。
     /// 转后台续跑回投、父轮取消退出均保留 claim 给 conductor 消费（后者抑制回信）。
@@ -508,6 +511,7 @@ impl AgentShared {
         checkpoint_store: Option<Arc<dyn crate::checkpoint::CheckpointStore>>,
         data_dir: std::path::PathBuf,
     ) -> Self {
+        let cwds = crate::cwd::SessionCwds::new(session_store.clone());
         Self {
             config,
             tool_catalogs: Vec::new(),
@@ -524,6 +528,7 @@ impl AgentShared {
             channel_hub: None,
             event_bus: None,
             background_tasks: Arc::new(BgTaskTracker::default()),
+            cwds,
             subagent_claims: Arc::new(dashmap::DashSet::new()),
             persist_pool: None,
             cron_store: None,

@@ -1245,6 +1245,7 @@ impl Kernel {
                 settings: input.context_window.filter(|&cw| cw > 0).map(|cw| {
                     crate::storage::SessionOverrides {
                         context_window: Some(cw),
+                        ..Default::default()
                     }
                 }),
                 origin: input.origin,

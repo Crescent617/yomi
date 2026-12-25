@@ -484,6 +484,87 @@ async fn exec_sync_hands_off_on_user_steer() {
     );
 }
 
+/// `set_cwd` 切换会话工作目录；命令内的 `cd` 只对该命令生效，不跨
+/// 调用泄漏。执行器把当前工作目录注入 `ctx.working_dir`——单测里用
+/// `anchor` 模拟注入值。
+#[tokio::test]
+async fn set_cwd_drives_shell_start_and_cd_does_not_leak() {
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let shell = ShellTool::new().with_ctx(super::ShellToolCtx::new(
+        None,
+        Arc::new(crate::agent::BgTaskTracker::default()),
+        std::env::temp_dir(),
+        None,
+    ));
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    crate::storage::migrations::run_migrations(&pool)
+        .await
+        .unwrap();
+    let store: std::sync::Arc<dyn crate::storage::SessionStore> =
+        std::sync::Arc::new(crate::storage::SqliteSessionStore::new(pool));
+    store
+        .create(crate::storage::NewSession::new(
+            crate::types::SessionId::from("sess_x".to_string()),
+        ))
+        .await
+        .unwrap();
+    let set_cwd = crate::tools::SetCwdTool::new(crate::cwd::SessionCwds::new(Some(store)));
+    let anchor = dir.path().to_path_buf();
+
+    // anchor = 执行器注入的当前工作目录（生产里来自 SessionCwds 快照）。
+    let exec_shell = |session: &str, anchor: &std::path::Path, command: &str| {
+        let shell = shell.clone();
+        let anchor = anchor.to_path_buf();
+        let command = command.to_string();
+        let session = session.to_string();
+        async move {
+            crate::tools::Tool::exec(
+                &shell,
+                serde_json::json!({"command": command}),
+                crate::tools::ToolExecCtx::new("call_sh", anchor, session),
+            )
+            .await
+            .unwrap()
+            .text_content()
+        }
+    };
+
+    // 断言用目录名片段，避开 macOS /var ↔ /private/var 符号链接前缀差异。
+    let anchor_name = anchor.file_name().unwrap().to_string_lossy().to_string();
+    let sub = sub.canonicalize().unwrap();
+    let pwd0 = exec_shell("sess_x", &anchor, "pwd").await;
+    assert!(pwd0.contains(&anchor_name), "{pwd0}");
+    crate::tools::Tool::exec(
+        &set_cwd,
+        serde_json::json!({"path": sub.to_string_lossy()}),
+        crate::tools::ToolExecCtx::new("call_cd", anchor.clone(), "sess_x".to_string()),
+    )
+    .await
+    .unwrap();
+    // 执行器下一批注入的已是 set_cwd 后的目录。
+    let pwd1 = exec_shell("sess_x", &sub, "pwd").await;
+    assert!(pwd1.contains("sub"), "{pwd1}");
+
+    // 命令内 cd 正常生效（同命令内），但不泄漏到下一条。
+    let back = anchor.display().to_string();
+    let pwd2 = exec_shell("sess_x", &sub, &format!("cd {back:?} && pwd")).await;
+    assert!(pwd2.contains(&anchor_name), "{pwd2}");
+    let pwd3 = exec_shell("sess_x", &sub, "pwd").await;
+    assert!(pwd3.contains("sub"), "{pwd3}");
+
+    // 其他会话的注入值不受 sess_x 的 set_cwd 影响。
+    let pwd4 = exec_shell("sess_y", &anchor, "pwd").await;
+    assert!(pwd4.contains(&anchor_name), "{pwd4}");
+}
+
 /// 端到端：非 UTF-8 输出（二进制、GBK 文本）不能让整条流停摆。
 /// 用 `lines()` 读的实现会在这里挂死到寿命上限。
 #[tokio::test]
