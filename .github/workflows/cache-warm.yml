@@ -70,7 +70,11 @@ jobs:
 
   build-osx:
     name: Warm macOS
-    runs-on: macos-latest
+    # 与 release.yml 同一自托管 runner（hrli 的常开 Mac）：GitHub
+    # macos-latest（ARM64）池容量紧张时，排队 job 约 15 分钟拿不到 runner
+    # 会被平台自动放弃（cache-warm 在发版 commit 上屡发，v0.13.34/38）；
+    # 冷编一次后 rust-cache 精确命中即 ~15s 跳过，不占用 runner 多久。
+    runs-on: [self-hosted, yomi-mac]
     steps:
       - uses: actions/checkout@v6
 
