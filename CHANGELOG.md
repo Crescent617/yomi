@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.40] - 2026-12-26
+
 ### Added
 
 - 新增 `set_cwd` 工具：显式切换会话工作目录，跨工具调用保持且随会话落盘（重启后自动恢复）；shell 命令内的 `cd` 只对该命令自身生效，状态零持久化。由新配置项 `[features] set_cwd` 控制：默认 `false` 且不跟随 `all`，显式开启后才注册该工具，未开启时一切行为与没有该工具一致。
@@ -23,6 +25,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `set_cwd` 现在是会话唯一工作目录：设定后 shell 命令与文件工具（读写、搜索）的相对路径都跟随它，不再只有 shell 生效。
 - 系统提示 Environment 段的 `CWD` 行改名 `Initial CWD`，定性为会话起点目录、可被 `set_cwd` 移动。
+
+### Fixed
+
+- 飞书卡片里行首的 `#`（如模型输出里的 markdown 标题）不再被解析成块级标题撞破字体样式，行中 `#`（C#、#tag）不受影响。
 
 ## [0.13.39] - 2026-12-25
 
