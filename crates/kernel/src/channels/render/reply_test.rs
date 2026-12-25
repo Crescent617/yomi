@@ -765,6 +765,21 @@ fn add_usage_folds_only_the_delta_for_repeated_events_of_one_response() {
 }
 
 #[test]
+fn md_safe_neutralizes_line_leading_heading_markers() {
+    // 行首 # 串 → 全角：飞书把行首 # 解析成块级标题，会撞破跨行 font
+    // 包裹并漏出字面 </font>（2026-12-26 真机截图实证）。
+    assert_eq!(md_safe("# 标题"), "＃ 标题");
+    assert_eq!(md_safe("## 二级"), "＃＃ 二级");
+    assert_eq!(md_safe("a\n### b\n#"), "a\n＃＃＃ b\n＃");
+    // 行中 # 不动（C#、#tag）。
+    assert_eq!(md_safe("C# 和 #tag"), "C# 和 #tag");
+    // 与既有的结构字符全角化共存。
+    assert_eq!(md_safe("# *粗*"), "＃ ＊粗＊");
+    // \r\n 下行首 # 同样处理。
+    assert_eq!(md_safe("a\r\n# b"), "a\r\n＃ b");
+}
+
+#[test]
 fn cron_tool_summary_combines_action_target_schedule() {
     // cron 的参数是动词结构：摘要 = action · 目标(name>id) · schedule
     let summary_of = |args: &str| {

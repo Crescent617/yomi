@@ -1123,11 +1123,35 @@ pub(crate) fn flatten_ws(text: &str) -> String {
 /// 切成未闭合——任一情况都会让飞书把整个元素按纯文本回退（所有标签
 /// 漏成字面量）。仅在 markdown 渲染时调用；结构性标记（font、加粗、
 /// 行内码）由渲染方自己加，不受影响。
+///
+/// 行首 `#` 串同样全角化：飞书卡片 markdown 会把行首 `#` 解析成块级
+/// 标题——即便在跨行 `<font>` 包裹内也会撞破标题样式（灰字变白底大字、
+/// `text_size` 压不住），并把被切断的 font 标签漏成字面文本（2026-12-26
+/// 真机截图实证）。动态文本本就不该带标题；行中 `#`（C#、`#tag`）不动。
 pub(crate) fn md_safe(text: &str) -> String {
-    text.replace('<', "＜")
+    let text = text
+        .replace('<', "＜")
         .replace('>', "＞")
         .replace('`', "｀")
-        .replace('*', "＊")
+        .replace('*', "＊");
+    let mut out = String::with_capacity(text.len());
+    let mut line_start = true;
+    for c in text.chars() {
+        match c {
+            '#' if line_start => out.push('＃'),
+            '\n' => {
+                out.push(c);
+                line_start = true;
+            }
+            // `\r` 透明：`\r\n` 下的 `#` 仍算行首。
+            '\r' => out.push(c),
+            _ => {
+                out.push(c);
+                line_start = false;
+            }
+        }
+    }
+    out
 }
 
 /// Close an unclosed code fence: full assistant texts render as card
