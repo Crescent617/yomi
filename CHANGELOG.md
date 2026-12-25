@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.39] - 2026-12-25
+
+### Changed
+
+- shell 工具同步执行期间收到用户插话立即转后台续跑、工具先返回说明，命令结束时结果自动回投会话——与 agent 工具的等待期插话行为对齐，插话不再阻塞到命令跑完。
+
 ## [0.13.38] - 2026-12-25
 
 ### Changed
