@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.38] - 2026-12-25
+
+### Changed
+
+- 系统提示词拆分提速 prompt 缓存：静态段（项目约定、扩展规则、延迟工具命名空间）保持在 system 消息内，跨会话字节一致；日期/工作目录/会话号段与 skills 索引各固化为一条紧随其后的固定 user 消息，skills 变更不再使整个系统提示词缓存失效。
+
 ## [0.13.37] - 2026-12-25
 
 ### Fixed
