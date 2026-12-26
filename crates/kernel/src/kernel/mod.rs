@@ -2151,10 +2151,24 @@ impl Kernel {
 
     #[tracing::instrument(skip(self), fields(session_id = %session_id.0))]
     pub async fn set_permission_level(&self, session_id: &SessionId, level: Level) -> Result<()> {
-        let rows = self
-            .session_store()
-            .await
-            .update_auto_approve_level(session_id, level.as_str())
+        // 级别属于会话树：对 sub_* 会话设置等同对树根（父会话）设置——
+        // 子会话不持有自己的级别，共享树根的级别单元。
+        let store = self.session_store().await;
+        let mut target = session_id.clone();
+        while target.0.starts_with(crate::types::SUB_PREFIX) {
+            match store.get(&target).await?.and_then(|i| i.parent_id) {
+                Some(parent) => target = parent,
+                None => break,
+            }
+        }
+        if target != *session_id {
+            tracing::info!(
+                "sub session level set redirected to tree root {}",
+                target.0
+            );
+        }
+        let rows = store
+            .update_auto_approve_level(&target, level.as_str())
             .await?;
         if rows == 0 {
             tracing::warn!("set_permission_level: no rows updated — session may not exist in DB");
@@ -2166,22 +2180,11 @@ impl Kernel {
             );
         }
         // Update in-memory permission state for the live agent (real-time)
-        if self.conductor.set_permission_level(session_id, level) {
+        if self.conductor.set_permission_level(&target, level) {
             tracing::info!(
                 "permission level updated in-memory for live agent {}",
-                session_id.0
+                target.0
             );
-        }
-        // 级联子会话：子代理持有自己的 PermissionState（spawn 时按自己的
-        // session 记录新建，不与父会话共享），父级改动必须显式下推，否则
-        // 在跑的 subagent 仍按旧级别审批。spawn 晚于本次改动的子代理会在
-        // spawn 时现读父级运行时值，天然拿到新级别。
-        let store = self.session_store().await;
-        for sub in store.list_subagents(session_id).await? {
-            store
-                .update_auto_approve_level(&sub.id, level.as_str())
-                .await?;
-            self.conductor.set_permission_level(&sub.id, level);
         }
         Ok(())
     }

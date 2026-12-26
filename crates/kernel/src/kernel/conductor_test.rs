@@ -57,6 +57,7 @@ struct OrphanHarness {
     input_bus: Arc<InputBus>,
     event_bus: Arc<EventBus>,
     message_store: Arc<dyn MessageStore>,
+    session_store: Arc<dyn SessionStore>,
 }
 
 /// 慢写包装：`append` 注入延迟（模拟病态慢盘），其余直传。
@@ -133,7 +134,7 @@ async fn orphan_harness_with(
         String::new(),
         None,
         None,
-        Some(session_store),
+        Some(Arc::clone(&session_store)),
         Some(Arc::clone(&message_store)),
         None,
         None,
@@ -169,6 +170,7 @@ async fn orphan_harness_with(
         input_bus,
         event_bus,
         message_store,
+        session_store,
     }
 }
 
@@ -1016,4 +1018,63 @@ async fn explicit_empty_project_instruction_wins_over_cwd_project() {
         ctx.project_instruction, None,
         "空指令项目 A 不应串用目录项目 B"
     );
+}
+
+// ── 会话树级别共享 ─────────────────────────────────────────────
+
+/// 级别属于会话树：根与子会话共享同一级别单元，`set_permission_level`
+/// 写一次全树生效（无级联、无快照复制）。防御分支：父级单元缺失时按
+/// 父级记录解析（此处 sub 先于 root 构建，正好覆盖）。
+#[tokio::test]
+async fn tree_level_is_shared_between_root_and_sub_sessions() {
+    use crate::permission::Level;
+    let h = orphan_harness(&SessionId::from("sub_tree"), true).await;
+    let store = &h.session_store;
+    let parent = SessionId::from("sess_parent");
+    store
+        .update_auto_approve_level(&parent, "caution")
+        .await
+        .unwrap();
+    let sub_id = SessionId::from("sub_tree");
+    let sub_info = store.get(&sub_id).await.unwrap().unwrap();
+    let root_info = store.get(&parent).await.unwrap().unwrap();
+
+    // 子先于根构建：树单元按父级记录（caution）新建，根随后共享同一单元。
+    let sub_ps = h.conductor.build_permission_state(Some(&sub_info)).await;
+    let root_ps = h.conductor.build_permission_state(Some(&root_info)).await;
+    assert_eq!(sub_ps.get_auto_approve_level().await, Level::Caution);
+    assert_eq!(root_ps.get_auto_approve_level().await, Level::Caution);
+
+    // 改树根级别：全树即时生效。
+    assert!(h.conductor.set_permission_level(&parent, Level::Dangerous));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(root_ps.get_auto_approve_level().await, Level::Dangerous);
+    assert_eq!(
+        sub_ps.get_auto_approve_level().await,
+        Level::Dangerous,
+        "子会话共享树根级别单元，改动即时生效"
+    );
+
+    // 树根不在 active（从未 spawn）也能通过树单元接收更新。
+    assert!(h.conductor.set_permission_level(&parent, Level::Safe));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert_eq!(sub_ps.get_auto_approve_level().await, Level::Safe);
+}
+
+/// 父级记录不可解析（无 store 的退化配置）时，继承会话回落 Caution：
+/// 方向偏保守（多要确认），不会悄悄放大自动批准。
+#[tokio::test]
+async fn inherited_level_falls_back_to_caution_without_parent_record() {
+    use crate::permission::Level;
+    // with_parent=false → 子记录 parent_id 为 NULL，且 harness 有 store
+    // 但记录无父级——直接构造无父级的 SessionInfo 更贴近该分支。
+    let h = orphan_harness(&SessionId::from("sub_orphan"), false).await;
+    let info = h
+        .session_store
+        .get(&SessionId::from("sub_orphan"))
+        .await
+        .unwrap()
+        .unwrap();
+    let ps = h.conductor.build_permission_state(Some(&info)).await;
+    assert_eq!(ps.get_auto_approve_level().await, Level::Caution);
 }

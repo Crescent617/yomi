@@ -135,7 +135,9 @@ async fn omitted_wait_for_completion_defaults_to_async() {
 }
 
 #[tokio::test]
-async fn subagent_inherits_current_runtime_auto_approve_level() {
+async fn subagent_session_level_is_inherited_not_snapshotted() {
+    // 级别属于会话树：子会话记录保持 NULL（继承），不再快照复制父级
+    // 运行时值——此前 spawn 时的快照会让"改父级别"对子代理不生效。
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect("sqlite::memory:")
@@ -190,7 +192,10 @@ async fn subagent_inherits_current_runtime_auto_approve_level() {
 
     let (subagent_id, _) = input_subscriber.recv().await.unwrap();
     let child = session_store.get(&subagent_id).await.unwrap().unwrap();
-    assert_eq!(child.auto_approve_level.as_deref(), Some("dangerous"));
+    assert_eq!(
+        child.auto_approve_level, None,
+        "子会话不持有级别：spawn 时共享树根级别单元，而非复制快照"
+    );
 
     event_bus
         .publish(
