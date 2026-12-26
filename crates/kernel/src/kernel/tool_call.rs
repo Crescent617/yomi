@@ -137,7 +137,11 @@ impl crate::kernel::Kernel {
         // 同一构建入口，继承语义一致）。
         let permission_state = match self.conductor.active_permission_state(&sid) {
             Some(ps) => ps,
-            None => self.conductor.build_permission_state(Some(&session_info)).await,
+            None => {
+                self.conductor
+                    .build_permission_state(Some(&session_info))
+                    .await
+            }
         };
         let checker = Checker::new(
             permission_state,

@@ -1046,10 +1046,11 @@ async fn tree_level_is_shared_between_root_and_sub_sessions() {
     assert_eq!(root_ps.get_auto_approve_level().await, Level::Caution);
 
     // 改树根级别：全树即时生效。
-    assert!(h
-        .conductor
-        .set_permission_level(&parent, Level::Dangerous)
-        .await);
+    assert!(
+        h.conductor
+            .set_permission_level(&parent, Level::Dangerous)
+            .await
+    );
     assert_eq!(root_ps.get_auto_approve_level().await, Level::Dangerous);
     assert_eq!(
         sub_ps.get_auto_approve_level().await,
