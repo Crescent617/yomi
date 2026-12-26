@@ -1045,11 +1045,14 @@
         >
           <Paperclip size={14} />
         </button>
-        <PermissionSelector
-          value={(activeSession.permission_level as PermissionLevel) ??
-            "caution"}
-          onSelect={handlePermissionSet}
-        />
+        <!-- 级别属于会话树：子会话共享树根级别，单独改无意义，藏起选择器 -->
+        {#if activeSession.origin !== "subagent"}
+          <PermissionSelector
+            value={(activeSession.permission_level as PermissionLevel) ??
+              "caution"}
+            onSelect={handlePermissionSet}
+          />
+        {/if}
         <ModelSelector
           session_id={activeSession.id}
           onContextWindowChange={(value) => (selectorWindow = value)}

@@ -32,6 +32,11 @@ pub struct Conductor {
     /// Intake 闸（kernel `stop()` 第一步 cancel）：关闭后 `wake_agent`
     /// 不再 spawn——关停窗口内 run 集合只减不增（outside-in 关停）。
     intake: tokio_util::sync::CancellationToken,
+    /// 会话树根级别单元：一棵树一个条目（键 = 根会话 id）。根的
+    /// PermissionState 与子会话共享同一单元，改树根级别全树即时生效；
+    /// 子会话不持有自己的级别（session 记录里 `auto_approve_level` 为
+    /// NULL）。会话删除（墓碑）时清除；进程重启后按记录重建。
+    tree_levels: DashMap<SessionId, Arc<tokio::sync::RwLock<crate::permission::Level>>>,
     /// 旁问跟踪器（在飞句柄 + 事件流半截镜像；见 `kernel::btw`）。
     /// 旁问与 agent 生命周期无关——由 conductor 直接应答。
     btw: Arc<BtwTracker>,
@@ -64,6 +69,74 @@ impl Conductor {
     /// 标记会话已删除（幂等）。详见 `deleted_sessions` 字段注释。
     pub fn tombstone_session(&self, session_id: &SessionId) {
         self.deleted_sessions.insert(session_id.clone());
+        // 树级别单元随会话删除：在跑的子会话仍持有 Arc 克隆不受影响，
+        // 但它们不再跟随任何更新（父级已不存在，语义上回落到自身最后
+        // 已知级别），重建时按新树重新解析。
+        self.tree_levels.remove(session_id);
+    }
+
+    /// 按 session 记录构建权限状态。级别属于会话树：根会话持有树的
+    /// 级别单元（首次 spawn 按记录初始化，此后与记录同步更新），
+    /// `sub_*` 会话共享父级的单元——spawn 晚于级别改动天然拿新值，
+    /// 在跑的随共享单元即时生效，无需级联或快照复制。
+    ///
+    /// 防御分支：父级单元缺失时（正常路径 subagent 工具只在父级在跑
+    /// 时可调，必命中）按父级记录新建；父级记录也不可解析（记录缺失/
+    /// 无 store）时回落 `Caution`——方向是偏保守（多要确认），不会
+    /// 悄悄放大自动批准。
+    pub(crate) async fn build_permission_state(
+        &self,
+        info: Option<&crate::storage::SessionInfo>,
+    ) -> crate::permission::PermissionState {
+        use crate::permission::Level;
+        let record_level = |i: &crate::storage::SessionInfo| {
+            i.auto_approve_level
+                .as_deref()
+                .and_then(|s| s.parse::<Level>().ok())
+                .unwrap_or_default()
+        };
+        let Some(info) = info else {
+            return crate::permission::PermissionState::new(Level::default());
+        };
+        if info.id.0.starts_with(crate::types::SUB_PREFIX) {
+            let cell = match info.parent_id.as_ref().and_then(|p| self.tree_levels.get(p)) {
+                Some(cell) => cell.clone(),
+                None => {
+                    let level = match (&info.parent_id, &self.agent_shared.session_store) {
+                        (Some(p), Some(store)) => store
+                            .get(p)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|i| {
+                                i.auto_approve_level
+                                    .as_deref()
+                                    .and_then(|s| s.parse().ok())
+                            })
+                            .unwrap_or(Level::Caution),
+                        _ => Level::Caution,
+                    };
+                    tracing::info!(
+                        session = %info.id.0,
+                        "sub session without live parent cell; building level cell from parent record"
+                    );
+                    let cell = Arc::new(tokio::sync::RwLock::new(level));
+                    if let Some(p) = info.parent_id.as_ref() {
+                        self.tree_levels.insert(p.clone(), cell.clone());
+                    }
+                    cell
+                }
+            };
+            return crate::permission::PermissionState::with_shared_level(cell);
+        }
+        let cell = self
+            .tree_levels
+            .entry(info.id.clone())
+            .or_insert_with(|| {
+                Arc::new(tokio::sync::RwLock::new(record_level(info)))
+            })
+            .clone();
+        crate::permission::PermissionState::with_shared_level(cell)
     }
 }
 
@@ -200,6 +273,7 @@ impl Conductor {
             notification_bus,
             intake,
             deleted_sessions: dashmap::DashSet::new(),
+            tree_levels: DashMap::new(),
         }
     }
 
@@ -462,8 +536,13 @@ impl Conductor {
     }
 
     /// Update the permission level for a live session (real-time).
-    /// Returns `true` if the session is currently active and the level was updated.
+    /// `sid` 必须是树根（kernel 层已把 sub 重定向到父级）：根的
+    /// PermissionState 与子会话共享树级别单元，写单元即全树生效。
+    /// 树根可能已退出 agent 循环而子会话仍在跑，此时树单元是唯一
+    /// 还挂着的写入口，两个都写（同一 Arc，值相同）。
+    /// Returns `true` if any live state was updated.
     pub fn set_permission_level(&self, sid: &SessionId, level: crate::permission::Level) -> bool {
+        let mut updated = false;
         if let Some(agent) = self.active.get(sid) {
             if let Some(ref ps) = agent.permission_state {
                 tokio::spawn({
@@ -474,10 +553,17 @@ impl Conductor {
                         tracing::info!("Permission level updated in-memory for {}", sid.0);
                     }
                 });
-                return true;
+                updated = true;
             }
         }
-        false
+        if let Some(cell) = self.tree_levels.get(sid) {
+            let cell = cell.clone();
+            tokio::spawn(async move {
+                *cell.write().await = level;
+            });
+            updated = true;
+        }
+        updated
     }
 
     async fn handle_input(&self, sid: SessionId, input: AgentInput) {
@@ -1389,14 +1475,9 @@ impl Conductor {
             })
             .unwrap_or_else(crate::agent::CancelToken::new);
 
-        // Create permission state from session's auto_approve_level
-        let auto_approve_level = ctx
-            .session_info
-            .as_ref()
-            .and_then(|i| i.auto_approve_level.as_ref())
-            .and_then(|s| s.parse::<crate::permission::Level>().ok())
-            .unwrap_or_default();
-        let permission_state = Some(crate::permission::PermissionState::new(auto_approve_level));
+        // 权限状态：级别属于会话树，根持有、子会话共享同一级别单元
+        // （见 `build_permission_state`）。
+        let permission_state = Some(self.build_permission_state(ctx.session_info.as_ref()).await);
 
         let checkpoint_store = ctx.base_clone.checkpoint_store.clone();
         let shared = Arc::new(ctx.base_clone.with_per_session(

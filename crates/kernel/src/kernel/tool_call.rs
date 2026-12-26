@@ -10,7 +10,7 @@
 //! 脚本的实现细节，事件流/卡片只呈现模型直调），只回给调用方脚本。
 
 use crate::comms::EventBusHandle;
-use crate::permission::{Checker, PermissionState};
+use crate::permission::Checker;
 use crate::tools::executor::{execute_single_tool, spill_tool_output, tool_outputs_dir};
 use crate::tools::helper::truncate::{truncate_keep_edges, TRUNCATION_MESSAGE};
 use crate::tools::tool_search::ToolSearchContext;
@@ -133,18 +133,12 @@ impl crate::kernel::Kernel {
         let message_id = MessageId::default();
 
         // 权限：优先 live session 的 PermissionState（「remember」记忆
-        // 对嵌套调用同样生效），不在跑则按 session 记录重建。
-        let permission_state = self
-            .conductor
-            .active_permission_state(&sid)
-            .unwrap_or_else(|| {
-                let level = session_info
-                    .auto_approve_level
-                    .as_deref()
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or_default();
-                PermissionState::new(level)
-            });
+        // 对嵌套调用同样生效），不在跑则按 session 记录重建（与 spawn
+        // 同一构建入口，继承语义一致）。
+        let permission_state = match self.conductor.active_permission_state(&sid) {
+            Some(ps) => ps,
+            None => self.conductor.build_permission_state(Some(&session_info)).await,
+        };
         let checker = Checker::new(
             permission_state,
             event_tx.clone(),

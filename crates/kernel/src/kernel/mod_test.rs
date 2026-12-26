@@ -3973,11 +3973,11 @@ async fn sync_subagent_handoff_parent_stop_no_rewake() {
     kernel.stop().await;
 }
 
-/// `set_permission_level` 级联下推：子代理会话持有自己的级别记录（spawn 时
-/// 按自己的 session 记录新建 PermissionState，不与父会话共享），父级改动
-/// 必须同步到所有 `sub_*` 子会话；`sub_` 前缀不符的子记录不受影响。
+/// `set_permission_level` 的会话树语义：级别属于树根——对 sub_* 会话设置
+/// 会被重定向到父会话（子会话不持有自己的级别，共享树根的级别单元）；
+/// 子会话记录保持 NULL（继承）。
 #[tokio::test]
-async fn set_permission_level_cascades_to_subagent_sessions() {
+async fn set_permission_level_on_sub_session_redirects_to_tree_root() {
     let tmp = tempfile::TempDir::new().unwrap();
     let mut config = crate::config::Config {
         data_dir: tmp.path().to_path_buf(),
@@ -4003,46 +4003,17 @@ async fn set_permission_level_cascades_to_subagent_sessions() {
     store
         .create(NewSession {
             parent_id: Some(sid.clone()),
-            auto_approve_level: Some("caution".into()),
             ..NewSession::new(sub.clone())
         })
         .await
         .unwrap();
-    // 同 parent 但非 sub_ 前缀（如未来的派生形态）：不在级联范围。
-    let non_sub = crate::types::SessionId::new();
-    store
-        .create(NewSession {
-            parent_id: Some(sid.clone()),
-            ..NewSession::new(non_sub.clone())
-        })
-        .await
-        .unwrap();
 
+    // 对子会话设置级别 = 对树根设置：父记录被改写，子记录保持 NULL。
     kernel
-        .set_permission_level(&sid, crate::permission::Level::Dangerous)
+        .set_permission_level(&sub, crate::permission::Level::Dangerous)
         .await
         .unwrap();
 
-    assert_eq!(
-        store
-            .get(&sub)
-            .await
-            .unwrap()
-            .unwrap()
-            .auto_approve_level
-            .as_deref(),
-        Some("dangerous")
-    );
-    assert_eq!(
-        store
-            .get(&non_sub)
-            .await
-            .unwrap()
-            .unwrap()
-            .auto_approve_level,
-        None,
-        "非 sub_ 前缀的子记录不应被级联"
-    );
     assert_eq!(
         store
             .get(&sid)
@@ -4052,6 +4023,16 @@ async fn set_permission_level_cascades_to_subagent_sessions() {
             .auto_approve_level
             .as_deref(),
         Some("dangerous")
+    );
+    assert_eq!(
+        store
+            .get(&sub)
+            .await
+            .unwrap()
+            .unwrap()
+            .auto_approve_level,
+        None,
+        "子会话不持有级别"
     );
 
     kernel.stop().await;

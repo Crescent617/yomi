@@ -114,14 +114,18 @@ impl Response {
     }
 }
 
-/// Shared permission state across agents in a session
+/// 单个 agent 循环内的共享权限状态
 ///
-/// This is shared between all agents (main agent and subagents) so that:
-/// - "Remember this approval" works across all agents
-/// - Auto-approve level is consistent across the session
+/// 由 conductor 在每次 spawn 时构建（`Conductor::build_permission_state`）：
+/// 级别属于会话树，一棵树共享同一个级别单元——根会话持有它，sub_* 会话
+/// 与根共享同一 `Arc`，改树根级别全树即时生效，无级联、无快照发散。
+/// 工具级 remember 记忆仍是每会话独立。同一 session 内：
+/// - "Remember this approval" 在同一 agent 循环的各个工具调用间生效
+/// - 审批弹窗改级别（YOLO 等）立即反映到后续调用
 #[derive(Clone)]
 pub struct PermissionState {
-    // 使用 RwLock 允许运行时动态更新（用户选择 "always approve"）
+    // 一棵会话树一个级别单元（conductor `tree_levels` 持有同一 Arc）：
+    // 父子会话各自的 PermissionState 指向它，写一次全树可读。
     auto_approve_level: Arc<tokio::sync::RwLock<Level>>,
     /// Per-tool approval levels - tools that have been remembered as approved
     /// Key: tool name, Value: max approved level for this tool
@@ -133,6 +137,15 @@ impl PermissionState {
     pub fn new(auto_approve_level: Level) -> Self {
         Self {
             auto_approve_level: Arc::new(tokio::sync::RwLock::new(auto_approve_level)),
+            tool_approvals: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// 与调用方共享级别单元（会话树内根/子会话共享一棵树一个级别）；
+    /// 工具级 remember 记忆仍从空白开始，不随单元共享。
+    pub fn with_shared_level(auto_approve_level: Arc<tokio::sync::RwLock<Level>>) -> Self {
+        Self {
+            auto_approve_level,
             tool_approvals: Arc::new(tokio::sync::RwLock::new(HashMap::new())),
         }
     }

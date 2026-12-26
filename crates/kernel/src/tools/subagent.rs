@@ -582,21 +582,10 @@ Brief the agent like a smart colleague who just walked in — it has no context.
         // Persist the new subagent session to the database.
         // Store failures are non-fatal: warn and continue so the subagent can still run.
         if let Some(ref store) = self.shared.session_store {
-            let runtime_auto_approve_level = match self.shared.permission_state.as_ref() {
-                Some(state) => Some(state.get_auto_approve_level().await.to_string()),
-                None => None,
+            let (project_id, working_dir, parent_model_key) = match parent {
+                Some(p) => (p.project_id, p.working_dir, p.model_key),
+                None => (None, None, None),
             };
-            let (project_id, working_dir, persisted_auto_approve_level, parent_model_key) =
-                match parent {
-                    Some(p) => (
-                        p.project_id,
-                        p.working_dir,
-                        p.auto_approve_level,
-                        p.model_key,
-                    ),
-                    None => (None, None, None, None),
-                };
-            let auto_approve_level = runtime_auto_approve_level.or(persisted_auto_approve_level);
             // 缺省继承父会话；指定默认模型不钉选。
             let model_key = match requested_model {
                 Some(key) if key != self.shared.default_model_name() => Some(key.to_string()),
@@ -604,11 +593,13 @@ Brief the agent like a smart colleague who just walked in — it has no context.
                 None => parent_model_key,
             };
             // 模板名落库，conductor spawn 时据此应用角色（skills 继承父 session）。
+            // 子会话不持有审批级别（NULL = 继承）：spawn 时共享树根的级别单元，
+            // 父级改动即时生效——不再快照复制父级运行时值。
             if let Err(e) = store
                 .create(crate::storage::NewSession {
                     project_id,
                     working_dir,
-                    auto_approve_level,
+                    auto_approve_level: None,
                     parent_id: Some(self.parent_session_id.clone()),
                     model_key,
                     template: template.map(|t| t.name),
