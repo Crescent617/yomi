@@ -353,7 +353,7 @@ async fn handle_clear_keeps_system_prompt() {
 }
 
 #[tokio::test]
-async fn agent_new_injects_project_instruction_into_system_prompt() {
+async fn agent_new_injects_project_instruction_into_skills_message() {
     use crate::agent::{Agent, AgentShared, AgentSpawnArgs};
     use crate::types::{ContentBlock, Role, SessionId};
     use std::collections::BTreeMap;
@@ -394,17 +394,25 @@ async fn agent_new_injects_project_instruction_into_system_prompt() {
     let agent = Agent::new(&shared, args).await;
     let messages = agent.message_buffer.messages();
     assert_eq!(messages[0].role, Role::System);
-    let prompt_text = messages[0]
-        .content
+    let text_of = |m: &crate::types::Message| -> String {
+        m.content
+            .iter()
+            .filter_map(|b| match b {
+                ContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    };
+    // SP 逐字节稳定：项目指令不在 SP，随 skills 消息进上下文。
+    assert!(!text_of(&messages[0]).contains("PROJECT_INSTR_MARKER"));
+    let skills_msg = messages
         .iter()
-        .find_map(|block| match block {
-            ContentBlock::Text { text } => Some(text.as_str()),
-            _ => None,
-        })
-        .expect("system prompt has text");
+        .find(|m| text_of(m).starts_with(crate::prompt::SESSION_SKILLS_MARKER))
+        .expect("skills message present");
     assert!(
-        prompt_text.contains("PROJECT_INSTR_MARKER"),
-        "{prompt_text}"
+        text_of(skills_msg).contains("PROJECT_INSTR_MARKER"),
+        "{}",
+        text_of(skills_msg)
     );
 }
 

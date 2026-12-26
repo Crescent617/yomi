@@ -11,14 +11,14 @@ async fn memory_pointer_injected_when_project_index_exists() {
     std::fs::create_dir_all(&mem_dir).unwrap();
     std::fs::write(mem_dir.join("MEMORY.md"), "- fact\n").unwrap();
 
-    let prompt = SystemPromptBuilder::new()
+    let skills = SystemPromptBuilder::new()
         .base_prompt("base")
         .with_working_dir(&dir)
-        .build()
+        .build_skills_message()
         .await;
 
-    assert!(prompt.contains("# Memory"));
-    assert!(prompt.contains(&format!(
+    assert!(skills.contains("# Memory"));
+    assert!(skills.contains(&format!(
         "- Project: {}",
         mem_dir.join("MEMORY.md").display()
     )));
@@ -31,14 +31,14 @@ async fn memory_pointer_absent_without_project_index() {
     let dir = temp_dir("absent");
     std::fs::create_dir_all(&dir).unwrap();
 
-    let prompt = SystemPromptBuilder::new()
+    let skills = SystemPromptBuilder::new()
         .base_prompt("base")
         .with_working_dir(&dir)
-        .build()
+        .build_skills_message()
         .await;
 
     // 项目索引不存在时不出现 Project 行；全局索引存在与否取决于环境，不断言。
-    assert!(!prompt.contains("- Project:"));
+    assert!(!skills.contains("- Project:"));
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -156,7 +156,8 @@ async fn skill_section_indexes_only_top_level_skills() {
     let prompt = SystemPromptBuilder::new()
         .base_prompt("base")
         .with_skills(&skills)
-        .build_skills_message();
+        .build_skills_message()
+        .await;
 
     assert!(prompt.contains("name: suite\n"));
     assert!(prompt.contains("parent router"));
@@ -171,7 +172,8 @@ async fn empty_skill_section_hints_install_location() {
     // 无 skill 时条目级 path 线索缺席，必须显式给出安装落点。
     let prompt = SystemPromptBuilder::new()
         .base_prompt("base")
-        .build_skills_message();
+        .build_skills_message()
+        .await;
 
     assert!(prompt.contains("# Skills"));
     assert!(prompt.contains("~/.agents/skills"));
@@ -578,7 +580,7 @@ fn strip_end_turn_marker_cases() {
 }
 
 #[tokio::test]
-async fn builder_appends_extension_snippets_after_memory() {
+async fn builder_appends_extension_snippets_without_project_sections() {
     let data = tempfile::tempdir().unwrap();
     let ext = data.path().join("extensions/demo/snippets");
     std::fs::create_dir_all(&ext).unwrap();
@@ -594,15 +596,15 @@ async fn builder_appends_extension_snippets_after_memory() {
         .build()
         .await;
 
-    let mem_pos = prompt.find("project conventions").unwrap();
-    let snip_pos = prompt.find("# Extension: demo").unwrap();
+    // 项目段已拆去 skills 消息：SP 只剩 base + snippets。
+    assert!(prompt.contains("# Extension: demo"));
+    assert!(prompt[prompt.find("# Extension: demo").unwrap()..].contains("remember the rules"));
     assert!(
-        mem_pos < snip_pos,
-        "order: memory < snippets (skills live in the session user message)\n{prompt}"
+        !prompt.contains("project conventions"),
+        "AGENTS.md lives in the skills message"
     );
     assert!(!prompt.contains("# Skills"), "skills moved out of the SP");
     assert!(!prompt.contains("# Environment"), "env moved out of the SP");
-    assert!(prompt[snip_pos..].contains("remember the rules"));
 
     // 无 data_dir（如未接线调用方）：零 snippet 成本。
     let prompt = super::SystemPromptBuilder::new()
@@ -613,7 +615,7 @@ async fn builder_appends_extension_snippets_after_memory() {
 }
 
 #[tokio::test]
-async fn builder_appends_project_instruction_after_agents_md_before_snippets() {
+async fn skills_message_orders_project_rules_before_instruction() {
     let data = tempfile::tempdir().unwrap();
     let ext = data.path().join("extensions/demo/snippets");
     std::fs::create_dir_all(&ext).unwrap();
@@ -622,22 +624,28 @@ async fn builder_appends_project_instruction_after_agents_md_before_snippets() {
     let cwd = tempfile::tempdir().unwrap();
     std::fs::write(cwd.path().join("AGENTS.md"), "agents body").unwrap();
 
-    let prompt = super::SystemPromptBuilder::new()
+    let builder = super::SystemPromptBuilder::new()
         .base_prompt("BASE")
         .with_working_dir(cwd.path())
         .with_project_instruction(Some("  关联路径：/tmp/shared  "))
-        .with_data_dir(data.path())
-        .build()
-        .await;
+        .with_data_dir(data.path());
+    let skills = builder.build_skills_message().await;
+    let sp = builder.build().await;
 
-    let agents_pos = prompt.find("agents body").unwrap();
-    let instr_pos = prompt.find("关联路径：/tmp/shared").unwrap();
-    let snip_pos = prompt.find("snippet body").unwrap();
+    let agents_pos = skills.find("agents body").unwrap();
+    let instr_pos = skills.find("关联路径：/tmp/shared").unwrap();
     assert!(
-        agents_pos < instr_pos && instr_pos < snip_pos,
-        "order: AGENTS.md < project_instruction < snippets\n{prompt}"
+        agents_pos < instr_pos,
+        "order: AGENTS.md < project_instruction\n{skills}"
     );
-    assert!(!prompt.contains("  关联路径"));
+    assert!(skills.contains("# Project Rules (AGENTS.md)"));
+    assert!(skills.contains("# Project Instruction"));
+    assert!(!skills.contains("snippet body"), "snippets stay in the SP");
+    assert!(!sp.contains("agents body"), "AGENTS.md no longer in the SP");
+    assert!(
+        !sp.contains("关联路径"),
+        "project instruction no longer in the SP"
+    );
 }
 
 #[tokio::test]
@@ -645,7 +653,7 @@ async fn builder_skips_blank_project_instruction_and_truncates_oversized() {
     let blank = super::SystemPromptBuilder::new()
         .base_prompt("BASE")
         .with_project_instruction(Some("  \n\t "))
-        .build()
+        .build_skills_message()
         .await;
     assert!(!blank.contains("(truncated)"));
 
@@ -656,7 +664,7 @@ async fn builder_skips_blank_project_instruction_and_truncates_oversized() {
     let prompt = super::SystemPromptBuilder::new()
         .base_prompt("BASE")
         .with_project_instruction(Some(&oversized))
-        .build()
+        .build_skills_message()
         .await;
 
     assert!(prompt.contains(&"a".repeat(4081)));
@@ -665,12 +673,29 @@ async fn builder_skips_blank_project_instruction_and_truncates_oversized() {
 }
 
 #[tokio::test]
+async fn project_rules_are_capped_per_file() {
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(cwd.path().join("AGENTS.md"), "y".repeat(9000)).unwrap();
+
+    let skills = super::SystemPromptBuilder::new()
+        .base_prompt("BASE")
+        .with_working_dir(cwd.path())
+        .build_skills_message()
+        .await;
+
+    // truncate_with_suffix 的后缀 "\n\n(truncated)" 占 13 字节，正文预算 8179。
+    assert!(skills.contains(&"y".repeat(8179)));
+    assert!(skills.contains("(truncated)"));
+    assert!(!skills.contains(&"y".repeat(8180)));
+}
+
+#[tokio::test]
 async fn builder_strips_project_paths_meta_comment_before_injection() {
     let raw = "跨仓库先读契约\n\n## Associated Paths\n- `/tmp/shared` — 共享库\n\n<!-- yomi:project-paths\n[{\"path\":\"/tmp/shared\",\"note\":\"共享库\"}]\n-->\n\n";
     let prompt = super::SystemPromptBuilder::new()
         .base_prompt("BASE")
         .with_project_instruction(Some(raw))
-        .build()
+        .build_skills_message()
         .await;
     assert!(prompt.contains("跨仓库先读契约"), "{prompt}");
     assert!(prompt.contains("- `/tmp/shared` — 共享库"), "{prompt}");
@@ -681,7 +706,7 @@ async fn builder_strips_project_paths_meta_comment_before_injection() {
     let prompt2 = super::SystemPromptBuilder::new()
         .base_prompt("BASE")
         .with_project_instruction(Some(inline))
-        .build()
+        .build_skills_message()
         .await;
     assert!(prompt2.contains("正文"), "{prompt2}");
 }
@@ -930,11 +955,12 @@ fn env_message_carries_marker_and_environment() {
     assert!(prompt.contains("Date:"));
 }
 
-#[test]
-fn skills_message_carries_marker_and_index() {
+#[tokio::test]
+async fn skills_message_carries_marker_and_index() {
     let prompt = SystemPromptBuilder::new()
         .base_prompt("base")
-        .build_skills_message();
+        .build_skills_message()
+        .await;
     assert!(
         prompt.starts_with(super::SESSION_SKILLS_MARKER),
         "marker first line:\n{prompt}"

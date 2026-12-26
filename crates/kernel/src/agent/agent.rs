@@ -231,7 +231,7 @@ impl Agent {
         // invalidate the cache suffix from the skills message onward.
         let system_prompt = prompt_builder.build().await;
         let env_message = Message::user(prompt_builder.build_env_message());
-        let skills_message = Message::user(prompt_builder.build_skills_message());
+        let skills_message = Message::user(prompt_builder.build_skills_message().await);
 
         tracing::debug!("spawning with system prompt: {}", system_prompt);
         let mut messages: Vec<Arc<Message>> = vec![Arc::new(Message::system(system_prompt))];

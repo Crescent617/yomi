@@ -1148,7 +1148,7 @@ impl Conductor {
         // session user messages (env, skills), separated by explicit markers.
         let system = builder.build().await;
         let env = builder.build_env_message();
-        let skills = builder.build_skills_message();
+        let skills = builder.build_skills_message().await;
         Ok(format!(
             "{system}\n\n--- env (user message) ---\n\n{env}\n\n--- skills (user message) ---\n\n{skills}"
         ))
@@ -1210,7 +1210,7 @@ impl Conductor {
                 .with_tool_namespaces(session_tools.namespaces.clone());
             let system_prompt = builder.build().await;
             let env_message = crate::types::Message::user(builder.build_env_message());
-            let skills_message = crate::types::Message::user(builder.build_skills_message());
+            let skills_message = crate::types::Message::user(builder.build_skills_message().await);
             let mut history_msgs: Vec<Arc<crate::types::Message>> = ctx
                 .history
                 .iter()

@@ -36,6 +36,10 @@ pub struct SystemPromptBuilder<'a> {
 
 /// 项目指令（`projects.instruction`）注入上限，对齐 channel/session rules。
 pub(crate) const PROJECT_INSTRUCTION_MAX_BYTES: usize = 4096;
+
+/// AGENTS.md / CLAUDE.md 单文件注入上限。项目约定文件由人维护、随项目
+/// 增长不受控；封顶防单个巨型文件拖肥每个 prompt（截断带标记）。
+pub(crate) const PROJECT_MEMORY_MAX_BYTES: usize = 8192;
 const TOOL_NAMESPACES_MAX_BYTES: usize = 4096;
 const TOOL_NAMESPACE_DESC_MAX_BYTES: usize = 250;
 
@@ -71,8 +75,9 @@ const SKILL_EMPTY_HINT: &str =
 /// it on session resume instead of stacking a duplicate.
 pub const SESSION_ENV_MARKER: &str = "<!-- yomi:session-env -->";
 
-/// First line of the session-skills user message (skills index). Sits after
-/// the env message: a skill install/remove only invalidates the cache from
+/// First line of the session-skills user message (project rules, project
+/// instruction, memory pointer, skills index). Sits after the env message: a
+/// skill install/remove or an AGENTS.md edit only invalidates the cache from
 /// here onward, the SP + env stay cached.
 pub const SESSION_SKILLS_MARKER: &str = "<!-- yomi:session-skills -->";
 
@@ -366,11 +371,11 @@ impl<'a> SystemPromptBuilder<'a> {
         self
     }
 
-    /// Build the **static** system prompt: base template, project memory and
-    /// instruction, extension snippets, memory pointer, deferred tool
-    /// namespaces. Everything per-session (skills index, `# Environment`)
-    /// is excluded — see `build_env_message`/`build_skills_message`.
-    /// Byte-identical across
+    /// Build the **static** system prompt: base template, extension
+    /// snippets, deferred tool namespaces. Everything per-session or
+    /// per-project (skills index, `# Environment`, AGENTS.md, project
+    /// instruction, memory pointer) lives in the two fixed user messages —
+    /// see `build_env_message`/`build_skills_message`. Byte-identical across
     /// sessions on the same machine so provider prefix caches share the bulk.
     pub async fn build(&self) -> String {
         let base = self
@@ -380,35 +385,13 @@ impl<'a> SystemPromptBuilder<'a> {
 
         let mut prompt = base.to_string();
 
-        // Load and append project memory from working_dir if available
-        if let Some(cwd) = self.working_dir {
-            if let Ok(memory) = memory::load(cwd).await {
-                for file in memory.files() {
-                    prompt.push_str("\n\n");
-                    prompt.push_str(file.content.trim());
-                }
-            }
-        }
-
-        // 项目指令（projects.instruction）在 AGENTS.md 之后注入：同层约定后者优先。
-        if let Some(raw) = self.project_instruction {
-            let trimmed = strip_project_paths_meta(raw.trim_end()).trim();
-            if !trimmed.is_empty() {
-                prompt.push_str("\n\n");
-                prompt.push_str(&crate::utils::strs::truncate_with_suffix(
-                    trimmed,
-                    PROJECT_INSTRUCTION_MAX_BYTES,
-                    "\n\n(truncated)",
-                ));
-            }
-        }
-
         // Extension package snippets: installed conventions (e.g. the
         // memory system's rules) injected verbatim, extension name as the
-        // section title. Positioned after project memory — conventions
-        // precede the capability list (skills index lives in the
-        // session-skills user message, see `build_skills_message`).
-        // Zero cost when no extension ships snippets (existence gated).
+        // section title. Zero cost when no extension ships snippets
+        // (existence gated). Per-project content (AGENTS.md, project
+        // instruction, memory pointer) deliberately NOT here — it would
+        // vary the SP per project and break cross-project prefix sharing;
+        // it lives in the session-skills user message instead.
         if let Some(dir) = self.data_dir {
             // TTL 缓存 + 并发单飞（对齐 skills 的 SkillLoader）；TTL 即
             // snippet 改动的生效延迟上限。
@@ -418,28 +401,6 @@ impl<'a> SystemPromptBuilder<'a> {
                 prompt.push_str(&snippet.ext);
                 prompt.push('\n');
                 prompt.push_str(snippet.content.trim());
-            }
-        }
-
-        // Memory library pointer (existence-gated): absent directories
-        // inject nothing, so non-memory projects pay zero prompt cost.
-        let mut memory_lines: Vec<String> = Vec::new();
-        if let Some(cwd) = self.working_dir {
-            let project_index = cwd.join(".agents").join("memory").join("MEMORY.md");
-            if tokio::fs::try_exists(&project_index).await.unwrap_or(false) {
-                memory_lines.push(format!("- Project: {}", project_index.display()));
-            }
-        }
-        let global_index = crate::utils::path::expand_tilde("~/.agents/memory/MEMORY.md");
-        if tokio::fs::try_exists(&global_index).await.unwrap_or(false) {
-            memory_lines.push(format!("- Global: {}", global_index.display()));
-        }
-        if !memory_lines.is_empty() {
-            prompt.push_str("\n\n");
-            prompt.push_str(MEMORY_SECTION_HEADER);
-            for line in memory_lines {
-                prompt.push_str(&line);
-                prompt.push('\n');
             }
         }
 
@@ -491,15 +452,79 @@ impl<'a> SystemPromptBuilder<'a> {
     }
 
     /// Build the **session-skills** user message: [`SESSION_SKILLS_MARKER`]
-    /// first line, then the skills index (or the empty-state install hint).
-    /// Sits after the env message so a skill change invalidates only the
-    /// cache suffix from here on.
-    pub fn build_skills_message(&self) -> String {
+    /// first line, then the per-project sections (project rules from
+    /// AGENTS.md/CLAUDE.md, project instruction, memory pointer) and the
+    /// skills index. Sits after the env message so a skill install or an
+    /// AGENTS.md edit invalidates only the cache suffix from here on — the
+    /// SP stays byte-identical across projects on one machine.
+    pub async fn build_skills_message(&self) -> String {
         let mut prompt = String::from(SESSION_SKILLS_MARKER);
-        prompt.push_str("\n");
+
+        // Project rules：AGENTS.md（无则 CLAUDE.md）原文，单文件封顶
+        // PROJECT_MEMORY_MAX_BYTES（人维护的约定文件随项目增长不受控，
+        // 截断带标记）。
+        if let Some(cwd) = self.working_dir {
+            if let Ok(memory) = memory::load(cwd).await {
+                for file in memory.files() {
+                    let content = crate::utils::strs::truncate_with_suffix(
+                        file.content.trim(),
+                        PROJECT_MEMORY_MAX_BYTES,
+                        "\n\n(truncated)",
+                    );
+                    if content.is_empty() {
+                        continue;
+                    }
+                    let name = file
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let _ = write!(prompt, "\n# Project Rules ({name})\n{content}");
+                }
+            }
+        }
+
+        // 项目指令（projects.instruction）：同层约定 AGENTS.md 优先，故
+        // 排在 Project Rules 之后。剥掉机器相关的 paths 元数据块再注入。
+        if let Some(raw) = self.project_instruction {
+            let trimmed = strip_project_paths_meta(raw.trim_end()).trim();
+            if !trimmed.is_empty() {
+                prompt.push_str("\n# Project Instruction\n");
+                prompt.push_str(&crate::utils::strs::truncate_with_suffix(
+                    trimmed,
+                    PROJECT_INSTRUCTION_MAX_BYTES,
+                    "\n\n(truncated)",
+                ));
+            }
+        }
+
+        // Memory library pointer (existence-gated): absent directories
+        // inject nothing, so non-memory projects pay zero prompt cost.
+        let mut memory_lines: Vec<String> = Vec::new();
+        if let Some(cwd) = self.working_dir {
+            let project_index = cwd.join(".agents").join("memory").join("MEMORY.md");
+            if tokio::fs::try_exists(&project_index).await.unwrap_or(false) {
+                memory_lines.push(format!("- Project: {}", project_index.display()));
+            }
+        }
+        let global_index = crate::utils::path::expand_tilde("~/.agents/memory/MEMORY.md");
+        if tokio::fs::try_exists(&global_index).await.unwrap_or(false) {
+            memory_lines.push(format!("- Global: {}", global_index.display()));
+        }
+        if !memory_lines.is_empty() {
+            prompt.push('\n');
+            prompt.push_str(MEMORY_SECTION_HEADER);
+            for line in memory_lines {
+                prompt.push_str(&line);
+                prompt.push('\n');
+            }
+        }
+
         if self.skills.is_empty() {
+            prompt.push('\n');
             prompt.push_str(SKILL_EMPTY_HINT);
         } else {
+            prompt.push('\n');
             prompt.push_str(SKILL_SECTION_HEADER);
             prompt.push_str("## Available Skills\n");
             for skill in self.skills {
