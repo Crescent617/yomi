@@ -157,7 +157,7 @@
     {#if open}
       <div
         bind:this={dropdownRef}
-        class="absolute bottom-full left-0 z-20 mb-1 w-72 rounded-md border border-border bg-popover py-1 shadow-md"
+        class="absolute bottom-full left-0 z-20 mb-1 max-h-80 w-72 overflow-y-auto rounded-md border border-border bg-popover py-1 shadow-md"
       >
         {#each models as model (model.name)}
           <button
