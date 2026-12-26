@@ -731,21 +731,31 @@ pub(crate) async fn handle_incoming_message(
                 return Ok(Some(text));
             };
             let session = kernel.get_session(&sid).await?;
-            // 子会话不持有级别（NULL = 继承）：展示经父级解析的生效值，
-            // 而不是误导性的 "default"。
+            // 子会话不持有级别（NULL = 继承）：沿父链走到树根解析生效值
+            // （与 set_permission_level 同一语义），而不是误导性的 "default"
+            // 或只查一层得到的 "unknown"。
             let permission = match &session.auto_approve_level {
                 Some(level) => level.clone(),
                 None if session.id.0.starts_with(crate::types::SUB_PREFIX) => {
-                    let inherited = match &session.parent_id {
-                        Some(pid) => kernel
-                            .get_session(pid)
-                            .await
-                            .ok()
-                            .and_then(|p| p.auto_approve_level)
-                            .unwrap_or_else(|| "unknown".to_string()),
-                        None => "unknown".to_string(),
-                    };
-                    format!("{inherited} (inherited)")
+                    let mut current = session.parent_id.clone();
+                    let mut resolved = None;
+                    for _ in 0..8 {
+                        let Some(pid) = current else { break };
+                        match kernel.get_session(&pid).await {
+                            Ok(p) => {
+                                if let Some(level) = p.auto_approve_level {
+                                    resolved = Some(level);
+                                    break;
+                                }
+                                current = p.parent_id.clone();
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    format!(
+                        "{} (inherited)",
+                        resolved.unwrap_or_else(|| "unknown".to_string())
+                    )
                 }
                 None => "default".to_string(),
             };

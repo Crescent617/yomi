@@ -99,45 +99,34 @@ impl Conductor {
             return crate::permission::PermissionState::new(Level::default());
         };
         if info.id.0.starts_with(crate::types::SUB_PREFIX) {
-            // 竞态下两个并发构建必须为同一父级共享 map 里的同一单元：
-            // entry 原子占位，随后用父级记录读数校准（记录是持久真源）。
-            // 此处是子会话先于根 spawn 的兜底（如重启后子会话经
-            // post_message 恢复）；与 set_permission_level 完全交错的最坏
-            // 窗口在毫秒级，且在下一次 set 时收敛（set 总是先写记录）。
+            // 命中父级单元即共享（根 spawn 时建的，值以根为准）；未命中
+            // 才走兜底（子会话先于根 spawn，如重启后经 post_message 恢复）。
+            // 顺序：先读父级记录（拿任何 map 锁之前 await），再 entry 定
+            // 归属——match scrutinee 的读 guard 会活到整个 match，臂内绝
+            // 不能再碰同一张 map（同 shard 读转写是 parking_lot 死锁）；
+            // Vacant 臂零 await 独占建单元，两个并发构建共享同一单元，
+            // 值在 insert 时一次给好，无占位盖写窗口。
             let Some(parent) = info.parent_id.clone() else {
                 return crate::permission::PermissionState::new(Level::Caution);
             };
-            // 命中父级单元即共享（根 spawn 时建的，值以根为准）；未命中
-            // 才走兜底：entry 原子占位（防并发构建各建各的、一个被 evict
-            // 成孤儿），随后按父级记录校准——记录是持久真源，与
-            // set_permission_level 完全交错的最坏窗口毫秒级，且在下一次
-            // set 时收敛（set 总是先写记录）。
-            let cell = match self.tree_levels.get(&parent) {
-                Some(cell) => cell.clone(),
-                None => {
-                    let cell = self
-                        .tree_levels
-                        .entry(parent.clone())
-                        .or_insert_with(|| {
-                            Arc::new(tokio::sync::RwLock::new(Level::Caution))
-                        })
-                        .clone();
-                    let level = match &self.agent_shared.session_store {
-                        Some(store) => store
-                            .get(&parent)
-                            .await
-                            .ok()
-                            .flatten()
-                            .and_then(|i| {
-                                i.auto_approve_level
-                                    .as_deref()
-                                    .and_then(|s| s.parse().ok())
-                            })
-                            .unwrap_or(Level::Caution),
-                        None => Level::Caution,
-                    };
-                    *cell.write().await = level;
-                    cell
+            let level = match &self.agent_shared.session_store {
+                Some(store) => store
+                    .get(&parent)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|i| {
+                        i.auto_approve_level
+                            .as_deref()
+                            .and_then(|s| s.parse().ok())
+                    })
+                    .unwrap_or(Level::Caution),
+                None => Level::Caution,
+            };
+            let cell = match self.tree_levels.entry(parent.clone()) {
+                dashmap::Entry::Occupied(e) => e.get().clone(),
+                dashmap::Entry::Vacant(v) => {
+                    v.insert(Arc::new(tokio::sync::RwLock::new(level))).clone()
                 }
             };
             return crate::permission::PermissionState::with_shared_level(cell);
@@ -559,15 +548,21 @@ impl Conductor {
         sid: &SessionId,
         level: crate::permission::Level,
     ) -> bool {
+        // 先把值克隆出 guard 再 await：DashMap 的 Ref 跨 await 会让
+        // 同 shard 的写者阻塞在 parking_lot 上，current-thread runtime
+        // 下是硬死锁。
+        let ps = self
+            .active
+            .get(sid)
+            .and_then(|a| a.permission_state.clone());
         let mut updated = false;
-        if let Some(agent) = self.active.get(sid) {
-            if let Some(ref ps) = agent.permission_state {
-                ps.set_auto_approve_level(level).await;
-                tracing::info!("Permission level updated in-memory for {}", sid.0);
-                updated = true;
-            }
+        if let Some(ps) = ps {
+            ps.set_auto_approve_level(level).await;
+            tracing::info!("Permission level updated in-memory for {}", sid.0);
+            updated = true;
         }
-        if let Some(cell) = self.tree_levels.get(sid) {
+        let cell = self.tree_levels.get(sid).map(|c| c.clone());
+        if let Some(cell) = cell {
             *cell.write().await = level;
             updated = true;
         }
