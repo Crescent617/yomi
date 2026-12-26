@@ -2158,7 +2158,12 @@ impl Kernel {
         while target.0.starts_with(crate::types::SUB_PREFIX) {
             match store.get(&target).await?.and_then(|i| i.parent_id) {
                 Some(parent) => target = parent,
-                None => break,
+                None => {
+                    return Err(SessionError::NotFound {
+                        session_id: target.0.to_string(),
+                    }
+                    .into());
+                }
             }
         }
         if target != *session_id {
@@ -2180,7 +2185,7 @@ impl Kernel {
             );
         }
         // Update in-memory permission state for the live agent (real-time)
-        if self.conductor.set_permission_level(&target, level) {
+        if self.conductor.set_permission_level(&target, level).await {
             tracing::info!(
                 "permission level updated in-memory for live agent {}",
                 target.0

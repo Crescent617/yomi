@@ -5195,7 +5195,7 @@ fn test_format_session_info() {
     };
     let models = vec![model_info("nova", "nova-2", 256_000)];
 
-    let out = format_session_info(&session, "nova", &models, 0, &[], Some(45_056));
+    let out = format_session_info(&session, "nova", &models, 0, &[], Some(45_056), "dangerous");
     assert!(out.contains(&format!("- **ID**: `{}`", session.id.0)));
     assert!(out.contains("- **Model**: `nova` · anthropic · `nova-2` · 256k ctx (default)"));
     assert!(out.contains("- **Context**: 45.1k/256.0k (18%)"));
@@ -5218,7 +5218,7 @@ fn test_format_session_info() {
         output_path: "/tmp/sh-1.log".to_string(),
         started_at: now - chrono::Duration::minutes(9),
     }];
-    let out = format_session_info(&session, "nova", &models, 2, &shells, None);
+    let out = format_session_info(&session, "nova", &models, 2, &shells, None, "dangerous");
     assert!(out.contains("- **Model**: `nova` · anthropic · `nova-2` · 256k ctx\n"));
     assert!(out.contains("- **Context**: —"));
     assert!(out.contains("- **Subagents**: 2 running"));

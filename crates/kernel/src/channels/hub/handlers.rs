@@ -731,6 +731,24 @@ pub(crate) async fn handle_incoming_message(
                 return Ok(Some(text));
             };
             let session = kernel.get_session(&sid).await?;
+            // 子会话不持有级别（NULL = 继承）：展示经父级解析的生效值，
+            // 而不是误导性的 "default"。
+            let permission = match &session.auto_approve_level {
+                Some(level) => level.clone(),
+                None if session.id.0.starts_with(crate::types::SUB_PREFIX) => {
+                    let inherited = match &session.parent_id {
+                        Some(pid) => kernel
+                            .get_session(pid)
+                            .await
+                            .ok()
+                            .and_then(|p| p.auto_approve_level)
+                            .unwrap_or_else(|| "unknown".to_string()),
+                        None => "unknown".to_string(),
+                    };
+                    format!("{inherited} (inherited)")
+                }
+                None => "default".to_string(),
+            };
             let model_key = kernel.get_session_model(&sid).await;
             let models = kernel.list_models().await?;
             let running_subagents = kernel
@@ -748,6 +766,7 @@ pub(crate) async fn handle_incoming_message(
                 running_subagents,
                 &shells,
                 context_tokens,
+                &permission,
             );
             // Meta block at the bottom: channel ids, then the (chat-scoped,
             // conditional) watch line adjacent to them.
