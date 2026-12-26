@@ -39,7 +39,10 @@ pub(crate) const PROJECT_INSTRUCTION_MAX_BYTES: usize = 4096;
 
 /// AGENTS.md / CLAUDE.md 单文件注入上限。项目约定文件由人维护、随项目
 /// 增长不受控；封顶防单个巨型文件拖肥每个 prompt（截断带标记）。
-pub(crate) const PROJECT_MEMORY_MAX_BYTES: usize = 8192;
+/// 上限取 16 KiB 的理由：yomi 自己的 AGENTS.md 约 10.7 KiB，上限必须
+/// 罩住「agent 正在维护该项目」的自举场景；更大的文件（如外部仓库
+/// 35K 的历史累积）被截断是可接受代价。
+pub(crate) const PROJECT_MEMORY_MAX_BYTES: usize = 16 * 1024;
 const TOOL_NAMESPACES_MAX_BYTES: usize = 4096;
 const TOOL_NAMESPACE_DESC_MAX_BYTES: usize = 250;
 
@@ -479,7 +482,7 @@ impl<'a> SystemPromptBuilder<'a> {
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default();
-                    let _ = write!(prompt, "\n# Project Rules ({name})\n{content}");
+                    let _ = write!(prompt, "\n\n# Project Rules ({name})\n{content}");
                 }
             }
         }
@@ -489,7 +492,7 @@ impl<'a> SystemPromptBuilder<'a> {
         if let Some(raw) = self.project_instruction {
             let trimmed = strip_project_paths_meta(raw.trim_end()).trim();
             if !trimmed.is_empty() {
-                prompt.push_str("\n# Project Instruction\n");
+                prompt.push_str("\n\n# Project Instruction\n");
                 prompt.push_str(&crate::utils::strs::truncate_with_suffix(
                     trimmed,
                     PROJECT_INSTRUCTION_MAX_BYTES,
@@ -512,7 +515,7 @@ impl<'a> SystemPromptBuilder<'a> {
             memory_lines.push(format!("- Global: {}", global_index.display()));
         }
         if !memory_lines.is_empty() {
-            prompt.push('\n');
+            prompt.push_str("\n\n");
             prompt.push_str(MEMORY_SECTION_HEADER);
             for line in memory_lines {
                 prompt.push_str(&line);
@@ -521,10 +524,10 @@ impl<'a> SystemPromptBuilder<'a> {
         }
 
         if self.skills.is_empty() {
-            prompt.push('\n');
+            prompt.push_str("\n\n");
             prompt.push_str(SKILL_EMPTY_HINT);
         } else {
-            prompt.push('\n');
+            prompt.push_str("\n\n");
             prompt.push_str(SKILL_SECTION_HEADER);
             prompt.push_str("## Available Skills\n");
             for skill in self.skills {

@@ -762,10 +762,12 @@ pub enum ReqMethod {
     ExtensionRemove {
         name: String,
     },
-    /// 预览指定工作目录（缺省 daemon 默认 workspace）下新会话将获得
-    /// 的完整 system prompt——与 spawn 同一装配路径（compose 基础段 +
-    /// 项目 memory + skills 表 + 扩展 snippets），供调试与装扩展后
-    /// 验收。Result: 完整 system prompt（裸 String）。
+    /// 预览完整 system prompt（静态 SP + env/skills 两条用户消息），与
+    /// spawn 同一装配路径（compose 基础段 + 项目 rules + skills 表 +
+    /// 扩展 snippets），供调试与装扩展后验收。`working_dir` 是显式覆盖
+    /// （「这个目录的新会话会看到什么」）；缺省且给 `session_id` 时按该
+    /// 会话落库的定型工作目录解析（所见即所得）；都给才回落 daemon 默认
+    /// workspace。Result: 完整 prompt（裸 String，含分节标记）。
     PreviewSystemPrompt {
         working_dir: Option<String>,
         session_id: Option<String>,

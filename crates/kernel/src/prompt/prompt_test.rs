@@ -675,7 +675,11 @@ async fn builder_skips_blank_project_instruction_and_truncates_oversized() {
 #[tokio::test]
 async fn project_rules_are_capped_per_file() {
     let cwd = tempfile::tempdir().unwrap();
-    std::fs::write(cwd.path().join("AGENTS.md"), "y".repeat(9000)).unwrap();
+    std::fs::write(
+        cwd.path().join("AGENTS.md"),
+        "y".repeat(super::PROJECT_MEMORY_MAX_BYTES + 100),
+    )
+    .unwrap();
 
     let skills = super::SystemPromptBuilder::new()
         .base_prompt("BASE")
@@ -683,10 +687,11 @@ async fn project_rules_are_capped_per_file() {
         .build_skills_message()
         .await;
 
-    // truncate_with_suffix 的后缀 "\n\n(truncated)" 占 13 字节，正文预算 8179。
-    assert!(skills.contains(&"y".repeat(8179)));
+    // truncate_with_suffix 的后缀 "\n\n(truncated)" 占 13 字节，正文预算 = 上限 - 13。
+    let budget = super::PROJECT_MEMORY_MAX_BYTES - 13;
+    assert!(skills.contains(&"y".repeat(budget)));
     assert!(skills.contains("(truncated)"));
-    assert!(!skills.contains(&"y".repeat(8180)));
+    assert!(!skills.contains(&"y".repeat(budget + 1)));
 }
 
 #[tokio::test]

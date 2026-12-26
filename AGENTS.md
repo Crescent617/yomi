@@ -84,6 +84,7 @@ e2e/调试起 daemon 必须三重隔离：`YOMI_DATA_DIR`（数据）、`YOMI_SO
 - **结构性搜索/重构**: 批量查找或改写代码模式优先用 `ast-grep`（本机已装，命令名即 `ast-grep`）而非文本 grep；写 scan 规则时用 `ignores: ["**/*_test.rs", "**/tests/**"]` 排除测试。
 
 ### kernel
+- **Prompt 分层不变量**: 系统提示只放机器级静态段（base prompt + 扩展 snippets + 工具命名空间），必须跨项目逐字节一致（provider 前缀缓存全机共享）；会话/项目级内容（`# Environment`、Project Rules(AGENTS.md)、Project Instruction、memory 指针、skills 索引）一律进 spawn 时固化的两条 marked user 消息（`session-env` / `session-skills`），resume 时 upsert 刷新。分层判据是「变化维度」不是「静态与否」——机器级内容挪进 user 消息反而损失跨项目缓存。
 - **Env Vars**: should follow prefix `kernel::ENV_PREFIX`
 - **Shell/子进程**: 「执行命令文本」的入口（shell 工具、cron shell job 等）一律经 `utils::shell::detect()` 选解释器（bash 优先；Windows Git Bash→pwsh→powershell→cmd；`YOMI_SHELL` 覆盖）；需要整体收尾的 spawn 一律走 `utils::process::spawn_in_new_tree`（unix setsid 进程组 / windows Job Object），收尾走 `terminate_tree`（unix SIGTERM → 宽限 3s、取消 1s → SIGKILL；windows Job 强杀）/ `terminate_tree_by_pid`。禁止在调用点自写 setsid、extern kill、taskkill。shell 状态零持久化（每条命令新进程，`cd` 仅命令内生效）；跨调用工作目录只由 `set_cwd` 工具改写（窄写会话设置袋 `settings.cwd`，DB 为唯一真源、每次现查），工具执行器每批解析一次有效 cwd 注入 `ToolExecCtx.working_dir`，shell 与文件工具共用这一锚点；set_cwd 是显式 opt-in 实验特性（`[features] set_cwd` 默认关、不跟随 all，未开启不注册工具、注入也不发生）。
 - **Channel features**: 平台适配器按同名 cargo feature 裁剪（`feishu` / `telegram` / `weixin`，默认 `all-channels` 全开）；`PlatformConfig` 等 serde 类型不随 feature 门控，编译外平台在 `build_adapter` 报 Config 错误。内建 `web_search` 工具同理（feature `websearch`，默认开；`WEBSEARCH_TOOL_NAME` 不门控，权限解析对扩展提供的同名工具仍生效）

@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- 项目约定（AGENTS.md / CLAUDE.md）与项目指令从系统提示拆出，合并进 skills 那条固定用户消息（新节 `# Project Rules` / `# Project Instruction`，在前，skills 索引在后）；系统提示现在跨项目逐字节一致，provider 前缀缓存跨项目共享。AGENTS.md 单文件超 8192 字节截断并标注 `(truncated)`。
+- 项目约定（AGENTS.md / CLAUDE.md）与项目指令从系统提示拆出，合并进 skills 那条固定用户消息（新节 `# Project Rules` / `# Project Instruction`，在前，skills 索引在后）；系统提示现在跨项目逐字节一致，provider 前缀缓存跨项目共享。AGENTS.md 单文件超 16 KiB 截断并标注 `(truncated)`。
+- `preview_system_prompt` 的目录解析与 spawn 对齐：不传 `working_dir` 参数但给了 `session_id` 时，按该会话落库的定型工作目录渲染（预览所见即会话所得）；显式传参仍是覆盖。
+- 系统提示 Environment 段的 `Initial CWD` 行改名 `Workspace`，标注会话工作区（固定锚；`set_cwd` 移动的是工作目录，不改工作区），行内说明一并去掉。
 
 ## [0.13.40] - 2026-12-26
 
@@ -28,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `set_cwd` 现在是会话唯一工作目录：设定后 shell 命令与文件工具（读写、搜索）的相对路径都跟随它，不再只有 shell 生效。
-- 系统提示 Environment 段的 `CWD` 行改名 `Workspace`，标注会话工作区（固定锚；`set_cwd` 移动的是工作目录，不改工作区）。
+- 系统提示 Environment 段的 `CWD` 行改名 `Initial CWD`，定性为会话起点目录、可被 `set_cwd` 移动。
 
 ### Fixed
 

@@ -1050,22 +1050,17 @@ impl Conductor {
     /// 组装一份"若现在 spawn 主会话会得到"的完整 system prompt——
     /// `preview_system_prompt` RPC 的实现，供调试与装扩展后验收。
     /// 与 spawn 同路径：compose 基础段 → `SystemPromptBuilder` 拼项目
-    /// memory + skills 表 + 扩展 snippets。`working_dir` 缺省 daemon 默认
-    /// workspace；`session_id` 仅影响 rules 段与 builder 的会话槽位；
-    /// `chat_id` 传入时按该群的实际通道路由（含 watch 状态）渲染模板。
+    /// memory + skills 表 + 扩展 snippets。cwd 解析与 spawn 对齐——
+    /// `working_dir` 参数是显式覆盖（设计期「这个目录会看到什么」）；
+    /// 缺省且给了 `session_id` 时用会话落库的定型工作目录（所见即所得）；
+    /// 两者都没有才回落 daemon 默认 workspace。`chat_id` 传入时按该群的
+    /// 实际通道路由（含 watch 状态）渲染模板。
     pub async fn preview_system_prompt(
         &self,
         working_dir: Option<std::path::PathBuf>,
         session_id: Option<&str>,
         chat_id: Option<&str>,
     ) -> crate::types::Result<String> {
-        let cwd = crate::utils::path::session_workspace_dir(&self.data_dir, working_dir);
-        let workspace_skill_dir = crate::skill::workspace_skill_dir(&cwd).await;
-        let skill_folders = crate::skill::session_skill_folders(
-            &self.agent_shared.skill_folders,
-            workspace_skill_dir,
-        );
-        let skills = self.agent_shared.skill_loader.load(skill_folders).await;
         let cfg = self.cfg();
 
         let mut routed: Option<(String, &'static str, bool, crate::types::SessionId)> = None;
@@ -1111,6 +1106,26 @@ impl Conductor {
             }
             _ => None,
         };
+
+        // cwd：显式参数 > 会话落库定型值 > daemon 默认 workspace。
+        // 与 resolve_session_context（spawn 路径）同一解析链，预览不再
+        // 因漏传参数而静默跑偏到默认 workspace。
+        let cwd = match working_dir {
+            Some(dir) => crate::utils::path::session_workspace_dir(&self.data_dir, Some(dir)),
+            None => {
+                let stored = preview_session
+                    .as_ref()
+                    .and_then(|i| i.working_dir.clone())
+                    .map(std::path::PathBuf::from);
+                crate::utils::path::session_workspace_dir(&self.data_dir, stored)
+            }
+        };
+        let workspace_skill_dir = crate::skill::workspace_skill_dir(&cwd).await;
+        let skill_folders = crate::skill::session_skill_folders(
+            &self.agent_shared.skill_folders,
+            workspace_skill_dir,
+        );
+        let skills = self.agent_shared.skill_loader.load(skill_folders).await;
         let project_instruction = self
             .resolve_project_instruction(preview_session.as_ref(), &cwd)
             .await;

@@ -862,6 +862,85 @@ async fn project_instruction_resolved_for_sessions_and_preview() {
     assert!(!cleared.contains("关联路径"), "{cleared}");
 }
 
+/// preview 的 cwd 解析与 spawn 对齐：不传 working_dir 参数时按 session_id
+/// 取会话落库的定型工作目录（所见即所得）；显式参数仍是覆盖。
+#[tokio::test]
+async fn preview_resolves_cwd_from_session_when_param_absent() {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    run_migrations(&pool).await.unwrap();
+    let session_store: Arc<dyn SessionStore> = Arc::new(SqliteSessionStore::new(pool));
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let data_dir = tmp.path();
+    let proj_dir = data_dir.join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    std::fs::write(proj_dir.join("AGENTS.md"), "PREVIEW_RULES_MARKER").unwrap();
+    let proj_dir_str = proj_dir.to_string_lossy().to_string();
+
+    let sid = SessionId::from("sess_preview_cwd");
+    session_store
+        .create(NewSession {
+            working_dir: Some(proj_dir_str.clone()),
+            ..NewSession::new(sid.clone())
+        })
+        .await
+        .unwrap();
+
+    let cfg: crate::config::Config = Default::default();
+    let snapshot = crate::config::derive(&cfg).await;
+    let config_store = crate::config::ConfigStore::new(snapshot, data_dir.join("config.toml"));
+    let message_store: Arc<dyn MessageStore> = Arc::new(JsonlMessageStore::new(data_dir, data_dir));
+    let event_bus = EventBus::new();
+    let input_bus = InputBus::new();
+    let rx = input_bus.subscribe_all();
+    let shared = AgentShared::with_data_dir(
+        config_store.clone(),
+        None,
+        None,
+        Some(session_store),
+        Some(message_store),
+        None,
+        None,
+        Vec::new(),
+        None,
+        data_dir.to_path_buf(),
+    );
+    let conductor = Conductor::new(
+        Arc::new(shared),
+        config_store,
+        rx,
+        Arc::clone(&event_bus),
+        Arc::clone(&input_bus),
+        data_dir.to_path_buf(),
+        Arc::new(NotificationBus::new()),
+        CancellationToken::new(),
+    );
+
+    // 只给 session_id：cwd 解析到会话落库目录，AGENTS.md 出现在 skills 消息。
+    let by_session = conductor
+        .preview_system_prompt(None, Some(sid.0.as_str()), None)
+        .await
+        .unwrap();
+    assert!(by_session.contains("PREVIEW_RULES_MARKER"), "{by_session}");
+    assert!(
+        by_session.contains(&format!("Workspace: {proj_dir_str}")),
+        "env 行应显示会话落库目录:\n{by_session}"
+    );
+
+    // 显式 working_dir 参数仍是覆盖：指向别的目录就看不到该 AGENTS.md。
+    let elsewhere = data_dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let by_param = conductor
+        .preview_system_prompt(Some(elsewhere), Some(sid.0.as_str()), None)
+        .await
+        .unwrap();
+    assert!(!by_param.contains("PREVIEW_RULES_MARKER"), "{by_param}");
+}
+
 #[tokio::test]
 async fn explicit_empty_project_instruction_wins_over_cwd_project() {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
