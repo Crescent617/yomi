@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `set_cwd` 现在是会话唯一工作目录：设定后 shell 命令与文件工具（读写、搜索）的相对路径都跟随它，不再只有 shell 生效。
-- 系统提示 Environment 段的 `CWD` 行改名 `Initial CWD`，定性为会话起点目录、可被 `set_cwd` 移动。
+- 系统提示 Environment 段的 `CWD` 行改名 `Workspace`，标注会话工作区（固定锚；`set_cwd` 移动的是工作目录，不改工作区）。
 
 ### Fixed
 

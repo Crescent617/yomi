@@ -16,7 +16,7 @@ pub(crate) mod template;
 ///   provider prefix caches share it.
 /// - [`build_env_message`](Self::build_env_message) and
 ///   [`build_skills_message`](Self::build_skills_message): the
-///   **per-session** tail (`# Environment` block: date, CWD, OS, shell,
+///   **per-session** tail (`# Environment` block: date, workspace, OS, shell,
 ///   session id; then the skills index). The caller inserts them as two
 ///   fixed user messages right after the system message — env first,
 ///   skills second — so a skill change only invalidates the cache suffix
@@ -452,7 +452,7 @@ impl<'a> SystemPromptBuilder<'a> {
     }
 
     /// Build the **per-session environment** user message: [`SESSION_ENV_MARKER`]
-    /// first line, then the `# Environment` block (date, CWD, OS, shell,
+    /// first line, then the `# Environment` block (date, workspace, OS, shell,
     /// session id). Fixed position right after the system message keeps the
     /// provider prefix cache valid; a new day only invalidates the cache
     /// from this small message onward, not the whole system prompt.
@@ -467,13 +467,7 @@ impl<'a> SystemPromptBuilder<'a> {
             Local::now().format("%Y-%m-%d")
         );
         if let Some(cwd) = self.working_dir {
-            // `Initial` 定性：会话工作目录的起点，可被移动——shell 与
-            // 文件工具的相对路径都跟随当前值（如何移动见工具列表）。
-            let _ = write!(
-                prompt,
-                "\nInitial CWD: {} (session working directory at start; shell and file tools resolve relative paths against its current value)",
-                cwd.display()
-            );
+            let _ = write!(prompt, "\nWorkspace: {}", cwd.display());
         }
         let _ = write!(
             prompt,
