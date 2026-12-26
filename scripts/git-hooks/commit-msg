@@ -1,0 +1,12 @@
+#!/bin/sh
+# commit-msg: block commit messages containing the forbidden domain
+# (workspace red line; pattern is built at runtime so this script itself
+# never contains the literal string).
+pattern=$(printf 'msh[.]%s' team)
+label=$(printf 'msh.%s' team)
+msg_file=$1
+if grep -q -i -E "$pattern" "$msg_file"; then
+    echo "error: commit message contains forbidden domain '$label'" >&2
+    exit 1
+fi
+exit 0

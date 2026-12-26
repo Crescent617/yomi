@@ -29,6 +29,10 @@ fmt-check:
 # Full CI check - runs check, clippy, test, and fmt-check
 ci: check lint test fmt-check
 
+# Install repo git hooks (block commits containing forbidden strings)
+hooks:
+    git config core.hooksPath scripts/git-hooks
+
 test:
     cargo test
     cargo test -p kernel --no-default-features --features all-channels,websearch --lib mcp

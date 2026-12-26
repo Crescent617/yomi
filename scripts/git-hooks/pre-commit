@@ -1,0 +1,18 @@
+#!/bin/sh
+# pre-commit: block commits whose staged content contains the forbidden
+# domain (workspace red line; pattern is built at runtime so this script
+# itself never contains the literal string).
+pattern=$(printf 'msh[.]%s' team)
+label=$(printf 'msh.%s' team)
+matches=$(git grep --cached -n -i -E "$pattern" -- .)
+rc=$?
+if [ $rc -eq 0 ]; then
+    echo "error: staged files contain forbidden domain '$label':" >&2
+    echo "$matches" >&2
+    exit 1
+fi
+# rc 1 = no match; anything else is a real error
+if [ $rc -ne 1 ]; then
+    exit $rc
+fi
+exit 0
