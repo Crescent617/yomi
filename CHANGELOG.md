@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.41] - 2026-12-26
+
 ### Changed
 
 - 项目约定（AGENTS.md / CLAUDE.md）与项目指令从系统提示拆出，合并进 skills 那条固定用户消息（新节 `# Project Rules` / `# Project Instruction`，在前，skills 索引在后）；系统提示现在跨项目逐字节一致，provider 前缀缓存跨项目共享。AGENTS.md 单文件超 16 KiB 截断并标注 `(truncated)`。
