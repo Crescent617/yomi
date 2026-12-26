@@ -115,11 +115,7 @@ impl Conductor {
                     .await
                     .ok()
                     .flatten()
-                    .and_then(|i| {
-                        i.auto_approve_level
-                            .as_deref()
-                            .and_then(|s| s.parse().ok())
-                    })
+                    .and_then(|i| i.auto_approve_level.as_deref().and_then(|s| s.parse().ok()))
                     .unwrap_or(Level::Caution),
                 None => Level::Caution,
             };
@@ -134,9 +130,7 @@ impl Conductor {
         let cell = self
             .tree_levels
             .entry(info.id.clone())
-            .or_insert_with(|| {
-                Arc::new(tokio::sync::RwLock::new(record_level(info)))
-            })
+            .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(record_level(info))))
             .clone();
         crate::permission::PermissionState::with_shared_level(cell)
     }

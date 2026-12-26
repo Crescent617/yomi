@@ -2167,10 +2167,7 @@ impl Kernel {
             }
         }
         if target != *session_id {
-            tracing::info!(
-                "sub session level set redirected to tree root {}",
-                target.0
-            );
+            tracing::info!("sub session level set redirected to tree root {}", target.0);
         }
         let rows = store
             .update_auto_approve_level(&target, level.as_str())

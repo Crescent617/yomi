@@ -4025,12 +4025,7 @@ async fn set_permission_level_on_sub_session_redirects_to_tree_root() {
         Some("dangerous")
     );
     assert_eq!(
-        store
-            .get(&sub)
-            .await
-            .unwrap()
-            .unwrap()
-            .auto_approve_level,
+        store.get(&sub).await.unwrap().unwrap().auto_approve_level,
         None,
         "子会话不持有级别"
     );

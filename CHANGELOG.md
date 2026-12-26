@@ -15,6 +15,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.42] - 2026-12-26
+
+### Fixed
+
+- GUI 模型切换下拉限高并可滚动，模型数量多时不再撑出窗口上沿、点不到靠后的模型。
+- 修改会话审批级别（GUI 下拉 / TUI）现在对整个会话树即时生效：在跑的子代理一并跟随，不再出现"父会话已选 dangerous、子代理仍弹确认"的发散。
+
+### Changed
+
+- 审批级别属于会话树：子代理会话不再持有自己的级别，始终跟随所属会话。GUI 中子代理会话不再显示级别切换器；`/session` 对子代理展示继承自父级的生效级别（`x (inherited)`），不再显示误导性的 `default`。
+
 ## [0.13.41] - 2026-12-26
 
 ### Changed
