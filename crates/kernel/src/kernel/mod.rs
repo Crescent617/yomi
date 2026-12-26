@@ -2172,6 +2172,17 @@ impl Kernel {
                 session_id.0
             );
         }
+        // 级联子会话：子代理持有自己的 PermissionState（spawn 时按自己的
+        // session 记录新建，不与父会话共享），父级改动必须显式下推，否则
+        // 在跑的 subagent 仍按旧级别审批。spawn 晚于本次改动的子代理会在
+        // spawn 时现读父级运行时值，天然拿到新级别。
+        let store = self.session_store().await;
+        for sub in store.list_subagents(session_id).await? {
+            store
+                .update_auto_approve_level(&sub.id, level.as_str())
+                .await?;
+            self.conductor.set_permission_level(&sub.id, level);
+        }
         Ok(())
     }
 

@@ -3972,3 +3972,87 @@ async fn sync_subagent_handoff_parent_stop_no_rewake() {
 
     kernel.stop().await;
 }
+
+/// `set_permission_level` 级联下推：子代理会话持有自己的级别记录（spawn 时
+/// 按自己的 session 记录新建 PermissionState，不与父会话共享），父级改动
+/// 必须同步到所有 `sub_*` 子会话；`sub_` 前缀不符的子记录不受影响。
+#[tokio::test]
+async fn set_permission_level_cascades_to_subagent_sessions() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut config = crate::config::Config {
+        data_dir: tmp.path().to_path_buf(),
+        ..Default::default()
+    };
+    config.finalize();
+    let kernel = crate::build_kernel(&config, false, None).await.unwrap();
+    let sid = kernel
+        .create_session(super::CreateSessionInput {
+            origin: crate::storage::SessionOrigin::User,
+            project_id: None,
+            working_dir: None,
+            auto_approve_level: None,
+            tool_blocklist: Vec::new(),
+            model_key: None,
+            context_window: None,
+        })
+        .await
+        .unwrap();
+
+    let store = kernel.session_store().await;
+    let sub = crate::types::SessionId::new_subagent();
+    store
+        .create(NewSession {
+            parent_id: Some(sid.clone()),
+            auto_approve_level: Some("caution".into()),
+            ..NewSession::new(sub.clone())
+        })
+        .await
+        .unwrap();
+    // 同 parent 但非 sub_ 前缀（如未来的派生形态）：不在级联范围。
+    let non_sub = crate::types::SessionId::new();
+    store
+        .create(NewSession {
+            parent_id: Some(sid.clone()),
+            ..NewSession::new(non_sub.clone())
+        })
+        .await
+        .unwrap();
+
+    kernel
+        .set_permission_level(&sid, crate::permission::Level::Dangerous)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store
+            .get(&sub)
+            .await
+            .unwrap()
+            .unwrap()
+            .auto_approve_level
+            .as_deref(),
+        Some("dangerous")
+    );
+    assert_eq!(
+        store
+            .get(&non_sub)
+            .await
+            .unwrap()
+            .unwrap()
+            .auto_approve_level,
+        None,
+        "非 sub_ 前缀的子记录不应被级联"
+    );
+    assert_eq!(
+        store
+            .get(&sid)
+            .await
+            .unwrap()
+            .unwrap()
+            .auto_approve_level
+            .as_deref(),
+        Some("dangerous")
+    );
+
+    kernel.stop().await;
+}
