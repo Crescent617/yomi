@@ -99,12 +99,32 @@ impl Conductor {
             return crate::permission::PermissionState::new(Level::default());
         };
         if info.id.0.starts_with(crate::types::SUB_PREFIX) {
-            let cell = match info.parent_id.as_ref().and_then(|p| self.tree_levels.get(p)) {
+            // 竞态下两个并发构建必须为同一父级共享 map 里的同一单元：
+            // entry 原子占位，随后用父级记录读数校准（记录是持久真源）。
+            // 此处是子会话先于根 spawn 的兜底（如重启后子会话经
+            // post_message 恢复）；与 set_permission_level 完全交错的最坏
+            // 窗口在毫秒级，且在下一次 set 时收敛（set 总是先写记录）。
+            let Some(parent) = info.parent_id.clone() else {
+                return crate::permission::PermissionState::new(Level::Caution);
+            };
+            // 命中父级单元即共享（根 spawn 时建的，值以根为准）；未命中
+            // 才走兜底：entry 原子占位（防并发构建各建各的、一个被 evict
+            // 成孤儿），随后按父级记录校准——记录是持久真源，与
+            // set_permission_level 完全交错的最坏窗口毫秒级，且在下一次
+            // set 时收敛（set 总是先写记录）。
+            let cell = match self.tree_levels.get(&parent) {
                 Some(cell) => cell.clone(),
                 None => {
-                    let level = match (&info.parent_id, &self.agent_shared.session_store) {
-                        (Some(p), Some(store)) => store
-                            .get(p)
+                    let cell = self
+                        .tree_levels
+                        .entry(parent.clone())
+                        .or_insert_with(|| {
+                            Arc::new(tokio::sync::RwLock::new(Level::Caution))
+                        })
+                        .clone();
+                    let level = match &self.agent_shared.session_store {
+                        Some(store) => store
+                            .get(&parent)
                             .await
                             .ok()
                             .flatten()
@@ -114,16 +134,9 @@ impl Conductor {
                                     .and_then(|s| s.parse().ok())
                             })
                             .unwrap_or(Level::Caution),
-                        _ => Level::Caution,
+                        None => Level::Caution,
                     };
-                    tracing::info!(
-                        session = %info.id.0,
-                        "sub session without live parent cell; building level cell from parent record"
-                    );
-                    let cell = Arc::new(tokio::sync::RwLock::new(level));
-                    if let Some(p) = info.parent_id.as_ref() {
-                        self.tree_levels.insert(p.clone(), cell.clone());
-                    }
+                    *cell.write().await = level;
                     cell
                 }
             };
@@ -541,26 +554,21 @@ impl Conductor {
     /// 树根可能已退出 agent 循环而子会话仍在跑，此时树单元是唯一
     /// 还挂着的写入口，两个都写（同一 Arc，值相同）。
     /// Returns `true` if any live state was updated.
-    pub fn set_permission_level(&self, sid: &SessionId, level: crate::permission::Level) -> bool {
+    pub async fn set_permission_level(
+        &self,
+        sid: &SessionId,
+        level: crate::permission::Level,
+    ) -> bool {
         let mut updated = false;
         if let Some(agent) = self.active.get(sid) {
             if let Some(ref ps) = agent.permission_state {
-                tokio::spawn({
-                    let ps = ps.clone();
-                    let sid = sid.clone();
-                    async move {
-                        ps.set_auto_approve_level(level).await;
-                        tracing::info!("Permission level updated in-memory for {}", sid.0);
-                    }
-                });
+                ps.set_auto_approve_level(level).await;
+                tracing::info!("Permission level updated in-memory for {}", sid.0);
                 updated = true;
             }
         }
         if let Some(cell) = self.tree_levels.get(sid) {
-            let cell = cell.clone();
-            tokio::spawn(async move {
-                *cell.write().await = level;
-            });
+            *cell.write().await = level;
             updated = true;
         }
         updated

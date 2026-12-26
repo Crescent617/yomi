@@ -1046,8 +1046,10 @@ async fn tree_level_is_shared_between_root_and_sub_sessions() {
     assert_eq!(root_ps.get_auto_approve_level().await, Level::Caution);
 
     // 改树根级别：全树即时生效。
-    assert!(h.conductor.set_permission_level(&parent, Level::Dangerous));
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(h
+        .conductor
+        .set_permission_level(&parent, Level::Dangerous)
+        .await);
     assert_eq!(root_ps.get_auto_approve_level().await, Level::Dangerous);
     assert_eq!(
         sub_ps.get_auto_approve_level().await,
@@ -1056,9 +1058,50 @@ async fn tree_level_is_shared_between_root_and_sub_sessions() {
     );
 
     // 树根不在 active（从未 spawn）也能通过树单元接收更新。
-    assert!(h.conductor.set_permission_level(&parent, Level::Safe));
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    assert!(h.conductor.set_permission_level(&parent, Level::Safe).await);
     assert_eq!(sub_ps.get_auto_approve_level().await, Level::Safe);
+}
+
+/// 墓碑清除树单元；已构建的 PermissionState 持有 Arc 克隆不受影响
+///（子会话仍按最后已知级别跑，重建时才按新树重新解析）。
+#[tokio::test]
+async fn tombstone_clears_tree_level_but_live_states_keep_their_cell() {
+    use crate::permission::Level;
+    let h = orphan_harness(&SessionId::from("sub_tomb"), true).await;
+    let parent = SessionId::from("sess_parent");
+    h.session_store
+        .update_auto_approve_level(&parent, "caution")
+        .await
+        .unwrap();
+    let root_info = h.session_store.get(&parent).await.unwrap().unwrap();
+    let sub_info = h
+        .session_store
+        .get(&SessionId::from("sub_tomb"))
+        .await
+        .unwrap()
+        .unwrap();
+    let root_ps = h.conductor.build_permission_state(Some(&root_info)).await;
+    let sub_ps = h.conductor.build_permission_state(Some(&sub_info)).await;
+    assert_eq!(sub_ps.get_auto_approve_level().await, Level::Caution);
+
+    h.conductor.tombstone_session(&parent);
+    assert!(
+        h.conductor
+            .set_permission_level(&parent, Level::Dangerous)
+            .await
+            == false,
+        "墓碑后树单元已清，写不进去了"
+    );
+    // 在跑的子会话持有单元克隆：值保持最后已知级别，不再跟随任何更新。
+    assert_eq!(sub_ps.get_auto_approve_level().await, Level::Caution);
+
+    // 重建（新树）按父级记录解析。
+    let rebuilt = h.conductor.build_permission_state(Some(&sub_info)).await;
+    assert_eq!(
+        rebuilt.get_auto_approve_level().await,
+        Level::Caution,
+        "父级记录未改写（墓碑不清记录），重建解析不变"
+    );
 }
 
 /// 父级记录不可解析（无 store 的退化配置）时，继承会话回落 Caution：

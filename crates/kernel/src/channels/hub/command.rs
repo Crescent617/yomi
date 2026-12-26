@@ -632,6 +632,7 @@ pub(crate) fn format_session_info(
     running_subagents: usize,
     shells: &[crate::agent::BackgroundShellTask],
     context_tokens: Option<u32>,
+    permission: &str,
 ) -> String {
     let found = models.iter().find(|m| m.name == model_key);
     let model = found.map_or_else(
@@ -693,10 +694,7 @@ pub(crate) fn format_session_info(
             format_age(session.created_at),
             format_age(session.updated_at)
         ),
-        format!(
-            "- **Permission**: {}",
-            session.auto_approve_level.as_deref().unwrap_or("default")
-        ),
+        format!("- **Permission**: {permission}"),
         format!("- **Subagents**: {running_subagents} running"),
         shells_text,
         format!(
