@@ -2147,9 +2147,15 @@ async fn turn_start_fires_with_full_payload() {
     assert!(hook_payloads(&h.data, "turn_end").is_empty());
 }
 
+/// turn_end 全停止原因矩阵：completed / failed / cancelled / max_iterations /
+/// tool_loop / unknown。场景共享同一套 harness 骨架（搭 agent → 记停止
+/// 原因 → WindingDown → finish_turn_wind_down → 断言 payload），同一 fn
+/// 内顺序跑、各自独立断言；不同机制的（rewind / 每轮恰一次 / mid-turn
+/// steer）留在各自 case。
 #[cfg(unix)]
 #[tokio::test]
-async fn turn_end_completed_fires_once_with_checkpoint() {
+async fn turn_end_stop_reason_matrix() {
+    // completed：恰好一次、checkpoint 已建。
     let mut h = build_turn_hook_agent("sess_th").await;
     h.agent.start_turn_if_needed().await;
     h.agent
@@ -2169,7 +2175,6 @@ async fn turn_end_completed_fires_once_with_checkpoint() {
     assert!(p.get("error").is_none());
     assert!(p["duration_ms"].as_u64().is_some());
     assert!(p["iterations"].as_u64().is_some());
-    // checkpoint 已建。
     let cps = h
         .agent
         .checkpoint_store
@@ -2178,14 +2183,10 @@ async fn turn_end_completed_fires_once_with_checkpoint() {
         .unwrap();
     assert_eq!(cps.len(), 1);
     assert_eq!(cps[0].message_id, h.msg_id.as_str());
-}
 
-#[cfg(unix)]
-#[tokio::test]
-async fn turn_end_failed_carries_error() {
+    // failed：fail_agent 路径，Stopped(Failed) 事件 + 原因留槽。
     let mut h = build_turn_hook_agent("sess_th").await;
     h.agent.start_turn_if_needed().await;
-    // fail_agent 路径：Stopped(Failed) 事件 + 原因留槽。
     let _ = h
         .agent
         .fail_agent("ctx", crate::agent::AgentError::Other("boom".to_string()))
@@ -2194,16 +2195,11 @@ async fn turn_end_failed_carries_error() {
         .context
         .transition_to(crate::agent::AgentState::WindingDown);
     h.agent.finish_turn_wind_down().await;
-
     let payloads = hook_payloads(&h.data, "turn_end");
     assert_eq!(payloads.len(), 1);
     assert_eq!(payloads[0]["stop_reason"], "failed");
     assert_eq!(payloads[0]["error"], "ctx: boom");
-}
 
-#[cfg(unix)]
-#[tokio::test]
-async fn turn_end_cancelled_and_abnormal_stop_reasons() {
     // cancelled
     let mut h = build_turn_hook_agent("sess_th").await;
     h.agent.start_turn_if_needed().await;
@@ -2251,14 +2247,11 @@ async fn turn_end_cancelled_and_abnormal_stop_reasons() {
     let payloads = hook_payloads(&h.data, "turn_end");
     assert_eq!(payloads.len(), 1);
     assert_eq!(payloads[0]["stop_reason"], "tool_loop");
-}
 
-#[cfg(unix)]
-#[tokio::test]
-async fn turn_end_unknown_reason_is_defensive_fallback() {
+    // unknown：不留任何原因直接结束——正常路径不会这样，兜底必须顶住
+    // 且恰好一次。
     let mut h = build_turn_hook_agent("sess_th").await;
     h.agent.start_turn_if_needed().await;
-    // 不留任何原因直接结束：正常路径不会这样，兜底必须顶住且恰好一次。
     h.agent
         .context
         .transition_to(crate::agent::AgentState::WindingDown);
