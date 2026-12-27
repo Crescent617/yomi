@@ -705,10 +705,26 @@ async fn exec_sync_detach_delivers_result_as_steer() {
     assert!(out.text_content().contains("detached to background"));
 
     // 这里是真实时间（子进程的 sleep），所以用阻塞线程兜超时——暂停的
-    // tokio 时钟会把 timeout 立即烧掉。
+    // tokio 时钟会把 timeout 立即烧掉。注意不能用 spawn_blocking：
+    // runtime teardown 会等它跑完，断言 1s 已赢、收尾却白等 20s。std
+    // 线程 + try_recv 轮询代替：线程睡着不挡 teardown。
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let _fallback_thread = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(20));
+        let _ = tx.send(());
+    });
     let received = tokio::select! {
         message = subscriber.recv() => message,
-        _ = tokio::task::spawn_blocking(|| std::thread::sleep(std::time::Duration::from_secs(20))) => None,
+        _ = async {
+            loop {
+                match rx.try_recv() {
+                    Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+        } => None,
     };
     let (_, input) = received.expect("detached result must be delivered as a steer");
     let crate::agent::AgentInput::Steer {

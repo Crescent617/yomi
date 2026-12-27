@@ -301,6 +301,9 @@ async fn invalid_initial_toml_keeps_error_and_recovers_on_reload() {
     let dir = tempfile::tempdir().unwrap();
     write_plugin_mcp_text(dir.path(), "bad", "enabled = [\n");
 
+    // 不依赖任何外部进程：server 命令指向不存在的二进制，连接即刻以
+    // spawn 失败收场（原实现用真 python3，reload 会吃满 30s 启动超时）。
+    // 本测试只断配置错误保留与恢复，不断连接行为。
     let mgr = McpManager::new(dir.path().to_path_buf(), dir.path().to_path_buf());
     let list = mgr.list_result();
     assert!(list.config_error.is_some());
@@ -310,12 +313,12 @@ async fn invalid_initial_toml_keeps_error_and_recovers_on_reload() {
     write_plugin_mcp_text(
         dir.path(),
         "bad",
-        "enabled = true\n[servers.inner]\ncommand = \"python3\"\n",
+        "enabled = true\n[servers.inner]\ncommand = \"yomi-test-no-such-binary-xyz\"\n",
     );
     write_plugin_mcp(
         dir.path(),
         "ok",
-        &json!({ "inner": { "command": "python3" } }),
+        &json!({ "inner": { "command": "yomi-test-no-such-binary-xyz" } }),
     );
     mgr.reload().await.unwrap();
     let list = mgr.list_result();

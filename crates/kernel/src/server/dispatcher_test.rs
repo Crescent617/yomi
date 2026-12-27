@@ -272,6 +272,18 @@ async fn test_agent_templates_wire_round_trip() {
         .save_agent_template(None, TemplateScope::Workspace, "ws-role", "x")
         .await
         .is_err());
+    // 快速失败且带明确原因：若服务端挂起，client 只会拿到 RPC 超时
+    // 的泛化错误——那意味着响应丢失（SessionError::Other 曾因 serde
+    // internally-tagged newtype 无法序列化而 panic 丢响应，见
+    // types/mod.rs SessionError::Other 注释），不许多熬到超时。
+    let err = client
+        .save_agent_template(None, TemplateScope::Workspace, "ws-role", "x")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("session context"),
+        "应秒回带原因的 session 错误，而不是超时泛化: {err}"
+    );
     // invalid Jinja syntax rejected at save time, not deferred to spawn
     assert!(client
         .save_agent_template(
