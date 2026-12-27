@@ -113,6 +113,17 @@ impl MessageStore for JsonlMessageStore {
         self.read_lines(&self.file_path(session_id), true).await
     }
 
+    /// 数行即数消息（write_message 一消息一行）；文件缺失按空会话计。
+    async fn count(&self, session_id: &str) -> Result<usize> {
+        let path = self.file_path(session_id);
+        let bytes = match fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(storage_err(e.to_string())),
+        };
+        Ok(bytes.iter().filter(|&&b| b == b'\n').count())
+    }
+
     async fn replace(&self, session_id: &str, messages: &[Message]) -> Result<()> {
         let path = self.file_path(session_id);
         let temp_path = path.with_extension("tmp");

@@ -309,6 +309,12 @@ pub struct SubagentResponse {
     pub is_running: bool,
     pub model_key: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// 最近活动时间（运行中即最近消息时间，完成后为收尾时间）。
+    #[serde(default)]
+    pub updated_at: DateTime<Utc>,
+    /// 会话累计消息数；subagent 场景作为"步数"的活度读数。
+    #[serde(default)]
+    pub message_count: i64,
 }
 
 impl Default for SessionResponse {

@@ -21,6 +21,12 @@ pub trait MessageStore: Send + Sync {
     /// Replace all messages for a session (used by compactor)
     async fn replace(&self, session_id: &str, messages: &[Message]) -> Result<()>;
 
+    /// Message count for a session. Default counts via `get`; line-based file
+    /// stores override with a cheaper line count.
+    async fn count(&self, session_id: &str) -> Result<usize> {
+        Ok(self.get(session_id).await?.len())
+    }
+
     /// 分页读取一页已转换的会话消息（按时间正序），不含 System/Internal 本身。
     /// `before` 为上次返回的不透明游标（None 取最新一页）；`limit` 为目标可见
     /// 消息条数（不含 System/Internal，单页输出条数不超过 limit；`limit` 最小按 1 处理）。

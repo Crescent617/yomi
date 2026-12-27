@@ -46,6 +46,10 @@ fn subagent_response_serializes_frontend_contract() {
         created_at: chrono::DateTime::parse_from_rfc3339("2026-07-12T12:00:00Z")
             .unwrap()
             .with_timezone(&chrono::Utc),
+        updated_at: chrono::DateTime::parse_from_rfc3339("2026-07-12T12:03:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+        message_count: 14,
     };
 
     let value = serde_json::to_value(response).unwrap();
@@ -57,4 +61,28 @@ fn subagent_response_serializes_frontend_contract() {
     assert_eq!(value["is_running"], true);
     assert_eq!(value["model_key"], "default");
     assert_eq!(value["created_at"], "2026-07-12T12:00:00Z");
+    assert_eq!(value["updated_at"], "2026-07-12T12:03:00Z");
+    assert_eq!(value["message_count"], 14);
+}
+
+#[test]
+fn subagent_response_deserializes_without_new_fields() {
+    // 旧 daemon / 旧 GUI 省略增量字段时按 serde(default) 容错（纯增量，不升 wire 版本）。
+    let value = serde_json::json!({
+        "id": "sub_child",
+        "alias": null,
+        "parent_session_id": "ses_parent",
+        "phase": "idle",
+        "is_running": false,
+        "model_key": null,
+        "created_at": "2026-07-12T12:00:00Z",
+    });
+
+    let response: SubagentResponse = serde_json::from_value(value).unwrap();
+
+    assert_eq!(response.message_count, 0);
+    assert_eq!(
+        response.updated_at,
+        chrono::DateTime::<chrono::Utc>::default()
+    );
 }

@@ -203,6 +203,9 @@ impl Kernel {
     pub async fn list_all_running_subagents(&self) -> Result<Vec<crate::types::SubagentResponse>> {
         let mut out = Vec::new();
         let mut before = None;
+        // sessions 表的 message_count 列无写方（恒 0），活度读数从消息
+        // 存储现数（与 list_subagents 同一口径；/bg --all 为冷路径）。
+        let message_store = self.message_store().await;
         loop {
             let page = self
                 .list_sessions(
@@ -227,6 +230,7 @@ impl Kernel {
                     .parent_id
                     .clone()
                     .unwrap_or_else(|| SessionId::from(String::new()));
+                let message_count = message_store.count(&session.id.0).await? as i64;
                 out.push(crate::types::SubagentResponse {
                     id: session.id,
                     alias: session.title,
@@ -235,6 +239,8 @@ impl Kernel {
                     is_running: true,
                     model_key: session.model_key,
                     created_at: session.created_at,
+                    updated_at: session.updated_at,
+                    message_count,
                 });
             }
             if !page_has_more {
@@ -1483,24 +1489,29 @@ impl Kernel {
             .await
             .list_subagents(parent_session_id)
             .await?;
-        Ok(subagents
-            .into_iter()
-            .map(|info| {
-                let session = self.session_response(info);
-                let is_running = session.phase != "idle";
-                crate::types::SubagentResponse {
-                    id: session.id,
-                    alias: session.title,
-                    parent_session_id: session
-                        .parent_id
-                        .expect("list_subagents only returns sessions with a parent"),
-                    phase: session.phase,
-                    is_running,
-                    model_key: session.model_key,
-                    created_at: session.created_at,
-                }
-            })
-            .collect())
+        // sessions 表的 message_count 列无写方（恒 0），活度读数从消息
+        // 存储现数（jsonl 为行数，O(文件) 不解析）。
+        let message_store = self.message_store().await;
+        let mut responses = Vec::with_capacity(subagents.len());
+        for info in subagents {
+            let session = self.session_response(info);
+            let message_count = message_store.count(&session.id.0).await? as i64;
+            let is_running = session.phase != "idle";
+            responses.push(crate::types::SubagentResponse {
+                id: session.id,
+                alias: session.title,
+                parent_session_id: session
+                    .parent_id
+                    .expect("list_subagents only returns sessions with a parent"),
+                phase: session.phase,
+                is_running,
+                model_key: session.model_key,
+                created_at: session.created_at,
+                updated_at: session.updated_at,
+                message_count: message_count as i64,
+            });
+        }
+        Ok(responses)
     }
 
     /// Return the number of sessions currently live in memory.
