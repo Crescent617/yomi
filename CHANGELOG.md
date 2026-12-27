@@ -15,6 +15,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.43] - 2026-12-27
+
+### Added
+
+- GUI：点 agent 工具行或 Agents 列表行，右侧滑出 QuickLook 只读预览该子代理的消息流（含耗时与消息数）；需要接管时点 "Open as session" 进完整会话。
+- GUI：Agents 列表与子代理行显示消息数与完成耗时。
+
+### Changed
+
+- 模型退化重复输出工具参数时按 JSON key 数早停：单次调用超 500 个 key 即断流，连续 3 次结束本 turn，不再干等到 max tokens（此前一次要 7-9 分钟）。
+- GUI：会话中途插入的消息（steer、agent 来信、后台 shell 通知）与错误消息改为统一的图例卡样式；多条相同错误合并为一条并标注次数，长错误默认截断可展开。
+- GUI：消息时间戳默认隐去，鼠标悬停时显示；超过一小时的旧消息常显轻量时间戳。
+
+### Fixed
+
+- 修复 compaction 后会话开头漏出环境块（session env）与 skills 索引两条"用户消息"的问题（存量会话直接不再显示）。
+- gemini provider 把工具参数里的联合类型（如 `type: ["integer","null"]`）折叠为 `nullable: true` 或 anyOf，native generateContent 端点不再因此返回 400。
+- QuickLook 预览加载失败（如子代理会话已被回收）不再静默冻结，提示预览已停止并可重试；空列表区分"暂无内容"与"加载失败"。
+
 ## [0.13.42] - 2026-12-26
 
 ### Fixed
