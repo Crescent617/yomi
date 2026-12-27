@@ -39,14 +39,14 @@ fn bytes_to_data_url_rejects_non_images() {
 
 #[test]
 fn bytes_to_data_url_recompresses_oversized_images() {
-    let png = noisy_png(3000, 2400);
+    let png = shared_noisy_png();
     assert!(
         png.len() > MAX_EMBED_IMAGE_BYTES,
         "fixture must exceed the cap: {} bytes",
         png.len()
     );
 
-    let url = bytes_to_data_url(&png).unwrap();
+    let url = bytes_to_data_url(png).unwrap();
 
     let (mime, bytes) = decode_data_url(&url);
     assert_eq!(mime, "image/jpeg", "recompressed to jpeg");
@@ -70,7 +70,7 @@ fn bytes_to_data_url_recompresses_oversized_images() {
 #[test]
 fn shrink_to_model_resolution_respects_both_caps() {
     // Square-ish: the megapixel cap binds (1568² = 2.46MP > 1.15MP).
-    let img = shrink_to_model_resolution(noisy_dynamic_image(3000, 2400));
+    let img = shrink_to_model_resolution(shared_noisy_dynamic());
     assert!(
         u64::from(img.width()) * u64::from(img.height()) <= u64::from(EMBED_MAX_PIXELS) + 10_000,
         "{}x{}",
@@ -94,6 +94,28 @@ fn shrink_to_model_resolution_respects_both_caps() {
 
 fn noisy_dynamic_image(width: u32, height: u32) -> image::DynamicImage {
     image::load_from_memory(&noisy_png(width, height)).unwrap()
+}
+
+// 大 fixture 全进程共享一次编码（debug 档噪声 PNG 编码是秒级，各 case
+// 重复生成占了 image_test 大半壁时间）。各 case 只读字节；需要不同
+// 变体就新起一个共享项，别在这里变换共享字节。
+fn shared_noisy_png() -> &'static [u8] {
+    static PNG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    PNG.get_or_init(|| noisy_png(3000, 2400))
+}
+
+fn shared_solid_png() -> &'static [u8] {
+    static PNG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    PNG.get_or_init(|| solid_image(4000, 3000, image::ImageFormat::Png))
+}
+
+fn shared_solid_jpeg() -> &'static [u8] {
+    static JPEG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    JPEG.get_or_init(|| solid_image(4000, 3000, image::ImageFormat::Jpeg))
+}
+
+fn shared_noisy_dynamic() -> image::DynamicImage {
+    image::load_from_memory(shared_noisy_png()).unwrap()
 }
 
 #[tokio::test]
@@ -133,7 +155,7 @@ fn normalize_data_url_keeps_small_images_untouched() {
 
 #[test]
 fn normalize_data_url_recompresses_oversized_images() {
-    let png = noisy_png(3000, 2400);
+    let png = shared_noisy_png();
     let url = format!("data:image/png;base64,{}", encode_base64(&png));
 
     let normalized = normalize_data_url(&url).expect("recompressed");
@@ -148,7 +170,7 @@ async fn normalize_image_blocks_rewrites_only_oversized_data_urls() {
     let small = bytes_to_data_url(&noisy_png(32, 32)).unwrap();
     let big = format!(
         "data:image/png;base64,{}",
-        encode_base64(&noisy_png(3000, 2400))
+        encode_base64(shared_noisy_png())
     );
     let mut blocks = vec![
         crate::types::ContentBlock::ImageUrl {
@@ -188,14 +210,14 @@ async fn normalize_image_blocks_rewrites_only_oversized_data_urls() {
 
 #[test]
 fn bytes_to_data_url_downscales_overresolution_png_losslessly() {
-    let png = solid_image(4000, 3000, image::ImageFormat::Png);
+    let png = shared_solid_png();
     assert!(
         png.len() <= MAX_EMBED_IMAGE_BYTES,
         "fixture must be byte-compliant: {} bytes",
         png.len()
     );
 
-    let url = bytes_to_data_url(&png).unwrap();
+    let url = bytes_to_data_url(png).unwrap();
 
     // Resolution-only overage keeps PNG (lossless) — screenshots must
     // not go through the JPEG ladder.
@@ -207,9 +229,9 @@ fn bytes_to_data_url_downscales_overresolution_png_losslessly() {
 
 #[test]
 fn bytes_to_data_url_downscales_overresolution_jpeg() {
-    let jpeg = solid_image(4000, 3000, image::ImageFormat::Jpeg);
+    let jpeg = shared_solid_jpeg();
 
-    let url = bytes_to_data_url(&jpeg).unwrap();
+    let url = bytes_to_data_url(jpeg).unwrap();
 
     let (mime, bytes) = decode_data_url(&url);
     assert_eq!(mime, "image/jpeg");
@@ -221,7 +243,7 @@ fn bytes_to_data_url_downscales_overresolution_jpeg() {
 fn normalize_data_url_downscales_overresolution_images() {
     let url = format!(
         "data:image/png;base64,{}",
-        encode_base64(&solid_image(4000, 3000, image::ImageFormat::Png))
+        encode_base64(shared_solid_png())
     );
 
     let normalized = normalize_data_url(&url).expect("downscaled");
@@ -234,10 +256,7 @@ fn normalize_data_url_downscales_overresolution_images() {
 
 #[test]
 fn needs_compression_flags_both_triggers() {
-    assert!(
-        needs_compression(&solid_image(4000, 3000, image::ImageFormat::Png)),
-        "over-resolution"
-    );
+    assert!(needs_compression(shared_solid_png()), "over-resolution");
     assert!(needs_compression(&noisy_png(2000, 1300)), "over bytes");
     assert!(
         !needs_compression(&solid_image(800, 600, image::ImageFormat::Png)),

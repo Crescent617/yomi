@@ -267,21 +267,21 @@ async fn timeout_kills_process_group() {
             &data,
             &data,
             "sess_t",
-            Duration::from_secs(15),
+            Duration::from_secs(8),
         )
         .await
     });
     // 轮询等后裔 spawn（throttled 机器上 sh 启动可达数秒，全套并行更慢），
-    // 确认后等超时强杀。
+    // 确认后等超时强杀。预算 6.5s：够 throttled 启动，又不拖长本 case。
     let mut spawned = false;
-    for _ in 0..130 {
+    for _ in 0..65 {
         if pidfile.exists() {
             spawned = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(spawned, "descendant did not spawn within 13s");
+    assert!(spawned, "descendant did not spawn within 6.5s");
     let verdict = gate.await.unwrap();
     assert_eq!(verdict, Verdict::Allow);
     let pid = std::fs::read_to_string(&pidfile).unwrap();
