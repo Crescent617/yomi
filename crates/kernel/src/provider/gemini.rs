@@ -648,9 +648,12 @@ fn parse_data_url(url: &str) -> Option<(String, String)> {
 
 /// Gemini rejects function-declaration schemas with JSON-Schema-only keys:
 /// `additionalProperties` and `$schema` are not fields of its Schema type
-/// (gateway: 'Unknown name "additionalProperties"'). Strip them recursively
-/// through `properties`/`items`, and ensure the top level names an object type
-/// (common for MCP tools).
+/// (gateway: 'Unknown name "additionalProperties"'), and JSON-Schema union
+/// types (`type: ["integer", "null"]`) are not valid values for its `type`
+/// enum. Strip the unsupported keys recursively through `properties`/`items`,
+/// ensure the top level names an object type (common for MCP tools), and
+/// collapse union types into a single `type` plus `nullable: true` (or
+/// `anyOf` when several non-null types remain).
 fn normalize_parameters(params: &Value) -> Value {
     let mut params = params.clone();
     strip_unsupported_schema_keys(&mut params);
@@ -666,8 +669,50 @@ fn strip_unsupported_schema_keys(value: &mut Value) {
     if obj.get("type").is_none() && obj.contains_key("properties") {
         obj.insert("type".to_string(), Value::String("OBJECT".to_string()));
     }
+    collapse_union_type(obj);
     for child in obj.values_mut() {
         strip_unsupported_schema_keys(child);
+    }
+}
+
+/// `type: ["integer", "null"]` -> `type: "integer", nullable: true`.
+/// Several non-null types -> `anyOf: [{type: A}, {type: B}]` (plus
+/// `nullable: true` when "null" was one of the union members).
+fn collapse_union_type(obj: &mut serde_json::Map<String, Value>) {
+    let Some(arr) = obj.get("type").and_then(Value::as_array) else {
+        return;
+    };
+    let mut types: Vec<Value> = Vec::new();
+    let mut nullable = false;
+    for t in arr {
+        if t.as_str() == Some("null") {
+            nullable = true;
+        } else if !types.contains(t) {
+            types.push(t.clone());
+        }
+    }
+    match types.len() {
+        0 => {
+            obj.remove("type");
+        }
+        1 => {
+            obj.insert("type".to_string(), types.into_iter().next().unwrap());
+        }
+        _ => {
+            obj.remove("type");
+            obj.insert(
+                "anyOf".to_string(),
+                Value::Array(
+                    types
+                        .into_iter()
+                        .map(|t| serde_json::json!({ "type": t }))
+                        .collect(),
+                ),
+            );
+        }
+    }
+    if nullable {
+        obj.entry("nullable").or_insert(Value::Bool(true));
     }
 }
 

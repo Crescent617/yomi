@@ -201,6 +201,50 @@ fn test_normalize_parameters_strips_json_schema_only_keys_recursively() {
 }
 
 #[test]
+fn test_normalize_parameters_collapses_union_type_with_null() {
+    // Gateway rejects `type: ["integer", "null"]` (not a valid Schema type);
+    // it becomes a single type plus `nullable: true`, recursively.
+    let params = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "limit": {"type": ["integer", "null"]},
+            "nested": {"type": ["string", "null", "string"]},
+        },
+    });
+    let normalized = normalize_parameters(&params);
+    assert_eq!(normalized["properties"]["limit"]["type"], "integer");
+    assert_eq!(normalized["properties"]["limit"]["nullable"], true);
+    assert_eq!(normalized["properties"]["nested"]["type"], "string");
+    assert_eq!(normalized["properties"]["nested"]["nullable"], true);
+    // Scalar types pass through untouched (no `nullable` added).
+    assert!(normalized["properties"]["limit"].get("anyOf").is_none());
+}
+
+#[test]
+fn test_normalize_parameters_union_type_without_null_becomes_anyof() {
+    let params = serde_json::json!({
+        "properties": {"x": {"type": ["string", "integer"]}},
+    });
+    let normalized = normalize_parameters(&params);
+    assert!(normalized["properties"]["x"].get("type").is_none());
+    assert_eq!(
+        normalized["properties"]["x"]["anyOf"],
+        serde_json::json!([{"type": "string"}, {"type": "integer"}])
+    );
+    assert!(normalized["properties"]["x"].get("nullable").is_none());
+}
+
+#[test]
+fn test_normalize_parameters_null_only_type_dropped() {
+    let params = serde_json::json!({
+        "properties": {"x": {"type": ["null"]}},
+    });
+    let normalized = normalize_parameters(&params);
+    assert!(normalized["properties"]["x"].get("type").is_none());
+    assert_eq!(normalized["properties"]["x"]["nullable"], true);
+}
+
+#[test]
 fn test_replayed_function_call_carries_thought_signature() {
     let mut m = Message::assistant("");
     m.tool_calls = Some(vec![ToolCall {
