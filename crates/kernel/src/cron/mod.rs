@@ -230,8 +230,8 @@ async fn run_precheck_with_timeout(
     data_dir: &std::path::Path,
     timeout: std::time::Duration,
 ) -> PrecheckOutcome {
-    let mut cmd = shell_command(command, working_dir, data_dir);
-    let result = tokio::time::timeout(timeout, cmd.output()).await;
+    let result =
+        tokio::time::timeout(timeout, spawn_shell_tree(command, working_dir, data_dir)).await;
     match result {
         Ok(Ok(output)) if output.status.success() => {
             let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -258,6 +258,8 @@ async fn run_precheck_with_timeout(
             PrecheckOutcome::Skip(format!("precheck failed to execute: {e}"))
         }
         Err(_) => {
+            // 超时：spawn_shell_tree 的 future 被 drop，KillTreeOnCancel
+            // 把整组（含孙子进程）强杀，不会留孤儿。
             tracing::warn!(
                 "cron precheck timed out after {}s: {command}",
                 timeout.as_secs()
@@ -523,6 +525,57 @@ fn shell_command(
     cmd
 }
 
+/// cron shell 的树收尾守卫。worker 超时（drop future）或 runtime 关闭时，
+/// 只杀直接子进程会让孙子进程（go test、python 等编译/批处理任务）成孤儿
+/// 挂到 PID 1 下继续吃资源——niko 容器 2026-12-27 实锤：cron 本地 go test
+/// 孤儿把 8 核 CPU 与 SQLite 同盘 IO 打爆拖垮 daemon。守卫在任何未完成
+/// 退出路径上整组强杀（SIGKILL 组 / 终止 Job Object，不做温和档：超时
+/// 已是预算耗尽，kill 语义与 budget 一致）；正常跑完显式 disarm，命令
+/// 结束后残留的后裔按现状保留。
+struct KillTreeOnCancel<'a> {
+    tree: &'a crate::utils::process::ProcessTree,
+    armed: bool,
+}
+
+impl<'a> KillTreeOnCancel<'a> {
+    fn new(tree: &'a crate::utils::process::ProcessTree) -> Self {
+        Self { tree, armed: true }
+    }
+
+    /// 主进程已正常退出：树收尾交给正常语义，drop 不再动组。
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for KillTreeOnCancel<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            crate::utils::process::kill_process_tree_sync(self.tree);
+        }
+    }
+}
+
+/// spawn 加固 shell（新 session 进程组）并挂树守卫：正常完成返回输出，
+/// 超时/取消时整组强杀、不漏孤儿。
+async fn spawn_shell_tree(
+    command: &str,
+    working_dir: Option<&str>,
+    data_dir: &std::path::Path,
+) -> Result<std::process::Output, CronError> {
+    let mut cmd = shell_command(command, working_dir, data_dir);
+    let (mut child, tree) =
+        crate::utils::process::spawn_in_new_tree(&mut cmd).map_err(CronError::Io)?;
+    let mut guard = KillTreeOnCancel::new(&tree);
+    match child.wait_with_output().await {
+        Ok(output) => {
+            guard.disarm();
+            Ok(output)
+        }
+        Err(e) => Err(CronError::Io(e)),
+    }
+}
+
 /// 以与 cron worker 一致的加固环境执行 shell 命令。
 /// 退出码 0 与 `SHELL_COMPLETE_EXIT_CODE` 都视为成功返回输出；
 /// 其他非零退出返回 `CronError::ShellFailed`（含 stderr）。
@@ -534,10 +587,7 @@ pub async fn run_shell_command(
     working_dir: Option<&str>,
     data_dir: &std::path::Path,
 ) -> Result<ShellOutput, CronError> {
-    let output = shell_command(command, working_dir, data_dir)
-        .output()
-        .await
-        .map_err(CronError::Io)?;
+    let output = spawn_shell_tree(command, working_dir, data_dir).await?;
 
     let stdout = || String::from_utf8_lossy(&output.stdout).to_string();
     match output.status.code() {

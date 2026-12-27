@@ -958,3 +958,33 @@ fn one_shot_date_validation_blocks_silent_next_year_jump() {
     // 常量自洽：宽限窗小于 45 天上限
     const _: () = assert!(ONE_SHOT_MISSED_GRACE_SECS < 45 * 24 * 3600);
 }
+
+#[cfg(unix)]
+mod tree_kill {
+    use super::super::{run_precheck_with_timeout, PrecheckOutcome};
+
+    /// 超时只杀直接子进程时，后台化的孙子进程会成孤儿继续跑
+    /// （niko 容器 2026-12-27 事故：cron go test 孤儿打爆 CPU/IO）。
+    /// 守卫应把整组强杀：bash 退出 0 之前的后台 sleep+touch 不许落盘。
+    #[tokio::test]
+    async fn precheck_timeout_kills_background_grandchild() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("orphan-alive");
+        let cmd = format!("(sleep 0.4; touch '{}') & exit 0", marker.display());
+
+        let outcome =
+            run_precheck_with_timeout(&cmd, None, dir.path(), std::time::Duration::from_millis(50))
+                .await;
+        assert!(
+            matches!(outcome, PrecheckOutcome::Skip(_)),
+            "短超时应走 Skip 分支: {outcome:?}"
+        );
+
+        // bash 立即 exit 0；孙子进程 0.4s 后才 touch——组被强杀则 marker 永不出现。
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        assert!(
+            !marker.exists(),
+            "grandchild survived the timeout as an orphan"
+        );
+    }
+}
