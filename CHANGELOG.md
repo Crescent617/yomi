@@ -15,6 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.44] - 2026-12-27
+
+### Added
+
+- 通道命令别名：`/settings` 新增 `/config` `/conf` `/cfg`；另给常用命令补短别名——`/sessions` (`/ls`)、`/status` (`/st`)、`/permits` (`/perm`)。
+
+### Fixed
+
+- cron 的 shell 命令与 precheck 闸门超时时，只杀掉直接子进程、孙子进程（如 go test、python 批处理）会变成孤儿进程继续占用 CPU 与磁盘拖垮整机的问题；现在超时会收掉整个进程组，正常跑完不受影响。
+
 ## [0.13.43] - 2026-12-27
 
 ### Added
