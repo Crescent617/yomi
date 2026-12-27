@@ -21,6 +21,8 @@
   } from "./activity-expansion";
   import ThinkingBlock from "./ThinkingBlock.svelte";
   import ToolBlock from "../tool/ToolBlock.svelte";
+  import AgentCard from "../tool/AgentCard.svelte";
+  import { categorizeToolName } from "./activity-group";
 
   let {
     messages,
@@ -147,20 +149,29 @@
               isLast={index === trailItems.length - 1}
             />
           {:else}
-            <ToolBlock
-              tool={{
-                id: item.message.tool_call_id,
-                tool_name: item.message.tool_name,
-                status: item.message.status,
-                arguments: item.message.arguments,
-                output: textFromBlocks(item.message.result),
-                images: imageUrlsFromBlocks(item.message.result),
-                elapsed_ms: item.message.elapsed_ms,
-                subagent_session_id: item.message.subagent_session_id,
-              }}
-              isFirst={index === 0}
-              isLast={index === trailItems.length - 1}
-            />
+            {@const view = {
+              id: item.message.tool_call_id,
+              tool_name: item.message.tool_name,
+              status: item.message.status,
+              arguments: item.message.arguments,
+              output: textFromBlocks(item.message.result),
+              images: imageUrlsFromBlocks(item.message.result),
+              elapsed_ms: item.message.elapsed_ms,
+              subagent_session_id: item.message.subagent_session_id,
+            }}
+            {#if categorizeToolName(item.message.tool_name) === "agent"}
+              <AgentCard
+                tool={view}
+                isFirst={index === 0}
+                isLast={index === trailItems.length - 1}
+              />
+            {:else}
+              <ToolBlock
+                tool={view}
+                isFirst={index === 0}
+                isLast={index === trailItems.length - 1}
+              />
+            {/if}
           {/if}
         {/each}
       </div>

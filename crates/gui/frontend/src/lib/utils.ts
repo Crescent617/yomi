@@ -139,6 +139,19 @@ export function formatElapsed(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
+/** 时长的人类读法（48s / 2m 14s / 1h 3m），用于"跑了多久"而非工具秒数。 */
+export function formatDuration(ms: number): string {
+  const totalSeconds = Math.max(0, Math.round(ms / 1000));
+  if (totalSeconds < 60) return `${totalSeconds}s`;
+  const minutes = Math.floor(totalSeconds / 60);
+  if (minutes < 60) {
+    const seconds = totalSeconds % 60;
+    return seconds > 0 ? `${minutes}m ${seconds}s` : `${minutes}m`;
+  }
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h ${minutes % 60}m`;
+}
+
 export function tokenEstimate(text: string): string {
   const n = Math.round(utf8ByteLength(text) / 4);
   if (n >= 1000) return `~${(n / 1000).toFixed(1)}k`;

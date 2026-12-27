@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { fly } from "svelte/transition";
   import {
     sessionState,
     projectState,
@@ -34,6 +35,7 @@
   import FilePreview from "../editor/FilePreview.svelte";
   import FileEditor from "../editor/FileEditor.svelte";
   import HeaderBreadcrumb from "./HeaderBreadcrumb.svelte";
+  import SubagentPeek from "./SubagentPeek.svelte";
   import SidebarToggle from "../layout/SidebarToggle.svelte";
   import PermissionBar from "./PermissionBar.svelte";
   import AskUserBar from "./AskUserBar.svelte";
@@ -43,6 +45,7 @@
     ChevronDown,
     ChevronRight,
     ArrowUp,
+    ArrowLeft,
     Check,
     ExternalLink,
     Maximize2,
@@ -1434,6 +1437,24 @@
       <div class="flex h-full relative">
         <!-- Main chat area -->
         <div class="@container flex-1 flex flex-col h-full min-w-0 relative">
+          {#if activeSession.parent_session_id}
+            <!-- subagent 会话内的悬浮返回按钮： QuickLook 之外的另一条
+              回主会话的路，位置恒定不随滚动走。 -->
+            {@const parentId = activeSession.parent_session_id}
+            <button
+              type="button"
+              class="absolute left-4 top-3 z-30 inline-flex h-7 max-w-56 items-center gap-1.5 rounded-full border border-border bg-card/95 pl-2.5 pr-3 text-[11px] font-medium text-muted-foreground shadow-md backdrop-blur transition-colors hover:border-primary/40 hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              onclick={() => void activateSession(parentId)}
+              title="Back to parent session"
+              aria-label="Back to parent session"
+              transition:fly={{ y: -10, duration: 150 }}
+            >
+              <ArrowLeft class="size-3 shrink-0" />
+              <span class="truncate"
+                >{getSession(parentId)?.alias?.trim() || "Parent session"}</span
+              >
+            </button>
+          {/if}
           <div
             class="flex-1 relative min-h-0"
             onclick={handleChatClick}
@@ -1457,6 +1478,7 @@
           <QuoteSelectionPopover
             on_quote={(text) => chatInputRef?.addQuote?.(text)}
           />
+          <SubagentPeek />
         </div>
         {#if railVisible()}
           <SessionRail />

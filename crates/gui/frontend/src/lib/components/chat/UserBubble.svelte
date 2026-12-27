@@ -69,7 +69,7 @@
           onclick={() => (expanded = !expanded)}
           aria-expanded={expanded}
         >
-          {expanded ? "Collapse" : "Show full message"}
+          {expanded ? "Show less" : "Show full message"}
         </button>
       {/if}
     {/if}

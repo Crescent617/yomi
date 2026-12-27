@@ -10,6 +10,7 @@ import type {
 import { describe, expect, test } from "vitest";
 import {
   buildDisplayItems,
+  dedupeErrors,
   DisplayItemProjection,
   keyDisplayItems,
   liveActivityIndex,
@@ -477,4 +478,36 @@ test("interrupted message flushes group and renders standalone like user", () =>
   const last = items[items.length - 1];
   expect(last.type).toBe("message");
   if (last.type === "message") expect(last.message.id).toBe("i1");
+});
+
+describe("dedupeErrors", () => {
+  const error = (id: string, content: string, at: string): ErrorMessage => ({
+    id,
+    type: "error" as const,
+    content,
+    created_at: at,
+  });
+
+  test("identical contents collapse with count and last timestamp", () => {
+    const entries = dedupeErrors([
+      error("e1", "boom", "2026-12-27T10:00:00Z"),
+      error("e2", "boom", "2026-12-27T10:01:00Z"),
+      error("e3", "boom", "2026-12-27T10:02:00Z"),
+    ]);
+    expect(entries).toEqual([
+      { content: "boom", count: 3, at: "2026-12-27T10:02:00Z" },
+    ]);
+  });
+
+  test("distinct contents keep first-seen order", () => {
+    const entries = dedupeErrors([
+      error("e1", "a", "2026-12-27T10:00:00Z"),
+      error("e2", "b", "2026-12-27T10:01:00Z"),
+      error("e3", "a", "2026-12-27T10:02:00Z"),
+    ]);
+    expect(entries).toEqual([
+      { content: "a", count: 2, at: "2026-12-27T10:02:00Z" },
+      { content: "b", count: 1, at: "2026-12-27T10:01:00Z" },
+    ]);
+  });
 });

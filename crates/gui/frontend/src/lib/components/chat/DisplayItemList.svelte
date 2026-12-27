@@ -1,3 +1,8 @@
+<script lang="ts" module>
+  /** 超过该时长的消息常显轻量时间戳（1 小时），之内 hover 才显示。 */
+  const TIMESTAMP_AGED_MS = 60 * 60 * 1000;
+</script>
+
 <script lang="ts">
   import { textFromBlocks, hasText } from "../../session";
   import { parseAttachments } from "../../attachments";
@@ -48,10 +53,17 @@
   alignEnd: boolean,
 )}
   {#if createdAt && !isStreaming}
+    <!-- 默认隐藏，hover 消息才亮出；超过一小时的旧消息常显轻量时间
+         （回到老会话不用逐条 hover 才知道哪条是哪天）。aged 在渲染时
+         判定一次，跨阈值不追龄——下一次重渲染自然归位。 -->
+    {@const aged =
+      Date.now() - new Date(createdAt).getTime() > TIMESTAMP_AGED_MS}
     <!-- select-none: quote selections sweeping past the message body must
          not pick up the time text (quote popover gates on this container). -->
     <div
-      class="mt-1 flex select-none text-[10px] leading-none text-muted-foreground/60 transition-colors group-hover:text-foreground {alignEnd
+      class="mt-1 flex select-none text-[10px] leading-none text-muted-foreground/60 transition-opacity {aged
+        ? ''
+        : 'opacity-0 group-hover:opacity-100'} {alignEnd
         ? 'justify-end pr-1'
         : 'justify-start pl-1'}"
     >

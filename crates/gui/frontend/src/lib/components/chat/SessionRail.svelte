@@ -1,18 +1,16 @@
 <script lang="ts">
-  import { BookOpen, Bot, CheckCircle2, Circle, Loader2 } from "lucide-svelte";
+  import { BookOpen, CheckCircle2, Circle, Loader2 } from "lucide-svelte";
   import {
     getActiveSession,
     requestActivePanel,
     requestTaskFocus,
     runningSessions,
   } from "../../state.svelte";
-  import { activateSession } from "../../session";
-  import { clock } from "../../clock.svelte";
-  import { elapsedLabel } from "../layout/status-activity";
   import AttachmentChips from "./AttachmentChips.svelte";
   import ShellLine from "./ShellLine.svelte";
   import TaskLine from "../tasks/TaskLine.svelte";
-  import { runningSubagents, subagentDescription } from "./running-subagents";
+  import SubagentRow from "./SubagentRow.svelte";
+  import { partitionSubagents } from "./running-subagents";
   import { sessionPins } from "./session-pins.svelte";
   import { previewSkill } from "./skill-preview";
   import { sessionTasks } from "./session-tasks.svelte";
@@ -34,7 +32,15 @@
   const doneCount = $derived(
     todos.filter((item) => item.status === "completed").length,
   );
-  const subagents = $derived(runningSubagents(activeSession?.subagents ?? []));
+  // 展示序 = Running 组在前、Finished 按最近活动倒序（partition 内部已定序）。
+  const subagentParts = $derived(
+    partitionSubagents(activeSession?.subagents ?? []),
+  );
+  const subagents = $derived([
+    ...subagentParts.running,
+    ...subagentParts.finished,
+  ]);
+  const runningSubagentCount = $derived(subagentParts.running.length);
   const shells = $derived(
     runningSessions.find((s) => s.id === activeSession?.id)
       ?.background_shells ?? [],
@@ -47,9 +53,11 @@
   const TASK_LIMIT = 5;
   const TODO_LIMIT = 6;
   const SKILL_LIMIT = 4;
+  const AGENT_LIMIT = 6;
 
   let allTodos = $state(false);
   let allSkills = $state(false);
+  let allSubagents = $state(false);
 
   const shownTasks = $derived(tasks.slice(0, TASK_LIMIT));
   const shownTodos = $derived(
@@ -57,6 +65,9 @@
   );
   const shownSkills = $derived(
     skills.slice(0, allSkills ? skills.length : SKILL_LIMIT),
+  );
+  const shownSubagents = $derived(
+    subagents.slice(0, allSubagents ? subagents.length : AGENT_LIMIT),
   );
 
   const empty = $derived(
@@ -171,32 +182,37 @@
           </section>
         {/if}
 
-        {#if subagents.length > 0 || shells.length > 0}
+        {#if subagents.length > 0}
+          <section class="border-t border-border/60 pt-2.5" aria-label="Agents">
+            {@render sectionHeader(
+              "Agents",
+              runningSubagentCount > 0
+                ? `${runningSubagentCount} running`
+                : `${subagents.length}`,
+            )}
+            <div class="flex flex-col gap-0.5">
+              {#each shownSubagents as sub (sub.id)}
+                <SubagentRow subagent={sub} dense />
+              {/each}
+              {#if subagents.length > AGENT_LIMIT}
+                {@render moreButton(
+                  allSubagents
+                    ? "Show less"
+                    : `Show ${subagents.length - AGENT_LIMIT} more`,
+                  () => (allSubagents = !allSubagents),
+                )}
+              {/if}
+            </div>
+          </section>
+        {/if}
+
+        {#if shells.length > 0}
           <section
             class="border-t border-border/60 pt-2.5"
             aria-label="Running"
           >
-            {@render sectionHeader(
-              "Running",
-              `${subagents.length + shells.length}`,
-            )}
+            {@render sectionHeader("Running", `${shells.length}`)}
             <div class="flex flex-col gap-0.5">
-              {#each subagents as sub (sub.id)}
-                <button
-                  type="button"
-                  class="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1 text-left text-[11px] transition-colors hover:bg-secondary/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                  onclick={() => void activateSession(sub.id)}
-                  title="Open this subagent's session"
-                >
-                  <Bot class="size-3 shrink-0 text-info" />
-                  <span class="min-w-0 flex-1 truncate"
-                    >{subagentDescription(sub)}</span
-                  >
-                  <span class="shrink-0 tabular-nums text-muted-foreground"
-                    >{elapsedLabel(sub.created_at, clock.now)}</span
-                  >
-                </button>
-              {/each}
               {#each shells as shell (shell.task_id)}
                 <ShellLine {shell} dense />
               {/each}

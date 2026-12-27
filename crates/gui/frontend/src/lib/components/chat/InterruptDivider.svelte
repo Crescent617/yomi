@@ -11,7 +11,7 @@
   <div
     class="flex items-center gap-3"
     role="separator"
-    aria-label="interrupted"
+    aria-label="Interrupted"
   >
     <div class="h-px flex-1 bg-subtle"></div>
     <span

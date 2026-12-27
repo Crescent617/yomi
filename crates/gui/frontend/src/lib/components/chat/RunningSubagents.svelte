@@ -1,47 +1,31 @@
 <script lang="ts">
-  import { ArrowRight, Bot } from "lucide-svelte";
+  /**
+   * Agents 气泡弹层：窄窗口无右栏时的 Agents 视图。与右栏共用 SubagentRow：
+   * Running 组在前，Finished 组按最近活动倒序在后；行点击开 QuickLook。
+   */
   import type { SubagentInfo } from "../../api";
-  import { activateSession } from "../../session";
-  import StatusDot from "../layout/StatusDot.svelte";
-  import {
-    formatSubagentPhase,
-    subagentDescription,
-  } from "./running-subagents";
+  import SubagentRow from "./SubagentRow.svelte";
+  import { partitionSubagents } from "./running-subagents";
 
   let { subagents }: { subagents: SubagentInfo[] } = $props();
+
+  const parts = $derived(partitionSubagents(subagents));
 </script>
 
 <div class="py-1">
-  {#each subagents as subagent (subagent.id)}
-    <button
-      type="button"
-      onclick={() => void activateSession(subagent.id)}
-      class="popover-list-item group flex w-full items-center gap-2.5 px-3 py-2 text-left"
-      aria-label={`Open ${subagentDescription(subagent)}`}
-    >
-      <span
-        class="flex size-6 shrink-0 items-center justify-center rounded-md bg-info/10 text-info"
-      >
-        <Bot class="size-3.5" />
-      </span>
-      <span class="min-w-0 flex-1">
-        <span class="block truncate text-sm font-medium text-foreground">
-          {subagentDescription(subagent)}
-        </span>
-        <span
-          class="flex items-center gap-1.5 text-[11px] capitalize text-muted-foreground"
-        >
-          <StatusDot phase={subagent.phase} />
-          {formatSubagentPhase(subagent.phase)}
-          {#if subagent.model_key}
-            <span aria-hidden="true">·</span>
-            <span class="truncate normal-case">{subagent.model_key}</span>
-          {/if}
-        </span>
-      </span>
-      <ArrowRight
-        class="size-3.5 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground"
-      />
-    </button>
+  {#if parts.running.length === 0 && parts.finished.length === 0}
+    <p class="px-3 py-2 text-[11px] text-muted-foreground">
+      No subagents on this session.
+    </p>
+  {/if}
+  {#each parts.running as subagent (subagent.id)}
+    <SubagentRow {subagent} />
   {/each}
+  {#if parts.finished.length > 0}
+    <div class="mx-3 my-1 border-t border-border/60"></div>
+    <p class="micro-label px-3 pb-0.5 pt-1 text-muted-foreground">Finished</p>
+    {#each parts.finished as subagent (subagent.id)}
+      <SubagentRow {subagent} />
+    {/each}
+  {/if}
 </div>

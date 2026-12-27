@@ -7,9 +7,11 @@
     extraMeta,
     formatElapsed,
     handleJumpToSession,
+    parsePostMessageArgs,
     postMessageSessionTarget,
     toolLabel,
   } from "./tool-utils";
+  import { agentLabel } from "../chat/agent-label";
   import ToolIcon from "./ToolIcon.svelte";
   import ToolBody from "./ToolBody.svelte";
 
@@ -28,6 +30,13 @@
   const meta = $derived(extraMeta(tool.tool_name, tool.arguments ?? ""));
   const postMessageTarget = $derived(
     postMessageSessionTarget(tool.tool_name, tool.arguments ?? "") ?? undefined,
+  );
+  const postMessageArgs = $derived(
+    postMessageTarget ? parsePostMessageArgs(tool.arguments ?? "") : null,
+  );
+  /** 收信 agent 的展示名：优先 alias，退回短 id。 */
+  const postMessageAlias = $derived(
+    postMessageTarget ? agentLabel(postMessageTarget) : "",
   );
   const sessionTarget = $derived(tool.subagent_session_id ?? postMessageTarget);
   const isSubagent = $derived(Boolean(tool.subagent_session_id));
@@ -97,7 +106,9 @@
         />
         <span class="shrink-0 text-xs font-medium text-foreground">{label}</span
         >
-        {#if target}
+        {#if postMessageTarget}
+          <span class="flex-1"></span>
+        {:else if target}
           <span
             class="min-w-0 flex-1 truncate text-[11px] text-muted-foreground {isSubagent
               ? ''
@@ -114,7 +125,7 @@
         {:else}
           <span class="flex-1"></span>
         {/if}
-        {#if meta}
+        {#if meta && !postMessageTarget}
           <span
             class="hidden shrink-0 text-[10px] text-muted-foreground sm:inline"
           >
@@ -133,7 +144,27 @@
         {/if}
       </button>
 
-      {#if sessionTarget}
+      {#if postMessageTarget}
+        <button
+          type="button"
+          onclick={() => handleJumpToSession(postMessageTarget)}
+          class="inline-flex h-6 shrink-0 items-center gap-1 rounded-full bg-info/10 px-1.5 text-[11px] font-medium text-info transition-colors hover:bg-info/20 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          title={`Open ${postMessageAlias}`}
+          aria-label={`Open ${postMessageAlias}`}
+        >
+          {postMessageAlias}
+        </button>
+        {#if postMessageArgs?.title}
+          <span
+            class="hidden min-w-0 max-w-40 shrink truncate text-[11px] text-muted-foreground sm:inline"
+            title={postMessageArgs.content}
+          >
+            {postMessageArgs.title}
+          </span>
+        {/if}
+      {/if}
+
+      {#if sessionTarget && !postMessageTarget}
         <button
           type="button"
           onclick={() => handleJumpToSession(sessionTarget!)}

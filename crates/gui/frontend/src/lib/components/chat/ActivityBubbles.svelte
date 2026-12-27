@@ -11,6 +11,7 @@
   } from "lucide-svelte";
   import { onMount } from "svelte";
   import { fly, scale } from "svelte/transition";
+  import { isActiveSessionPhase } from "../../session-phase";
   import {
     getActiveSession,
     requestActivePanel,
@@ -26,14 +27,24 @@
   import { sessionPins } from "./session-pins.svelte";
   import { previewSkill } from "./skill-preview";
   import {
-    runningSubagents,
+    partitionSubagents,
     runningSubagentsSummary,
   } from "./running-subagents";
 
   const activeSession = $derived(getActiveSession());
   const todoItems = $derived(activeSession?.todos ?? []);
-  const activeSubagents = $derived(
-    runningSubagents(activeSession?.subagents ?? []),
+  const subagentParts = $derived(
+    partitionSubagents(activeSession?.subagents ?? []),
+  );
+  const activeSubagents = $derived(subagentParts.running);
+  // 气泡门控：有在跑的必显；全部结束时父会话仍在跑也显——否则窄窗口
+  // 无右栏，Finished 组的 QuickLook 入口跟着气泡一起消失。
+  const parentActive = $derived(
+    activeSession ? isActiveSessionPhase(activeSession.phase) : false,
+  );
+  const showAgents = $derived(
+    activeSubagents.length > 0 ||
+      (subagentParts.finished.length > 0 && parentActive),
   );
   const activeShells = $derived(
     runningSessions.find((s) => s.id === activeSession?.id)
@@ -57,7 +68,6 @@
   // One bubble per concern, each visible only while it has something to say.
   const showTasks = $derived(sessionTasks.length > 0);
   const showTodos = $derived(totalCount > 0 && completedCount < totalCount);
-  const showAgents = $derived(activeSubagents.length > 0);
   const showShells = $derived(activeShells.length > 0);
   const showSkills = $derived(loadedSkillList.length > 0);
   const showAttachments = $derived(sessionAttachmentPaths.length > 0);
@@ -323,13 +333,15 @@
             class={panelClass}
             transition:scale={{ start: 0.9, duration: 130 }}
           >
-            <PopoverPanel title="Running agents">
+            <PopoverPanel title="Agents">
               {#snippet headerActions()}
                 <span class="text-[10px] tabular-nums text-muted-foreground">
-                  {activeSubagents.length}
+                  {subagentParts.running.length > 0
+                    ? `${subagentParts.running.length} running`
+                    : `${subagentParts.finished.length} finished`}
                 </span>
               {/snippet}
-              <RunningSubagents subagents={activeSubagents} />
+              <RunningSubagents subagents={activeSession?.subagents ?? []} />
             </PopoverPanel>
           </div>
         {/if}

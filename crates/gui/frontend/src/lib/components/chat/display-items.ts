@@ -12,6 +12,35 @@ export type DisplayItem =
 
 export type KeyedDisplayItem = DisplayItem & { key: string };
 
+/** 错误按内容去重的一条：内容、重复次数、最后一次出现的时间。 */
+export interface DedupedError {
+  content: string;
+  count: number;
+  at?: string;
+}
+
+/**
+ * 错误列表按内容去重（重试类错误常连出几条一模一样的）：内容相同的归
+ * 一条，次数记 count，时间取最后一次出现。保持首次出现顺序。
+ */
+export function dedupeErrors(messages: ErrorMessage[]): DedupedError[] {
+  const map = new Map<string, DedupedError>();
+  for (const message of messages) {
+    const existing = map.get(message.content);
+    if (existing) {
+      existing.count += 1;
+      existing.at = message.created_at;
+    } else {
+      map.set(message.content, {
+        content: message.content,
+        count: 1,
+        at: message.created_at,
+      });
+    }
+  }
+  return [...map.values()];
+}
+
 export interface DisplayItemSections {
   stableItems: DisplayItem[];
   dynamicItems: DisplayItem[];

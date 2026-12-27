@@ -295,6 +295,10 @@ export interface SubagentInfo {
   phase: string;
   created_at: string;
   model_key: string | null;
+  /** 最近活动时间（完成后即收尾时间）。 */
+  updated_at: string;
+  /** 会话累计消息数，作为活度读数。 */
+  message_count: number;
 }
 
 export async function listSubagents(
