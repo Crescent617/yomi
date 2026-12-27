@@ -14,6 +14,21 @@ const TOOL_CALL_SUMMARY_TOKEN_INTERVAL: usize = 4_096;
 /// Max chars kept for the head/tail argument snippets in the summary.
 const TOOL_CALL_SUMMARY_SNIPPET_CHARS: usize = 80;
 
+/// Hard cap on JSON keys in one streaming tool call's arguments, at any
+/// depth. Legitimate tool schemas have a handful; degenerate model output
+/// repeats `"keyN":false` thousands of times and would otherwise stream
+/// until `MaxTokens` — minutes of stall before the partial call is dropped.
+/// 500 keys of garbage is still only ~15KB (~4K tokens), so the abort lands
+/// within seconds.
+///
+/// Tradeoff: all built-in tools take flat args (a few string fields), but an
+/// MCP tool legitimately passing an array of objects can exceed the cap
+/// (e.g. 250 records x 2 fields). Such a call is aborted mid-stream and
+/// retried via auto-continue — wasted round-trips, never corruption; the
+/// `KEY_CAP_STREAK_LIMIT` guard caps the total damage. Raise the cap or
+/// exempt specific tools here if that ever becomes real.
+const TOOL_CALL_MAX_JSON_KEYS: usize = 500;
+
 /// Accumulator for one streaming tool call's argument deltas.
 #[derive(Debug)]
 struct ToolCallDeltaTracker {
@@ -27,6 +42,11 @@ struct ToolCallDeltaTracker {
     tail: String,
     /// Next estimated-token threshold that triggers a summary.
     next_threshold: usize,
+    /// Counts JSON keys in the streamed args; degenerate output trips the cap.
+    key_scanner: crate::utils::json_key_scanner::JsonKeyScanner,
+    /// Set once the JSON key cap is exceeded; the caller aborts the stream
+    /// instead of waiting for `MaxTokens`.
+    key_limit_hit: bool,
 }
 
 impl ToolCallDeltaTracker {
@@ -38,6 +58,8 @@ impl ToolCallDeltaTracker {
             head: String::new(),
             tail: String::new(),
             next_threshold: TOOL_CALL_SUMMARY_TOKEN_INTERVAL,
+            key_scanner: crate::utils::json_key_scanner::JsonKeyScanner::new(),
+            key_limit_hit: false,
         }
     }
 }
@@ -53,6 +75,9 @@ pub struct StreamCollectionResult {
     pub response_id: Option<String>,
     /// Finish/stop reason (normalized across providers)
     pub finish_reason: Option<FinishReason>,
+    /// Set when the stream was aborted early because a streaming tool call's
+    /// arguments exceeded the JSON key cap (degenerate output).
+    pub key_cap_aborted: bool,
 }
 
 impl StreamCollectionResult {
@@ -84,6 +109,8 @@ pub struct StreamCollectorState {
     /// Accumulator for the tool call currently streaming. Deltas for one
     /// call arrive contiguously, so a new tool call id replaces this state.
     tool_call_delta: Option<ToolCallDeltaTracker>,
+    /// Set by the key-cap abort path in `collect_stream_output`.
+    key_cap_aborted: bool,
 }
 
 impl StreamCollectorState {
@@ -139,6 +166,16 @@ impl StreamCollectorState {
         }
         tracker.bytes += delta.len();
 
+        // Degenerate output trips the key cap quickly; the caller aborts the
+        // stream instead of waiting for MaxTokens to truncate it.
+        if !tracker.key_limit_hit
+            && tracker
+                .key_scanner
+                .process(delta.as_bytes(), TOOL_CALL_MAX_JSON_KEYS)
+        {
+            tracker.key_limit_hit = true;
+        }
+
         // Grow the head snippet up to the cap (first deltas may be empty).
         let head_len = tracker.head.chars().count();
         if head_len < TOOL_CALL_SUMMARY_SNIPPET_CHARS {
@@ -178,6 +215,24 @@ impl StreamCollectorState {
         ))
     }
 
+    /// Whether the currently streaming tool call exceeded the JSON key cap
+    /// (degenerate argument output). The caller should abort the stream.
+    pub(crate) fn tool_call_key_limit_hit(&self) -> bool {
+        self.tool_call_delta
+            .as_ref()
+            .is_some_and(|tracker| tracker.key_limit_hit)
+    }
+
+    pub(crate) fn finish_reason(&self) -> Option<FinishReason> {
+        self.finish_reason
+    }
+
+    /// Mark the stream as aborted by the key-cap guard (degenerate tool
+    /// arguments); surfaced on the built result.
+    pub(crate) fn mark_key_cap_abort(&mut self) {
+        self.key_cap_aborted = true;
+    }
+
     pub(crate) fn handle_token_usage(&mut self, usage: crate::provider::TokenUsage) {
         self.token_usage = Some(usage);
     }
@@ -187,8 +242,15 @@ impl StreamCollectorState {
         response_id: Option<String>,
         finish_reason: Option<FinishReason>,
     ) {
-        self.response_id = response_id;
-        self.finish_reason = finish_reason;
+        // Merge, never clobber: providers emit meta once at the end with
+        // both fields, but an early abort (e.g. key-cap detection) sets only
+        // finish_reason and must not wipe a response id already received.
+        if response_id.is_some() {
+            self.response_id = response_id;
+        }
+        if finish_reason.is_some() {
+            self.finish_reason = finish_reason;
+        }
     }
 
     /// Build content blocks, tool calls, and token usage from collected state
@@ -223,6 +285,7 @@ impl StreamCollectorState {
             token_usage: self.token_usage,
             response_id: self.response_id,
             finish_reason: self.finish_reason,
+            key_cap_aborted: self.key_cap_aborted,
         }
     }
 }

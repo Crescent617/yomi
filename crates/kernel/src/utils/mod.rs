@@ -15,6 +15,7 @@ pub mod http;
 pub mod id;
 pub mod image;
 pub mod image_marker;
+pub mod json_key_scanner;
 pub(crate) mod keyed_pool;
 pub mod line_numbers;
 pub mod logging;

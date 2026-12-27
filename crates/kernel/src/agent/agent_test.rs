@@ -278,6 +278,89 @@ async fn repeated_token_usage_events_are_recorded_once() {
     assert_eq!(records[0].completion_tokens, 10);
 }
 
+/// Key-cap 退化熔断：abort 会计数，一次干净响应清零，连满
+/// `KEY_CAP_STREAK_LIMIT` 次报 `DegenerateOutput` 结束 turn。
+#[tokio::test]
+async fn key_cap_streak_fails_the_turn_after_limit() {
+    use crate::agent::{Agent, AgentError, AgentShared, AgentSpawnArgs};
+    use crate::provider::{ModelStream, ModelStreamItem};
+    use crate::types::{FinishReason, MessageId, SessionId};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    let shared = Arc::new(AgentShared::new(
+        Arc::new(BTreeMap::new()),
+        "test".to_string(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Vec::new(),
+        None,
+    ));
+
+    let working_dir = tempfile::tempdir().unwrap();
+    let args = AgentSpawnArgs {
+        defer_tools: Vec::new(),
+        base_prompt: "test".to_string(),
+        skills: Vec::new(),
+        history: Vec::new(),
+        session_id: SessionId::new().to_string(),
+        parent_session_id: None,
+        max_iterations: 1,
+        tool_loop_guard: crate::agent::LoopGuard::default(),
+        working_dir: working_dir.path().to_path_buf(),
+        cancel_token: None,
+        tool_flags: crate::tools::ToolFlags::new(false),
+        tool_blocklist: Vec::new(),
+        max_tool_output_length: 1024,
+        mailbox: Arc::new(crate::comms::Mailbox::new()),
+        input_bus: None,
+        ext_tools: Vec::new(),
+        project_instruction: None,
+    };
+    let mut agent = Agent::new(&shared, args).await;
+
+    // A stream whose tool call args exceed the key cap: collect flags the
+    // abort and pretends MaxTokens truncation.
+    let garbage = {
+        use std::fmt::Write as _;
+        let mut s = String::from("{\"path\":\"x\",");
+        for i in 0..600 {
+            let _ = write!(s, "\"replace_all{i}\":false,");
+        }
+        s
+    };
+    let items = vec![Ok(ModelStreamItem::ToolCallDelta {
+        id: "call_1".into(),
+        name: "edit".into(),
+        arguments_delta: garbage,
+    })];
+    let mut stream: ModelStream = Box::pin(futures::stream::iter(items));
+    let result = agent
+        .collect_stream_output(&mut stream, MessageId::new())
+        .await
+        .unwrap();
+    assert!(result.key_cap_aborted);
+    assert_eq!(result.finish_reason, Some(FinishReason::MaxTokens));
+
+    // Streak grows per abort; the limit-th abort errors out.
+    assert!(agent.record_key_cap_outcome(true).is_ok());
+    assert!(agent.record_key_cap_outcome(true).is_ok());
+    let err = agent.record_key_cap_outcome(true).unwrap_err();
+    assert!(
+        matches!(err, AgentError::DegenerateOutput { attempts: 3 }),
+        "expected DegenerateOutput after 3 aborts, got: {err}"
+    );
+
+    // A clean response resets the streak: two more aborts are tolerated.
+    agent.record_key_cap_outcome(false).unwrap();
+    assert!(agent.record_key_cap_outcome(true).is_ok());
+    assert!(agent.record_key_cap_outcome(true).is_ok());
+}
+
 /// `/clear` must not drop the system prompt: the conversation is wiped but
 /// the agent keeps the prompt assembled at spawn.
 #[tokio::test]

@@ -158,6 +158,69 @@ fn empty_first_delta_head_filled_by_later_deltas() {
 }
 
 #[test]
+fn degenerate_repeated_keys_trip_key_cap() {
+    let mut state = StreamCollectorState::default();
+    assert!(!state.tool_call_key_limit_hit());
+
+    // The scanner itself is covered by utils::json_key_scanner tests; this
+    // checks the wiring: key counting runs per streaming call and trips the
+    // limit flag the abort path polls. Production cap is 500; exceed it.
+    state.handle_tool_call_delta("call_1", "edit", "{\"path\":\"x\",");
+    for i in 0..600 {
+        let delta = format!("\"replace_all{i}\":false,");
+        state.handle_tool_call_delta("call_1", "edit", &delta);
+        if state.tool_call_key_limit_hit() {
+            return;
+        }
+    }
+    panic!("key cap was never tripped by 600 repeated keys");
+}
+
+#[test]
+fn write_with_json_content_in_string_value_stays_under_cap() {
+    let mut state = StreamCollectorState::default();
+    // Integration check for the write path: JSON-looking content inside the
+    // content string value must not count toward the cap.
+    let inner: String = (0..300).fold(String::new(), |mut acc, i| {
+        use std::fmt::Write as _;
+        let _ = write!(acc, "\\\"key{i}\\\":false,");
+        acc
+    });
+    let delta = format!("{{\"path\":\"x.json\",\"content\":\"{inner}\"}}");
+    for chunk in delta.as_bytes().chunks(4096) {
+        let chunk = String::from_utf8(chunk.to_vec()).unwrap();
+        state.handle_tool_call_delta("call_1", "write", &chunk);
+        assert!(!state.tool_call_key_limit_hit());
+    }
+}
+
+#[test]
+fn new_tool_call_id_resets_key_cap_state() {
+    let mut state = StreamCollectorState::default();
+    state.handle_tool_call_delta("call_1", "edit", "{\"path\":\"x\",");
+    for i in 0..600 {
+        let delta = format!("\"k{i}\":false,");
+        state.handle_tool_call_delta("call_1", "edit", &delta);
+    }
+    assert!(state.tool_call_key_limit_hit());
+    // A new tool call starts fresh; the stale hit must not leak into it.
+    state.handle_tool_call_delta("call_2", "edit", "{\"a\":1}");
+    assert!(!state.tool_call_key_limit_hit());
+}
+
+#[test]
+fn response_meta_merges_without_clobbering() {
+    let mut state = StreamCollectorState::default();
+    // Provider sends the id first (e.g. Anthropic message_start) ...
+    state.handle_response_meta(Some("msg_1".into()), None);
+    // ... then the key-cap abort sets only finish_reason: the id survives.
+    state.handle_response_meta(None, Some(FinishReason::MaxTokens));
+    let result = state.build_result();
+    assert_eq!(result.response_id.as_deref(), Some("msg_1"));
+    assert_eq!(result.finish_reason, Some(FinishReason::MaxTokens));
+}
+
+#[test]
 fn metadata_alone_is_not_persistable_payload() {
     // The 03:57 incident shape: model hiccups an empty completion — no
     // content, no tool calls, only usage + response id + a weird finish

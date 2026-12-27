@@ -778,6 +778,15 @@ pub enum AgentError {
     /// Agent was shut down by request
     #[error("Shutdown")]
     Shutdown,
+
+    /// The model produced degenerate tool arguments (e.g. thousands of
+    /// repeated JSON keys) several times in a row; the turn is stopped
+    /// instead of looping abort-and-continue forever.
+    #[error(
+        "Model produced degenerate tool arguments {attempts} times in a row; stopping the turn"
+    )]
+    DegenerateOutput { attempts: usize },
+
     /// Generic catch-all error
     #[error("{0}")]
     Other(String),
@@ -786,8 +795,8 @@ pub enum AgentError {
 impl AgentError {
     pub fn is_retryable(&self) -> bool {
         use AgentError::{
-            Cancelled, MaxIterationsExceeded, NoPermissionChecker, Other, PermissionCheckFailed,
-            Provider, Serialization, Shutdown, StreamTaskPanicked,
+            Cancelled, DegenerateOutput, MaxIterationsExceeded, NoPermissionChecker, Other,
+            PermissionCheckFailed, Provider, Serialization, Shutdown, StreamTaskPanicked,
         };
         match self {
             // Delegate to ProviderError's retry logic
@@ -799,6 +808,7 @@ impl AgentError {
             | NoPermissionChecker
             | Serialization(_)
             | Shutdown
+            | DegenerateOutput { .. }
             | Other(_) => false,
             // Stream task panics might be transient
             StreamTaskPanicked(_) => true,

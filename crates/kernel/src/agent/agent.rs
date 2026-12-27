@@ -154,6 +154,10 @@ pub struct Agent {
     current_model_config: Option<Arc<crate::provider::ModelConfig>>,
     /// Whether the current user-initiated run already used its truncation recovery.
     auto_continue_used: bool,
+    /// Consecutive responses aborted by the JSON key-cap guard. Reaching
+    /// the streak limit stops the turn with `AgentError::DegenerateOutput`
+    /// instead of looping abort-and-continue forever.
+    key_cap_streak: usize,
     /// 最近一次 `Stopped` 的原因：lifecycle 事件推迟到 turn 收尾后
     /// 才发（见 `complete_turn_if_needed`），期间原因存这里（消费时
     /// take）。所有原因记录必须经 `note_stopped` 收口。
@@ -294,6 +298,9 @@ impl Agent {
             current_provider: None,
             current_model_config: None,
             auto_continue_used: false,
+            /// 连续触发 JSON key cap 退化的次数：达上限即报
+            /// `DegenerateOutput` 结束 turn，防止 abort+continue 空转。
+            key_cap_streak: 0,
             last_stop_reason: None,
             turn_origin: None,
             turn_origin_tx,
@@ -1368,6 +1375,13 @@ impl Agent {
             .collect_stream_output(&mut stream, assistant_msg_id.clone())
             .await?;
 
+        // Track consecutive key-cap aborts (degenerate tool arguments). One
+        // clean response resets the streak; hitting the limit stops the turn
+        // with a visible error instead of looping abort-and-continue.
+        if let Err(e) = self.record_key_cap_outcome(result.key_cap_aborted) {
+            return Err(e);
+        }
+
         // MaxTokens can interrupt mid-tool-call: never execute partial calls or
         // persist tool_calls followed by "continue" without tool results. If no
         // text was produced either, drop the thinking-only remnant too so we do
@@ -1424,6 +1438,29 @@ impl Agent {
             .await
     }
 
+    /// Record the outcome of one collected response for the key-cap
+    /// (degenerate tool arguments) guard: increment the streak on abort,
+    /// reset it on a clean response, and give up once the streak reaches
+    /// the limit.
+    fn record_key_cap_outcome(&mut self, aborted: bool) -> Result<(), AgentError> {
+        if aborted {
+            self.key_cap_streak += 1;
+            if self.key_cap_streak >= KEY_CAP_STREAK_LIMIT {
+                tracing::error!(
+                    streak = self.key_cap_streak,
+                    "tool call arguments kept exceeding the JSON key cap; \
+                     giving up instead of retrying"
+                );
+                return Err(AgentError::DegenerateOutput {
+                    attempts: self.key_cap_streak,
+                });
+            }
+        } else {
+            self.key_cap_streak = 0;
+        }
+        Ok(())
+    }
+
     /// Collect all output from the stream until completion
     async fn collect_stream_output(
         &mut self,
@@ -1455,6 +1492,27 @@ impl Agent {
                                 state.handle_tool_call_delta(&id, &name, &arguments_delta)
                             {
                                 tracing::warn!("{}", summary);
+                            }
+                            if state.tool_call_key_limit_hit() {
+                                // Degenerate argument output (e.g. thousands
+                                // of repeated JSON keys). Aborting early and
+                                // pretending MaxTokens truncation reuses the
+                                // drop-partial-calls + auto-continue path
+                                // instead of streaming garbage for minutes.
+                                tracing::warn!(
+                                    tool = %name,
+                                    tool_id = %id,
+                                    "tool call arguments exceeded JSON key cap; \
+                                     aborting stream as degenerate output"
+                                );
+                                if state.finish_reason().is_none() {
+                                    state.handle_response_meta(
+                                        None,
+                                        Some(crate::types::FinishReason::MaxTokens),
+                                    );
+                                }
+                                state.mark_key_cap_abort();
+                                break;
                             }
                             self.emit(Event::Model(ModelEvent::ToolCallDelta {
                                 message_id: message_id.clone(),
@@ -2076,6 +2134,9 @@ const DEFAULT_STREAM_MAX_RETRIES: u32 = 20;
 /// an hours-long upstream outage fails the turn with a visible error
 /// instead of spinning silently.
 const DEFAULT_STREAM_RETRY_BUDGET_SECS: u64 = 30 * 60;
+/// Consecutive key-cap aborts (degenerate tool arguments) before the turn
+/// fails with `AgentError::DegenerateOutput` instead of retrying.
+const KEY_CAP_STREAK_LIMIT: usize = 3;
 /// Exponential backoff for retries without a server hint: 1s × 2^(n-1), capped.
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const RETRY_MAX_DELAY: Duration = Duration::from_mins(5);
