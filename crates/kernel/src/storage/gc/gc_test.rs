@@ -681,7 +681,7 @@ async fn test_gc_asset_dry_run_ignores_victim_references() {
 }
 
 #[tokio::test]
-async fn test_gc_asset_sweep_skips_all_on_malformed_live_history() {
+async fn test_gc_asset_sweep_tolerates_malformed_live_history() {
     let (_tmp, storage) = setup().await;
     let live_id = create_full_session(&storage, false).await;
     let message_path = storage
@@ -701,12 +701,52 @@ async fn test_gc_asset_sweep_skips_all_on_malformed_live_history() {
         .await
         .unwrap();
 
-    assert_eq!(report.assets_deleted, 0);
-    assert!(orphan.exists());
+    // One unparseable line must not abort the sweep: the unreferenced asset
+    // is still collected and the bad line is reported as a warning.
+    assert_eq!(report.assets_deleted, 1);
+    assert!(!orphan.exists());
     assert!(report
         .errors
         .iter()
-        .any(|error| error.contains("asset sweep skipped")));
+        .any(|error| error.contains("cannot parse") && error.contains("line 1")));
+}
+
+#[tokio::test]
+async fn test_gc_asset_sweep_salvages_joined_records() {
+    let (_tmp, storage) = setup().await;
+    let live_id = create_full_session(&storage, false).await;
+    let message_path = storage
+        .data_dir()
+        .join("sessions")
+        .join(format!("{}.jsonl", live_id.0));
+    // Interrupted write: two records joined on one line, the reference
+    // lives in the second record.
+    tokio::fs::write(
+        message_path,
+        b"{\"content\":\"a\"}{\"content\":\"asset://joined.png\"}\n",
+    )
+    .await
+    .unwrap();
+    let referenced = create_asset(&storage, "joined.png", true).await;
+    let orphan = create_asset(&storage, "orphan.png", true).await;
+
+    let report = storage
+        .gc()
+        .run(&GcOptions {
+            retention_days: 90,
+            dry_run: false,
+            ..GcOptions::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(report.assets_deleted, 1);
+    assert!(
+        referenced.exists(),
+        "reference in a salvaged record must protect the asset"
+    );
+    assert!(!orphan.exists());
+    assert!(report.errors.is_empty());
 }
 
 #[tokio::test]

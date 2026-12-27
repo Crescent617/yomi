@@ -490,13 +490,9 @@ impl GarbageCollector {
             .map(|id| self.sessions_dir().join(format!("{id}.jsonl")))
             .collect();
 
-        let referenced =
+        let (referenced, warnings) =
             match tokio::task::spawn_blocking(move || collect_asset_refs(&message_paths)).await {
-                Ok(Ok(referenced)) => referenced,
-                Ok(Err(e)) => {
-                    report.errors.push(format!("asset sweep skipped: {e}"));
-                    return;
-                }
+                Ok(result) => result,
                 Err(e) => {
                     report
                         .errors
@@ -504,6 +500,9 @@ impl GarbageCollector {
                     return;
                 }
             };
+        for warning in warnings {
+            report.errors.push(format!("asset sweep: {warning}"));
+        }
 
         let Ok(mut entries) = tokio::fs::read_dir(&assets_dir).await else {
             report.errors.push(format!(
@@ -619,40 +618,58 @@ impl GarbageCollector {
     }
 }
 
-fn collect_asset_refs(paths: &[PathBuf]) -> std::io::Result<HashSet<String>> {
+/// Scan message histories for `asset://` references. Never aborts the whole
+/// sweep over one bad file or line: unreadable files and unparseable lines
+/// produce warnings, references that can still be decoded are kept, and the
+/// sweep proceeds. Interrupted writes may join two records on one line
+/// (missing newline); such lines are salvaged by streaming every value they
+/// hold.
+fn collect_asset_refs(paths: &[PathBuf]) -> (HashSet<String>, Vec<String>) {
     let mut referenced = HashSet::new();
+    let mut warnings = Vec::new();
     for path in paths {
         let file = match std::fs::File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                return Err(std::io::Error::new(
-                    e.kind(),
-                    format!("cannot read {}: {e}", path.display()),
-                ));
+                warnings.push(format!("cannot read {}: {e}", path.display()));
+                continue;
             }
         };
         for (line_number, line) in BufReader::new(file).lines().enumerate() {
-            let line = line.map_err(|e| {
-                std::io::Error::new(e.kind(), format!("cannot read {}: {e}", path.display()))
-            })?;
+            let line = match line {
+                Ok(line) => line,
+                Err(e) => {
+                    warnings.push(format!("cannot read {}: {e}", path.display()));
+                    break;
+                }
+            };
             if line.trim().is_empty() {
                 continue;
             }
-            let value: serde_json::Value = serde_json::from_str(&line).map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "cannot parse {} line {}: {e}",
-                        path.display(),
-                        line_number + 1
-                    ),
-                )
-            })?;
-            collect_asset_refs_from_value(&value, &mut referenced);
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
+                collect_asset_refs_from_value(&value, &mut referenced);
+                continue;
+            }
+            // Not a single value: salvage every concatenated value the line
+            // still holds (interrupted write joining two records).
+            for value in serde_json::Deserializer::from_str(&line).into_iter::<serde_json::Value>()
+            {
+                match value {
+                    Ok(value) => collect_asset_refs_from_value(&value, &mut referenced),
+                    Err(e) => {
+                        warnings.push(format!(
+                            "cannot parse {} line {}: {e}",
+                            path.display(),
+                            line_number + 1
+                        ));
+                        break;
+                    }
+                }
+            }
         }
     }
-    Ok(referenced)
+    (referenced, warnings)
 }
 
 fn collect_asset_refs_from_value(value: &serde_json::Value, referenced: &mut HashSet<String>) {
