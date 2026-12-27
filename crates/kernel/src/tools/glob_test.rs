@@ -382,11 +382,19 @@ async fn test_glob_display_explicit_limit() {
         }
     };
 
-    // 展示路径显式 limit：生效且少于匹配数时带截断注记
+    // 展示路径显式 limit：生效且少于匹配数时带截断注记。
+    // 排序是 mtime 降序、同刻按路径升序（见 glob.rs），三个文件同刻创建的
+    // 情况下被截掉的是 f2；但 mtime 粒度内创建完成度不确定，断谁不稳定——
+    // 只断「列出 2 个 + 有截断注记」，不对具体文件名下注。
     let result = run(serde_json::json!({"limit": 2})).await;
     let text = result.text_content();
     assert!(text.contains("Results are truncated"), "{text}");
-    assert!(!text.contains("f2.rs"), "{text}");
+    assert!(text.contains("Found 2 files"), "{text}");
+    let listed = ["f0.rs", "f1.rs", "f2.rs"]
+        .iter()
+        .filter(|name| text.contains(**name))
+        .count();
+    assert_eq!(listed, 2, "{text}");
 
     // 展示路径 limit 恰好等于匹配数：不误报截断
     let result = run(serde_json::json!({"limit": 3})).await;
