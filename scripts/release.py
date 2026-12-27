@@ -214,8 +214,12 @@ def cmd_land(args):
 
     # 6. 落地核实：release body 与 CHANGELOG section 一致（不信通知层）。
     body = run(["gh", "release", "view", f"v{version}", "--json", "body", "--jq", ".body"]).stdout
-    section = run([str(ROOT / "scripts" / "extract-release-notes.sh"), f"v{version}"],
-                  check=False, env={"PATH": RICH_PATH}).stdout
+    notes = subprocess.run(
+        [str(ROOT / "scripts" / "extract-release-notes.sh"), f"v{version}", "/dev/stdout"],
+        cwd=ROOT, env={"PATH": RICH_PATH, **os.environ},
+        text=True, capture_output=True,
+    )
+    section = notes.stdout if notes.returncode == 0 else ""
     if section.strip() and section.strip() not in body:
         print("!! GitHub Release body 与 CHANGELOG section 不一致（release.yml 抽取失败？）",
               file=sys.stderr)
@@ -249,8 +253,12 @@ def cmd_land(args):
     if not link.is_symlink():
         link.unlink(missing_ok=True)
         run(["brew", "link", "--overwrite", "yomi"], capture=False)
-    ver = run(["yomi", "--version"]).stdout.strip()
-    print(f"yomi --version = {ver}")
+    # 版本核实必须用 homebrew 的 CLI：PATH 里 /Users/hrli/.yomi/bin 与
+    # GUI app 的 yomi shim 都排在前面，`yomi` 会解析到 app 内嵌二进制
+    # （版本跟 cask 走，不跟 formula 走），误报"升级失败"。
+    brew_yomi = "/opt/homebrew/bin/yomi"
+    ver = run([brew_yomi, "--version"]).stdout.strip()
+    print(f"brew yomi --version = {ver}")
     if version not in ver:
         sys.exit(f"CLI 版本不是 v{version}")
 
