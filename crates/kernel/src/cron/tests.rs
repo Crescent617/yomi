@@ -970,7 +970,7 @@ mod tree_kill {
     async fn precheck_timeout_kills_background_grandchild() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("orphan-alive");
-        let cmd = format!("(sleep 0.4; touch '{}') & exit 0", marker.display());
+        let cmd = format!("(sleep 0.8; touch '{}') & exit 0", marker.display());
 
         let outcome =
             run_precheck_with_timeout(&cmd, None, dir.path(), std::time::Duration::from_millis(50))
@@ -980,8 +980,10 @@ mod tree_kill {
             "短超时应走 Skip 分支: {outcome:?}"
         );
 
-        // bash 立即 exit 0；孙子进程 0.4s 后才 touch——组被强杀则 marker 永不出现。
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        // bash 立即 exit 0；孙子进程 0.8s 后才 touch——组被强杀则 marker
+        // 永不出现。边距给足（超时 drop 到杀组的窗口 800ms），防重载下
+        // 的假绿/假红。
+        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
         assert!(
             !marker.exists(),
             "grandchild survived the timeout as an orphan"
