@@ -1834,6 +1834,40 @@ async fn test_skip_duplicate_channel() {
 }
 
 #[test]
+fn test_parse_new_aliases() {
+    for input in ["/settings", "/set", "/config", "/conf", "/cfg"] {
+        assert!(
+            matches!(parse_channel_command(Some(input)), ChannelCommand::Settings),
+            "{input} 应解析为 Settings"
+        );
+    }
+    assert!(matches!(
+        parse_channel_command(Some("/sessions")),
+        ChannelCommand::Sessions(0)
+    ));
+    assert!(matches!(
+        parse_channel_command(Some("/ls")),
+        ChannelCommand::Sessions(0)
+    ));
+    assert!(matches!(
+        parse_channel_command(Some("/status")),
+        ChannelCommand::Status
+    ));
+    assert!(matches!(
+        parse_channel_command(Some("/st")),
+        ChannelCommand::Status
+    ));
+    assert!(matches!(
+        parse_channel_command(Some("/permits")),
+        ChannelCommand::Permits
+    ));
+    assert!(matches!(
+        parse_channel_command(Some("/perm")),
+        ChannelCommand::Permits
+    ));
+}
+
+#[test]
 fn test_parse_model_commands() {
     assert!(matches!(
         parse_channel_command(Some("/models")),

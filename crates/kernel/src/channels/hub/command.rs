@@ -86,13 +86,13 @@ pub(crate) const COMMANDS: &[(&str, &[&str])] = &[
     (CMD_WATCH, &[]),
     (CMD_MAILBOX, &["/mb"]),
     (CMD_SHELL, &["/shell"]),
-    (CMD_SETTINGS, &["/set"]),
+    (CMD_SETTINGS, &["/set", "/config", "/conf", "/cfg"]),
     (CMD_CRON, &[]),
     (CMD_BIND, &[]),
-    (CMD_SESSIONS, &[]),
-    (CMD_STATUS, &[]),
+    (CMD_SESSIONS, &["/ls"]),
+    (CMD_STATUS, &["/st"]),
     (CMD_USAGE, &["/u"]),
-    (CMD_PERMITS, &[]),
+    (CMD_PERMITS, &["/perm"]),
     (CMD_APPROVE, &[]),
     (CMD_DENY, &[]),
     (CMD_RESTART, &[]),
@@ -126,7 +126,7 @@ pub(crate) const HELP_TEXT: &str = "\
 `/mention` — show the @-requirement here; `/mention on|off|reset` (chat or thread scope, by location; mutations admin)
 `/threads` — show reply-in-thread mode; `/threads on|off|reset` (chat only — use at top level; mutations admin)
 `/watch` — show watch mode; `/watch on|off` observer mode: every message mirrored to one session that decides when to reply (admin; chat only)
-`/settings` (`/set`) — settings panel card: mention / reply-in-thread / model / context window / watch as dropdowns (admin)
+`/settings` (`/set` `/config` `/conf` `/cfg`) — settings panel card: mention / reply-in-thread / model / context window / watch as dropdowns (admin)
 `/subscribe [chat_id] [-r]` (`/sub`) — DM you when runs here complete; `-r` covers this chat's threads (Feishu)
 `/unsubscribe` (`/unsub`) — cancel the subscription here
 `/bind` — show this conversation's session id; `/bind <session_id>` to retarget it (admin)
@@ -135,10 +135,10 @@ pub(crate) const HELP_TEXT: &str = "\
 `/cron` — cron panel card: pause / resume / delete this session's scheduled jobs; `/cron --all` spans all chats (admin)
 
 **Stats & daemon**
-`/sessions` — recent 10 sessions of this channel with jump links; `/sessions <offset>` for the next page (admin)
-`/status` — daemon runtime: uptime, active runs, shells, subagents, cron jobs (admin)
+`/sessions` (`/ls`) — recent 10 sessions of this channel with jump links; `/sessions <offset>` for the next page (admin)
+`/status` (`/st`) — daemon runtime: uptime, active runs, shells, subagents, cron jobs (admin)
 `/usage` (`/u`) — token usage for the last N days; `/usage [days]` (default 7, max 90) (admin)
-`/permits` — list pending doc-permission requests
+`/permits` (`/perm`) — list pending doc-permission requests
 `/approve <id> [perm]` — approve a doc-permission request
 `/deny <id>` — deny a doc-permission request
 `/restart` — restart the daemon (admin)
@@ -159,7 +159,7 @@ pub(crate) const HELP_SHORT: &str = "\
 `/stop` (`/s`) — stop the current run
 `/steer <text>` · `/queue <text>` (`/q`) — inject now / queue for later
 `/btw <q>` — side question (no tools, never enters history)
-`/settings` (`/set`) — panel card: mention / reply-in-thread / model / context window / watch
+`/settings` (`/set` `/config` `/conf` `/cfg`) — panel card: mention / reply-in-thread / model / context window / watch
 `/watch` — observer mode for the whole chat (admin)
 `/subscribe` (`/sub`) — DM you when runs here complete
 
