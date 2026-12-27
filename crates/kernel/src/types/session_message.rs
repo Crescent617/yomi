@@ -86,6 +86,14 @@ impl SessionMessage {
         for msg in messages {
             match msg.role {
                 Role::User => {
+                    // env / skills 固定会话消息是内存件（spawn 时 upsert
+                    // 重插），不是对话内容；历史文件里已有的副本（旧版本
+                    // 漏持久化的）在这里挡掉，不进会话消息列表。
+                    if crate::prompt::is_session_env_message(&msg)
+                        || crate::prompt::is_session_skills_message(&msg)
+                    {
+                        continue;
+                    }
                     let user_msg = UserMsg {
                         id: msg.id,
                         content: msg.content,

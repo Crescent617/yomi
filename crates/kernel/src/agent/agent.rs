@@ -1856,9 +1856,17 @@ impl Agent {
             return false;
         }
 
+        // 两条固定会话消息（env、skills）是内存件（system 同理）：每轮
+        // spawn 都经 upsert_session_messages 重插，持久化它们会让
+        // list_messages 把环境块/skills 索引当用户消息漏给展示层
+        // （compaction 后首次露出的即此因）。
         let replacement = new_messages
             .iter()
-            .filter(|message| message.role != Role::System)
+            .filter(|message| {
+                message.role != Role::System
+                    && !crate::prompt::is_session_env_message(message)
+                    && !crate::prompt::is_session_skills_message(message)
+            })
             .cloned()
             .collect();
         *self.message_buffer.messages_mut() = new_messages;

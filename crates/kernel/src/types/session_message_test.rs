@@ -23,6 +23,27 @@ fn from_storage_keeps_unmarked_user_message_as_user() {
 }
 
 #[test]
+fn from_storage_filters_session_fixture_messages() {
+    // env / skills 固定会话消息是内存件：旧版本 compaction 曾把它们
+    // 持久化进历史文件，这里要保证已有副本不漏进会话消息列表。
+    let env = Message::user(format!(
+        "{}\n# Environment",
+        crate::prompt::SESSION_ENV_MARKER
+    ));
+    let skills = Message::user(format!(
+        "{}\n# Skills",
+        crate::prompt::SESSION_SKILLS_MARKER
+    ));
+    let real = Message::user("hello");
+
+    let messages = SessionMessage::from_storage(vec![env, skills, real]);
+
+    assert!(
+        matches!(messages.as_slice(), [SessionMessage::User(msg)] if msg.text_content() == "hello")
+    );
+}
+
+#[test]
 fn steer_serializes_with_snake_case_kind() {
     let message = Message::user("redirect");
     let steer = SessionMessage::Steer(UserMsg {
