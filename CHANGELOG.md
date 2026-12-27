@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.45] - 2026-12-27
+
+### Fixed
+
+- `yomi gc` 清扫资产时，个别会话历史文件里损坏的行不再导致整轮清扫被跳过：坏行、坏文件只告警并跳过，资产回收照常进行；因中断写入而拼接在一行的记录会被拆开，其中仍在引用的资产仍受保护。
+
 ## [0.13.44] - 2026-12-27
 
 ### Added
