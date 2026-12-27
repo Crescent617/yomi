@@ -882,9 +882,9 @@ impl Kernel {
         instruction: Option<String>,
     ) -> Result<Project> {
         let abs = tokio::fs::canonicalize(&dir).await.unwrap_or(dir);
-        let dir_str = abs
-            .to_str()
-            .ok_or_else(|| SessionError::Other("Invalid project directory path".to_string()))?;
+        let dir_str = abs.to_str().ok_or_else(|| SessionError::Other {
+            message: "Invalid project directory path".to_string(),
+        })?;
 
         // Check for existing project by directory
         if let Some(existing) = self.project_store.get_by_dir(dir_str).await? {
@@ -1091,7 +1091,10 @@ impl Kernel {
         key: &str,
     ) -> Result<Option<String>> {
         if !self.cfg().models.contains_key(key) {
-            return Err(SessionError::Other(format!("Model '{key}' not found in config")).into());
+            return Err(SessionError::Other {
+                message: format!("Model '{key}' not found in config"),
+            }
+            .into());
         }
         let default = key == self.cfg().agent.default_model;
         let store = self.session_store().await;
@@ -1178,9 +1181,10 @@ impl Kernel {
         tokens: Option<u32>,
     ) -> Result<()> {
         if tokens == Some(0) {
-            return Err(
-                SessionError::Other("context_window must be greater than 0".to_string()).into(),
-            );
+            return Err(SessionError::Other {
+                message: "context_window must be greater than 0".to_string(),
+            }
+            .into());
         }
         let rows_affected = match tokens {
             Some(t) => {
@@ -1211,12 +1215,16 @@ impl Kernel {
     #[tracing::instrument(skip(self, input))]
     pub async fn create_session(&self, input: CreateSessionInput) -> Result<SessionId> {
         let project = match &input.project_id {
-            Some(pid) => Some(
-                self.project_store
-                    .get(pid)
-                    .await?
-                    .ok_or_else(|| SessionError::Other(format!("Project {} not found", pid.0)))?,
-            ),
+            Some(pid) => {
+                Some(
+                    self.project_store
+                        .get(pid)
+                        .await?
+                        .ok_or_else(|| SessionError::Other {
+                            message: format!("Project {} not found", pid.0),
+                        })?,
+                )
+            }
             None => None,
         };
 
@@ -1616,9 +1624,9 @@ impl Kernel {
             TemplateScope::Global => Ok(crate::agent_tmpl::global_dir(&self.data_dir().await)),
             TemplateScope::Workspace => {
                 let cwd = self.session_asset_cwd(session_id).await?.ok_or_else(|| {
-                    SessionError::Other(
-                        "workspace template scope requires a session context".to_string(),
-                    )
+                    SessionError::Other {
+                        message: "workspace template scope requires a session context".to_string(),
+                    }
                 })?;
                 Ok(cwd.join(crate::agent_tmpl::WORKSPACE_DIR))
             }
@@ -2095,9 +2103,9 @@ impl Kernel {
         self.input_bus
             .publish(session_id.clone(), AgentInput::Clear)
             .map_err(|e| {
-                KernelError::Session(SessionError::Other(format!(
-                    "Failed to publish clear input: {e}"
-                )))
+                KernelError::Session(SessionError::Other {
+                    message: format!("Failed to publish clear input: {e}"),
+                })
             })
     }
 
@@ -2118,9 +2126,9 @@ impl Kernel {
                 },
             )
             .map_err(|error| {
-                KernelError::Session(SessionError::Other(format!(
-                    "Failed to publish permission response: {error}"
-                )))
+                KernelError::Session(SessionError::Other {
+                    message: format!("Failed to publish permission response: {error}"),
+                })
             })?;
         self.publish_request_resolved(session_id, req_id);
         Ok(())
@@ -2142,9 +2150,9 @@ impl Kernel {
                 },
             )
             .map_err(|error| {
-                KernelError::Session(SessionError::Other(format!(
-                    "Failed to publish ask_user response: {error}"
-                )))
+                KernelError::Session(SessionError::Other {
+                    message: format!("Failed to publish ask_user response: {error}"),
+                })
             })?;
         self.publish_request_resolved(session_id, req_id);
         Ok(())

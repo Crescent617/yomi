@@ -996,9 +996,14 @@ pub enum SessionError {
     /// Request was cancelled.
     #[error("Request cancelled")]
     Cancelled,
-    /// Catch-all for other session errors (migration fallback).
-    #[error("{0}")]
-    Other(String),
+    /// Fallback variant。必须是 struct 形（`{ message }`）：serde 的
+    /// internally-tagged（`tag = "kind"`）不支持 newtype 变体
+    /// `Other(String)`，`to_value` 会运行时失败——dispatcher 的
+    /// `rpc_body` 对 Session 错误 `.expect("SessionError serializes")`，
+    /// 任何 Other 错误一过 wire 就 panic、响应丢失，client 干等到
+    /// RPC 超时（2026-12-27 dispatcher_test 30s 实锤）。
+    #[error("{message}")]
+    Other { message: String },
     /// Wire protocol version mismatch between client and daemon.
     #[error("wire protocol mismatch between client and daemon: {reason}")]
     WireProtocolMismatch {
@@ -1113,7 +1118,9 @@ impl KernelError {
 
     /// Create a generic session error (fallback).
     pub fn session(msg: impl Into<String>) -> Self {
-        Self::Session(SessionError::Other(msg.into()))
+        Self::Session(SessionError::Other {
+            message: msg.into(),
+        })
     }
 
     /// Create a new task error

@@ -86,3 +86,18 @@ fn subagent_response_deserializes_without_new_fields() {
         chrono::DateTime::<chrono::Utc>::default()
     );
 }
+
+#[test]
+fn session_error_other_serializes_tagged() {
+    // 回归：Other 曾是无 tuple newtype 变体，serde internally-tagged
+    // 无法序列化，dispatcher `.expect("SessionError serializes")` 直接
+    // panic 丢响应（client 干等 RPC 超时）。struct 形变体必须能往返。
+    use crate::types::SessionError;
+    let err = SessionError::Other {
+        message: "workspace template scope requires a session context".to_string(),
+    };
+    let value = serde_json::to_value(&err).expect("SessionError::Other serializes");
+    assert_eq!(value["kind"], "other");
+    let back: SessionError = serde_json::from_value(value).unwrap();
+    assert_eq!(back, err);
+}

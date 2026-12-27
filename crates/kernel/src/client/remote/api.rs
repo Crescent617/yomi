@@ -137,9 +137,10 @@ impl KernelApi for RemoteKernel {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
                 Ok(_) => {
-                    return Err(SessionError::Other(
-                        "daemon restart timed out waiting for a replacement instance".to_string(),
-                    )
+                    return Err(SessionError::Other {
+                        message: "daemon restart timed out waiting for a replacement instance"
+                            .to_string(),
+                    }
                     .into());
                 }
                 Err(error) => return Err(error),

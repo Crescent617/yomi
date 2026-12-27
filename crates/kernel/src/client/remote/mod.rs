@@ -465,17 +465,19 @@ impl RemoteKernel {
                 // each failed handshake costs the daemon's serialized
                 // accept loop a throttling delay.
                 Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-                    return Err(
-                        SessionError::Other(format!("Failed to connect to daemon: {e}")).into(),
-                    );
+                    return Err(SessionError::Other {
+                        message: format!("Failed to connect to daemon: {e}"),
+                    }
+                    .into());
                 }
                 Err(_) if start.elapsed() < CONNECT_RETRY_TIMEOUT => {
                     tokio::time::sleep(CONNECT_RETRY_INTERVAL).await;
                 }
                 Err(e) => {
-                    return Err(
-                        SessionError::Other(format!("Failed to connect to daemon: {e}")).into(),
-                    );
+                    return Err(SessionError::Other {
+                        message: format!("Failed to connect to daemon: {e}"),
+                    }
+                    .into());
                 }
             }
         };
@@ -645,13 +647,15 @@ impl RemoteKernel {
                             return Err(KernelError::from(se));
                         }
                     }
-                    return Err(SessionError::Other(format!(
-                        "RPC session error [{}]: {}",
-                        e.code, e.message
-                    ))
+                    return Err(SessionError::Other {
+                        message: format!("RPC session error [{}]: {}", e.code, e.message),
+                    }
                     .into());
                 }
-                Err(SessionError::Other(format!("RPC error [{}]: {}", e.code, e.message)).into())
+                Err(SessionError::Other {
+                    message: format!("RPC error [{}]: {}", e.code, e.message),
+                }
+                .into())
             }
             Ok(Err(_)) => Err(SessionError::Cancelled.into()),
             Err(_) => {
