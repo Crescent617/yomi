@@ -24,6 +24,7 @@ jobs:
       - name: Rerun when a job was cancelled (infra flake, not a real build error)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
           set -euo pipefail
