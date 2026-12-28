@@ -13,6 +13,7 @@
   import MessageActions from "./MessageActions.svelte";
   import TextBlock from "./TextBlock.svelte";
   import AttachmentChips from "./AttachmentChips.svelte";
+  import { formatMessageTime } from "../../utils";
   import type { ActivityGroupOverride } from "./activity-expansion";
 
   let {
@@ -40,6 +41,24 @@
   );
 </script>
 
+{#snippet messageTimestamp(
+  createdAt: string | undefined,
+  isStreaming: boolean,
+  alignEnd: boolean,
+)}
+  {#if createdAt && !isStreaming}
+    <!-- 不占行：absolute 浮在消息底边，hover 才亮出，无布局位移。
+         select-none：扫选正文时不选中时间文本。 -->
+    <div
+      class="pointer-events-none absolute bottom-0 z-10 translate-y-1/2 select-none rounded-sm bg-background/95 px-1 py-px text-[10px] leading-none text-muted-foreground/60 opacity-0 shadow-sm transition-opacity group-hover:opacity-100 {alignEnd
+        ? 'right-2'
+        : 'left-2'}"
+    >
+      <time datetime={createdAt}>{formatMessageTime(createdAt)}</time>
+    </div>
+  {/if}
+{/snippet}
+
 {#each keyedItems as item, itemIndex (item.key)}
   {#if item.type === "error_group"}
     <div class="group relative">
@@ -49,7 +68,7 @@
     {@const msg = item.message}
     <div
       class="group group/ma relative"
-      class:my-2={msg.type === "user" || msg.type === "steer"}
+      class:my-1.5={msg.type === "user" || msg.type === "steer"}
       data-message-id={msg.id}
       data-user-query-id={msg.type === "user" ? msg.id : undefined}
     >
@@ -69,9 +88,16 @@
           {session_id}
         />
       {/if}
+      {#if msg.type === "user" || msg.type === "assistant"}
+        {@render messageTimestamp(
+          msg.created_at,
+          item.isStreaming,
+          msg.type === "user",
+        )}
+      {/if}
     </div>
   {:else}
-    <div class="group relative -mb-2 space-y-1">
+    <div class="group relative -mb-1 space-y-1">
       <ActivityGroup
         messages={item.messages}
         isActiveActivity={itemIndex === liveIndex}
@@ -98,6 +124,7 @@
               isStreaming={item.isStreaming}
             />
             <AttachmentChips paths={parsed.paths} {session_id} />
+            {@render messageTimestamp(m.created_at, item.isStreaming, false)}
           </div>
         {/if}
       {/each}

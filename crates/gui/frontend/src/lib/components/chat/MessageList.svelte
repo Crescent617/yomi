@@ -1120,7 +1120,7 @@
           {#if messagesLoading}
             <MessageListSkeleton />
           {:else}
-            <div class="flex flex-col gap-3">
+            <div class="flex flex-col gap-1.5">
               {#if guiPreferences.chat.paginateHistory && activeSession.history_cursor}
                 <button
                   type="button"

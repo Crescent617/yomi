@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- GUI 主窗口消息时间戳不再常显占行：默认无影无踪，hover 消息时在其底边浮出小标签显示时间（流式中不显示）。
+- GUI 主窗口消息行距收紧：模型输出（正文/工具活动组/steer 块）之间更紧凑，用户消息与 steer 的回合边界保留较大留白。
+
 ## [0.13.45] - 2026-12-27
 
 ### Fixed
