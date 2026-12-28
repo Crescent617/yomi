@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.46] - 2026-12-29
+
 ### Changed
 
 - GUI 主窗口消息时间戳不再常显占行：默认无影无踪，hover 消息时在其底边浮出小标签显示时间（流式中不显示）。
