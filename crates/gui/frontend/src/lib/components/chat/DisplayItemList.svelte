@@ -1,8 +1,3 @@
-<script lang="ts" module>
-  /** 超过该时长的消息常显轻量时间戳（1 小时），之内 hover 才显示。 */
-  const TIMESTAMP_AGED_MS = 60 * 60 * 1000;
-</script>
-
 <script lang="ts">
   import { textFromBlocks, hasText } from "../../session";
   import { parseAttachments } from "../../attachments";
@@ -18,8 +13,6 @@
   import MessageActions from "./MessageActions.svelte";
   import TextBlock from "./TextBlock.svelte";
   import AttachmentChips from "./AttachmentChips.svelte";
-  import { formatMessageTime } from "../../utils";
-
   import type { ActivityGroupOverride } from "./activity-expansion";
 
   let {
@@ -47,31 +40,6 @@
   );
 </script>
 
-{#snippet messageTimestamp(
-  createdAt: string | undefined,
-  isStreaming: boolean,
-  alignEnd: boolean,
-)}
-  {#if createdAt && !isStreaming}
-    <!-- 默认隐藏，hover 消息才亮出；超过一小时的旧消息常显轻量时间
-         （回到老会话不用逐条 hover 才知道哪条是哪天）。aged 在渲染时
-         判定一次，跨阈值不追龄——下一次重渲染自然归位。 -->
-    {@const aged =
-      Date.now() - new Date(createdAt).getTime() > TIMESTAMP_AGED_MS}
-    <!-- select-none: quote selections sweeping past the message body must
-         not pick up the time text (quote popover gates on this container). -->
-    <div
-      class="mt-1 flex select-none text-[10px] leading-none text-muted-foreground/60 transition-opacity {aged
-        ? ''
-        : 'opacity-0 group-hover:opacity-100'} {alignEnd
-        ? 'justify-end pr-1'
-        : 'justify-start pl-1'}"
-    >
-      <time datetime={createdAt}>{formatMessageTime(createdAt)}</time>
-    </div>
-  {/if}
-{/snippet}
-
 {#each keyedItems as item, itemIndex (item.key)}
   {#if item.type === "error_group"}
     <div class="group relative">
@@ -81,7 +49,7 @@
     {@const msg = item.message}
     <div
       class="group group/ma relative"
-      class:my-2={msg.type === "user"}
+      class:my-2={msg.type === "user" || msg.type === "steer"}
       data-message-id={msg.id}
       data-user-query-id={msg.type === "user" ? msg.id : undefined}
     >
@@ -100,13 +68,6 @@
           isStreaming={item.isStreaming}
           {session_id}
         />
-      {/if}
-      {#if msg.type === "user" || msg.type === "assistant"}
-        {@render messageTimestamp(
-          msg.created_at,
-          item.isStreaming,
-          msg.type === "user",
-        )}
       {/if}
     </div>
   {:else}
@@ -137,7 +98,6 @@
               isStreaming={item.isStreaming}
             />
             <AttachmentChips paths={parsed.paths} {session_id} />
-            {@render messageTimestamp(m.created_at, item.isStreaming, false)}
           </div>
         {/if}
       {/each}
