@@ -396,3 +396,31 @@ fn anchored_parse_never_mints_a_token_for_a_bracket_path() {
     assert_eq!(paths, vec!["out/⟦x⟧.png"]);
     assert_eq!(cleaned, "");
 }
+
+#[test]
+fn strip_midstream_boundaries() {
+    use super::strip_attachments_midstream as strip;
+    // 空串与无附件原样（trim 后）。
+    assert_eq!(strip(""), "");
+    assert_eq!(strip("plain text"), "plain text");
+    // 完整块剥除，前后文字保留。
+    assert_eq!(
+        strip("看图：<yomi_attachments>\n/tmp/x.png\n</yomi_attachments>完"),
+        "看图：完"
+    );
+    // 多块全剥。
+    assert_eq!(
+        strip("<yomi_attachments>\n/a.png\n</yomi_attachments>中<yomi_attachments>\n/b.png\n</yomi_attachments>"),
+        "中"
+    );
+    // 截断的半个开标签：从悬点开标签处切断。
+    assert_eq!(strip("前文 <yomi_attachments>\n/tmp/x.p"), "前文");
+    // 闭合标签完好但开标签被截掉：悬空闭合标签同样切掉。
+    assert_eq!(
+        strip("后文 /tmp/x.png\n</yomi_attachments>"),
+        "后文 /tmp/x.png"
+    );
+    // 围栏内的块按逐字内容保留（与 parse 契约一致，文档明示的取舍）。
+    let fenced = strip("```\n<yomi_attachments>\n/a.png\n</yomi_attachments>\n```");
+    assert!(fenced.contains("<yomi_attachments>"));
+}

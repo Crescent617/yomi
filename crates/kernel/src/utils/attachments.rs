@@ -151,6 +151,30 @@ pub fn strip_dangling_token(text: &mut String, suffix: &str) -> bool {
     true
 }
 
+/// Strip attachments from a mid-stream text (the live card's whisper):
+/// complete blocks and minted tokens go away entirely — images deliver
+/// at settle time — and a truncation-split dangling opener or token head
+/// is cut so no markup fragment reaches the card.
+///
+/// Accepted live-only trade-offs (settle-time parsing is authoritative):
+/// a fenced example ending in an unterminated opener loses its tail, and
+/// a block whose open/close tags straddle a fence stays literal — both
+/// are transient, sub-second render states on the status card.
+pub fn strip_attachments_midstream(text: &str) -> String {
+    let (parsed, _) = parse_attachments_anchored(text);
+    let mut out = strip_attachment_tokens(&parsed);
+    if let Some(pos) = out.rfind(OPEN_TAG) {
+        if !out[pos..].contains(CLOSE_TAG) {
+            out.truncate(pos);
+        }
+    } else if let Some(pos) = out.rfind(CLOSE_TAG) {
+        // 开标签已被截掉：悬空的闭合标签同样不上卡。
+        out.truncate(pos);
+    }
+    strip_dangling_token(&mut out, "");
+    out.trim().to_string()
+}
+
 /// Strip every `<yomi_attachments>…</yomi_attachments>` block standing
 /// outside a fenced code block, returning the cleaned text and the
 /// declared paths (trimmed, non-empty, in document order).

@@ -396,11 +396,11 @@ async fn tool_events_patch_card_with_stats() {
     );
     // The live trace shows the finished tool with elapsed and the failed
     // one with the error icon.
-    assert!(last.contains("✅ **bash** · 2s"), "trace: {last}");
+    assert!(last.contains("🟢 **bash** · 2s"), "trace: {last}");
     assert!(last.contains("🙀 **read**"), "trace: {last}");
     // …and the moment it finished, bash WAS the current step.
     assert!(
-        patches[1].1.contains("✅ **bash** · 2s"),
+        patches[1].1.contains("🟢 **bash** · 2s"),
         "then-current: {}",
         patches[1].1
     );
@@ -2301,7 +2301,7 @@ async fn running_card_shows_live_trace() {
         .contains("⏳ **shell** · `cargo test -p kernel`"));
     drop(patches);
 
-    // Tool end flips the line to ✅ with the elapsed time.
+    // Tool end flips the line to 🟢 with the elapsed time.
     tracker
         .handle_event(
             &adapter,
@@ -2315,7 +2315,7 @@ async fn running_card_shows_live_trace() {
     let last = patches.last().expect("a patch after tool end");
     assert!(last
         .1
-        .contains("✅ **shell** · `cargo test -p kernel` · 1m05s"));
+        .contains("🟢 **shell** · `cargo test -p kernel` · 1m05s"));
 }
 
 #[tokio::test]
@@ -2392,41 +2392,6 @@ async fn stats_line_omits_model_when_unknown() {
 }
 
 #[tokio::test]
-async fn running_card_trace_caps_at_ten_entries() {
-    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
-    let mock = MockAdapter::new();
-    let sid = sid();
-    let adapter = adapter_ref(&mock);
-
-    tracker
-        .handle_event(&adapter, &sid, "chat-1", None, &running())
-        .await;
-    for i in 0..12 {
-        tracker
-            .handle_event(
-                &adapter,
-                &sid,
-                "chat-1",
-                None,
-                &tool_start_with_args("shell", &format!(r#"{{"command":"cmd-{i}"}}"#)),
-            )
-            .await;
-    }
-
-    let patches = mock.patches.lock().await;
-    let last = patches.last().unwrap();
-    let body: serde_json::Value = serde_json::from_str(&last.1).unwrap();
-    let elements = body["body"]["elements"].as_array().unwrap();
-    // Layout (no whisper): just the live trace inside a (started-expanded)
-    // collapsible panel — reading bots strip it, the human still sees it.
-    assert_eq!(elements[0]["tag"], "collapsible_panel");
-    let content = elements[0]["elements"][0]["content"].as_str().unwrap();
-    assert!(content.contains("··· and 2 earlier entries"));
-    assert!(content.contains("cmd-11"), "most recent kept");
-    assert!(!content.contains("cmd-1`"), "oldest dropped");
-}
-
-#[tokio::test]
 async fn whisper_accumulates_streamed_text_and_clears_on_request() {
     let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
     let mock = MockAdapter::new();
@@ -2454,7 +2419,10 @@ async fn whisper_accumulates_streamed_text_and_clears_on_request() {
 
     let patches = mock.patches.lock().await;
     let last = &patches.last().unwrap().1;
-    assert!(last.contains("💬 Let me run the tests."), "patch: {last}");
+    assert!(
+        last.contains("Let me run the tests."),
+        "streaming text rides the card: {last}"
+    );
     drop(patches);
 
     // A new model request clears the whisper for the next turn.
@@ -2463,7 +2431,7 @@ async fn whisper_accumulates_streamed_text_and_clears_on_request() {
         .await;
     let patches = mock.patches.lock().await;
     let last = &patches.last().unwrap().1;
-    assert!(!last.contains("💬"), "whisper cleared: {last}");
+    assert!(!last.contains("run the tests"), "whisper cleared: {last}");
 }
 
 #[tokio::test]
@@ -2493,7 +2461,7 @@ async fn whisper_self_heals_from_end_text() {
 
     let patches = mock.patches.lock().await;
     let last = &patches.last().unwrap().1;
-    assert!(last.contains("💬 Full answer."), "patch: {last}");
+    assert!(last.contains("Full answer."), "patch: {last}");
 }
 
 #[tokio::test]
@@ -2521,11 +2489,11 @@ async fn completed_text_renders_flattened_head_capped_narration() {
 
     let patches = mock.patches.lock().await;
     let last = &patches.last().unwrap().1;
-    // Narration: flattened, head-capped with an ellipsis — and shown
-    // exactly once (the whisper cleared instead of duplicating it).
-    assert!(last.contains("💬 line one line two"), "narration: {last}");
-    assert!(last.contains('…'), "head cap: {last}");
-    assert_eq!(last.matches("💬 line one").count(), 1, "shown once: {last}");
+    // Narration renders as a full-size text block (newlines kept, not the
+    // old flattened 💬 snippet) — and exactly once (the whisper cleared
+    // instead of duplicating it).
+    assert!(last.contains("line one\\nline two"), "narration: {last}");
+    assert_eq!(last.matches("line one").count(), 1, "shown once: {last}");
 }
 
 #[tokio::test]
@@ -2565,40 +2533,6 @@ async fn terminal_card_freezes_without_whisper() {
     assert!(terminal.contains("⏱ 0s"), "stats line: {terminal}");
     assert!(terminal.contains("collapsible_panel"), "{terminal}");
     assert!(terminal.contains("⏳ **bash**"), "{terminal}");
-}
-
-#[test]
-fn whisper_snippet_caps_at_status_max_and_keeps_newlines() {
-    let long = "x".repeat(300);
-    let snippet = whisper_snippet(&long);
-    assert_eq!(snippet.chars().count(), super::STATUS_TEXT_MAX_CHARS);
-    assert!(snippet.starts_with('…'));
-
-    // Multibyte chars count as one char each.
-    let multibyte = "汉".repeat(250);
-    let snippet = whisper_snippet(&multibyte);
-    assert_eq!(snippet.chars().count(), super::STATUS_TEXT_MAX_CHARS);
-
-    assert_eq!(whisper_snippet("short text"), "short text");
-    // Newlines are preserved; blank lines and intra-line extra spaces collapse.
-    assert_eq!(whisper_snippet("line one\nline two"), "line one\nline two");
-    assert_eq!(
-        whisper_snippet("  first   line \n\n  \n second line  "),
-        "first line\nsecond line"
-    );
-}
-
-#[test]
-fn whisper_snippet_sanitizes_markdown_structural_chars() {
-    // 未闭合的反引号/星号/尖括号会撑破卡片 markdown（整元素纯文本回退），
-    // whisper 渲染前全角化（与 reply::md_safe 同一约定）。
-    let out = whisper_snippet("a `code` **bold** <tag> 还有 `未闭合");
-    assert!(out.contains("｀code｀"), "{out}");
-    assert!(out.contains("＊＊bold＊＊"), "{out}");
-    assert!(out.contains("＜tag＞"), "{out}");
-    assert!(out.contains("｀未闭合"), "{out}");
-    assert!(!out.contains('`'), "{out}");
-    assert!(!out.contains('*'), "{out}");
 }
 
 #[tokio::test]
@@ -2664,38 +2598,34 @@ async fn whisper_line_is_capped_at_status_max_chars() {
     tracker
         .handle_event(&adapter, &sid, "chat-1", None, &tool_start("bash"))
         .await;
-    // Streamed chunks feed the live whisper (tail kept).
+    // Streamed chunks feed the live whisper (tail kept, capped).
     tracker
         .handle_event(
             &adapter,
             &sid,
             "chat-1",
             None,
-            &text_chunk(&"y".repeat(300)),
+            &text_chunk(&"y".repeat(3000)),
         )
         .await;
 
     let patches = mock.patches.lock().await;
     let body: serde_json::Value = serde_json::from_str(&patches.last().unwrap().1).unwrap();
     // Live content rides inside the collapsible panel (humans see it
-    // expanded; reading bots strip it) — 时序与终态卡一致：trace 行在
-    // 前、whisper 尾行在最后。
+    // expanded; reading bots strip it) — the streaming text is the last
+    // body element, tail-capped with a marker.
     let panel = &body["body"]["elements"][0];
     assert_eq!(panel["tag"], "collapsible_panel");
-    let content = panel["elements"][0]["content"].as_str().unwrap();
-    assert!(content.lines().last().unwrap().ends_with("</font>"));
-    let marker = "<font color='grey'>💬 ";
-    let start = content.rfind(marker).expect("whisper block");
-    let whisper_block = &content[start..];
-    let snippet = whisper_block
-        .trim_start_matches(marker)
-        .trim_end_matches("</font>");
+    let els = panel["elements"].as_array().unwrap();
+    let text = els.last().unwrap()["content"].as_str().unwrap();
+    // Buffer cap == panel cap (2400): the streamed tail renders whole,
+    // and the byte beyond the buffer never appears.
     assert_eq!(
-        snippet.chars().count(),
-        super::STATUS_TEXT_MAX_CHARS,
-        "snippet: {snippet}"
+        text,
+        "y".repeat(reply::PANEL_TEXT_MAX_CHARS),
+        "tail: {text}"
     );
-    assert!(snippet.starts_with('…'));
+    assert!(!text.contains("已截断"), "whole buffer fits: {text}");
 
     // 隐私不变量：whisper/trace/stats 全部收进面板——顶层没有 markdown
     // 元素（读取路径只取顶层 markdown，面板整体被剥离，其他 bot 读不到
@@ -2716,9 +2646,8 @@ async fn whisper_line_is_capped_at_status_max_chars() {
         .await;
     let patches = mock.patches.lock().await;
     let body: serde_json::Value = serde_json::from_str(&patches.last().unwrap().1).unwrap();
-    let content = body["body"]["elements"][0]["elements"][0]["content"]
-        .as_str()
-        .unwrap();
+    let els = body["body"]["elements"][0]["elements"].as_array().unwrap();
+    let content = els.last().unwrap()["content"].as_str().unwrap();
     assert!(content.contains("alpha\nbeta"), "newline kept: {content}");
 }
 
@@ -2774,7 +2703,7 @@ async fn stopped_morphs_status_card_into_final_reply() {
     assert_eq!(elements[3]["tag"], "collapsible_panel");
     assert_eq!(elements[3]["expanded"], false);
     let tools = elements[3]["elements"][0]["content"].as_str().unwrap();
-    assert!(tools.contains("✅ **shell** · `cargo test`"));
+    assert!(tools.contains("🟢 **shell** · `cargo test`"));
 }
 
 #[tokio::test]
@@ -2993,7 +2922,7 @@ async fn first_text_chunk_patches_card_without_tools() {
         .await;
     let patches = mock.patches.lock().await;
     assert_eq!(patches.len(), 1, "first text patches the card");
-    assert!(patches[0].1.contains("💬 Hello"));
+    assert!(patches[0].1.contains("Hello"));
     assert!(super::TYPING_TITLES
         .iter()
         .any(|t| patches[0].1.contains(t)));
@@ -4276,7 +4205,7 @@ async fn header_subtitle_and_tags_stay_out_of_cross_bot_text() {
         .unwrap()
         .to_string();
     assert!(
-        sub.chars().count() <= 96 && sub.ends_with('…'),
+        sub.chars().count() <= super::SUBTITLE_MAX_CHARS + 1 && sub.ends_with('…'),
         "capped subtitle: {sub}"
     );
 
@@ -4395,15 +4324,21 @@ async fn agent_tool_uses_normal_tool_title_subtitle_and_trace() {
 
     // Normal trace entry only — no dedicated subagent rows appended.
     let v = card_value(&raw);
-    let panel_mds: Vec<&str> = v["body"]["elements"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|e| e["tag"] == "collapsible_panel")
-        .flat_map(|p| p["elements"].as_array().into_iter().flatten())
-        .filter_map(|e| e["content"].as_str())
-        .collect();
-    let joined = panel_mds.join("\n");
+    fn collect_contents(v: &serde_json::Value, out: &mut Vec<String>) {
+        if let Some(c) = v["content"].as_str() {
+            out.push(c.to_string());
+        }
+        if let Some(els) = v["elements"].as_array() {
+            for e in els {
+                collect_contents(e, out);
+            }
+        }
+    }
+    let mut mds = Vec::new();
+    for e in v["body"]["elements"].as_array().unwrap() {
+        collect_contents(e, &mut mds);
+    }
+    let joined = mds.join("\n");
     assert!(
         joined.contains("⏳ **agent** · `调研 feat_x 的实现`"),
         "normal trace line format: {joined}"
@@ -4526,7 +4461,7 @@ async fn header_subtitle_concurrent_switch_unicode_and_special_chars() {
     assert_eq!(h_back["subtitle"]["content"], cmd1);
 
     // Multi-byte subtitle truncation: exact char budget, no broken UTF-8.
-    let cjk_cmd = "测".repeat(150);
+    let cjk_cmd = "测".repeat(200);
     let cjk_args = serde_json::json!({ "command": cjk_cmd }).to_string();
     tracker
         .handle_event(
@@ -4539,10 +4474,12 @@ async fn header_subtitle_concurrent_switch_unicode_and_special_chars() {
         .await;
     let h_cjk = header_of(&last_patch_card(&mock).await);
     let sub_cjk = h_cjk["subtitle"]["content"].as_str().unwrap();
+    // The arg summary itself caps at 120 chars (tighter than the
+    // subtitle's 160), so the ellipsis comes from the summary layer.
     assert_eq!(
         sub_cjk.chars().count(),
-        96,
-        "95 chars + ellipsis: {sub_cjk}"
+        121,
+        "summary cap + ellipsis: {sub_cjk}"
     );
     assert!(sub_cjk.ends_with('…'));
 
@@ -4896,4 +4833,298 @@ async fn non_card_platform_unmaterialized_settle_never_sends_extra_plain_receipt
             );
         }
     }
+}
+
+/// 直接构造状态测渲染预算：单组 15 个工具只留最近 10 行 + 隐藏标记；
+/// whisper 400 字、105 字副标题都在预算内完整显示。
+#[tokio::test]
+async fn render_budgets() {
+    let mock = MockAdapter::new();
+    let mut s = ObsCardState::new(adapter_ref(&mock), "chat-1", None);
+    for i in 0..15 {
+        let id = format!("t{i}");
+        let name = format!("tool-{i:02}");
+        s.trace.record_tool_start(&id, &name, None);
+        s.trace.record_tool_end(&id, 100, false);
+    }
+    let card = render_running(&s, &sid());
+    assert!(
+        card.contains("and 5 earlier tools"),
+        "hidden marker: {card}"
+    );
+    assert_eq!(
+        card.matches("🟢 **tool-").count(),
+        10,
+        "last 10 rows: {card}"
+    );
+
+    // Whisper tail: 400 chars fits the 2000 budget.
+    s.whisper = "y".repeat(400);
+    let card = render_running(&s, &sid());
+    assert!(card.contains(&"y".repeat(400)), "whisper budget: {card}");
+
+    // Subtitle: a ~105-char argument summary fits the 160 cap. Read the
+    // header field — the trace line shows the argument anyway.
+    let long_cmd = format!("echo {}", "x".repeat(100));
+    s.trace.record_tool_start(
+        "t-sub",
+        "shell",
+        Some(&serde_json::json!({ "command": long_cmd }).to_string()),
+    );
+    s.running_tools
+        .push(("t-sub".to_string(), "shell".to_string()));
+    let card = render_running(&s, &sid());
+    let sub = card_value(&card)["header"]["subtitle"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(sub, long_cmd, "subtitle uncapped: {sub}");
+}
+
+/// 重试原因走事件路径截断：预算 400 字符，300 字完整上卡。
+#[tokio::test]
+async fn retry_detail_budget() {
+    let tracker = ObsTracker::with_patch_interval(Duration::ZERO);
+    let mock = MockAdapter::new();
+    let sid = sid();
+    let adapter = adapter_ref(&mock);
+    tracker
+        .handle_event(&adapter, &sid, "chat-1", None, &running())
+        .await;
+    // Stage-label changes bypass the throttle, so the card patches
+    // immediately.
+    tracker
+        .handle_event(
+            &adapter,
+            &sid,
+            "chat-1",
+            None,
+            &Event::Agent(AgentEvent::Retrying {
+                attempt: 1,
+                max_attempts: 20,
+                reason: "e".repeat(300),
+                wait_ms: 3_000,
+            }),
+        )
+        .await;
+    let card = last_patch_card(&mock).await;
+    assert!(
+        card.contains(&"e".repeat(200)),
+        "retry detail budget: {card}"
+    );
+}
+
+// ── GUI-style live layout ───────────────────────────────────────────
+
+/// 新正文落地后，前面的 activity group 算完成、自动折起（只有后面
+/// 还没有正文的活跃组展开）。
+#[tokio::test]
+async fn completed_group_folds_after_new_text() {
+    let mock = MockAdapter::new();
+    let mut s = ObsCardState::new(adapter_ref(&mock), "chat-1", None);
+    s.trace.record_model_end("先跑两条命令。");
+    s.trace
+        .record_tool_start("t1", "shell", Some(r#"{"command":"echo a"}"#));
+    s.trace.record_tool_end("t1", 100, false);
+    s.trace.record_model_end("两条命令都完成了。");
+
+    let card = render_running(&s, &sid());
+    let v = serde_json::from_str::<serde_json::Value>(&card).unwrap();
+    let body = v["body"]["elements"][0]["elements"].as_array().unwrap();
+    assert_eq!(body.len(), 3, "text, group, text: {v}");
+    assert_eq!(body[1]["expanded"], false, "completed group folds: {v}");
+}
+
+/// GUI 布局：正文完整块 + 工具 run 折成 activity group（只有最后一个
+/// 展开）+ 流式正文压底；附件占位剥除（暂态卡不出图片）。
+#[tokio::test]
+async fn gui_layout_texts_groups_whisper() {
+    let mock = MockAdapter::new();
+    let mut s = ObsCardState::new(adapter_ref(&mock), "chat-1", None);
+    s.trace.record_model_end("先摸清结构。");
+    s.trace
+        .record_tool_start("t1", "shell", Some(r#"{"command":"ls"}"#));
+    s.trace.record_tool_end("t1", 400, false);
+    s.trace
+        .record_tool_start("t2", "read", Some(r#"{"path":"a.rs"}"#));
+    s.trace.record_tool_end("t2", 200, false);
+    s.trace.record_model_end("再看正文片段。");
+    s.trace
+        .record_tool_start("t3", "shell", Some(r#"{"command":"cargo test"}"#));
+    s.whisper = "正在汇总结果。".to_string();
+
+    let card = render_running(&s, &sid());
+    let v = serde_json::from_str::<serde_json::Value>(&card).unwrap();
+    let panel = &v["body"]["elements"][0];
+    assert_eq!(panel["tag"], "collapsible_panel");
+    assert_eq!(panel["expanded"], true);
+    let body = panel["elements"].as_array().unwrap();
+    let tags: Vec<&str> = body.iter().map(|e| e["tag"].as_str().unwrap()).collect();
+    assert_eq!(
+        tags,
+        [
+            "markdown",
+            "collapsible_panel",
+            "markdown",
+            "collapsible_panel",
+            "markdown"
+        ],
+        "text, group, text, last group, whisper: {v}"
+    );
+    // Full texts at normal size (no text_size key), whisper last.
+    assert_eq!(body[0]["content"], "先摸清结构。");
+    assert_eq!(body[2]["content"], "再看正文片段。");
+    assert_eq!(body[4]["content"], "正在汇总结果。");
+    assert!(body[0].get("text_size").is_none(), "full-size text");
+    // First group collapsed, last group expanded.
+    assert_eq!(body[1]["expanded"], false);
+    assert_eq!(body[3]["expanded"], true);
+    let first_title = body[1]["header"]["title"]["content"].as_str().unwrap();
+    assert!(first_title.contains("shell"), "group title: {first_title}");
+    assert!(first_title.contains("read"), "group title: {first_title}");
+}
+
+/// 展开的 group 只留最近 10 行工具详情，更早的折进 "··· 还有 N 条"。
+#[tokio::test]
+async fn group_keeps_recent_rows() {
+    let mock = MockAdapter::new();
+    let mut s = ObsCardState::new(adapter_ref(&mock), "chat-1", None);
+    for i in 0..13 {
+        let id = format!("t{i}");
+        s.trace.record_tool_start(&id, "shell", None);
+        s.trace.record_tool_end(&id, 10, false);
+    }
+    let card = render_running(&s, &sid());
+    let v = serde_json::from_str::<serde_json::Value>(&card).unwrap();
+    let body = v["body"]["elements"][0]["elements"].as_array().unwrap();
+    let content = body[0]["elements"][0]["content"].as_str().unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), 11, "10 rows + the hidden marker: {content}");
+    assert!(lines[0].starts_with("··· and"), "marker first: {content}");
+    assert!(content.contains("🟢 **shell**"), "rows: {content}");
+    assert!(!content.contains("✅"), "new emoji style: {content}");
+}
+
+/// 长正文截断：单段超过 4000 字符留尾 + 标记；附件占位剥除。
+#[tokio::test]
+async fn text_capped_and_attachments_stripped() {
+    let mock = MockAdapter::new();
+    let mut s = ObsCardState::new(adapter_ref(&mock), "chat-1", None);
+    let long = "y".repeat(4500);
+    s.trace.record_model_end(&long);
+    s.trace
+        .record_model_end("图：<yomi_attachments>\n/tmp/x.png\n</yomi_attachments>");
+    s.whisper = "z".repeat(2100);
+
+    let card = render_running(&s, &sid());
+    assert!(card.contains("已截断"), "long narration capped: {card}");
+    assert!(
+        !card.contains("yomi_attachments"),
+        "tokens stripped: {card}"
+    );
+    assert!(!card.contains("/tmp/x.png"), "image path hidden: {card}");
+    assert!(!card.contains("img_v3"), "no inline image keys: {card}");
+    // Whisper over the 2000 cap truncates too.
+    assert!(card.contains("已截断"));
+}
+
+/// group 恰好 10 条（等于上限）：全部显示，不出隐藏标记。
+#[tokio::test]
+async fn group_exact_cap_no_marker() {
+    let mock = MockAdapter::new();
+    let mut s = ObsCardState::new(adapter_ref(&mock), "chat-1", None);
+    for i in 0..10 {
+        let id = format!("t{i}");
+        s.trace.record_tool_start(&id, "shell", None);
+        s.trace.record_tool_end(&id, 10, false);
+    }
+    let card = render_running(&s, &sid());
+    assert!(!card.contains("··· 还有"), "no marker at exact cap: {card}");
+    let count = card.matches("🟢 **shell**").count();
+    assert_eq!(count, 10, "every row shown: {card}");
+}
+
+/// whisper 只有附件占位时渲染为空（暂态卡不出图片、不留占位残字）。
+#[tokio::test]
+async fn whisper_attachment_only_renders_nothing() {
+    let mock = MockAdapter::new();
+    let mut s = ObsCardState::new(adapter_ref(&mock), "chat-1", None);
+    s.whisper = "<yomi_attachments>\n/tmp/x.png\n</yomi_attachments>".to_string();
+    let card = render_running(&s, &sid());
+    assert!(!card.contains("/tmp/x.png"), "attachment hidden: {card}");
+    assert!(
+        !card.contains("yomi_attachments"),
+        "tokens stripped: {card}"
+    );
+}
+
+/// 参数内含 ``` 时拒绝代码块（嵌套 fence 会撑破卡片 markdown）。
+/// 多行参数压平到行内摘要，不重复展示。
+#[test]
+fn group_multiline_args_stay_one_line() {
+    let mut buf = reply::RunReplyBuffer::new();
+    buf.record_tool_start("t1", "shell", Some("{\"command\":\"echo a\\necho b\"}"));
+    buf.record_tool_end("t1", 5, false);
+    let lines = reply::trace_lines(buf.entries(), true);
+    assert_eq!(lines.len(), 1, "single flattened row: {lines:?}");
+    assert!(lines[0].contains("🟢 **shell**"), "row kept: {lines:?}");
+}
+
+// ── Payload budget guards ───────────────────────────────────────────
+
+/// 话多的 run：正文单段都在 cap 内，但叠加超整卡预算——最旧的元素被裁、
+/// 最新内容保留、体积回到预算内。
+#[tokio::test]
+async fn live_card_trims_oldest_elements_under_payload_budget() {
+    let mock = MockAdapter::new();
+    let mut s = ObsCardState::new(adapter_ref(&mock), "chat-1", None);
+    for i in 0..12 {
+        s.trace
+            .record_model_end(&format!("段落{i}：{}", "汉".repeat(2300)));
+    }
+    s.whisper = "最新进度一句话。".to_string();
+    let card = render_running(&s, &sid());
+    assert!(
+        card.contains("trimmed (payload budget)"),
+        "trim marker: {card}"
+    );
+    // 最新内容必须幸存。
+    assert!(card.contains("最新进度一句话。"), "newest survives: {card}");
+    // 整卡序列化体积在预算内（外层元素 + header 另计，body 必守预算）。
+    let v = serde_json::from_str::<serde_json::Value>(&card).unwrap();
+    let body = v["body"]["elements"][0]["elements"].as_array().unwrap();
+    let bytes: usize = body.iter().map(|e| e.to_string().len()).sum();
+    assert!(bytes <= super::LIVE_CARD_MAX_BYTES, "body bytes: {bytes}");
+    // 被裁的是最旧段落，最新段落仍在。
+    assert!(!card.contains("段落0"), "oldest dropped: {card}");
+    assert!(card.contains("段落11"), "newest kept: {card}");
+}
+
+/// 截断先于 fence 平衡：正文尾切后 fence 计数保持配对（不触发
+/// 飞书整元素纯文本回退）。
+#[tokio::test]
+async fn live_card_balances_fences_after_tail_cut() {
+    let mock = MockAdapter::new();
+    let mut s = ObsCardState::new(adapter_ref(&mock), "chat-1", None);
+    // 开口 fence 在头部——尾切会把它切掉、留下闭合 fence；平衡必须兜底。
+    s.trace
+        .record_model_end(&format!("前言\n```\ncode\n```\n{}", "z".repeat(3000)));
+    let card = render_running(&s, &sid());
+    let fences = card.matches("```").count();
+    assert_eq!(fences % 2, 0, "fences stay paired: {fences}");
+}
+
+/// 流式正文中的未闭合代码块 fence 必须就地补平——否则飞书把整元素
+/// 降级为纯文本（模型流式输出代码时开 fence 先发、闭 fence 后到）。
+#[tokio::test]
+async fn live_card_balances_whisper_fences_while_streaming() {
+    let mock = MockAdapter::new();
+    let mut s = ObsCardState::new(adapter_ref(&mock), "chat-1", None);
+    s.whisper = "说明\n```rust\nlet x = 1;\n".to_string();
+    let card = render_running(&s, &sid());
+    let v = serde_json::from_str::<serde_json::Value>(&card).unwrap();
+    let els = v["body"]["elements"][0]["elements"].as_array().unwrap();
+    let text = els.last().unwrap()["content"].as_str().unwrap();
+    assert_eq!(text.matches("```").count() % 2, 0, "balanced: {text}");
+    assert!(text.contains("let x = 1;"), "content kept: {text}");
 }

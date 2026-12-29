@@ -117,7 +117,7 @@ fn trace_markdown_sanitizes_structural_chars_in_dynamic_text() {
     );
     buf.record_tool_end("t1", 10, false);
 
-    let joined = buf.trace_preview_lines(10).join("\n");
+    let joined = trace_lines(buf.entries(), true).join("\n");
     // 渲染方加的结构标记保持原样
     assert!(joined.contains("<font color='grey'>💬 "), "{joined}");
     assert!(joined.contains("**shell**"), "{joined}");
@@ -166,8 +166,8 @@ fn attachments_block_never_renders_anywhere() {
     buf.record_model_end("generated the file");
     buf.record_model_end("mid-run note\n<yomi_attachments>\nout.pdf\n</yomi_attachments>");
     buf.record_model_end("here you go");
-    // The live card preview renders from the buffer.
-    let preview = buf.trace_preview_lines(10).join("\n");
+    // The live card trace renders from the buffer.
+    let preview = trace_lines(buf.entries(), true).join("\n");
     let reply = buf.into_reply();
 
     assert_eq!(reply.text(), Some("here you go"));
@@ -305,8 +305,8 @@ fn terminal_trace_panel_keeps_every_entry_and_empty_is_none() {
     assert_eq!(body[0]["content"], "Let me look at the code.");
     assert_eq!(body[2]["content"], "All tests pass.");
     let tools = body[1]["elements"][0]["content"].as_str().unwrap();
-    assert!(tools.contains("✅ **read**"), "{tools}");
-    assert!(tools.contains("✅ **shell**"), "{tools}");
+    assert!(tools.contains("🟢 **read**"), "{tools}");
+    assert!(tools.contains("🟢 **shell**"), "{tools}");
 }
 
 #[test]
@@ -366,8 +366,8 @@ fn render_card_structure() {
     let body = panel["elements"].as_array().unwrap();
     assert_eq!(body.len(), 1);
     let tools = body[0]["content"].as_str().unwrap();
-    assert!(tools.contains("✅ **read** · `crates/kernel/src/hub.rs` · 120ms"));
-    assert!(tools.contains("✅ **shell** · `cargo test -p kernel` · 1m05s"));
+    assert!(tools.contains("🟢 **read** · `crates/kernel/src/hub.rs` · 120ms"));
+    assert!(tools.contains("🟢 **shell** · `cargo test -p kernel` · 1m05s"));
 }
 
 #[test]
@@ -442,14 +442,14 @@ fn tools_only_run_keeps_single_collapsed_trace_panel() {
     let title = panel["header"]["title"]["content"].as_str().unwrap();
     assert!(title.starts_with("🐾"), "title: {title}");
     let body = panel["elements"][0]["content"].as_str().unwrap();
-    assert!(body.contains("✅ **read**"), "body: {body}");
+    assert!(body.contains("🟢 **read**"), "body: {body}");
 }
 
 #[test]
 fn trace_panel_element_expanded_starts_open() {
     // The live mid-run card keeps the trace visible to the human (expanded),
     // while reading bots strip the panel regardless of `expanded`.
-    let panel = super::trace_panel_element_expanded(&["l1".to_string()], "t");
+    let panel = super::trace_panel_element(&["l1".to_string()], "t", true);
     assert_eq!(panel["tag"], "collapsible_panel");
     assert_eq!(panel["expanded"], true);
     // The collapsed variant used on terminal/reply cards stays collapsed.
@@ -538,7 +538,7 @@ fn render_plain_appends_trace_without_markup() {
     // the chronological transcript: tools as plain lines.
     assert!(out.starts_with("Let me look at the code.\n\n---\n\nAll tests pass."));
     assert!(out.contains("🐾 0s · 💬 2"));
-    assert!(out.contains("✅ shell · cargo test -p kernel · 1m05s"));
+    assert!(out.contains("🟢 shell · cargo test -p kernel · 1m05s"));
     assert!(!out.contains("<font"), "no Feishu markup in plain fallback");
     assert!(!out.contains("**"), "no markdown bold in plain fallback");
     assert!(
@@ -599,7 +599,7 @@ fn render_plain_without_text_shows_trace_only() {
     let out = render_plain(&reply);
     assert!(!out.is_empty());
     assert!(out.starts_with("🐾 "));
-    assert!(out.contains("✅ read · /tmp/a.rs · 5ms"));
+    assert!(out.contains("🟢 read · /tmp/a.rs · 5ms"));
 }
 
 // ── Arg summaries (single-line, flattened + truncated) ──────────────
@@ -617,7 +617,7 @@ fn trace_arg_summary_flattens_multiline_args() {
     let reply = buf.into_reply();
     let card = render_card(&reply, None).unwrap();
     // Multi-line args flatten to one inline line; no continuation lines.
-    assert!(card.contains("✅ **shell** · `cargo build && cargo test && cargo clippy` · 5ms"));
+    assert!(card.contains("🟢 **shell** · `cargo build && cargo test && cargo clippy` · 5ms"));
     assert!(!card.contains('↳'));
 }
 
@@ -686,7 +686,7 @@ fn render_trace_long_args_stay_one_truncated_line() {
     let mut iter = body.lines();
     let header = iter.next().unwrap();
     assert!(
-        header.starts_with("✅ **shell** · `cargo test cargo test"),
+        header.starts_with("🟢 **shell** · `cargo test cargo test"),
         "header: {header}"
     );
     assert!(header.contains("…` · 100ms"), "truncated inline: {header}");
@@ -694,34 +694,10 @@ fn render_trace_long_args_stay_one_truncated_line() {
 }
 
 #[test]
-fn render_trace_multiline_args_flatten_to_one_line() {
-    let mut buf = RunReplyBuffer::new();
-    buf.record_tool_start(
-        "t1",
-        "shell",
-        Some(r#"{"command":"cargo build &&\n cargo test &&\n cargo clippy"}"#),
-    );
-    buf.record_tool_end("t1", 5, false);
-    buf.record_model_end("done");
-    let reply = buf.into_reply();
-    let card = render_card(&reply, None).unwrap();
-
-    let v: serde_json::Value = serde_json::from_str(&card).unwrap();
-    let body = v["body"]["elements"][1]["elements"][0]["content"]
-        .as_str()
-        .unwrap();
-    let lines: Vec<&str> = body.lines().collect();
-    assert_eq!(
-        lines.as_slice(),
-        ["✅ **shell** · `cargo build && cargo test && cargo clippy` · 5ms"]
-    );
-}
-
-#[test]
 fn render_trace_short_args_stay_inline() {
     let reply = buffer_with_run().into_reply();
     let card = render_card(&reply, None).unwrap();
-    assert!(card.contains("✅ **shell** · `cargo test -p kernel` · 1m05s"));
+    assert!(card.contains("🟢 **shell** · `cargo test -p kernel` · 1m05s"));
     assert!(!card.contains('↳'));
 }
 
@@ -733,7 +709,7 @@ fn render_plain_flattens_multiline_args() {
     buf.record_model_end("done");
     let reply = buf.into_reply();
     let out = render_plain(&reply);
-    assert!(out.contains("✅ shell · a b · 5ms"));
+    assert!(out.contains("🟢 shell · a b · 5ms"));
     assert!(!out.contains('↳'));
 }
 
@@ -785,7 +761,7 @@ fn cron_tool_summary_combines_action_target_schedule() {
     let summary_of = |args: &str| {
         let mut buf = RunReplyBuffer::new();
         buf.record_tool_start("t1", "cron", Some(args));
-        buf.trace_preview_lines(1).join("")
+        trace_lines(buf.entries(), true).join("")
     };
 
     let line = summary_of(
@@ -1618,4 +1594,21 @@ fn tool_arg_summary_uses_only_latest_open_entry() {
     // the older non-empty summary of the same id.
     buf.record_tool_start("t1", "shell", None);
     assert_eq!(buf.tool_arg_summary("t1"), None);
+}
+
+#[test]
+fn process_panel_trims_oldest_under_payload_budget() {
+    // 100 条目上限内、单段都在 cap 内，但叠加超面板预算：最旧元素裁掉。
+    let mut buf = RunReplyBuffer::new();
+    for i in 0..12 {
+        buf.record_model_end(&format!("段落{i}：{}", "汉".repeat(2300)));
+    }
+    let panel = buf.terminal_trace_panel().expect("panel");
+    let content = panel.to_string();
+    assert!(
+        content.contains("trimmed (payload budget)"),
+        "trim marker: {content}"
+    );
+    assert!(content.contains("段落11"), "newest kept: {content}");
+    assert!(!content.contains("段落0"), "oldest dropped: {content}");
 }

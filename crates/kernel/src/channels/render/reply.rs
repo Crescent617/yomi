@@ -20,7 +20,7 @@ use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use crate::channels::obs::{fmt_elapsed, fmt_tokens};
-use crate::utils::strs::truncate_by_chars;
+use crate::utils::strs::{tail_by_chars, truncate_by_chars};
 
 /// Reply text budget in bytes. Feishu card payloads cap around 30KB; the
 /// process panel's narrations are deliberately uncapped (product call),
@@ -36,6 +36,10 @@ const BUFFER_MAX_ENTRIES: usize = 100;
 /// exercised by the live card's trace preview (reply/receipt panels
 /// render narrations in full).
 const NARRATION_MAX_CHARS: usize = 120;
+/// Full-narration cap (terminal process panel and the live card's text
+/// blocks/streaming tail, all 2400): one knob, and the live-to-settled
+/// morph never grows a text. The whisper buffer matches it.
+pub(crate) const PANEL_TEXT_MAX_CHARS: usize = 2400;
 /// Tool argument summary truncation (single-line displays: inline trace
 /// entries). Long enough for typical shell commands and paths to stay
 /// recognizable; the card payload budget has ample headroom for it.
@@ -72,7 +76,7 @@ const FALLBACK_ARG_KEYS: &[&str] = &[
 
 /// One chronological trace entry: an intermediate assistant text or a tool call.
 #[derive(Debug)]
-enum TraceEntry {
+pub(crate) enum TraceEntry {
     /// One assistant text. Texts recorded during the run stay Narrations
     /// in the buffer (live preview, terminal receipt); at flush time
     /// [`RunReplyBuffer::into_reply`] promotes the last text — plus the
@@ -85,15 +89,15 @@ enum TraceEntry {
 }
 
 #[derive(Debug)]
-struct ToolTrace {
+pub(crate) struct ToolTrace {
     tool_id: String,
-    tool_name: String,
+    pub(crate) tool_name: String,
     /// One-line arg summary (whitespace flattened, capped), rendered
     /// inline after the tool name; empty when there is nothing to show.
     arg_summary: String,
     /// `None` while the tool is still running (e.g. at cancel time).
-    elapsed_ms: Option<u64>,
-    is_error: bool,
+    pub(crate) elapsed_ms: Option<u64>,
+    pub(crate) is_error: bool,
 }
 
 /// Per-session run buffer: chronological trace including the reply candidate.
@@ -335,18 +339,6 @@ impl RunReplyBuffer {
         }
     }
 
-    /// Render the most recent `max` trace entries as markdown lines — the
-    /// live status-card preview of the run trace.
-    pub(crate) fn trace_preview_lines(&self, max: usize) -> Vec<String> {
-        let capped = self.entries.len().saturating_sub(max);
-        let mut lines = trace_lines(&self.entries[capped..], true);
-        let dropped = self.dropped + capped;
-        if dropped > 0 {
-            lines.insert(0, dropped_marker(dropped));
-        }
-        lines
-    }
-
     /// The full trace (title + entries) as a terminal-receipt panel —
     /// used when the run's card freezes without a reply to morph into:
     /// with no reply message to carry it, this panel is the only place
@@ -381,6 +373,17 @@ impl RunReplyBuffer {
     /// in-progress response doesn't count until its `ModelEvent::End`).
     pub(crate) fn step_count(&self) -> usize {
         self.steps
+    }
+
+    /// Chronological trace entries (the verbose live card rebuilds its
+    /// text/activity-group layout from these on every render).
+    pub(crate) fn entries(&self) -> &[TraceEntry] {
+        &self.entries
+    }
+
+    /// Entries dropped at the buffer cap (rendered as a leading marker).
+    pub(crate) fn dropped_count(&self) -> usize {
+        self.dropped
     }
 }
 
@@ -779,12 +782,19 @@ fn trace_lines_with_marker(
     lines
 }
 
+/// Whole-panel byte budget: per-narration caps still let a 100-entry run
+/// outgrow the platform card limit — which fails the send and, on the
+/// live card, freezes it (every PATCH keeps failing). Oldest elements
+/// drop first; the newest narrative always survives.
+pub(crate) const PANEL_MAX_BYTES: usize = 24_000;
+
 /// Process panel (collapsed, like every panel on terminal cards — only
 /// the live card expands): the full chronological narrative one click
 /// away — each intermediate text as a full-size markdown element
-/// (mention rewrite + fence balancing applied, no truncation), each
-/// maximal run of consecutive tool calls folded into a nested collapsed
-/// panel. Panels are stripped on bot read paths regardless of
+/// (mention rewrite applied, tail-capped at [`PANEL_TEXT_MAX_CHARS`]
+/// then fence-balanced, on the 24KB [`PANEL_MAX_BYTES`] body budget),
+/// each maximal run of consecutive tool calls folded into a nested
+/// collapsed panel. Panels are stripped on bot read paths regardless of
 /// `expanded` — the narrative is human-only, like the live card's
 /// whisper.
 fn process_panel(
@@ -805,17 +815,25 @@ fn process_panel(
     while i < entries.len() {
         match &entries[i] {
             TraceEntry::Narration(text) => {
-                let text = crate::utils::attachments::strip_attachment_tokens(text);
                 // Token-only narrations (image-only mid-run texts) leave
                 // no element.
-                if text.is_empty() {
+                let Some(text) = narration_body(text) else {
                     i += 1;
                     continue;
-                }
-                let text = crate::channels::utils::rewrite_mentions(&text, &|id| {
-                    format!("<at id={id}></at>")
-                });
-                let text = balance_fences(&text);
+                };
+                // A chatty run's full narrations must not blow the card
+                // payload: tail-keep at the panel cap. Truncate BEFORE
+                // fence balancing — balancing first can strand a closing
+                // fence at the cut.
+                let text = if text.chars().count() > PANEL_TEXT_MAX_CHARS {
+                    format!(
+                        "……（已截断）\n{}",
+                        tail_by_chars(&text, PANEL_TEXT_MAX_CHARS)
+                    )
+                } else {
+                    text
+                };
+                let text = balance_fences(&text).into_owned();
                 super::details::push_markdown(&mut body, &text, details_index);
                 i += 1;
             }
@@ -829,6 +847,25 @@ fn process_panel(
                 body.push(trace_panel(&lines, &tool_run_title(tools), false));
             }
         }
+    }
+    // Global payload budget: drop oldest elements until the serialized
+    // panel body fits under the platform card limit.
+    let mut bytes: usize = body.iter().map(|e| e.to_string().len()).sum();
+    let mut trimmed = false;
+    while bytes > PANEL_MAX_BYTES && !body.is_empty() {
+        let removed = body.remove(0);
+        bytes = bytes.saturating_sub(removed.to_string().len());
+        trimmed = true;
+    }
+    if trimmed {
+        body.insert(
+            0,
+            json!({
+                "tag": "markdown",
+                "text_size": "notation",
+                "content": "··· earlier entries trimmed (payload budget)",
+            }),
+        );
     }
     json!({
         "tag": "collapsible_panel",
@@ -856,7 +893,7 @@ const TOOL_RUN_NAMES_MAX_CHARS: usize = 48;
 /// Title for one folded tool-run panel: consecutive same-name tools
 /// merged as `name×N` (`shell×2 · read`), plus the run's total elapsed.
 /// The names tell what happened without expanding the panel.
-fn tool_run_title(tools: &[TraceEntry]) -> String {
+pub(crate) fn tool_run_title(tools: &[TraceEntry]) -> String {
     let mut runs: Vec<(&str, usize)> = Vec::new();
     let mut elapsed = 0u64;
     for entry in tools {
@@ -888,12 +925,16 @@ fn tool_run_title(tools: &[TraceEntry]) -> String {
     title
 }
 
-/// Collapsible run-trace panel that starts **expanded** — used on the live
-/// mid-run card so the human still sees the trace streaming, while reading
-/// bots skip it (collapsible panels are stripped from card text on every
-/// yomi read path regardless of `expanded`).
-pub(crate) fn trace_panel_element_expanded(lines: &[String], title: &str) -> serde_json::Value {
-    trace_panel(lines, title, true)
+/// Collapsible panel with an explicit initial state — the live mid-run
+/// cards' trace panel starts expanded (reading bots strip the panel
+/// regardless of `expanded`); the verbose card's activity groups use the
+/// same element with per-group state.
+pub(crate) fn trace_panel_element(
+    lines: &[String],
+    title: &str,
+    expanded: bool,
+) -> serde_json::Value {
+    trace_panel(lines, title, expanded)
 }
 
 fn trace_panel(lines: &[String], title: &str, expanded: bool) -> serde_json::Value {
@@ -1017,7 +1058,7 @@ pub(crate) fn ctx_percent(total_tokens: u32, context_window: u32) -> u32 {
     (f64::from(total_tokens) * 100.0 / f64::from(context_window.max(1))).round() as u32
 }
 
-fn trace_lines(entries: &[TraceEntry], markdown: bool) -> Vec<String> {
+pub(crate) fn trace_lines(entries: &[TraceEntry], markdown: bool) -> Vec<String> {
     let mut lines = Vec::with_capacity(entries.len());
     for entry in entries {
         match entry {
@@ -1042,12 +1083,13 @@ fn trace_lines(entries: &[TraceEntry], markdown: bool) -> Vec<String> {
                 }
             }
             TraceEntry::Tool(tool) => {
+                // Status dot: ⏳ running, 🟢 done, 🙀 failed (GUI parity).
                 let icon = if tool.elapsed_ms.is_none() {
                     "⏳"
                 } else if tool.is_error {
                     "🙀"
                 } else {
-                    "✅"
+                    "🟢"
                 };
                 let mut line = if markdown {
                     format!("{icon} **{}**", tool.tool_name)
@@ -1070,6 +1112,21 @@ fn trace_lines(entries: &[TraceEntry], markdown: bool) -> Vec<String> {
         }
     }
     lines
+}
+
+/// Full markdown body for a narration text: attachment tokens stripped,
+/// mentions rewritten. `None` for token-only texts. Callers truncate
+/// FIRST and apply [`balance_fences`] on the final string — balancing
+/// before a tail-cut can strand a closing fence and demote the whole
+/// element to plain text.
+pub(crate) fn narration_body(text: &str) -> Option<String> {
+    let text = crate::utils::attachments::strip_attachment_tokens(text);
+    if text.is_empty() {
+        return None;
+    }
+    Some(crate::channels::utils::rewrite_mentions(&text, &|id| {
+        format!("<at id={id}></at>")
+    }))
 }
 
 /// Extract the display text for a tool call's args: the tool's primary

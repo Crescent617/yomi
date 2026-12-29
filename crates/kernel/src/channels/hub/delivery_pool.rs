@@ -585,6 +585,7 @@ async fn settle_deliver(
 
 /// 渠道实例的投递相关配置（命名字段——曾发生 (adapter, bool, bool, bool)
 /// 元组在两个站点顺序不一致导致旗标绑反的发版级 bug，改结构体消灭这一类）。
+#[allow(clippy::struct_excessive_bools)] // delivery flags are naturally bools
 struct ChannelFlags {
     adapter: Arc<dyn crate::channels::PlatformAdapter>,
     observability: bool,

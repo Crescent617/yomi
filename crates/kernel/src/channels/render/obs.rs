@@ -11,12 +11,17 @@
 //! the bottom).
 //! While running, the card header carries a short phase label (concurrent
 //! tool batches stay on a still-running tool until the batch drains; retry
-//! and error titles omit raw provider text) and the body shows the live run
-//! trace (most recent tool entries), any phase detail (retry reason, error
-//! or fallback pair), and a multi-line tail of the assistant's current text
-//! ("whisper") inside one expanded collapsible panel; a rotating placeholder
-//! fills the fresh card until the first tool, text, or phase detail arrives,
-//! and idle phase titles rotate for fun. Header `subtitle` (current tool
+//! and error titles omit raw provider text) and the body shows the run in a
+//! GUI-style layout (see [`render_running`]): assistant texts render in
+//! full, each maximal run of tool calls between texts folds into an
+//! activity group (nested panel — the active group stays expanded,
+//! completed groups fold once a new text lands, most-recent rows kept),
+//! the streaming text tail rides the bottom, and any phase detail (retry
+//! reason, error or fallback pair) sits on top; a rotating placeholder
+//! fills the fresh card until the first tool, text, or phase detail
+//! arrives. Everything rides inside one expanded collapsible panel so
+//! cross-bot readers skip the mid-run state.
+//! Idle phase titles rotate for fun. Header `subtitle` (current tool
 //! summary) and `text_tag_list` (context usage percent) are human-only:
 //! cross-bot text extraction reads only the title. The stats line rides
 //! the panel title and shows real usage once reported (providers only emit
@@ -67,6 +72,19 @@ use crate::channels::PlatformAdapter;
 /// Minimum interval between two in-place card updates (low-frequency updates).
 const PATCH_MIN_INTERVAL: Duration = Duration::from_secs(4);
 
+/// Live status-card layout budgets (GUI-style card): full texts
+/// (tail-capped), tool runs folded into activity groups, and the
+/// standard PATCH throttle. Settled cards render with their own budgets
+/// (process panel, narration cap shared via `reply::PANEL_TEXT_MAX_CHARS`).
+const GROUP_MAX_TOOLS: usize = 10;
+/// Tool rows carried inside COLLAPSED groups (invisible; payload cap only).
+const GROUP_COLLAPSED_MAX_TOOLS: usize = 8;
+/// Whole-card byte budget for the live body: per-element caps still let a
+/// chatty run outgrow the platform card limit — which fails every PATCH
+/// and freezes the card. Oldest elements drop first; the newest content
+/// always survives.
+const LIVE_CARD_MAX_BYTES: usize = 24_000;
+
 /// Consecutive card-update failures before heartbeats pause (until a
 /// real-event update succeeds): a card that keeps failing updates (deleted
 /// remotely, API down) must not be stormed every heartbeat.
@@ -86,21 +104,17 @@ const TERMINAL_PATCH_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(360),
     Duration::from_secs(720),
 ];
-/// Trace entries shown live on the status card (most recent kept).
-const STATUS_TRACE_MAX_ENTRIES: usize = 10;
 /// Error summary truncation on terminal cards.
 const ERROR_MAX_CHARS: usize = 200;
 /// Whisper buffer cap (tail kept); bounds memory for long streamed answers.
-const WHISPER_BUFFER_CHARS: usize = 256;
-/// Char cap (ellipsis included) for the whisper text on the status card body.
-const STATUS_TEXT_MAX_CHARS: usize = 200;
+const WHISPER_BUFFER_CHARS: usize = 2400;
 /// Budget (before the `…` suffix) for the phase detail line (retry reason /
 /// error / fallback pair) shown inside the collapsible panel — never in the
 /// header, which other bots read back via `extract_card_text`.
-const STATUS_DETAIL_MAX_CHARS: usize = 120;
+const STATUS_DETAIL_MAX_CHARS: usize = 400;
 /// Budget (before the `…` suffix) for the header `plain_text` subtitle
 /// showing the current tool's argument summary (human-only, one line).
-const SUBTITLE_MAX_CHARS: usize = 95;
+const SUBTITLE_MAX_CHARS: usize = 160;
 /// Fresh-card placeholder lines (no tools or text yet): a random -ing
 /// verb, plain text (the title already carries the fun/emoji).
 const IDLE_PLACEHOLDERS: &[&str] = &[
@@ -235,6 +249,7 @@ fn header_json(s: &ObsCardState) -> serde_json::Value {
 }
 
 /// Per-session live status card state.
+#[allow(clippy::struct_excessive_bools)] // card rendering toggles are naturally bools
 struct ObsCardState {
     status_msg_id: String,
     adapter: Arc<dyn PlatformAdapter>,
@@ -357,8 +372,9 @@ impl ObsCardState {
     /// Append a streamed text delta to the whisper (tail kept).
     fn push_whisper(&mut self, delta: &str) {
         self.whisper.push_str(delta);
-        if self.whisper.chars().count() > WHISPER_BUFFER_CHARS {
-            self.whisper = tail_by_chars(&self.whisper, WHISPER_BUFFER_CHARS);
+        let cap = WHISPER_BUFFER_CHARS;
+        if self.whisper.chars().count() > cap {
+            self.whisper = tail_by_chars(&self.whisper, cap);
         }
     }
 
@@ -696,8 +712,9 @@ impl ObsTracker {
                     Some(delay) => format!("{retry_of} {delay}"),
                     None => retry_of,
                 };
-                let detail = truncate_by_chars(reason, STATUS_DETAIL_MAX_CHARS, "…");
+                let reason = reason.clone();
                 self.update_running(session_id, |s| {
+                    let detail = truncate_by_chars(&reason, STATUS_DETAIL_MAX_CHARS, "…");
                     s.set_phase(Phase::Text(title), Some(detail));
                 })
                 .await;
@@ -712,8 +729,9 @@ impl ObsTracker {
                     // never PATCH an intermediate "⚠️ Error" stage.
                     return;
                 }
-                let detail = truncate_by_chars(error, STATUS_DETAIL_MAX_CHARS, "…");
+                let error = error.clone();
                 self.update_running(session_id, |s| {
+                    let detail = truncate_by_chars(&error, STATUS_DETAIL_MAX_CHARS, "…");
                     s.set_phase(Phase::Text("⚠️ Error".to_string()), Some(detail));
                 })
                 .await;
@@ -758,9 +776,9 @@ impl ObsTracker {
                 }
             }
             Event::Model(ModelEvent::Fallback { from, to, .. }) => {
-                let detail =
-                    truncate_by_chars(&format!("{from} → {to}"), STATUS_DETAIL_MAX_CHARS, "…");
+                let pair = format!("{from} → {to}");
                 self.update_running(session_id, |s| {
+                    let detail = truncate_by_chars(&pair, STATUS_DETAIL_MAX_CHARS, "…");
                     s.set_phase(Phase::Text("↪️ Fallback".to_string()), Some(detail));
                 })
                 .await;
@@ -1471,77 +1489,210 @@ async fn send_card_patch(adapter: &dyn PlatformAdapter, message_id: &str, card_j
     true
 }
 
-fn render_running(s: &ObsCardState, sid: &SessionId) -> String {
-    let trace = s.trace.trace_preview_lines(STATUS_TRACE_MAX_ENTRIES);
-    if trace.is_empty() && s.whisper.is_empty() && !s.seen_text && s.status_detail.is_none() {
-        // Brand-new card: a light random placeholder. Bare while the
-        // timer would be its only content; once any token data exists
-        // (live estimate or real usage) the stats line rides along.
-        let placeholder = format!(
-            "<font color='grey'>{}</font>",
-            random_title(IDLE_PLACEHOLDERS)
-        );
-        let body = if s.token_footer.is_some() || s.out_estimate() > 0 {
-            format!("{}\n{placeholder}", stats_line(s))
-        } else {
-            placeholder
-        };
-        return card_json_elements(
-            s,
-            &[
-                json!({ "tag": "markdown", "text_size": "notation", "content": body }),
-                stop_button_row(sid),
-            ],
-        );
-    }
-    let whisper_line = || {
-        (!s.whisper.is_empty()).then(|| {
-            format!(
-                "<font color='grey'>💬 {}</font>",
-                whisper_snippet(&s.whisper)
-            )
-        })
+/// The live card's stats title (elapsed + traffic + model + ctx).
+fn stats_title(s: &ObsCardState) -> String {
+    reply::render_trace_title(&reply::TraceTitle {
+        steps: s.trace.step_count(),
+        failed: s.trace.failed_count(),
+        elapsed: s.started_at.elapsed(),
+        model: s.model.as_deref(),
+        ctx_footer: s.token_footer.as_deref(),
+        usage_in: s.trace.usage().0,
+        usage_out: s.trace.usage().1,
+        out_estimate: s.out_estimate(),
+    })
+}
+
+/// Fresh-card placeholder elements: a light random line until the first
+/// tool, text, or phase detail arrives.
+fn placeholder_elements(s: &ObsCardState) -> Vec<serde_json::Value> {
+    let placeholder = format!(
+        "<font color='grey'>{}</font>",
+        random_title(IDLE_PLACEHOLDERS)
+    );
+    let body = if s.token_footer.is_some() || s.out_estimate() > 0 {
+        format!("{}\n{placeholder}", stats_line(s))
+    } else {
+        placeholder
     };
-    // Everything live rides inside one collapsible panel that starts
-    // expanded so the human watches it stream — **strictly chronological**:
-    // the trace first, the live whisper tail last（与终态卡同一时序：
-    // 最新内容在底部；早前 whisper 置顶会让最新文本跳到历史之上，
-    // 且 End 落地时文本还要从顶部跳回时序位置——hrli 2026-08-22 定
-    // 稿不特殊处理）。阶段详情行（retry 原因等，非时序条目）放在 trace
-    // 之后、whisper 之前，whisper 始终压底。Reading bots skip the whole
-    // panel (yomi strips collapsible panels from card text on every read
-    // path). The stats line rides the panel's title instead of a top element.
-    let mut panel_lines: Vec<String> = trace;
+    vec![json!({ "tag": "markdown", "text_size": "notation", "content": body })]
+}
+
+/// Live status card: GUI-style layout. Completed texts render full-size
+/// (capped, tail kept); each maximal run of consecutive tool calls folds
+/// into a nested activity-group panel titled by its tools + elapsed —
+/// the active group (no narration after it) stays expanded, completed
+/// groups fold, and the expanded group keeps the most recent
+/// [`GROUP_MAX_TOOLS`] rows; the streaming text tail rides at the
+/// bottom. No images ever — attachment tokens are stripped at render
+/// and inline images are settle-time only. Everything lives inside the
+/// outer collapsible panel so cross-bot readers skip the mid-run state.
+fn render_running(s: &ObsCardState, sid: &SessionId) -> String {
+    let entries = s.trace.entries();
+    if entries.is_empty() && s.whisper.is_empty() && !s.seen_text && s.status_detail.is_none() {
+        let mut elements = placeholder_elements(s);
+        elements.push(stop_button_row(sid));
+        return card_json_elements(s, &elements);
+    }
+    let mut body: Vec<serde_json::Value> = Vec::new();
+    if s.trace.dropped_count() > 0 {
+        body.push(json!({
+            "tag": "markdown",
+            "text_size": "notation",
+            "content": format!("··· and {} earlier entries", s.trace.dropped_count()),
+        }));
+    }
     if let Some(detail) = &s.status_detail {
-        panel_lines.push(format!(
-            "<font color='grey'>{}</font>",
-            reply::md_safe(&reply::flatten_ws(detail))
-        ));
+        body.push(json!({
+            "tag": "markdown",
+            "text_size": "notation",
+            "content": format!("<font color='grey'>{}</font>", reply::md_safe(&reply::flatten_ws(detail))),
+        }));
     }
-    if let Some(w) = whisper_line() {
-        panel_lines.push(w);
+    // Chronological segments: narration → text block, tool runs → group.
+    // Token-only narrations (image-only texts) leave no block and must
+    // not split the surrounding tool run into two groups.
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut i = 0;
+    while i < entries.len() {
+        match &entries[i] {
+            reply::TraceEntry::Narration(text) => {
+                if reply::narration_body(text).is_some() {
+                    segs.push(Seg::Text(i));
+                }
+                i += 1;
+            }
+            reply::TraceEntry::Tool(_) => {
+                let start = i;
+                while i < entries.len() && matches!(entries[i], reply::TraceEntry::Tool(_)) {
+                    i += 1;
+                }
+                segs.push(Seg::Tools(start, i));
+            }
+        }
     }
-    let mut elements = if panel_lines.is_empty() {
+    // The expanded group is the ACTIVE one: a tool run with no narration
+    // after it (still growing). Once a new text lands, every earlier
+    // group is complete and folds — GUI parity.
+    let last_seg_is_tools = matches!(segs.last(), Some(Seg::Tools(_, _)));
+    let last_tools_seg = segs.iter().rposition(|s| matches!(s, Seg::Tools(_, _)));
+    for (idx, seg) in segs.iter().enumerate() {
+        match *seg {
+            Seg::Text(idx) => {
+                let reply::TraceEntry::Narration(text) = &entries[idx] else {
+                    unreachable!("Seg::Text indexes a narration")
+                };
+                // Grouping already filtered token-only narrations.
+                let text = reply::narration_body(text).expect("checked at grouping");
+                let text = tail_capped(&text, reply::PANEL_TEXT_MAX_CHARS);
+                // Balance after the tail-cut: balancing first can strand a
+                // closing fence at the cut.
+                let text = reply::balance_fences(&text).into_owned();
+                body.push(json!({ "tag": "markdown", "content": text }));
+            }
+            Seg::Tools(start, end) => {
+                let expanded = last_seg_is_tools && last_tools_seg == Some(idx);
+                let cap = if expanded {
+                    GROUP_MAX_TOOLS
+                } else {
+                    GROUP_COLLAPSED_MAX_TOOLS
+                };
+                // Cap by tool count (a multi-line arg renders extra code
+                // block lines — the "and N more" marker counts tools).
+                let tool_total = end - start;
+                let (slice, hidden) = if tool_total > cap {
+                    (&entries[end - cap..end], tool_total - cap)
+                } else {
+                    (&entries[start..end], 0)
+                };
+                let mut lines = reply::trace_lines(slice, true);
+                if hidden > 0 {
+                    lines.insert(0, format!("··· and {hidden} earlier tools"));
+                }
+                body.push(reply::trace_panel_element(
+                    &lines,
+                    &reply::tool_run_title(&entries[start..end]),
+                    expanded,
+                ));
+            }
+        }
+    }
+    // Streaming text tail (bottom, full-size like the GUI's in-progress
+    // text). Balance fences: a code block streams its opening fence long
+    // before the closing one — an unbalanced element demotes to plain
+    // text on the platform.
+    if !s.whisper.is_empty() {
+        let text = crate::utils::attachments::strip_attachments_midstream(&s.whisper);
+        if !text.is_empty() {
+            let text = tail_capped(&text, reply::PANEL_TEXT_MAX_CHARS);
+            let text = reply::balance_fences(&text).into_owned();
+            if !text.trim().is_empty() {
+                body.push(json!({ "tag": "markdown", "content": text }));
+            }
+        }
+    }
+    // Whole-card payload budget: per-element caps still let a chatty run
+    // outgrow the platform limit — which fails every PATCH and freezes
+    // the card at a stale render. Drop the OLDEST elements (chronological
+    // priority: newest content always survives) until the serialized
+    // body fits.
+    let mut bytes: usize = body.iter().map(|e| e.to_string().len()).sum();
+    let mut trimmed = false;
+    while bytes > LIVE_CARD_MAX_BYTES && !body.is_empty() {
+        let removed = body.remove(0);
+        bytes = bytes.saturating_sub(removed.to_string().len());
+        trimmed = true;
+    }
+    if trimmed {
+        body.insert(
+            0,
+            json!({
+                "tag": "markdown",
+                "text_size": "notation",
+                "content": "··· earlier content trimmed (payload budget)",
+            }),
+        );
+    }
+    if body.is_empty() {
         // Retry edge: a new Request cleared the whisper before the first
         // tool or model End — bare stats until content flows again.
-        vec![json!({ "tag": "markdown", "text_size": "notation", "content": stats_line(s) })]
-    } else {
-        vec![reply::trace_panel_element_expanded(
-            &panel_lines,
-            &reply::render_trace_title(&reply::TraceTitle {
-                steps: s.trace.step_count(),
-                failed: s.trace.failed_count(),
-                elapsed: s.started_at.elapsed(),
-                model: s.model.as_deref(),
-                ctx_footer: s.token_footer.as_deref(),
-                usage_in: s.trace.usage().0,
-                usage_out: s.trace.usage().1,
-                out_estimate: s.out_estimate(),
-            }),
-        )]
-    };
-    elements.push(stop_button_row(sid));
-    card_json_elements(s, &elements)
+        let elements = vec![
+            json!({ "tag": "markdown", "text_size": "notation", "content": stats_line(s) }),
+            stop_button_row(sid),
+        ];
+        return card_json_elements(s, &elements);
+    }
+    // Outer panel wrapping the structured body, stats title on the header.
+    let panel = json!({
+        "tag": "collapsible_panel",
+        "expanded": true,
+        "header": {
+            "title": { "tag": "markdown", "text_size": "notation", "content": stats_title(s) },
+            "vertical_align": "center",
+            "padding": "4px 0px 4px 8px",
+        },
+        "vertical_spacing": "6px",
+        "padding": "0px 0px 0px 8px",
+        "elements": body,
+    });
+    card_json_elements(s, &[panel, stop_button_row(sid)])
+}
+
+/// A chronological segment of the run trace for the live layout.
+enum Seg {
+    /// Index of a `TraceEntry::Narration`.
+    Text(usize),
+    /// `[start, end)` range of consecutive `TraceEntry::Tool`s.
+    Tools(usize, usize),
+}
+
+/// Tail of `text` capped at `max_chars` (whole chars, newline-safe), with
+/// a leading truncation marker when capped.
+fn tail_capped(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    format!("……（已截断）\n{}", tail_by_chars(text, max_chars))
 }
 
 /// Bottom-right `Stop` button row on the live card: a small bordered
@@ -1593,26 +1744,6 @@ pub(crate) fn handle_stop_action(
         return;
     }
     kernel.cancel(&sid);
-}
-
-/// Multi-line whisper tail for the card body (≤ [`STATUS_TEXT_MAX_CHARS`]):
-/// line breaks kept, blank lines dropped, intra-line whitespace collapsed.
-fn whisper_snippet(whisper: &str) -> String {
-    // whisper 只用于 markdown 渲染（外层包 font 标签）：内容原文里的结构
-    // 字符先全角化，防止撑破卡片 markdown（详见 reply::md_safe）。
-    let safe = reply::md_safe(whisper);
-    let flat = safe
-        .lines()
-        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|line| !line.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n");
-    if flat.chars().count() > STATUS_TEXT_MAX_CHARS {
-        let tail = tail_by_chars(&flat, STATUS_TEXT_MAX_CHARS - 1);
-        format!("…{}", tail.trim_start_matches('\n'))
-    } else {
-        flat
-    }
 }
 
 fn settle_emoji_verb(settle: &Settle) -> (&'static str, String) {
@@ -1718,6 +1849,7 @@ fn stats_line(s: &ObsCardState) -> String {
 fn stats_parts(s: &ObsCardState) -> (String, String) {
     let (segs, tail) = reply::summary_segments(&reply::TraceTitle {
         steps: s.trace.step_count(),
+        failed: s.trace.failed_count(),
         elapsed: s.started_at.elapsed(),
         model: s.model.as_deref(),
         ctx_footer: s.token_footer.as_deref(),
