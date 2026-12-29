@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.47] - 2026-12-29
+
 ### Changed
 
 - GUI 工具卡展开 shell 命令时，命令以代码块原样呈现（不再显示转义后的 JSON 参数），并带独立复制按钮。
