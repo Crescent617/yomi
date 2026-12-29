@@ -4,6 +4,7 @@ import {
   extraMeta,
   humanizeToolName,
   parsePostMessageArgs,
+  parseShellArgs,
   postMessageSessionTarget,
   toolLabel,
 } from "./tool-utils";
@@ -154,6 +155,31 @@ describe("post_message tool rendering", () => {
 
   test("rejects incomplete arguments", () => {
     expect(parsePostMessageArgs('{"agent_id":"sub_123"}')).toBeNull();
+  });
+});
+
+describe("shell tool rendering", () => {
+  test("parses command with optional fields", () => {
+    expect(
+      parseShellArgs(
+        JSON.stringify({
+          command: "cargo test",
+          timeout: 120,
+          background: true,
+        }),
+      ),
+    ).toEqual({ command: "cargo test", timeout: 120, background: true });
+    expect(parseShellArgs(JSON.stringify({ command: "ls -la" }))).toEqual({
+      command: "ls -la",
+      timeout: undefined,
+      background: false,
+    });
+  });
+
+  test("rejects missing or malformed command", () => {
+    expect(parseShellArgs(JSON.stringify({ timeout: 60 }))).toBeNull();
+    expect(parseShellArgs("not json")).toBeNull();
+    expect(parseShellArgs("[]")).toBeNull();
   });
 });
 

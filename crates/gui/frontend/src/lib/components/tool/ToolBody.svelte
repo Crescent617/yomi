@@ -5,13 +5,21 @@
   import AssetImage from "../ui/AssetImage.svelte";
   import {
     diffLines,
+    normalizeToolName,
     parseEditArgs,
     parsePostMessageArgs,
+    parseShellArgs,
     parseWriteArgs,
   } from "./tool-utils";
 
   let { tool, embedded = false }: { tool: ToolCall; embedded?: boolean } =
     $props();
+
+  const shellArgs = $derived(
+    normalizeToolName(tool.tool_name) === "shell"
+      ? parseShellArgs(tool.arguments ?? "")
+      : null,
+  );
 
   const editArgs = $derived(parseEditArgs(tool.arguments ?? ""));
   const writeArgs = $derived(parseWriteArgs(tool.arguments ?? ""));
@@ -135,6 +143,17 @@
       <div class="mt-1 whitespace-pre-wrap break-words text-foreground/80">
         {postMessageArgs.content}
       </div>
+    </div>
+
+    <!-- Shell tool: command as a code block, not escaped JSON -->
+  {:else if shellArgs}
+    <div class="text-xs">
+      <div class="mb-0.5 flex items-center justify-between gap-2 opacity-60">
+        <span class="font-medium">Command:</span>
+        {@render copyButton("command", shellArgs.command)}
+      </div>
+      <pre
+        class="bg-code-bg rounded px-2 py-1 whitespace-pre-wrap overflow-x-auto font-mono text-[11px] leading-relaxed text-foreground/80">{shellArgs.command}</pre>
     </div>
 
     <!-- Other tools: formatted JSON -->

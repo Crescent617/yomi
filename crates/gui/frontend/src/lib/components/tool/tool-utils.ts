@@ -268,6 +268,29 @@ export function postMessageSessionTarget(
   return parsePostMessageArgs(args)?.agent_id || null;
 }
 
+export interface ShellArgs {
+  command: string;
+  timeout?: number;
+  background?: boolean;
+}
+
+export function parseShellArgs(args: string): ShellArgs | null {
+  try {
+    const parsed = JSON.parse(args);
+    if (typeof parsed?.command === "string") {
+      return {
+        command: parsed.command,
+        timeout:
+          typeof parsed.timeout === "number" ? parsed.timeout : undefined,
+        background: parsed.background === true,
+      };
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
 export interface EditArgs {
   path: string;
   old_str: string;
