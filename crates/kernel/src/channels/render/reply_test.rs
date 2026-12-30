@@ -404,9 +404,9 @@ fn process_panel_keeps_chronology_and_folds_each_tool_run() {
     );
     assert_eq!(body[1]["content"], "first note");
     let t0 = body[0]["header"]["title"]["content"].as_str().unwrap();
-    assert!(t0.starts_with("🔧 read"), "title: {t0}");
+    assert!(t0.starts_with("read"), "title: {t0}");
     let t12 = body[2]["header"]["title"]["content"].as_str().unwrap();
-    assert!(t12.starts_with("🔧 shell×2 · edit"), "title: {t12}");
+    assert!(t12.starts_with("shell×2 · edit"), "title: {t12}");
     let t12body = body[2]["elements"][0]["content"].as_str().unwrap();
     assert_eq!(t12body.lines().count(), 3, "three tools in one panel");
 }
@@ -794,7 +794,7 @@ fn tool_run_title_merges_consecutive_same_name_tools() {
     let title = tool_run_title(&reply.entries);
     // Consecutive duplicates merge with ×N; the later shell stays
     // separate (chronology beats global counting).
-    assert_eq!(title, "🔧 shell×2 · read · shell · 355ms");
+    assert_eq!(title, "shell×2 · read · shell · 355ms");
 }
 
 #[test]
@@ -807,7 +807,7 @@ fn tool_run_title_caps_long_name_lists() {
     buf.record_model_end("done");
     let reply = buf.into_reply();
     let title = tool_run_title(&reply.entries);
-    assert!(title.starts_with("🔧 toolname0 · toolname1"), "{title}");
+    assert!(title.starts_with("toolname0 · toolname1"), "{title}");
     assert!(title.contains('…'), "names capped: {title}");
     assert!(title.ends_with("· 20ms"), "elapsed kept: {title}");
 }
@@ -821,7 +821,7 @@ fn tool_run_title_omits_zero_elapsed() {
         buf.into_reply()
     };
     // Pending tool (no elapsed yet): names only, no duration segment.
-    assert_eq!(tool_run_title(&reply.entries), "🔧 read");
+    assert_eq!(tool_run_title(&reply.entries), "read");
 }
 
 #[test]

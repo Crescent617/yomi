@@ -918,7 +918,7 @@ pub(crate) fn tool_run_title(tools: &[TraceEntry]) -> String {
         .collect::<Vec<_>>()
         .join(" · ");
     let names = truncate_by_chars(&names, TOOL_RUN_NAMES_MAX_CHARS, "…");
-    let mut title = format!("🔧 {names}");
+    let mut title = names;
     if elapsed > 0 {
         let _ = write!(title, " · {}", fmt_tool_elapsed(elapsed));
     }

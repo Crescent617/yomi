@@ -180,14 +180,17 @@ fn tool_phase(running: &[(String, String)]) -> Phase {
     }
 }
 
-/// The card title for the current phase.
+/// The card title for the current phase, with elapsed run time — the one
+/// number that answers "is it still moving, and for how long" at a glance
+/// (the message timestamp only shows when the card was created).
 fn phase_title(s: &ObsCardState) -> String {
-    match &s.phase {
+    let title = match &s.phase {
         Phase::Thinking => random_title(THINKING_TITLES).to_string(),
         Phase::Typing => random_title(TYPING_TITLES).to_string(),
         Phase::Tool(name) => format!("🐹 {name}…"),
         Phase::Text(text) => text.clone(),
-    }
+    };
+    format!("{title} · {}", fmt_elapsed(s.started_at.elapsed()))
 }
 
 /// Header theme color by phase: running phases stay blue; informative
@@ -210,10 +213,20 @@ fn header_template(phase: &Phase) -> &'static str {
     }
 }
 
-/// One-line `plain_text` subtitle for the most recently started running
-/// tool's argument summary. `plain_text` keeps shell characters (`2>&1`, `<`)
+/// One-line `plain_text` subtitle. Error phases surface the error detail
+/// (the one time the header should explain itself instead of showing a
+/// tool); every other phase shows the most recently started running tool's
+/// argument summary. `plain_text` keeps shell characters (`2>&1`, `<`)
 /// literal without markdown escaping; never read by `extract_card_text`.
 fn header_subtitle(s: &ObsCardState) -> Option<String> {
+    if let Phase::Text(label) = &s.phase {
+        if label.starts_with("⚠️ Error") {
+            if let Some(detail) = &s.status_detail {
+                let flat = reply::flatten_ws(detail);
+                return Some(truncate_by_chars(&flat, SUBTITLE_MAX_CHARS, "…"));
+            }
+        }
+    }
     let (tool_id, _) = s.running_tools.last()?;
     let summary = s.trace.tool_arg_summary(tool_id)?;
     Some(truncate_by_chars(summary, SUBTITLE_MAX_CHARS, "…"))

@@ -843,18 +843,29 @@ async fn error_event_updates_phase_but_never_settles() {
             None,
             &Event::Agent(AgentEvent::Error {
                 phase: crate::event::ErrorPhase::Streaming,
-                error: "rate limited".to_string(),
+                error: "rate limited\nprovider: anthropic\n  retry later".to_string(),
                 is_recoverable: false,
             }),
         )
         .await;
 
     // The error phase rides the last patch (the tool start patched first):
-    // header carries only the phase label, the reason moves into the panel.
+    // header title carries only the phase label, and the header subtitle
+    // surfaces the error detail (replacing the running-tool summary).
     let patches = mock.patches.lock().await;
     assert_eq!(patches.len(), 2);
     let last = &patches.last().unwrap().1;
-    assert_eq!(header_title(last), "⚠️ Error");
+    assert_eq!(header_title(last), "⚠️ Error · 0s");
+    let h = header_of(last);
+    let subtitle = h["subtitle"]["content"].as_str().unwrap_or("");
+    assert!(
+        subtitle.starts_with("rate limited"),
+        "error detail in header subtitle: {h}"
+    );
+    assert!(
+        !subtitle.contains('\n'),
+        "subtitle must be single-line (detail flattened): {subtitle:?}"
+    );
     assert!(last.contains("rate limited"), "detail in body: {last}");
     assert!(last.contains("act_stop"), "must not settle: {patches:?}");
 }
@@ -886,7 +897,14 @@ async fn retrying_phase_shows_delay_in_title_and_reason_in_panel() {
 
     let patches = mock.patches.lock().await;
     assert_eq!(patches.len(), 1);
-    assert_eq!(header_title(&patches[0].1), "🔁 Retrying 2/20 in 34s");
+    assert_eq!(header_title(&patches[0].1), "🔁 Retrying 2/20 in 34s · 0s");
+    // The retry reason stays in the panel — only the error phase may take
+    // over the header subtitle.
+    let sub = header_of(&patches[0].1)["subtitle"].clone();
+    assert!(
+        !sub.to_string().contains("HTTP error 429"),
+        "retry reason must not leak into header subtitle: {sub}"
+    );
     assert!(
         patches[0].1.contains("HTTP error 429"),
         "detail: {}",
@@ -912,7 +930,7 @@ async fn retrying_phase_shows_delay_in_title_and_reason_in_panel() {
     {
         let patches = mock.patches.lock().await;
         let last = &patches.last().unwrap().1;
-        assert_eq!(header_title(last), "🔁 Retrying 3/20");
+        assert_eq!(header_title(last), "🔁 Retrying 3/20 · 0s");
         assert!(last.contains("HTTP error 502"), "detail: {last}");
         assert!(!last.contains(" in "), "no delay: {last}");
     }
@@ -979,7 +997,7 @@ async fn retry_stage_bypasses_throttle_and_survives_next_attempt_request() {
             "single immediate Retrying PATCH, no Error flash: {patches:?}"
         );
         let last = &patches.last().unwrap().1;
-        assert_eq!(header_title(last), "🔁 Retrying 1/20 in 4s");
+        assert_eq!(header_title(last), "🔁 Retrying 1/20 in 4s · 0s");
         assert!(last.contains("SENTINEL_429"), "reason in panel: {last}");
     }
 
@@ -994,7 +1012,7 @@ async fn retry_stage_bypasses_throttle_and_survives_next_attempt_request() {
         let last = &patches.last().unwrap().1;
         assert_eq!(
             header_title(last),
-            "🔁 Retrying 1/20 in 4s",
+            "🔁 Retrying 1/20 in 4s · 0s",
             "Request during retry keeps stage: {last}"
         );
         assert!(last.contains("SENTINEL_429"), "detail kept: {last}");
@@ -1032,7 +1050,7 @@ async fn retry_stage_bypasses_throttle_and_survives_next_attempt_request() {
     {
         let patches = mock.patches.lock().await;
         let last = &patches.last().unwrap().1;
-        assert_eq!(header_title(last), "🔁 Retrying 2/20 in 4s");
+        assert_eq!(header_title(last), "🔁 Retrying 2/20 in 4s · 0s");
         assert!(last.contains("SECOND_REASON"), "detail: {last}");
         assert!(
             !last.contains("SENTINEL_429"),
@@ -1048,8 +1066,10 @@ async fn retry_stage_bypasses_throttle_and_survives_next_attempt_request() {
     {
         let patches = mock.patches.lock().await;
         let last = &patches.last().unwrap().1;
+        let t = header_title(last);
+        let base = t.split(" · ").next().unwrap_or("");
         assert!(
-            super::TYPING_TITLES.contains(&header_title(last).as_str()),
+            super::TYPING_TITLES.contains(&base),
             "typing title after recovery: {last}"
         );
         assert!(!last.contains("SECOND_REASON"), "detail cleared: {last}");
@@ -1095,8 +1115,9 @@ async fn model_end_clears_stage_label_before_next_turn_request() {
 
     let patches = mock.patches.lock().await;
     let title = header_title(&patches.last().unwrap().1);
+    let base = title.split(" · ").next().unwrap_or("");
     assert!(
-        super::THINKING_TITLES.contains(&title.as_str()),
+        super::THINKING_TITLES.contains(&base),
         "stage cleared by End, next Request returns to Thinking: {title}"
     );
     assert!(!patches.last().unwrap().1.contains("HTTP error 429"));
@@ -1128,7 +1149,7 @@ async fn fallback_title_hides_model_names_detail_in_panel() {
 
     let patches = mock.patches.lock().await;
     let last = &patches.last().unwrap().1;
-    assert_eq!(header_title(last), "↪️ Fallback");
+    assert_eq!(header_title(last), "↪️ Fallback · 0s");
     assert!(
         last.contains("secret-model-a → secret-model-b"),
         "detail: {last}"
@@ -1161,7 +1182,7 @@ async fn concurrent_tools_keep_busy_tool_in_title_until_all_end() {
     {
         let patches = mock.patches.lock().await;
         let title = header_title(&patches.last().unwrap().1);
-        assert_eq!(title, "🐹 Read 等 2 个…", "two tools: {title}");
+        assert_eq!(title, "🐹 Read 等 2 个… · 0s", "two tools: {title}");
     }
 
     // Fast `read` finishes while `shell` is still running: must stay on the
@@ -1178,7 +1199,7 @@ async fn concurrent_tools_keep_busy_tool_in_title_until_all_end() {
     {
         let patches = mock.patches.lock().await;
         let title = header_title(&patches.last().unwrap().1);
-        assert_eq!(title, "🐹 Shell…", "shell still running: {title}");
+        assert_eq!(title, "🐹 Shell… · 0s", "shell still running: {title}");
     }
 
     // Last running tool ends → back to Thinking.
@@ -1194,8 +1215,9 @@ async fn concurrent_tools_keep_busy_tool_in_title_until_all_end() {
     {
         let patches = mock.patches.lock().await;
         let title = header_title(&patches.last().unwrap().1);
+        let base = title.split(" · ").next().unwrap_or("");
         assert!(
-            super::THINKING_TITLES.iter().any(|t| *t == title),
+            super::THINKING_TITLES.iter().any(|t| *t == base),
             "thinking: {title}"
         );
     }
@@ -1218,8 +1240,9 @@ async fn concurrent_tools_keep_busy_tool_in_title_until_all_end() {
     {
         let patches = mock.patches.lock().await;
         let title = header_title(&patches.last().unwrap().1);
+        let base = title.split(" · ").next().unwrap_or("");
         assert!(
-            super::THINKING_TITLES.iter().any(|t| *t == title),
+            super::THINKING_TITLES.iter().any(|t| *t == base),
             "request resets: {title}"
         );
     }
@@ -1229,7 +1252,7 @@ async fn concurrent_tools_keep_busy_tool_in_title_until_all_end() {
     let patches = mock.patches.lock().await;
     let title = header_title(&patches.last().unwrap().1);
     assert_eq!(
-        title, "🐹 Grep…",
+        title, "🐹 Grep… · 0s",
         "running_tools cleared on request: {title}"
     );
 }
@@ -4158,7 +4181,7 @@ async fn header_subtitle_and_tags_stay_out_of_cross_bot_text() {
         .await;
     let raw = last_patch_card(&mock).await;
     let h = header_of(&raw);
-    assert_eq!(h["title"]["content"], "🐹 Shell…");
+    assert_eq!(h["title"]["content"], "🐹 Shell… · 0s");
     assert_eq!(h["subtitle"]["tag"], "plain_text");
     assert_eq!(
         h["subtitle"]["content"], "cargo test -p kernel --lib && echo 2>&1",
@@ -4172,7 +4195,7 @@ async fn header_subtitle_and_tags_stay_out_of_cross_bot_text() {
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(
             crate::channels::platform::feishu::FeishuAdapter::extract_card_text(&v),
-            "🐹 Shell…",
+            "🐹 Shell… · 0s",
             "cross-bot extract must see only title, never subtitle/tags/panel"
         );
     }
@@ -4317,7 +4340,7 @@ async fn agent_tool_uses_normal_tool_title_subtitle_and_trace() {
         .await;
     let raw = last_patch_card(&mock).await;
     let h = header_of(&raw);
-    assert_eq!(h["title"]["content"], "🐹 Agent…");
+    assert_eq!(h["title"]["content"], "🐹 Agent… · 0s");
     assert_eq!(h["template"], "blue");
     assert_eq!(h["subtitle"]["tag"], "plain_text");
     assert_eq!(h["subtitle"]["content"], "调研 feat_x 的实现");
@@ -4358,14 +4381,14 @@ async fn agent_tool_uses_normal_tool_title_subtitle_and_trace() {
     #[cfg(feature = "feishu")]
     {
         let cross = crate::channels::platform::feishu::FeishuAdapter::extract_card_text(&v);
-        assert_eq!(cross, "🐹 Agent…");
+        assert_eq!(cross, "🐹 Agent… · 0s");
         let item = serde_json::json!({
             "msg_type": "interactive",
             "body": { "content": raw },
         });
         let (hist, _) =
             crate::channels::platform::feishu::FeishuAdapter::extract_history_content(&item);
-        assert_eq!(hist, "🐹 Agent…");
+        assert_eq!(hist, "🐹 Agent… · 0s");
     }
 }
 
@@ -4402,7 +4425,7 @@ async fn header_subtitle_concurrent_switch_unicode_and_special_chars() {
         )
         .await;
     let h1 = header_of(&last_patch_card(&mock).await);
-    assert_eq!(h1["title"]["content"], "🐹 Shell…");
+    assert_eq!(h1["title"]["content"], "🐹 Shell… · 0s");
     // plain_text keeps <, >, &, *, backticks and <at> literal (no md_safe).
     assert_eq!(h1["subtitle"]["tag"], "plain_text");
     assert_eq!(h1["subtitle"]["content"], cmd1);
@@ -4420,7 +4443,7 @@ async fn header_subtitle_concurrent_switch_unicode_and_special_chars() {
         .await;
     let raw2 = last_patch_card(&mock).await;
     let h2 = header_of(&raw2);
-    assert_eq!(h2["title"]["content"], "🐹 Shell 等 2 个…");
+    assert_eq!(h2["title"]["content"], "🐹 Shell 等 2 个… · 0s");
     assert_eq!(h2["subtitle"]["content"], "ls second_dir");
     assert_eq!(
         find_tag(&h2, "kimi"),
@@ -4433,14 +4456,14 @@ async fn header_subtitle_concurrent_switch_unicode_and_special_chars() {
     {
         let v2 = card_value(&raw2);
         let cross = crate::channels::platform::feishu::FeishuAdapter::extract_card_text(&v2);
-        assert_eq!(cross, "🐹 Shell 等 2 个…");
+        assert_eq!(cross, "🐹 Shell 等 2 个… · 0s");
         let item = serde_json::json!({
             "msg_type": "interactive",
             "body": { "content": raw2 },
         });
         let (hist, _) =
             crate::channels::platform::feishu::FeishuAdapter::extract_history_content(&item);
-        assert_eq!(hist, "🐹 Shell 等 2 个…");
+        assert_eq!(hist, "🐹 Shell 等 2 个… · 0s");
         for leak in [cmd1, "ls second_dir", "kimi-tag-模型"] {
             assert!(!hist.contains(leak), "cross-bot leaked {leak}: {hist}");
         }
@@ -4457,7 +4480,7 @@ async fn header_subtitle_concurrent_switch_unicode_and_special_chars() {
         )
         .await;
     let h_back = header_of(&last_patch_card(&mock).await);
-    assert_eq!(h_back["title"]["content"], "🐹 Shell…");
+    assert_eq!(h_back["title"]["content"], "🐹 Shell… · 0s");
     assert_eq!(h_back["subtitle"]["content"], cmd1);
 
     // Multi-byte subtitle truncation: exact char budget, no broken UTF-8.
