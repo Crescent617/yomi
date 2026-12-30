@@ -41,7 +41,7 @@ KIMI_AGENT_API_KEY = "sk-..."
 
 | 分类 | 字段 | reload 行为 |
 | --- | --- | --- |
-| 值类 | 其余全部：`[agent]`（含 `[agent.compactor]`，新 run 用新值）、`[[models]]`、`[tasks]`、`[gc]`、`[cards]`、`[features]`、`[[channels]]`、`auto_approve` | 立即生效。`[[channels]]` 走实例级收敛：gate 参数就地换、增删启停与凭据轮换走蓝绿重建（先探活再切换，凭据改错保留旧连接；启动时无通道的 daemon 新增通道须 `daemon restart`） |
+| 值类 | 其余全部：`[agent]`（含 `[agent.compactor]`，新 run 用新值）、`[[models]]`、`[tasks]`、`[gc]`、`[channel_card]`、`[features]`、`[[channels]]`、`auto_approve` | 立即生效。`[[channels]]` 走实例级收敛：gate 参数就地换、增删启停与凭据轮换走蓝绿重建（先探活再切换，凭据改错保留旧连接；启动时无通道的 daemon 新增通道须 `daemon restart`） |
 | 资源类 | `data_dir`、`log_dir`、`socket_auth_hash`、`[env]`、`skill_folders`、`skill_scan_depth`、`max_checkpoints` | 拒绝并点名，改完 `yomi daemon restart`。这些在进程启动时已构建（数据库句柄、日志订阅、监听器、进程环境、技能扫描器、检查点存储），换不掉 |
 
 命中资源类字段时整份都不落——要么全部生效，要么全部不动。daemon 不改写你的文件：
@@ -188,21 +188,19 @@ reload 失败时盘上内容原样保留，原因见 `yomi daemon config`。只�
 
 ---
 
-## `[cards]` — 卡片渲染上限
+## `[channel_card]` — 通道卡片截断上限
 
-平台状态卡 / 回复卡的渲染截断上限。全部可选：缺省的字段回落内置默认值，改动经 `yomi daemon reload` 后立即生效（每次渲染现读配置快照，下一张卡应用新值）。
+缺省字段回落默认值；`yomi daemon reload` 后生效。
 
 | 字段 | 类型 | 说明 | 默认值 |
 |---|---|---|---|
-| `panel_text_max_chars` | integer | 暂态卡单段正文（含流式段）与最终卡过程面板叙述的字符上限，超出留尾 + 标记 | `2400` |
-| `live_card_max_bytes` | integer | 暂态卡整卡序列化字节预算，超出从最旧元素开始裁 + 标记（兜底平台 payload 上限，防 PATCH 失败卡死） | `24000` |
-| `final_text_max_bytes` | integer | 最终回复卡正文总字节预算，多段正文之间可互相让渡 | `28000` |
+| `panel_text_max_chars` | integer | 暂态卡单段正文与最终卡过程面板叙述的字符上限 | `2400` |
+| `live_card_max_bytes` | integer | 暂态卡整卡字节预算，超出裁最旧元素 | `24000` |
+| `final_text_max_bytes` | integer | 最终回复卡正文总字节预算 | `28000` |
 
 ```toml
-[cards]
+[channel_card]
 panel_text_max_chars = 4000
-live_card_max_bytes = 24000
-final_text_max_bytes = 28000
 ```
 
 ---

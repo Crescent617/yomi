@@ -79,23 +79,27 @@ impl Default for CardLimits {
 }
 
 impl CardLimits {
-    pub(crate) fn from_config(cards: &crate::config::CardsConfig) -> Self {
+    pub(crate) fn from_config(channel_card: &crate::config::ChannelCardConfig) -> Self {
         Self {
-            panel_text_max_chars: cards.panel_text_max_chars.unwrap_or(PANEL_TEXT_MAX_CHARS),
-            live_card_max_bytes: cards
+            panel_text_max_chars: channel_card
+                .panel_text_max_chars
+                .unwrap_or(PANEL_TEXT_MAX_CHARS),
+            live_card_max_bytes: channel_card
                 .live_card_max_bytes
                 .unwrap_or(DEFAULT_LIVE_CARD_MAX_BYTES),
-            final_text_max_bytes: cards.final_text_max_bytes.unwrap_or(FINAL_TEXT_MAX_BYTES),
+            final_text_max_bytes: channel_card
+                .final_text_max_bytes
+                .unwrap_or(FINAL_TEXT_MAX_BYTES),
         }
     }
 
-    /// Resolve from an optional config store handle: the `[cards]`
+    /// Resolve from an optional config store handle: the `[channel_card]`
     /// overrides on top of the built-in defaults, read fresh from the
     /// live snapshot; the plain defaults when no store is wired (unit
     /// tests).
     pub(crate) fn resolve(config_store: Option<&crate::config::ConfigStore>) -> Self {
         match config_store {
-            Some(s) => Self::from_config(&s.get().file.cards),
+            Some(s) => Self::from_config(&s.get().file.channel_card),
             None => Self::default(),
         }
     }

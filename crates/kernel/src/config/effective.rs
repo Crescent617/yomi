@@ -102,7 +102,7 @@ pub fn diff(old: &Config, new: &Config) -> Diff {
         socket_auth_hash: old_socket_auth_hash,
         channels: old_channels,
         models: old_models,
-        cards: old_cards,
+        channel_card: old_channel_card,
     } = old;
     let Config {
         agent: new_agent,
@@ -119,7 +119,7 @@ pub fn diff(old: &Config, new: &Config) -> Diff {
         socket_auth_hash: new_socket_auth_hash,
         channels: new_channels,
         models: new_models,
-        cards: new_cards,
+        channel_card: new_channel_card,
     } = new;
 
     let mut result = Diff::default();
@@ -166,10 +166,10 @@ pub fn diff(old: &Config, new: &Config) -> Diff {
     if old_gc != new_gc {
         result.hot.push("gc");
     }
-    // `[cards]` 渲染上限每次渲染从活快照现读（obs 卡与回复卡同一
+    // `[channel_card]` 渲染上限每次渲染从活快照现读（obs 卡与回复卡同一
     // 解析入口），改配置 reload 后下一张卡生效，不需要重启。
-    if old_cards != new_cards {
-        result.hot.push("cards");
+    if old_channel_card != new_channel_card {
+        result.hot.push("channel_card");
     }
     if old_channels != new_channels {
         result.hot.push("channels");
@@ -190,7 +190,7 @@ pub(crate) fn test_store(
     test_store_snapshot(Config::default(), models, default_model.to_string())
 }
 
-/// 测试用 store：自定义文件配置（如 `[cards]` 段），不读盘、不派生。
+/// 测试用 store：自定义文件配置（如 `[channel_card]` 段），不读盘、不派生。
 #[cfg(test)]
 pub(crate) fn test_store_with(file: Config) -> ConfigStore {
     test_store_snapshot(file, Arc::new(BTreeMap::new()), "m".to_string())

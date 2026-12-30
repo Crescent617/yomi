@@ -76,8 +76,8 @@
       },
       "type": "object"
     },
-    "CardsConfig": {
-      "description": "Card render limits for platform status/reply cards (`[cards]` section).\n\nEvery knob is `Option` — unset fields fall back to the built-in\ndefaults, so a partial section stays forward-compatible. Limits are\nresolved at render time from the live config snapshot, so `yomi daemon\nreload` applies them without a restart.",
+    "ChannelCardConfig": {
+      "description": "Card render limits for IM channel status/reply cards\n(`[channel_card]` section).\n\nEvery knob is `Option` — unset fields fall back to the built-in\ndefaults, so a partial section stays forward-compatible. Limits are\nresolved at render time from the live config snapshot, so `yomi daemon\nreload` applies them without a restart.",
       "properties": {
         "final_text_max_bytes": {
           "description": "Final reply card: total body-text byte budget (default 28000).",
@@ -588,9 +588,9 @@
       "$ref": "#/$defs/Level",
       "description": "Default auto-approve level for tool permissions (safe | caution | dangerous)"
     },
-    "cards": {
-      "$ref": "#/$defs/CardsConfig",
-      "description": "Card render limits for platform status/reply cards"
+    "channel_card": {
+      "$ref": "#/$defs/ChannelCardConfig",
+      "description": "Card render limits for IM channel status/reply cards"
     },
     "channels": {
       "description": "External platform channels (Telegram, Feishu, etc.)",

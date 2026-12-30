@@ -530,9 +530,9 @@ fn render_card_with_honors_config_limits() {
 #[test]
 fn card_limits_layer_config_over_defaults() {
     // Partial section: unset fields fall back to the built-in defaults.
-    let mut cards = crate::config::CardsConfig::default();
-    cards.panel_text_max_chars = Some(100);
-    let limits = CardLimits::from_config(&cards);
+    let mut channel_card = crate::config::ChannelCardConfig::default();
+    channel_card.panel_text_max_chars = Some(100);
+    let limits = CardLimits::from_config(&channel_card);
     assert_eq!(limits.panel_text_max_chars, 100);
     assert_eq!(limits.live_card_max_bytes, DEFAULT_LIVE_CARD_MAX_BYTES);
     assert_eq!(limits.final_text_max_bytes, FINAL_TEXT_MAX_BYTES);
@@ -540,7 +540,7 @@ fn card_limits_layer_config_over_defaults() {
     assert_eq!(CardLimits::resolve(None), CardLimits::default());
     let store = crate::config::test_store_with({
         let mut config = crate::config::Config::default();
-        config.cards.live_card_max_bytes = Some(1);
+        config.channel_card.live_card_max_bytes = Some(1);
         config
     });
     assert_eq!(CardLimits::resolve(Some(&store)).live_card_max_bytes, 1);

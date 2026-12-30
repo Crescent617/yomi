@@ -5176,9 +5176,9 @@ async fn live_card_balances_whisper_fences_while_streaming() {
 /// `[cards]` 配置的 panel_text_max_chars 覆盖内置单段上限：长叙述按
 /// 配置值留尾 + 标记。
 #[tokio::test]
-async fn live_card_honors_cards_config_text_cap() {
+async fn live_card_honors_channel_card_text_cap() {
     let mut config = crate::config::Config::default();
-    config.cards.panel_text_max_chars = Some(100);
+    config.channel_card.panel_text_max_chars = Some(100);
     let mut s = ObsCardState::new(adapter_ref(&MockAdapter::new()), "chat-1", None);
     s.config_store = Some(crate::config::test_store_with(config));
     s.trace.record_model_end(&"y".repeat(500));
@@ -5195,9 +5195,9 @@ async fn live_card_honors_cards_config_text_cap() {
 /// `[cards]` 配置的 live_card_max_bytes 覆盖整卡字节预算：超限裁最旧
 /// 元素 + 标记。
 #[tokio::test]
-async fn live_card_honors_cards_config_payload_budget() {
+async fn live_card_honors_channel_card_payload_budget() {
     let mut config = crate::config::Config::default();
-    config.cards.live_card_max_bytes = Some(200);
+    config.channel_card.live_card_max_bytes = Some(200);
     let mut s = ObsCardState::new(adapter_ref(&MockAdapter::new()), "chat-1", None);
     s.config_store = Some(crate::config::test_store_with(config));
     s.trace.record_model_end(&"y".repeat(500));

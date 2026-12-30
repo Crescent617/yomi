@@ -259,7 +259,8 @@ impl Default for GcConfig {
     }
 }
 
-/// Card render limits for platform status/reply cards (`[cards]` section).
+/// Card render limits for IM channel status/reply cards
+/// (`[channel_card]` section).
 ///
 /// Every knob is `Option` — unset fields fall back to the built-in
 /// defaults, so a partial section stays forward-compatible. Limits are
@@ -267,7 +268,7 @@ impl Default for GcConfig {
 /// reload` applies them without a restart.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema)]
 #[serde(default)]
-pub struct CardsConfig {
+pub struct ChannelCardConfig {
     /// Live status card: per-segment text cap in chars (default 2400).
     /// The final card's process-panel narrations share the same cap.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -325,8 +326,8 @@ pub struct Config {
     pub max_checkpoints: usize,
     /// Garbage-collection policy for expired session resources
     pub gc: GcConfig,
-    /// Card render limits for platform status/reply cards
-    pub cards: CardsConfig,
+    /// Card render limits for IM channel status/reply cards
+    pub channel_card: ChannelCardConfig,
     /// Socket auth password hash (`blake3:<hex>`), enforced on ws/wss
     /// transports only; unix sockets rely on filesystem permissions.
     /// `YOMI_SOCKET_AUTH_HASH` overrides. None = no auth.
@@ -355,7 +356,7 @@ impl Default for Config {
             features: FeaturesConfig::default(),
             max_checkpoints: 5,
             gc: GcConfig::default(),
-            cards: CardsConfig::default(),
+            channel_card: ChannelCardConfig::default(),
             socket_auth_hash: None,
             channels: Vec::new(),
             models: vec![ModelConfig::default()],
