@@ -4,7 +4,9 @@
 //! with the `x-goog-api-key` header. System prompts go into `systemInstruction`,
 //! tools into `tools[].functionDeclarations`, and thinking models take
 //! `generationConfig.thinkingConfig` (`thinkingBudget` must stay below
-//! `maxOutputTokens`). Tool results travel as `functionResponse` parts in
+//! `maxOutputTokens`; it and `thinkingLevel` are mutually exclusive, the
+//! latter carrying the effort level when set).
+//! Tool results travel as `functionResponse` parts in
 //! `"function"`-role contents; thought summaries are replayed as parts with
 //! `thought: true` so 2.5-pro conversations stay continuous.
 
@@ -20,6 +22,7 @@ use futures::stream::{self, StreamExt, TryStreamExt};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -28,6 +31,14 @@ use tokio::time::timeout;
 const DEFAULT_ENDPOINT: &str = "https://generativelanguage.googleapis.com";
 /// Stream transformer idle timeout: SSE -> ModelStreamItem.
 const IDLE_TIMEOUT: Duration = Duration::from_mins(2);
+
+/// Process-wide sequence for generated `tool_call_id`s. Each round builds a
+/// fresh `GeminiChunkAssembler`, so without this every round would reuse
+/// `gemini-fn-{part index}` (always `gemini-fn-0` for a single call) and the
+/// id->name lookup in `convert_contents` would rewrite every historical
+/// `functionResponse.name` to the latest tool's name — wrong semantics and a
+/// guaranteed implicit KV-cache miss on every tool switch.
+static TOOL_CALL_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub struct GeminiProvider {
     client: Arc<Client>,
@@ -164,6 +175,9 @@ impl GeminiProvider {
                         text: None,
                         inline_data: None,
                         function_call: Some(GeminiFunctionCall {
+                            // History replay: the id is not echoed (the
+                            // functionResponse pairing is positional).
+                            id: None,
                             name: Some(call.name.clone()),
                             args: Some(call.arguments.clone()),
                         }),
@@ -298,8 +312,21 @@ impl Provider for GeminiProvider {
                 max_output_tokens: config.max_tokens,
                 temperature: config.temperature,
                 thinking_config: (with_thinking && config.thinking.enabled).then(|| {
+                    // Gemini rejects sending both fields ("You can only set
+                    // only one of thinking budget and thinking level"):
+                    // thinkingLevel carries the effort when configured,
+                    // thinkingBudget remains the fallback otherwise.
+                    let thinking_level = config
+                        .thinking
+                        .effort
+                        .as_deref()
+                        .filter(|e| !e.eq_ignore_ascii_case("none"))
+                        .map(str::to_ascii_uppercase);
                     GeminiThinkingConfig {
-                        thinking_budget: config.thinking.budget_tokens,
+                        thinking_budget: thinking_level
+                            .is_none()
+                            .then_some(config.thinking.budget_tokens),
+                        thinking_level,
                         include_thoughts: true,
                     }
                 }),
@@ -467,6 +494,8 @@ struct GeminiChunkAssembler {
 
 #[derive(Default)]
 struct PartialFunctionCall {
+    /// Upstream `functionCall.id` when the gateway provides one.
+    id: Option<String>,
     name: Option<String>,
     /// Latest partial args object seen for this call.
     args: Option<Value>,
@@ -530,13 +559,19 @@ impl GeminiChunkAssembler {
         let mut items = Vec::new();
 
         if let Some(usage) = response.usage_metadata {
-            items.push(ModelStreamItem::TokenUsage(
-                crate::provider::TokenUsage::new(
-                    usage.prompt_token_count,
-                    usage.candidates_token_count.unwrap_or(0),
-                    usage.cached_content_token_count,
-                ),
-            ));
+            // Intermediate frames (e.g. proxy-injected SSE frames) may carry
+            // only `trafficType` and no `promptTokenCount`; skip the usage
+            // item instead of dropping the whole frame (which can carry
+            // functionCall parts).
+            if let Some(prompt) = usage.prompt_token_count {
+                items.push(ModelStreamItem::TokenUsage(
+                    crate::provider::TokenUsage::new(
+                        prompt,
+                        usage.candidates_token_count.unwrap_or(0),
+                        usage.cached_content_token_count,
+                    ),
+                ));
+            }
         }
 
         let Some(candidate) = response.candidates.into_iter().flatten().next() else {
@@ -555,6 +590,9 @@ impl GeminiChunkAssembler {
                 let part_signature = part.thought_signature.clone();
                 if let Some(function_call) = part.function_call {
                     let partial = self.partials.entry(index).or_default();
+                    if let Some(id) = function_call.id.filter(|s| !s.is_empty()) {
+                        partial.id = Some(id);
+                    }
                     if let Some(name) = function_call.name.filter(|s| !s.is_empty()) {
                         partial.name = Some(name);
                     }
@@ -602,13 +640,21 @@ impl GeminiChunkAssembler {
     fn finish(&mut self) -> Vec<ModelStreamItem> {
         let mut items = Vec::new();
 
+        // Unique across rounds (see TOOL_CALL_SEQ): the id keys the
+        // id->tool-name lookup used to name replayed functionResponse parts.
+        let seq = TOOL_CALL_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut indices: Vec<_> = self.partials.keys().copied().collect();
         indices.sort_unstable();
         for idx in indices {
             if let Some(partial) = self.partials.remove(&idx) {
                 if let (Some(name), Some(args)) = (partial.name, partial.args) {
                     items.push(ModelStreamItem::ToolCall(ToolCallRequest {
-                        id: format!("gemini-fn-{idx}"),
+                        // Prefer the upstream functionCall.id; the generated
+                        // fallback stays unique across rounds (TOOL_CALL_SEQ)
+                        // so the id->name lookup never collides.
+                        id: partial
+                            .id
+                            .unwrap_or_else(|| format!("gemini-fn-{seq}-{idx}")),
                         name,
                         arguments: args,
                         signature: partial.signature,
@@ -790,6 +836,10 @@ struct GeminiInlineData {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GeminiFunctionCall {
+    /// Present on 3.x responses; the most stable `tool_call_id` source
+    /// (generated ids only fill in when the gateway omits it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -830,7 +880,14 @@ struct GeminiGenerationConfig {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct GeminiThinkingConfig {
-    thinking_budget: u32,
+    /// Fallback when no effort level is configured; mutually exclusive with
+    /// `thinking_level` on the wire (Gemini 400s when both are set).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_budget: Option<u32>,
+    /// Gemini 3.x effort level (LOW/MEDIUM/HIGH/MINIMAL/XHIGH/DYNAMIC);
+    /// omitted for pre-3.x models that only know `thinkingBudget`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_level: Option<String>,
     include_thoughts: bool,
 }
 
@@ -880,7 +937,9 @@ struct GeminiCandidate {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GeminiUsageMetadata {
-    prompt_token_count: u32,
+    /// Optional: intermediate frames (e.g. Neon proxy SSE frames) carry only
+    /// `trafficType`, no `promptTokenCount`.
+    prompt_token_count: Option<u32>,
     candidates_token_count: Option<u32>,
     cached_content_token_count: Option<u32>,
 }

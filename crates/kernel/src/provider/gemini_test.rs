@@ -358,8 +358,125 @@ fn test_assembler_parallel_calls_keep_own_signatures() {
 }
 
 #[test]
+fn test_tool_call_ids_unique_across_rounds() {
+    // Regression: every round's assembler used to emit `gemini-fn-0`, so the
+    // id->name lookup rewrote all historical functionResponse names to the
+    // latest tool's name (wrong semantics + implicit KV-cache miss).
+    let mut first = GeminiChunkAssembler::new();
+    first
+        .process(&chunk(
+            serde_json::json!([{"functionCall": {"name": "bash", "args": {"cmd": "ls"}}}]),
+        ))
+        .unwrap();
+    first
+        .process(
+            &serde_json::json!({
+                "candidates": [{"content": {"role": "model", "parts": []}, "finishReason": "STOP"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let first_id = match first
+        .finish_stream("EOF")
+        .unwrap()
+        .iter()
+        .find_map(|i| match i {
+            ModelStreamItem::ToolCall(c) => Some(c.id.clone()),
+            _ => None,
+        }) {
+        Some(id) => id,
+        None => panic!("first round tool call"),
+    };
+
+    let mut second = GeminiChunkAssembler::new();
+    second
+        .process(&chunk(
+            serde_json::json!([{"functionCall": {"name": "read", "args": {"path": "a"}}}]),
+        ))
+        .unwrap();
+    second
+        .process(
+            &serde_json::json!({
+                "candidates": [{"content": {"role": "model", "parts": []}, "finishReason": "STOP"}],
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let second_id = match second
+        .finish_stream("EOF")
+        .unwrap()
+        .iter()
+        .find_map(|i| match i {
+            ModelStreamItem::ToolCall(c) => Some(c.id.clone()),
+            _ => None,
+        }) {
+        Some(id) => id,
+        None => panic!("second round tool call"),
+    };
+    assert_ne!(first_id, second_id, "ids must not collide across rounds");
+
+    // The full history keeps each functionResponse bound to its own tool name.
+    let messages = vec![
+        user("run ls"),
+        assistant_with_tool_call(&first_id, "bash", serde_json::json!({"cmd": "ls"})),
+        tool_result(&first_id, "file.txt"),
+        user("now read"),
+        assistant_with_tool_call(&second_id, "read", serde_json::json!({"path": "a"})),
+        tool_result(&second_id, "content"),
+    ];
+    let contents = GeminiProvider::convert_contents(&messages);
+    let names: Vec<&str> = contents
+        .iter()
+        .filter_map(|c| c.parts[0].function_response.as_ref())
+        .map(|fr| fr.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["bash", "read"]);
+}
+
+#[test]
 fn test_convert_tools_skipped_when_empty() {
     assert!(GeminiProvider::convert_tools(&[]).is_none());
+}
+
+#[test]
+fn test_assembler_usage_frame_without_prompt_tokens_keeps_function_call() {
+    // Proxy-injected intermediate frames (e.g. Gemini Neon) carry only
+    // `trafficType` in usageMetadata; a hard `promptTokenCount` requirement
+    // used to drop the whole frame, losing its functionCall parts.
+    let mut assembler = GeminiChunkAssembler::new();
+    let items = assembler
+        .process(
+            &serde_json::json!({
+                "candidates": [{"content": {"role": "model", "parts": [{"functionCall": {"name": "bash", "args": {"cmd": "ls"}}}]}}],
+                "usageMetadata": {"trafficType": "ON_DEMAND"},
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert!(
+        !items
+            .iter()
+            .any(|i| matches!(i, ModelStreamItem::TokenUsage(_))),
+        "usage without promptTokenCount yields no usage item"
+    );
+    assembler
+        .process(
+            &serde_json::json!({
+                "candidates": [{"content": {"role": "model", "parts": []}, "finishReason": "STOP"}],
+                "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let items = assembler.finish_stream("EOF").unwrap();
+    let call = items
+        .iter()
+        .find_map(|i| match i {
+            ModelStreamItem::ToolCall(c) => Some(c),
+            _ => None,
+        })
+        .expect("functionCall from the trafficType-only frame survives");
+    assert_eq!(call.name, "bash");
 }
 
 #[test]
@@ -470,7 +587,11 @@ fn test_assembler_function_call_accumulates_args() {
         .expect("complete tool call");
     assert_eq!(call.name, "bash");
     assert_eq!(call.arguments, serde_json::json!({"cmd": "ls", "cwd": "/"}));
-    assert_eq!(call.id, "gemini-fn-0");
+    assert!(
+        call.id.starts_with("gemini-fn-"),
+        "generated ids stay stable for the id->name lookup: {}",
+        call.id
+    );
     // Gemini reports STOP for turns ending in functionCall parts; the provider
     // must normalize to ToolCalls for the agent's consistency check.
     let meta = items
@@ -626,7 +747,16 @@ async fn test_stream_sends_tools_and_thinking_config() {
             "tools declared natively"
         );
         assert_eq!(body["tools"][0]["functionDeclarations"][0]["parameters"]["type"], "OBJECT");
-        assert_eq!(body["generationConfig"]["thinkingConfig"]["thinkingBudget"], 512);
+        assert!(
+            body["generationConfig"]["thinkingConfig"].get("thinkingBudget").is_none(),
+            "thinkingLevel and thinkingBudget are mutually exclusive on the wire"
+        );
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "HIGH",
+            "effort maps to Gemini's uppercase thinkingLevel"
+        );
+        assert!(body["generationConfig"]["thinkingConfig"]["includeThoughts"].as_bool().unwrap());
         assert_eq!(body["systemInstruction"]["parts"][0]["text"], "be nice");
         let body = "event: message\ndata: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
         sse_response(body)
@@ -645,6 +775,7 @@ async fn test_stream_sends_tools_and_thinking_config() {
     };
     config.thinking.enabled = true;
     config.thinking.budget_tokens = 512;
+    config.thinking.effort = Some("high".to_string());
     config.context_window = 100_000;
 
     let tools = vec![Arc::new(ToolDefinition {
@@ -667,8 +798,18 @@ async fn test_stream_sends_tools_and_thinking_config() {
 
 #[tokio::test]
 async fn test_thinking_config_400_retries_without() {
-    let server = test_support::spawn_mock_server(|n, _body| {
+    let server = test_support::spawn_mock_server(|n, body| {
         if n == 0 {
+            assert_eq!(
+                body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+                2048,
+                "no effort configured: thinkingBudget is the fallback"
+            );
+            assert!(
+                body["generationConfig"]["thinkingConfig"]
+                    .get("thinkingLevel")
+                    .is_none()
+            );
             test_support::error_400(
                 "Invalid JSON payload received. Unknown name \"thinkingConfig\": Cannot find field.",
             )
