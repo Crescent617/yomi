@@ -196,7 +196,7 @@ impl FeishuAdapter {
         Self {
             app_id,
             app_secret,
-            client: Client::builder()
+            client: crate::utils::http::http_client_builder()
                 .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .expect("reqwest client build"),
