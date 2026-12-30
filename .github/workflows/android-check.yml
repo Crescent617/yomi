@@ -17,7 +17,9 @@ env:
 
 jobs:
   check:
-    name: cargo check (${{ env.ANDROID_TARGET }})
+    # job name 里不能用 env 上下文（github/job 级 name 只认
+    # github/needs/strategy/matrix/inputs），写死。
+    name: cargo check (aarch64-linux-android)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
