@@ -15,14 +15,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.51] - 2026-12-31
+
 ### Added
 
+- 新增 Android（Termux, aarch64-linux-android）平台支持。
 - 新增 `[channel_card]` 配置段，可自定义通道卡片截断上限：`panel_text_max_chars`（暂态卡单段正文与最终卡过程面板叙述的字符上限，默认 2400）、`live_card_max_bytes`（暂态卡整卡字节预算，默认 24000）、`final_text_max_bytes`（最终回复卡正文字节预算，默认 28000）；`yomi daemon reload` 后生效。
 
 ### Changed
 
 - 运行中状态卡的已运行时长从主标题移到头部标签（灰色 ⏱ 标签，与 ctx 占用标签并列），主标题只保留阶段名。
-
 
 ## [0.13.50] - 2026-12-30
 
