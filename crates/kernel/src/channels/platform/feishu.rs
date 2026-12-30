@@ -881,7 +881,14 @@ impl PlatformAdapter for FeishuAdapter {
                 break;
             }
 
-            let (url, service_id) = match self.ws_endpoint().await {
+            // 这两个 await 都没有内建超时：病态网络上请求可以永久挂起，
+            // 而重试分支的 select 只在失败返回之后才检查 cancel——不包
+            // 一层的话 receiver 对停机信号完全无响应，in-process 重启的
+            // runtime drop 会被它一个人拖死。
+            let (url, service_id) = match tokio::select! {
+                () = cancel.cancelled() => break,
+                ep = self.ws_endpoint() => ep,
+            } {
                 Ok(ep) => ep,
                 Err(failure) => {
                     // 只有明确失败（鉴权/凭据类）才锁存探活判死；瞬时
@@ -899,7 +906,10 @@ impl PlatformAdapter for FeishuAdapter {
                 }
             };
 
-            let ws_stream = match crate::utils::http::connect_wss(&url).await {
+            let ws_stream = match tokio::select! {
+                () = cancel.cancelled() => break,
+                s = crate::utils::http::connect_wss(&url) => s,
+            } {
                 Ok(stream) => {
                     info!("Feishu ws connected");
                     self.note_ready(true);
