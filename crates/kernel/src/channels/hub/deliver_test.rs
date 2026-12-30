@@ -112,7 +112,14 @@ async fn flush_card_path_renders_inline_images_even_without_trace() {
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
 
     // tool_trace off: the inline image alone still drives the card path.
-    let msg_id = flush_reply(&adapter, &routing(), reply_with_inline_image(), false).await;
+    let msg_id = flush_reply(
+        &adapter,
+        &routing(),
+        reply_with_inline_image(),
+        false,
+        &crate::channels::reply::CardLimits::default(),
+    )
+    .await;
 
     assert_eq!(msg_id.as_deref(), Some("c1"));
     let cards = mock.cards.lock().unwrap();
@@ -126,7 +133,14 @@ async fn flush_plain_path_delivers_inline_images_as_files() {
     let mock = Arc::new(MockAdapter::default()); // no card support
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
 
-    let msg_id = flush_reply(&adapter, &routing(), reply_with_inline_image(), false).await;
+    let msg_id = flush_reply(
+        &adapter,
+        &routing(),
+        reply_with_inline_image(),
+        false,
+        &crate::channels::reply::CardLimits::default(),
+    )
+    .await;
 
     assert_eq!(msg_id.as_deref(), Some("m1"));
     assert_eq!(mock.texts.lock().unwrap().as_slice(), ["body"]);
@@ -143,7 +157,14 @@ async fn flush_plain_path_inline_image_file_failure_surfaces_a_note() {
     });
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
 
-    let msg_id = flush_reply(&adapter, &routing(), reply_with_inline_image(), false).await;
+    let msg_id = flush_reply(
+        &adapter,
+        &routing(),
+        reply_with_inline_image(),
+        false,
+        &crate::channels::reply::CardLimits::default(),
+    )
+    .await;
 
     assert_eq!(msg_id.as_deref(), Some("m1"));
     // The delivery failure rides a follow-up message — never silent.
@@ -167,7 +188,14 @@ async fn flush_plain_path_token_only_body_sends_files_not_empty_bubble() {
         declared: "a.png".to_string(),
     }]);
 
-    let msg_id = flush_reply(&adapter, &routing(), reply, false).await;
+    let msg_id = flush_reply(
+        &adapter,
+        &routing(),
+        reply,
+        false,
+        &crate::channels::reply::CardLimits::default(),
+    )
+    .await;
 
     // The token-only body flattens to nothing: no empty bubble goes out;
     // the image rides the regular file path.

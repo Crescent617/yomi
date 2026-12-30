@@ -27,6 +27,8 @@ use crate::utils::strs::{tail_by_chars, truncate_by_chars};
 /// so an oversized card send degrades to the plain-text fallback
 /// (`flush_reply`, obs settle) instead of losing content. Bytes, not
 /// chars — a char budget would let ~3x that size through for CJK text.
+/// This is the default; the `[cards]` config section overrides it
+/// (`final_text_max_bytes`).
 const FINAL_TEXT_MAX_BYTES: usize = 28_000;
 /// Trace entries kept in the buffer (oldest dropped beyond this). Bounds
 /// memory for long runs; dropped entries are counted and shown
@@ -38,12 +40,66 @@ const BUFFER_MAX_ENTRIES: usize = 100;
 const NARRATION_MAX_CHARS: usize = 120;
 /// Full-narration cap (terminal process panel and the live card's text
 /// blocks/streaming tail, all 2400): one knob, and the live-to-settled
-/// morph never grows a text. The whisper buffer matches it.
+/// morph never grows a text. The whisper buffer matches it. This is the
+/// default; the `[cards]` config section overrides it
+/// (`panel_text_max_chars`).
 pub(crate) const PANEL_TEXT_MAX_CHARS: usize = 2400;
 /// Tool argument summary truncation (single-line displays: inline trace
 /// entries). Long enough for typical shell commands and paths to stay
 /// recognizable; the card payload budget has ample headroom for it.
 const ARG_SUMMARY_MAX_CHARS: usize = 120;
+
+/// Default whole-card serialized byte budget for the live status card —
+/// the `[cards]` config section overrides it (`live_card_max_bytes`).
+pub(crate) const DEFAULT_LIVE_CARD_MAX_BYTES: usize = 24_000;
+
+/// Effective card render limits: the built-in defaults above, with the
+/// `[cards]` config section layered on top. Callers resolve limits at
+/// render time from the live config snapshot, so a config hot reload
+/// applies on the next card without restarting the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CardLimits {
+    /// Per-segment text cap in chars on the live card (and the final
+    /// card's process-panel narrations).
+    pub(crate) panel_text_max_chars: usize,
+    /// Whole-card serialized byte budget for the live card's body.
+    pub(crate) live_card_max_bytes: usize,
+    /// Total body-text byte budget for the final reply card.
+    pub(crate) final_text_max_bytes: usize,
+}
+
+impl Default for CardLimits {
+    fn default() -> Self {
+        Self {
+            panel_text_max_chars: PANEL_TEXT_MAX_CHARS,
+            live_card_max_bytes: DEFAULT_LIVE_CARD_MAX_BYTES,
+            final_text_max_bytes: FINAL_TEXT_MAX_BYTES,
+        }
+    }
+}
+
+impl CardLimits {
+    pub(crate) fn from_config(cards: &crate::config::CardsConfig) -> Self {
+        Self {
+            panel_text_max_chars: cards.panel_text_max_chars.unwrap_or(PANEL_TEXT_MAX_CHARS),
+            live_card_max_bytes: cards
+                .live_card_max_bytes
+                .unwrap_or(DEFAULT_LIVE_CARD_MAX_BYTES),
+            final_text_max_bytes: cards.final_text_max_bytes.unwrap_or(FINAL_TEXT_MAX_BYTES),
+        }
+    }
+
+    /// Resolve from an optional config store handle: the `[cards]`
+    /// overrides on top of the built-in defaults, read fresh from the
+    /// live snapshot; the plain defaults when no store is wired (unit
+    /// tests).
+    pub(crate) fn resolve(config_store: Option<&crate::config::ConfigStore>) -> Self {
+        match config_store {
+            Some(s) => Self::from_config(&s.get().file.cards),
+            None => Self::default(),
+        }
+    }
+}
 
 /// Preferred argument key per tool for the one-line summary.
 fn primary_arg_key(tool_name: &str) -> Option<&'static str> {
@@ -339,13 +395,25 @@ impl RunReplyBuffer {
         }
     }
 
+    /// The full trace (title + entries) as a terminal-receipt panel with
+    /// the built-in default limits — test convenience; the production
+    /// freeze path resolves limits from the config store and uses
+    /// [`RunReplyBuffer::terminal_trace_panel_with`].
+    #[cfg(test)]
+    pub(crate) fn terminal_trace_panel(&self) -> Option<serde_json::Value> {
+        self.terminal_trace_panel_with(PANEL_TEXT_MAX_CHARS)
+    }
+
     /// The full trace (title + entries) as a terminal-receipt panel —
     /// used when the run's card freezes without a reply to morph into:
     /// with no reply message to carry it, this panel is the only place
     /// the trace survives settlement. Collapsed (the receipt is a
     /// tombstone); narrations render in the process-panel layout, like
     /// the reply card. `None` when nothing was recorded.
-    pub(crate) fn terminal_trace_panel(&self) -> Option<serde_json::Value> {
+    pub(crate) fn terminal_trace_panel_with(
+        &self,
+        panel_text_max_chars: usize,
+    ) -> Option<serde_json::Value> {
         if self.entries.is_empty() {
             return None;
         }
@@ -366,6 +434,7 @@ impl RunReplyBuffer {
                 ..Default::default()
             }),
             &mut details_index,
+            panel_text_max_chars,
         ))
     }
 
@@ -590,7 +659,16 @@ fn push_anchored_segments(
     });
 }
 
-/// Render the Feishu reply card (schema 2.0, no header): an optional notice
+/// Render the Feishu reply card with the built-in default limits —
+/// test convenience; production call sites resolve limits from the
+/// config store and use [`render_card_with`].
+#[cfg(test)]
+pub(crate) fn render_card(reply: &FinalReply, notice: Option<&str>) -> Option<String> {
+    render_card_with(reply, notice, &CardLimits::default())
+}
+
+/// Render the Feishu reply card (schema 2.0, no header) with explicit
+/// render limits: an optional notice
 /// line (e.g. error summary for abnormal endings), the body texts (two are
 /// split by an `hr` divider), any inline images (pre-uploaded attachments),
 /// and the run trace — every panel
@@ -600,7 +678,11 @@ fn push_anchored_segments(
 /// text as a markdown element, each run of consecutive tool calls folded
 /// into a nested collapsed panel. Without intermediate texts it stays the classic
 /// collapsed tool-trace panel. Returns `None` when there is nothing to show.
-pub(crate) fn render_card(reply: &FinalReply, notice: Option<&str>) -> Option<String> {
+pub(crate) fn render_card_with(
+    reply: &FinalReply,
+    notice: Option<&str>,
+    limits: &CardLimits,
+) -> Option<String> {
     let mut elements = Vec::new();
     if let Some(notice) = notice {
         elements.push(json!({ "tag": "markdown", "content": notice }));
@@ -612,9 +694,10 @@ pub(crate) fn render_card(reply: &FinalReply, notice: Option<&str>) -> Option<St
     // donates the surplus to over-budget segments (longest first): a
     // promoted long text must keep as much of its tail as possible — it
     // left the deliberately-uncapped process panel to join the body.
-    let share = FINAL_TEXT_MAX_BYTES / body_texts.len().max(1);
+    let total = limits.final_text_max_bytes;
+    let share = total / body_texts.len().max(1);
     let mut budgets: Vec<usize> = body_texts.iter().map(|t| share.min(t.len())).collect();
-    let mut leftover = FINAL_TEXT_MAX_BYTES - budgets.iter().sum::<usize>();
+    let mut leftover = total - budgets.iter().sum::<usize>();
     while leftover > 0 {
         let Some((idx, _)) = body_texts
             .iter()
@@ -680,6 +763,7 @@ pub(crate) fn render_card(reply: &FinalReply, notice: Option<&str>) -> Option<St
             reply.dropped_entries,
             &reply_trace_title(reply),
             &mut details_index,
+            limits.panel_text_max_chars,
         ));
     }
 
@@ -753,12 +837,19 @@ fn entries_panel(
     dropped_entries: usize,
     title: &str,
     details_index: &mut usize,
+    panel_text_max_chars: usize,
 ) -> serde_json::Value {
     if entries
         .iter()
         .any(|e| matches!(e, TraceEntry::Narration(_)))
     {
-        process_panel(entries, dropped_entries, title, details_index)
+        process_panel(
+            entries,
+            dropped_entries,
+            title,
+            details_index,
+            panel_text_max_chars,
+        )
     } else {
         trace_panel(
             &trace_lines_with_marker(entries, dropped_entries, true),
@@ -791,7 +882,7 @@ pub(crate) const PANEL_MAX_BYTES: usize = 24_000;
 /// Process panel (collapsed, like every panel on terminal cards — only
 /// the live card expands): the full chronological narrative one click
 /// away — each intermediate text as a full-size markdown element
-/// (mention rewrite applied, tail-capped at [`PANEL_TEXT_MAX_CHARS`]
+/// (mention rewrite applied, tail-capped at the panel text cap
 /// then fence-balanced, on the 24KB [`PANEL_MAX_BYTES`] body budget),
 /// each maximal run of consecutive tool calls folded into a nested
 /// collapsed panel. Panels are stripped on bot read paths regardless of
@@ -802,6 +893,7 @@ fn process_panel(
     dropped_entries: usize,
     title: &str,
     details_index: &mut usize,
+    panel_text_max_chars: usize,
 ) -> serde_json::Value {
     let mut body: Vec<serde_json::Value> = Vec::new();
     if dropped_entries > 0 {
@@ -825,10 +917,10 @@ fn process_panel(
                 // payload: tail-keep at the panel cap. Truncate BEFORE
                 // fence balancing — balancing first can strand a closing
                 // fence at the cut.
-                let text = if text.chars().count() > PANEL_TEXT_MAX_CHARS {
+                let text = if text.chars().count() > panel_text_max_chars {
                     format!(
                         "……（已截断）\n{}",
-                        tail_by_chars(&text, PANEL_TEXT_MAX_CHARS)
+                        tail_by_chars(&text, panel_text_max_chars)
                     )
                 } else {
                     text

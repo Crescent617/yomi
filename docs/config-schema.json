@@ -76,6 +76,39 @@
       },
       "type": "object"
     },
+    "CardsConfig": {
+      "description": "Card render limits for platform status/reply cards (`[cards]` section).\n\nEvery knob is `Option` — unset fields fall back to the built-in\ndefaults, so a partial section stays forward-compatible. Limits are\nresolved at render time from the live config snapshot, so `yomi daemon\nreload` applies them without a restart.",
+      "properties": {
+        "final_text_max_bytes": {
+          "description": "Final reply card: total body-text byte budget (default 28000).",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "live_card_max_bytes": {
+          "description": "Live status card: whole-card serialized byte budget (default 24000).\nOldest body elements drop until the card fits — the budget guards\nthe platform payload cap, which fails every PATCH when exceeded.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "panel_text_max_chars": {
+          "description": "Live status card: per-segment text cap in chars (default 2400).\nThe final card's process-panel narrations share the same cap.",
+          "format": "uint",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "ChannelConfig": {
       "description": "One external platform channel instance (e.g. a Feishu app)",
       "properties": {
@@ -554,6 +587,10 @@
     "auto_approve": {
       "$ref": "#/$defs/Level",
       "description": "Default auto-approve level for tool permissions (safe | caution | dangerous)"
+    },
+    "cards": {
+      "$ref": "#/$defs/CardsConfig",
+      "description": "Card render limits for platform status/reply cards"
     },
     "channels": {
       "description": "External platform channels (Telegram, Feishu, etc.)",

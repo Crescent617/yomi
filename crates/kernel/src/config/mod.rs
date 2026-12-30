@@ -9,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub mod effective;
-#[cfg(test)]
-pub(crate) use effective::test_store;
 pub use effective::{derive, diff, ConfigStore, Diff, Snapshot, StatusReport};
+#[cfg(test)]
+pub(crate) use effective::{test_store, test_store_with};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -259,6 +259,29 @@ impl Default for GcConfig {
     }
 }
 
+/// Card render limits for platform status/reply cards (`[cards]` section).
+///
+/// Every knob is `Option` — unset fields fall back to the built-in
+/// defaults, so a partial section stays forward-compatible. Limits are
+/// resolved at render time from the live config snapshot, so `yomi daemon
+/// reload` applies them without a restart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default, schemars::JsonSchema)]
+#[serde(default)]
+pub struct CardsConfig {
+    /// Live status card: per-segment text cap in chars (default 2400).
+    /// The final card's process-panel narrations share the same cap.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel_text_max_chars: Option<usize>,
+    /// Live status card: whole-card serialized byte budget (default 24000).
+    /// Oldest body elements drop until the card fits — the budget guards
+    /// the platform payload cap, which fails every PATCH when exceeded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_card_max_bytes: Option<usize>,
+    /// Final reply card: total body-text byte budget (default 28000).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_text_max_bytes: Option<usize>,
+}
+
 /// Editable kernel configuration and its effective startup representation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelConfig {
@@ -302,6 +325,8 @@ pub struct Config {
     pub max_checkpoints: usize,
     /// Garbage-collection policy for expired session resources
     pub gc: GcConfig,
+    /// Card render limits for platform status/reply cards
+    pub cards: CardsConfig,
     /// Socket auth password hash (`blake3:<hex>`), enforced on ws/wss
     /// transports only; unix sockets rely on filesystem permissions.
     /// `YOMI_SOCKET_AUTH_HASH` overrides. None = no auth.
@@ -330,6 +355,7 @@ impl Default for Config {
             features: FeaturesConfig::default(),
             max_checkpoints: 5,
             gc: GcConfig::default(),
+            cards: CardsConfig::default(),
             socket_auth_hash: None,
             channels: Vec::new(),
             models: vec![ModelConfig::default()],

@@ -481,6 +481,72 @@ fn render_card_truncates_oversized_text() {
 }
 
 #[test]
+fn render_card_with_honors_config_limits() {
+    let mut buf = RunReplyBuffer::new();
+    buf.record_model_end(&"x".repeat(5_000));
+    let reply = buf.into_reply();
+
+    // final_text_max_bytes: the body budgets (not the built-in default)
+    // decide where the cut lands.
+    let limits = CardLimits {
+        final_text_max_bytes: 1_000,
+        ..CardLimits::default()
+    };
+    let card = render_card_with(&reply, None, &limits).unwrap();
+    assert!(card.contains("...(truncated)"), "custom budget: {card}");
+    let v = serde_json::from_str::<serde_json::Value>(&card).unwrap();
+    let body = v["body"]["elements"][0]["content"].as_str().unwrap();
+    assert!(
+        body.len() <= 1_000 + "\n\n...(truncated)".len(),
+        "body within the custom budget: {}",
+        body.len()
+    );
+
+    // panel_text_max_chars: process-panel narrations tail-cap at the
+    // configured char count, not the built-in 2400. The reply body takes
+    // the last text plus the earliest longer one; the remaining long
+    // narration stays in the process panel, where the cap applies.
+    let mut chatty = RunReplyBuffer::new();
+    chatty.record_model_end(&"a".repeat(3_000));
+    chatty.record_model_end(&"b".repeat(2_500));
+    chatty.record_model_end("final answer");
+    let reply = chatty.into_reply();
+    let limits = CardLimits {
+        panel_text_max_chars: 100,
+        ..CardLimits::default()
+    };
+    let card = render_card_with(&reply, None, &limits).unwrap();
+    assert!(card.contains("已截断"), "narration capped: {card}");
+    assert!(
+        card.contains(&"b".repeat(100)),
+        "keeps the configured tail: {card}"
+    );
+    assert!(
+        card.contains(&"a".repeat(3_000)),
+        "body text is budgeted separately, not panel-capped: {card}"
+    );
+}
+
+#[test]
+fn card_limits_layer_config_over_defaults() {
+    // Partial section: unset fields fall back to the built-in defaults.
+    let mut cards = crate::config::CardsConfig::default();
+    cards.panel_text_max_chars = Some(100);
+    let limits = CardLimits::from_config(&cards);
+    assert_eq!(limits.panel_text_max_chars, 100);
+    assert_eq!(limits.live_card_max_bytes, DEFAULT_LIVE_CARD_MAX_BYTES);
+    assert_eq!(limits.final_text_max_bytes, FINAL_TEXT_MAX_BYTES);
+
+    assert_eq!(CardLimits::resolve(None), CardLimits::default());
+    let store = crate::config::test_store_with({
+        let mut config = crate::config::Config::default();
+        config.cards.live_card_max_bytes = Some(1);
+        config
+    });
+    assert_eq!(CardLimits::resolve(Some(&store)).live_card_max_bytes, 1);
+}
+
+#[test]
 fn render_trace_shows_all_entries() {
     let mut buf = RunReplyBuffer::new();
     for i in 0..30 {

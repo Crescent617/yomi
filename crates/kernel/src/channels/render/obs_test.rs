@@ -855,7 +855,8 @@ async fn error_event_updates_phase_but_never_settles() {
     let patches = mock.patches.lock().await;
     assert_eq!(patches.len(), 2);
     let last = &patches.last().unwrap().1;
-    assert_eq!(header_title(last), "⚠️ Error · 0s");
+    assert_eq!(header_title(last), "⚠️ Error");
+    assert_eq!(find_tag(&header_of(last), "⏱ "), Some(("⏱ 0s", "grey")));
     let h = header_of(last);
     let subtitle = h["subtitle"]["content"].as_str().unwrap_or("");
     assert!(
@@ -897,7 +898,7 @@ async fn retrying_phase_shows_delay_in_title_and_reason_in_panel() {
 
     let patches = mock.patches.lock().await;
     assert_eq!(patches.len(), 1);
-    assert_eq!(header_title(&patches[0].1), "🔁 Retrying 2/20 in 34s · 0s");
+    assert_eq!(header_title(&patches[0].1), "🔁 Retrying 2/20 in 34s");
     // The retry reason stays in the panel — only the error phase may take
     // over the header subtitle.
     let sub = header_of(&patches[0].1)["subtitle"].clone();
@@ -930,7 +931,7 @@ async fn retrying_phase_shows_delay_in_title_and_reason_in_panel() {
     {
         let patches = mock.patches.lock().await;
         let last = &patches.last().unwrap().1;
-        assert_eq!(header_title(last), "🔁 Retrying 3/20 · 0s");
+        assert_eq!(header_title(last), "🔁 Retrying 3/20");
         assert!(last.contains("HTTP error 502"), "detail: {last}");
         assert!(!last.contains(" in "), "no delay: {last}");
     }
@@ -997,7 +998,7 @@ async fn retry_stage_bypasses_throttle_and_survives_next_attempt_request() {
             "single immediate Retrying PATCH, no Error flash: {patches:?}"
         );
         let last = &patches.last().unwrap().1;
-        assert_eq!(header_title(last), "🔁 Retrying 1/20 in 4s · 0s");
+        assert_eq!(header_title(last), "🔁 Retrying 1/20 in 4s");
         assert!(last.contains("SENTINEL_429"), "reason in panel: {last}");
     }
 
@@ -1012,7 +1013,7 @@ async fn retry_stage_bypasses_throttle_and_survives_next_attempt_request() {
         let last = &patches.last().unwrap().1;
         assert_eq!(
             header_title(last),
-            "🔁 Retrying 1/20 in 4s · 0s",
+            "🔁 Retrying 1/20 in 4s",
             "Request during retry keeps stage: {last}"
         );
         assert!(last.contains("SENTINEL_429"), "detail kept: {last}");
@@ -1050,7 +1051,7 @@ async fn retry_stage_bypasses_throttle_and_survives_next_attempt_request() {
     {
         let patches = mock.patches.lock().await;
         let last = &patches.last().unwrap().1;
-        assert_eq!(header_title(last), "🔁 Retrying 2/20 in 4s · 0s");
+        assert_eq!(header_title(last), "🔁 Retrying 2/20 in 4s");
         assert!(last.contains("SECOND_REASON"), "detail: {last}");
         assert!(
             !last.contains("SENTINEL_429"),
@@ -1149,7 +1150,7 @@ async fn fallback_title_hides_model_names_detail_in_panel() {
 
     let patches = mock.patches.lock().await;
     let last = &patches.last().unwrap().1;
-    assert_eq!(header_title(last), "↪️ Fallback · 0s");
+    assert_eq!(header_title(last), "↪️ Fallback");
     assert!(
         last.contains("secret-model-a → secret-model-b"),
         "detail: {last}"
@@ -1182,7 +1183,7 @@ async fn concurrent_tools_keep_busy_tool_in_title_until_all_end() {
     {
         let patches = mock.patches.lock().await;
         let title = header_title(&patches.last().unwrap().1);
-        assert_eq!(title, "🐹 Read 等 2 个… · 0s", "two tools: {title}");
+        assert_eq!(title, "🐹 Read 等 2 个…", "two tools: {title}");
     }
 
     // Fast `read` finishes while `shell` is still running: must stay on the
@@ -1199,7 +1200,7 @@ async fn concurrent_tools_keep_busy_tool_in_title_until_all_end() {
     {
         let patches = mock.patches.lock().await;
         let title = header_title(&patches.last().unwrap().1);
-        assert_eq!(title, "🐹 Shell… · 0s", "shell still running: {title}");
+        assert_eq!(title, "🐹 Shell…", "shell still running: {title}");
     }
 
     // Last running tool ends → back to Thinking.
@@ -1252,7 +1253,7 @@ async fn concurrent_tools_keep_busy_tool_in_title_until_all_end() {
     let patches = mock.patches.lock().await;
     let title = header_title(&patches.last().unwrap().1);
     assert_eq!(
-        title, "🐹 Grep… · 0s",
+        title, "🐹 Grep…",
         "running_tools cleared on request: {title}"
     );
 }
@@ -2079,7 +2080,11 @@ async fn thinking_only_stream_shows_estimate_on_placeholder_card() {
     // Bare placeholder while nothing has streamed (no lone timer).
     let patches = mock.patches.lock().await;
     let last = patches.last().unwrap().1.clone();
-    assert!(!last.contains("⏱"), "bare placeholder: {last}");
+    // The header always carries the elapsed tag; the bare-placeholder
+    // rule targets the body: no lone stats line before anything streamed.
+    let v: serde_json::Value = serde_json::from_str(&last).unwrap();
+    let body = v["body"].to_string();
+    assert!(!body.contains("⏱"), "bare placeholder body: {body}");
     assert!(!last.contains('↓'), "no estimate yet: {last}");
     drop(patches);
 
@@ -4091,7 +4096,15 @@ async fn header_template_tracks_stage() {
         .await;
     let h = header_of(&last_patch_card(&mock).await);
     assert_eq!(h["template"], "orange", "retry header orange: {h}");
-    assert!(h["text_tag_list"].is_null(), "no tags without usage");
+    assert!(
+        find_tag(&h, "ctx ").is_none(),
+        "no ctx tag without usage: {h}"
+    );
+    assert_eq!(
+        find_tag(&h, "⏱ "),
+        Some(("⏱ 0s", "grey")),
+        "elapsed tag always: {h}"
+    );
 
     tracker
         .handle_event(
@@ -4153,10 +4166,8 @@ async fn header_subtitle_and_tags_stay_out_of_cross_bot_text() {
         .await;
     let h = header_of(&mock.cards.lock().await[0].1);
     assert!(h.get("subtitle").is_none(), "no tool yet → no subtitle");
-    assert!(
-        h.get("text_tag_list").is_none(),
-        "no model tag in header: {h}"
-    );
+    assert_eq!(find_tag(&h, "kimi"), None, "model never a header tag: {h}");
+    assert!(find_tag(&h, "⏱ ").is_some(), "elapsed tag always: {h}");
 
     tracker
         .handle_event(
@@ -4181,7 +4192,7 @@ async fn header_subtitle_and_tags_stay_out_of_cross_bot_text() {
         .await;
     let raw = last_patch_card(&mock).await;
     let h = header_of(&raw);
-    assert_eq!(h["title"]["content"], "🐹 Shell… · 0s");
+    assert_eq!(h["title"]["content"], "🐹 Shell…");
     assert_eq!(h["subtitle"]["tag"], "plain_text");
     assert_eq!(
         h["subtitle"]["content"], "cargo test -p kernel --lib && echo 2>&1",
@@ -4195,7 +4206,7 @@ async fn header_subtitle_and_tags_stay_out_of_cross_bot_text() {
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(
             crate::channels::platform::feishu::FeishuAdapter::extract_card_text(&v),
-            "🐹 Shell… · 0s",
+            "🐹 Shell…",
             "cross-bot extract must see only title, never subtitle/tags/panel"
         );
     }
@@ -4257,9 +4268,13 @@ async fn header_ctx_tag_thresholds_and_unknown_window() {
     tracker
         .handle_event(&adapter, &sid, "chat-1", None, &running())
         .await;
-    assert!(header_of(&mock.cards.lock().await[0].1)
-        .get("text_tag_list")
-        .is_none());
+    let h = header_of(&mock.cards.lock().await[0].1);
+    assert!(find_tag(&h, "ctx ").is_none(), "no ctx tag yet: {h}");
+    assert_eq!(
+        find_tag(&h, "⏱ "),
+        Some(("⏱ 0s", "grey")),
+        "elapsed tag always: {h}"
+    );
 
     for (total, want_content, want_color) in [
         (50_000u32, "ctx 50%", "blue"),
@@ -4284,8 +4299,8 @@ async fn header_ctx_tag_thresholds_and_unknown_window() {
         );
         assert_eq!(
             h["text_tag_list"].as_array().unwrap().len(),
-            1,
-            "only ctx tag: {h}"
+            2,
+            "elapsed + ctx tags: {h}"
         );
     }
 
@@ -4312,8 +4327,8 @@ async fn header_ctx_tag_thresholds_and_unknown_window() {
         .await;
     let h = header_of(&last_patch_card(&mock).await);
     let tags = h["text_tag_list"].as_array().unwrap();
-    assert_eq!(tags.len(), 1, "only ctx tag with model set: {h}");
-    assert_eq!(tags[0]["text"]["content"], "ctx 20%");
+    assert_eq!(tags.len(), 2, "elapsed + ctx tags with model set: {h}");
+    assert_eq!(tags[1]["text"]["content"], "ctx 20%");
 }
 
 #[tokio::test]
@@ -4340,7 +4355,7 @@ async fn agent_tool_uses_normal_tool_title_subtitle_and_trace() {
         .await;
     let raw = last_patch_card(&mock).await;
     let h = header_of(&raw);
-    assert_eq!(h["title"]["content"], "🐹 Agent… · 0s");
+    assert_eq!(h["title"]["content"], "🐹 Agent…");
     assert_eq!(h["template"], "blue");
     assert_eq!(h["subtitle"]["tag"], "plain_text");
     assert_eq!(h["subtitle"]["content"], "调研 feat_x 的实现");
@@ -4381,14 +4396,14 @@ async fn agent_tool_uses_normal_tool_title_subtitle_and_trace() {
     #[cfg(feature = "feishu")]
     {
         let cross = crate::channels::platform::feishu::FeishuAdapter::extract_card_text(&v);
-        assert_eq!(cross, "🐹 Agent… · 0s");
+        assert_eq!(cross, "🐹 Agent…");
         let item = serde_json::json!({
             "msg_type": "interactive",
             "body": { "content": raw },
         });
         let (hist, _) =
             crate::channels::platform::feishu::FeishuAdapter::extract_history_content(&item);
-        assert_eq!(hist, "🐹 Agent… · 0s");
+        assert_eq!(hist, "🐹 Agent…");
     }
 }
 
@@ -4425,7 +4440,7 @@ async fn header_subtitle_concurrent_switch_unicode_and_special_chars() {
         )
         .await;
     let h1 = header_of(&last_patch_card(&mock).await);
-    assert_eq!(h1["title"]["content"], "🐹 Shell… · 0s");
+    assert_eq!(h1["title"]["content"], "🐹 Shell…");
     // plain_text keeps <, >, &, *, backticks and <at> literal (no md_safe).
     assert_eq!(h1["subtitle"]["tag"], "plain_text");
     assert_eq!(h1["subtitle"]["content"], cmd1);
@@ -4443,7 +4458,7 @@ async fn header_subtitle_concurrent_switch_unicode_and_special_chars() {
         .await;
     let raw2 = last_patch_card(&mock).await;
     let h2 = header_of(&raw2);
-    assert_eq!(h2["title"]["content"], "🐹 Shell 等 2 个… · 0s");
+    assert_eq!(h2["title"]["content"], "🐹 Shell 等 2 个…");
     assert_eq!(h2["subtitle"]["content"], "ls second_dir");
     assert_eq!(
         find_tag(&h2, "kimi"),
@@ -4456,14 +4471,14 @@ async fn header_subtitle_concurrent_switch_unicode_and_special_chars() {
     {
         let v2 = card_value(&raw2);
         let cross = crate::channels::platform::feishu::FeishuAdapter::extract_card_text(&v2);
-        assert_eq!(cross, "🐹 Shell 等 2 个… · 0s");
+        assert_eq!(cross, "🐹 Shell 等 2 个…");
         let item = serde_json::json!({
             "msg_type": "interactive",
             "body": { "content": raw2 },
         });
         let (hist, _) =
             crate::channels::platform::feishu::FeishuAdapter::extract_history_content(&item);
-        assert_eq!(hist, "🐹 Shell 等 2 个… · 0s");
+        assert_eq!(hist, "🐹 Shell 等 2 个…");
         for leak in [cmd1, "ls second_dir", "kimi-tag-模型"] {
             assert!(!hist.contains(leak), "cross-bot leaked {leak}: {hist}");
         }
@@ -4480,7 +4495,7 @@ async fn header_subtitle_concurrent_switch_unicode_and_special_chars() {
         )
         .await;
     let h_back = header_of(&last_patch_card(&mock).await);
-    assert_eq!(h_back["title"]["content"], "🐹 Shell… · 0s");
+    assert_eq!(h_back["title"]["content"], "🐹 Shell…");
     assert_eq!(h_back["subtitle"]["content"], cmd1);
 
     // Multi-byte subtitle truncation: exact char budget, no broken UTF-8.
@@ -4540,18 +4555,21 @@ fn header_model_never_renders_as_tag() {
 
     for model in ["kimi-for-coding", long_model.as_str(), "", "   ", "\n\t"] {
         s.model = Some(model.to_string());
-        assert!(
-            header_json(&s).get("text_tag_list").is_none(),
-            "model never renders a header tag for {model:?}"
+        // Only the elapsed tag may exist — the model never becomes one.
+        let tags = header_json(&s)["text_tag_list"].as_array().unwrap().clone();
+        assert_eq!(
+            tags.len(),
+            1,
+            "only the elapsed tag for {model:?}: {tags:?}"
         );
     }
 
     s.ctx_pct = Some(60);
     let h = header_json(&s);
     let tags = h["text_tag_list"].as_array().unwrap();
-    assert_eq!(tags.len(), 1);
-    assert_eq!(tags[0]["text"]["content"], "ctx 60%");
-    assert_eq!(tags[0]["color"], "orange");
+    assert_eq!(tags.len(), 2, "elapsed + ctx tags");
+    assert_eq!(tags[1]["text"]["content"], "ctx 60%");
+    assert_eq!(tags[1]["color"], "orange");
 }
 
 // ── Release gate regression tests (S2-M1 / S2-S1) ─────────────────────
@@ -5117,7 +5135,10 @@ async fn live_card_trims_oldest_elements_under_payload_budget() {
     let v = serde_json::from_str::<serde_json::Value>(&card).unwrap();
     let body = v["body"]["elements"][0]["elements"].as_array().unwrap();
     let bytes: usize = body.iter().map(|e| e.to_string().len()).sum();
-    assert!(bytes <= super::LIVE_CARD_MAX_BYTES, "body bytes: {bytes}");
+    assert!(
+        bytes <= reply::DEFAULT_LIVE_CARD_MAX_BYTES,
+        "body bytes: {bytes}"
+    );
     // 被裁的是最旧段落，最新段落仍在。
     assert!(!card.contains("段落0"), "oldest dropped: {card}");
     assert!(card.contains("段落11"), "newest kept: {card}");
@@ -5150,4 +5171,53 @@ async fn live_card_balances_whisper_fences_while_streaming() {
     let text = els.last().unwrap()["content"].as_str().unwrap();
     assert_eq!(text.matches("```").count() % 2, 0, "balanced: {text}");
     assert!(text.contains("let x = 1;"), "content kept: {text}");
+}
+
+/// `[cards]` 配置的 panel_text_max_chars 覆盖内置单段上限：长叙述按
+/// 配置值留尾 + 标记。
+#[tokio::test]
+async fn live_card_honors_cards_config_text_cap() {
+    let mut config = crate::config::Config::default();
+    config.cards.panel_text_max_chars = Some(100);
+    let mut s = ObsCardState::new(adapter_ref(&MockAdapter::new()), "chat-1", None);
+    s.config_store = Some(crate::config::test_store_with(config));
+    s.trace.record_model_end(&"y".repeat(500));
+
+    let card = render_running(&s, &sid());
+    assert!(card.contains("已截断"), "config cap applied: {card}");
+    assert!(
+        card.contains(&"y".repeat(100)),
+        "keeps the 100-char tail: {card}"
+    );
+    assert!(!card.contains(&"y".repeat(200)), "no uncapped body: {card}");
+}
+
+/// `[cards]` 配置的 live_card_max_bytes 覆盖整卡字节预算：超限裁最旧
+/// 元素 + 标记。
+#[tokio::test]
+async fn live_card_honors_cards_config_payload_budget() {
+    let mut config = crate::config::Config::default();
+    config.cards.live_card_max_bytes = Some(200);
+    let mut s = ObsCardState::new(adapter_ref(&MockAdapter::new()), "chat-1", None);
+    s.config_store = Some(crate::config::test_store_with(config));
+    s.trace.record_model_end(&"y".repeat(500));
+
+    let card = render_running(&s, &sid());
+    assert!(
+        card.contains("earlier content trimmed (payload budget)"),
+        "config budget applied: {card}"
+    );
+}
+
+/// 无配置 store（单测默认）时回落内置上限。
+#[tokio::test]
+async fn live_card_without_config_store_uses_builtin_limits() {
+    let mut s = ObsCardState::new(adapter_ref(&MockAdapter::new()), "chat-1", None);
+    s.trace
+        .record_model_end(&"y".repeat(reply::PANEL_TEXT_MAX_CHARS + 100));
+    let card = render_running(&s, &sid());
+    assert!(
+        card.contains("已截断"),
+        "built-in cap still applies: {card}"
+    );
 }

@@ -75,15 +75,11 @@ const PATCH_MIN_INTERVAL: Duration = Duration::from_secs(4);
 /// Live status-card layout budgets (GUI-style card): full texts
 /// (tail-capped), tool runs folded into activity groups, and the
 /// standard PATCH throttle. Settled cards render with their own budgets
-/// (process panel, narration cap shared via `reply::PANEL_TEXT_MAX_CHARS`).
+/// (process panel, narration cap shared with `reply::PANEL_TEXT_MAX_CHARS`
+/// as its default).
 const GROUP_MAX_TOOLS: usize = 10;
 /// Tool rows carried inside COLLAPSED groups (invisible; payload cap only).
 const GROUP_COLLAPSED_MAX_TOOLS: usize = 8;
-/// Whole-card byte budget for the live body: per-element caps still let a
-/// chatty run outgrow the platform card limit — which fails every PATCH
-/// and freezes the card. Oldest elements drop first; the newest content
-/// always survives.
-const LIVE_CARD_MAX_BYTES: usize = 24_000;
 
 /// Consecutive card-update failures before heartbeats pause (until a
 /// real-event update succeeds): a card that keeps failing updates (deleted
@@ -180,17 +176,17 @@ fn tool_phase(running: &[(String, String)]) -> Phase {
     }
 }
 
-/// The card title for the current phase, with elapsed run time — the one
-/// number that answers "is it still moving, and for how long" at a glance
-/// (the message timestamp only shows when the card was created).
-fn phase_title(s: &ObsCardState) -> String {
-    let title = match &s.phase {
+/// The card title for the current phase. The elapsed run time renders as
+/// a header tag (see `header_json`), not here — the title stays a clean
+/// stage label, and `extract_card_text` (bot read path) intentionally
+/// sees no timing.
+fn phase_title(phase: &Phase) -> String {
+    match phase {
         Phase::Thinking => random_title(THINKING_TITLES).to_string(),
         Phase::Typing => random_title(TYPING_TITLES).to_string(),
         Phase::Tool(name) => format!("🐹 {name}…"),
         Phase::Text(text) => text.clone(),
-    };
-    format!("{title} · {}", fmt_elapsed(s.started_at.elapsed()))
+    }
 }
 
 /// Header theme color by phase: running phases stay blue; informative
@@ -233,17 +229,26 @@ fn header_subtitle(s: &ObsCardState) -> Option<String> {
 }
 
 /// Live card header: clean stage title + stage color, plus human-only
-/// `subtitle` and context-% `text_tag_list`. `extract_card_text` reads
-/// only `title.content`, so subtitle and tags never reach other bots.
+/// `subtitle` and `text_tag_list` (elapsed always, context % when
+/// known). `extract_card_text` reads only `title.content`, so subtitle
+/// and tags never reach other bots.
 fn header_json(s: &ObsCardState) -> serde_json::Value {
     let mut header = json!({
-        "title": { "tag": "plain_text", "content": phase_title(s) },
+        "title": { "tag": "plain_text", "content": phase_title(&s.phase) },
         "template": header_template(&s.phase),
         "padding": "4px 12px 4px 12px",
     });
     if let Some(subtitle) = header_subtitle(s) {
         header["subtitle"] = json!({ "tag": "plain_text", "content": subtitle });
     }
+    // Elapsed answers "is it still moving, and for how long" at a glance
+    // (the message timestamp only shows when the card was created) — a
+    // tag, like the context %, keeps the title a clean stage label.
+    let mut tags = vec![json!({
+        "tag": "text_tag",
+        "text": { "tag": "plain_text", "content": format!("⏱ {}", fmt_elapsed(s.started_at.elapsed())) },
+        "color": "grey",
+    })];
     if let Some(pct) = s.ctx_pct {
         let color = if pct >= 85 {
             "red"
@@ -252,12 +257,13 @@ fn header_json(s: &ObsCardState) -> serde_json::Value {
         } else {
             "blue"
         };
-        header["text_tag_list"] = json!([{
+        tags.push(json!({
             "tag": "text_tag",
             "text": { "tag": "plain_text", "content": format!("ctx {pct}%") },
             "color": color,
-        }]);
+        }));
     }
+    header["text_tag_list"] = json!(tags);
     header
 }
 
@@ -324,6 +330,11 @@ struct ObsCardState {
     /// `Compacting { active: true }` when no run state exists, settled by
     /// `Compacted` instead of the run's `Stopped`.
     compact_only: bool,
+    /// Card render limits (`[cards]` config section), captured from the
+    /// tracker's config store at materialization. The store is kept (not
+    /// the resolved values) so a config hot reload applies on the next
+    /// render; `None` in unit tests → built-in defaults.
+    config_store: Option<crate::config::ConfigStore>,
 }
 
 impl ObsCardState {
@@ -352,7 +363,14 @@ impl ObsCardState {
             patch_failures: 0,
             patch_lock: Arc::new(tokio::sync::Mutex::new(())),
             compact_only: false,
+            config_store: None,
         }
+    }
+
+    /// Effective card render limits for this card: `[cards]` config
+    /// overrides on top of the built-in defaults (see the field).
+    fn limits(&self) -> reply::CardLimits {
+        reply::CardLimits::resolve(self.config_store.as_ref())
     }
 
     /// Set the card phase together with its panel-only detail (`None` or
@@ -549,6 +567,11 @@ pub(crate) struct ObsTracker {
     /// 终态 PATCH 补偿重试间隔（测试可注入短间隔），见
     /// [`ObsTracker::spawn_terminal_patch_retry`]。
     terminal_patch_retry_delays: Vec<Duration>,
+    /// Card render limits come from the live config snapshot
+    /// (`[cards]` section) — read fresh at each render, so a config hot
+    /// reload applies on the next card without a restart. `None` in
+    /// unit tests: built-in defaults.
+    config_store: Option<crate::config::ConfigStore>,
 }
 
 impl ObsTracker {
@@ -560,7 +583,25 @@ impl ObsTracker {
             last_user_msg: DashMap::new(),
             patch_interval: PATCH_MIN_INTERVAL,
             terminal_patch_retry_delays: TERMINAL_PATCH_RETRY_DELAYS.to_vec(),
+            config_store: None,
         }
+    }
+
+    /// Production constructor: resolve card render limits from the
+    /// `[cards]` config section (live snapshot per render — see the
+    /// field).
+    pub(crate) fn with_config_store(config_store: crate::config::ConfigStore) -> Self {
+        Self {
+            config_store: Some(config_store),
+            ..Self::new()
+        }
+    }
+
+    /// Effective card render limits: `[cards]` config overrides on top of
+    /// the built-in defaults; the defaults when no config store is wired
+    /// (unit tests).
+    pub(crate) fn limits(&self) -> reply::CardLimits {
+        reply::CardLimits::resolve(self.config_store.as_ref())
     }
 
     #[cfg(test)]
@@ -665,6 +706,7 @@ impl ObsTracker {
                     return;
                 }
                 let mut state = ObsCardState::new(Arc::clone(adapter), chat_id, reply_msg_id);
+                state.config_store = self.config_store.clone();
                 if let Some((_, model)) = self.pending_models.remove(session_id) {
                     state.assign_model(model);
                 }
@@ -757,6 +799,7 @@ impl ObsTracker {
                     // card — materialized immediately, settled by
                     // `Compacted`.
                     let mut state = ObsCardState::new(Arc::clone(adapter), chat_id, reply_msg_id);
+                    state.config_store = self.config_store.clone();
                     state.set_phase(Phase::Text("📦 Compacting context…".to_string()), None);
                     state.compact_only = true;
                     self.states.insert(session_id.clone(), state);
@@ -1220,7 +1263,7 @@ impl ObsTracker {
         let notice = settle.notice();
         let morphed = reply
             .as_ref()
-            .and_then(|r| reply::render_card(r, notice.as_deref()));
+            .and_then(|r| reply::render_card_with(r, notice.as_deref(), &state.limits()));
         let (card, is_reply) = match morphed {
             Some(card) => (card, true),
             // No reply to morph into (crash / lost events): freeze into
@@ -1587,6 +1630,7 @@ fn render_running(s: &ObsCardState, sid: &SessionId) -> String {
     // The expanded group is the ACTIVE one: a tool run with no narration
     // after it (still growing). Once a new text lands, every earlier
     // group is complete and folds — GUI parity.
+    let limits = s.limits();
     let last_seg_is_tools = matches!(segs.last(), Some(Seg::Tools(_, _)));
     let last_tools_seg = segs.iter().rposition(|s| matches!(s, Seg::Tools(_, _)));
     for (idx, seg) in segs.iter().enumerate() {
@@ -1597,7 +1641,7 @@ fn render_running(s: &ObsCardState, sid: &SessionId) -> String {
                 };
                 // Grouping already filtered token-only narrations.
                 let text = reply::narration_body(text).expect("checked at grouping");
-                let text = tail_capped(&text, reply::PANEL_TEXT_MAX_CHARS);
+                let text = tail_capped(&text, limits.panel_text_max_chars);
                 // Balance after the tail-cut: balancing first can strand a
                 // closing fence at the cut.
                 let text = reply::balance_fences(&text).into_owned();
@@ -1637,7 +1681,7 @@ fn render_running(s: &ObsCardState, sid: &SessionId) -> String {
     if !s.whisper.is_empty() {
         let text = crate::utils::attachments::strip_attachments_midstream(&s.whisper);
         if !text.is_empty() {
-            let text = tail_capped(&text, reply::PANEL_TEXT_MAX_CHARS);
+            let text = tail_capped(&text, limits.panel_text_max_chars);
             let text = reply::balance_fences(&text).into_owned();
             if !text.trim().is_empty() {
                 body.push(json!({ "tag": "markdown", "content": text }));
@@ -1651,7 +1695,7 @@ fn render_running(s: &ObsCardState, sid: &SessionId) -> String {
     // body fits.
     let mut bytes: usize = body.iter().map(|e| e.to_string().len()).sum();
     let mut trimmed = false;
-    while bytes > LIVE_CARD_MAX_BYTES && !body.is_empty() {
+    while bytes > limits.live_card_max_bytes && !body.is_empty() {
         let removed = body.remove(0);
         bytes = bytes.saturating_sub(removed.to_string().len());
         trimmed = true;
@@ -1785,7 +1829,10 @@ fn render_terminal(s: &ObsCardState, settle: &Settle, keep_trace: bool) -> Strin
     // recorded, the plain tool trace otherwise — unless the reply
     // message carries it instead (mid-run split with a flushable reply).
     if keep_trace {
-        if let Some(panel) = s.trace.terminal_trace_panel() {
+        if let Some(panel) = s
+            .trace
+            .terminal_trace_panel_with(s.limits().panel_text_max_chars)
+        {
             elements.push(panel);
         }
     }

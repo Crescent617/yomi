@@ -539,8 +539,12 @@ impl Kernel {
         .with_skill_scan_depth(skill_scan_depth)
         .with_persist_pool(persist_pool);
 
-        let channel_manager =
-            channel_store.map(|store| Arc::new(crate::channels::hub::ChannelHub::new(store)));
+        let channel_manager = channel_store.map(|store| {
+            Arc::new(
+                crate::channels::hub::ChannelHub::new(store)
+                    .with_config_store(config_store.clone()),
+            )
+        });
 
         let agent_shared = agent_shared.with_channel_manager(channel_manager.clone());
         let event_bus = crate::comms::EventBus::new();

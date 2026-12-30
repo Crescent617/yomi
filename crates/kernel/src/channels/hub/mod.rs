@@ -146,6 +146,15 @@ impl ChannelHub {
         }
     }
 
+    /// Wire the kernel's config store in: obs cards resolve their `[cards]`
+    /// render limits from its live snapshot (hot reload applies on the
+    /// next card). Unit tests skip this and render with the built-in
+    /// defaults.
+    pub(crate) fn with_config_store(mut self, config_store: crate::config::ConfigStore) -> Self {
+        self.obs = Arc::new(ObsTracker::with_config_store(config_store));
+        self
+    }
+
     /// Subscribe to the live inbound channel event stream (real-time only).
     pub(crate) fn subscribe_events(
         &self,

@@ -39,6 +39,28 @@ async fn derive_carries_values_the_consumers_read() {
 }
 
 #[test]
+fn cards_section_diffs_hot_and_parses_from_toml() {
+    let config: Config = toml::from_str(
+        "[cards]\npanel_text_max_chars = 100\nlive_card_max_bytes = 30000\nfinal_text_max_bytes = 20000\n",
+    )
+    .unwrap();
+    assert_eq!(config.cards.panel_text_max_chars, Some(100));
+    assert_eq!(config.cards.live_card_max_bytes, Some(30_000));
+    assert_eq!(config.cards.final_text_max_bytes, Some(20_000));
+
+    // 缺省即 None：部分配置回落内置默认，不报错。
+    let bare: Config = toml::from_str("").unwrap();
+    assert_eq!(bare.cards, crate::config::CardsConfig::default());
+
+    // 差异归值类：渲染时现读活快照，reload 后下一张卡生效。
+    let mut changed = bare.clone();
+    changed.cards.live_card_max_bytes = Some(1);
+    let d = diff(&bare, &changed);
+    assert_eq!(d.hot, vec!["cards"]);
+    assert!(d.restart_only.is_empty());
+}
+
+#[test]
 fn restart_only_covers_exactly_the_built_resources() {
     let base = with_default_model(Config::default());
 
@@ -48,6 +70,7 @@ fn restart_only_covers_exactly_the_built_resources() {
     values.features.all = !values.features.all;
     values.gc.auto = !values.gc.auto;
     values.tasks.fast_model = Some("other".to_string());
+    values.cards.panel_text_max_chars = Some(100);
     values.models.push(crate::provider::ModelConfig {
         name: "extra".to_string(),
         ..crate::provider::ModelConfig::default()

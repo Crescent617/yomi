@@ -1720,7 +1720,14 @@ async fn flush_reply_card_platform_sends_single_card_with_panel() {
     let mock = Arc::new(CardMockAdapter::new());
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
 
-    flush_reply(&adapter, &test_routing(), run_buffer().into_reply(), true).await;
+    flush_reply(
+        &adapter,
+        &test_routing(),
+        run_buffer().into_reply(),
+        true,
+        &crate::channels::reply::CardLimits::default(),
+    )
+    .await;
 
     let cards = mock.cards.lock().await;
     assert_eq!(cards.len(), 1);
@@ -1740,7 +1747,14 @@ async fn flush_reply_plain_platform_appends_trace_lines() {
     let mock = Arc::new(MockAdapter::new("tg"));
     let adapter: Arc<dyn PlatformAdapter> = mock.clone();
 
-    flush_reply(&adapter, &test_routing(), run_buffer().into_reply(), true).await;
+    flush_reply(
+        &adapter,
+        &test_routing(),
+        run_buffer().into_reply(),
+        true,
+        &crate::channels::reply::CardLimits::default(),
+    )
+    .await;
 
     let out = mock.outgoing.lock().await;
     assert_eq!(out.len(), 1);
@@ -1766,10 +1780,24 @@ async fn flush_reply_tool_trace_disabled_sends_bare_text() {
     // Card platform with tool_trace off: falls back to send_message with the
     // bare text (trace dropped entirely).
     let routing = test_routing();
-    flush_reply(&adapter, &routing, run_buffer().into_reply(), false).await;
+    flush_reply(
+        &adapter,
+        &routing,
+        run_buffer().into_reply(),
+        false,
+        &crate::channels::reply::CardLimits::default(),
+    )
+    .await;
     assert!(mock.cards.lock().await.is_empty(), "no card sent");
 
-    flush_reply(&plain_adapter, &routing, run_buffer().into_reply(), false).await;
+    flush_reply(
+        &plain_adapter,
+        &routing,
+        run_buffer().into_reply(),
+        false,
+        &crate::channels::reply::CardLimits::default(),
+    )
+    .await;
     let out = plain.outgoing.lock().await;
     assert_eq!(out.len(), 1);
     let ContentBlock::Text { text } = &out[0].1[0] else {
@@ -1787,7 +1815,14 @@ async fn flush_reply_without_text_sends_nothing() {
     buf.record_tool_start("t1", "read", None);
     buf.record_tool_end("t1", 5, false);
 
-    flush_reply(&adapter, &test_routing(), buf.into_reply(), true).await;
+    flush_reply(
+        &adapter,
+        &test_routing(),
+        buf.into_reply(),
+        true,
+        &crate::channels::reply::CardLimits::default(),
+    )
+    .await;
     assert!(mock.outgoing.lock().await.is_empty());
 }
 

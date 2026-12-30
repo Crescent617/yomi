@@ -290,6 +290,7 @@ pub(crate) async fn flush_reply(
     routing: &SessionRouting,
     mut reply: reply::FinalReply,
     tool_trace: bool,
+    limits: &reply::CardLimits,
 ) -> Option<String> {
     reply.text()?;
     // The card is worth it for inline images alone: they render at
@@ -297,7 +298,7 @@ pub(crate) async fn flush_reply(
     let want_card = adapter.supports_status_card()
         && ((tool_trace && reply.has_trace()) || !reply.inline_images().is_empty());
     if want_card {
-        match reply::render_card(&reply, None) {
+        match reply::render_card_with(&reply, None, limits) {
             Some(card) => {
                 match adapter
                     .send_card(
@@ -522,9 +523,10 @@ pub(crate) async fn flush_optional_reply(
     routing: &SessionRouting,
     reply: Option<reply::FinalReply>,
     tool_trace: bool,
+    limits: &reply::CardLimits,
 ) -> Option<String> {
     match reply {
-        Some(reply) => flush_reply(adapter, routing, reply, tool_trace).await,
+        Some(reply) => flush_reply(adapter, routing, reply, tool_trace, limits).await,
         None => None,
     }
 }
@@ -585,6 +587,9 @@ pub(crate) async fn deliver_reply(
         return deliver_doc_comment_reply(adapter, dc, reply).await;
     }
     let mut reply = reply;
+    // `[cards]` config limits for every reply card on this path (the
+    // same store the obs cards resolve — one knob set for both).
+    let limits = obs.limits();
     // Split files off the reply up front: resolution failures become notes
     // on the reply text; the remaining files are sent after the reply
     // below — except images, which pre-upload here and ride the reply
@@ -632,7 +637,8 @@ pub(crate) async fn deliver_reply(
             // the reply didn't carry it (nothing delivered — no text or
             // every send failed — or the trace is disabled), so the trace
             // is never lost.
-            let delivered = flush_optional_reply(adapter, routing, reply, tool_trace).await;
+            let delivered =
+                flush_optional_reply(adapter, routing, reply, tool_trace, &limits).await;
             let keep_trace = !tool_trace || delivered.is_none();
             freeze_with(obs, session_id, kind, keep_trace).await;
             delivered
@@ -648,7 +654,7 @@ pub(crate) async fn deliver_reply(
             match outcome.unsettled {
                 // Nothing settled — fall back to a plain message instead of
                 // dropping the reply.
-                Some(reply) => flush_reply(adapter, routing, reply, tool_trace).await,
+                Some(reply) => flush_reply(adapter, routing, reply, tool_trace, &limits).await,
                 None => outcome.message_id,
             }
         }
@@ -656,7 +662,7 @@ pub(crate) async fn deliver_reply(
         // Platforms without card support cannot morph — the reply goes out
         // as a plain message; obs still settles its memory-only state
         // (typing fallback).
-        let flushed = flush_optional_reply(adapter, routing, reply, tool_trace).await;
+        let flushed = flush_optional_reply(adapter, routing, reply, tool_trace, &limits).await;
         if observability {
             let _ = settle_with(obs, session_id, kind, None).await;
         }
