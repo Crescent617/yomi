@@ -15,6 +15,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.49] - 2026-12-30
+
+### Changed
+
+- 运行中状态卡主标题附带已运行时长（如「🧠 Pondering… · 1m23s」），不用展开卡片也能看出跑了多久。
+- 运行出错时，卡片头部副标题直接显示错误原因（此前只显示当前工具的参数摘要）。
+- 工具活动组的折叠标题不再带扳手图标，只保留工具名与耗时。
+
 ## [0.13.48] - 2026-12-30
 
 ### Changed
