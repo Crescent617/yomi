@@ -1197,7 +1197,7 @@ async fn http_call(
     let mut params = Vec::with_capacity(extra.len() + 1);
     params.push(("action", action));
     params.extend_from_slice(extra);
-    let client = reqwest::Client::builder()
+    let client = crate::utils::http::http_client_builder()
         .timeout(HTTP_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .build()

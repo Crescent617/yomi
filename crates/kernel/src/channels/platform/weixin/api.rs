@@ -115,7 +115,7 @@ pub(crate) struct WeixinApi {
 
 impl WeixinApi {
     pub(crate) fn new(base_url: Option<&str>, bot_token: Option<String>) -> Result<Self> {
-        let client = reqwest::Client::builder()
+        let client = crate::utils::http::http_client_builder()
             .timeout(CALL_TIMEOUT)
             .build()
             .map_err(|e| KernelError::Config(format!("微信 http client: {e}")))?;

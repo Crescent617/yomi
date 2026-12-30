@@ -11,6 +11,7 @@ impl InputComponent {
     }
 
     /// Try to get image from clipboard
+    #[cfg(not(target_os = "android"))]
     fn try_paste_image_arboard(&mut self) -> Option<String> {
         use arboard::Clipboard;
 
@@ -41,7 +42,14 @@ impl InputComponent {
         self.save_image_to_temp(image.width, image.height, &image.bytes)
     }
 
+    /// Android (Termux) has no clipboard backend for images; unsupported.
+    #[cfg(target_os = "android")]
+    fn try_paste_image_arboard(&mut self) -> Option<String> {
+        None
+    }
+
     /// Save image bytes to temp file and return placeholder
+    #[cfg(not(target_os = "android"))]
     fn save_image_to_temp(&mut self, width: usize, height: usize, bytes: &[u8]) -> Option<String> {
         // Create temp file
         let temp_dir = std::env::temp_dir().join("yomi_images");

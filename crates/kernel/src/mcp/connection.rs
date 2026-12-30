@@ -1285,7 +1285,7 @@ async fn open_http(
         value.set_sensitive(true);
         custom_headers.insert(name, value);
     }
-    let client = reqwest::Client::builder()
+    let client = crate::utils::http::http_client_builder()
         .pool_max_idle_per_host(0)
         .redirect(same_origin_redirect_policy())
         .build()

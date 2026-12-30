@@ -443,7 +443,7 @@ impl Model {
                     None
                 }
                 Msg::ReadClipboard => {
-                    #[cfg(not(target_os = "macos"))]
+                    #[cfg(all(not(target_os = "macos"), not(target_os = "android")))]
                     {
                         let handle = tokio::task::spawn_blocking(|| {
                             use arboard::Clipboard;

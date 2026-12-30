@@ -95,7 +95,7 @@ mod tests;
 static HTTP_CLIENT: std::sync::LazyLock<std::sync::Arc<reqwest::Client>> =
     std::sync::LazyLock::new(|| {
         std::sync::Arc::new(
-            reqwest::Client::builder()
+            crate::utils::http::http_client_builder()
                 .connect_timeout(std::time::Duration::from_mins(2))
                 .build()
                 .expect("failed to build global HTTP client"),

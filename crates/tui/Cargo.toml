@@ -23,11 +23,7 @@ tracing = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 
-# Image clipboard support
-# Enable wayland-data-control for native Wayland support (no XWayland needed)
-arboard = { workspace = true, features = ["image-data", "wayland-data-control"] }
 tempfile = { workspace = true }
-image = { workspace = true, features = ["png"] }
 base64 = { workspace = true }
 
 tokio-util = { workspace = true }
@@ -45,6 +41,14 @@ notify-rust = { workspace = true }
 # Pin transitive `time` dep to avoid E0119 conflict with mac-notification-sys.
 # See: https://github.com/time-rs/time/issues/783
 time = { workspace = true }
+
+# Image clipboard support
+# Enable wayland-data-control for native Wayland support (no XWayland needed)
+# arboard has no Android backend (its platform module explicitly excludes
+# android), and a Termux terminal cannot reach the system clipboard anyway.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+arboard = { workspace = true, features = ["image-data", "wayland-data-control"] }
+image = { workspace = true, features = ["png"] }
 
 # Unix signal handling for Ctrl-Z (suspend)
 [target.'cfg(unix)'.dependencies]

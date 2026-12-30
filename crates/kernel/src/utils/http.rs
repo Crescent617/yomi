@@ -16,15 +16,80 @@ const PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Shared HTTP client for general-purpose web requests.
 static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
 
+/// Returns a fresh `reqwest::ClientBuilder` with platform TLS resolved.
+///
+/// On Android (Termux) `rustls-platform-verifier` cannot work — its Android
+/// backend must be initialized from a JVM (`init_with_env`), which a Termux
+/// shell does not have — so the builder is given a preconfigured rustls
+/// `ClientConfig` rooted at the compiled-in Mozilla roots (webpki-roots).
+/// ALPN has to be set explicitly because reqwest only does so on the TLS
+/// configs it builds itself, not on `tls_backend_preconfigured` ones.
+/// `tls_backend_preconfigured` is explicitly not semver-stable; keep the
+/// rustls version in sync with reqwest's.
+///
+/// Every `reqwest::Client` in the kernel must start from this helper instead
+/// of raw `reqwest::Client::builder()` so the fallback applies uniformly.
+pub fn http_client_builder() -> reqwest::ClientBuilder {
+    #[cfg(target_os = "android")]
+    {
+        // `tls_backend_preconfigured` is explicitly not semver-stable; keep
+        // the rustls version in sync with reqwest's.
+        let config = android_rustls_config(&[b"h2".to_vec(), b"http/1.1".to_vec()]);
+        reqwest::Client::builder().tls_backend_preconfigured(config)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        reqwest::Client::builder()
+    }
+}
+
 /// Returns the shared HTTP client with connection pooling.
 pub fn client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+        http_client_builder()
             .timeout(REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
             .build()
             .expect("failed to build shared HTTP client")
     })
+}
+
+/// TLS connector for `wss://` on Android, where rustls-native-certs
+/// (openssl-probe paths) does not find the system CA store. `None` on other
+/// platforms, where tokio-tungstenite's default connector is used.
+///
+/// The aws-lc-rs provider is picked explicitly: the dependency graph compiles
+/// rustls with both `ring` and `aws-lc-rs` features (ring from `cli`, aws-lc-rs
+/// from reqwest), so `ClientConfig::builder()` cannot resolve a default
+/// provider and panics.
+#[cfg(target_os = "android")]
+fn android_rustls_config(alpn: &[Vec<u8>]) -> rustls::ClientConfig {
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("rustls default protocol versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = alpn.to_vec();
+    config
+}
+
+#[cfg(target_os = "android")]
+fn wss_connector() -> Option<tokio_tungstenite::Connector> {
+    let config = android_rustls_config(&[b"http/1.1".to_vec()]);
+    Some(tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(
+        config,
+    )))
+}
+
+#[cfg(not(target_os = "android"))]
+#[allow(clippy::unnecessary_wraps)] // keeps the call sites target-agnostic
+fn wss_connector() -> Option<tokio_tungstenite::Connector> {
+    None
 }
 
 /// Proxy environment variables consulted for outbound TLS connections, in
@@ -67,8 +132,11 @@ where
     } else {
         tls_proxy_with(&|k| std::env::var(k).ok(), &host)
     };
+    let connector = wss_connector();
     let Some(proxy) = proxy else {
-        let (ws, _) = tokio_tungstenite::connect_async(request).await?;
+        let (ws, _) =
+            tokio_tungstenite::connect_async_tls_with_config(request, None, false, connector)
+                .await?;
         return Ok(ws);
     };
 
@@ -101,7 +169,8 @@ where
         ))
     })??;
 
-    let (ws, _) = tokio_tungstenite::client_async_tls(request, stream).await?;
+    let (ws, _) =
+        tokio_tungstenite::client_async_tls_with_config(request, stream, None, connector).await?;
     Ok(ws)
 }
 

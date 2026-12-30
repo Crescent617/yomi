@@ -123,7 +123,7 @@ pub(crate) struct Uploaded {
 fn media_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
+        crate::utils::http::http_client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_default()

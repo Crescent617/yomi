@@ -40,6 +40,30 @@ externalBin sidecar（编译期校验存在性，缺了就报
 bash scripts/bundle-cli-sidecar.sh "$(rustc -vV | awk '/^host:/{print $2}')" debug
 ```
 
+### Android (Termux)
+
+yomi 在 Termux 里原生编译运行（`aarch64-linux-android`，无模拟损耗）。
+用 **F-Droid 或 GitHub 版 Termux**（Play 版已停更且包管理残缺）：
+
+```sh
+pkg update && pkg install rust clang binutils git
+git clone https://github.com/crescent617/yomi.git
+cd yomi
+cargo build --release --bin yomi
+```
+
+说明与限制：
+
+- **TLS 已内置回退**：Termux 没有 JVM，`rustls-platform-verifier` 不可用；
+  HTTP 客户端与 wss 长连接自动改用编译进的 Mozilla 根证书（webpki-roots），
+  无需额外配置。
+- **交叉编译验证**：`cargo check --target aarch64-linux-android` 需 Android
+  NDK 的 clang 作 linker（本机验证）或交给 `android-check.yml` CI。
+- TUI 可用；图片剪贴板粘贴不可用（arboard 无 Android 后端，终端也够不到
+  系统剪贴板），OSC 52 写剪贴板正常。
+- daemon 常驻需自行保活：`termux-wake-lock`、电池优化白名单、
+  Termux:Boot 自启；Android 后台限制是主要工程问题，与 yomi 无关。
+
 ## GUI (`yomi-app`)
 
 v0.10.42 起，GUI 内嵌 CLI sidecar 并在启动时把所在目录 prepend 进

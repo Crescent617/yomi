@@ -88,6 +88,12 @@ rustls = { workspace = true, features = ["ring"] }
 tokio-test = { workspace = true }
 tempfile = { workspace = true }
 
+[target.'cfg(target_os = "android")'.dependencies]
+# rustls-platform-verifier needs a JVM on Android (init_with_env); Termux has
+# none, so HTTP/WSS clients fall back to compiled-in Mozilla roots.
+rustls = { workspace = true }
+webpki-roots = "1"
+
 [target.'cfg(unix)'.dependencies]
 # daemon_lock 的 flock(2)
 nix = { version = "0.31", features = ["fs"] }
