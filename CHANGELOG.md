@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.50] - 2026-12-30
+
+### Changed
+
+- 运行中状态卡正文块与工具活动组之间的间距收紧（6px → 4px），长卡片更紧凑。
+
 ## [0.13.49] - 2026-12-30
 
 ### Changed

@@ -1684,7 +1684,7 @@ fn render_running(s: &ObsCardState, sid: &SessionId) -> String {
             "vertical_align": "center",
             "padding": "4px 0px 4px 8px",
         },
-        "vertical_spacing": "6px",
+        "vertical_spacing": "4px",
         "padding": "0px 0px 0px 8px",
         "elements": body,
     });
