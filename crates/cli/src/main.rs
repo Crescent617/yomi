@@ -600,9 +600,9 @@ async fn main() -> Result<()> {
     restore_sigpipe();
 
     // Install rustls crypto provider before any TLS operations.
-    // This is required by rustls 0.23+ when multiple crypto providers
-    // are available in the dependency tree.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Single-provider build (aws-lc-rs): kept explicit so provider choice
+    // doesn't silently follow rustls default-feature drift.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let args = Args::parse();
 

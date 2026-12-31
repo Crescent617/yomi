@@ -58,10 +58,10 @@ pub fn client() -> &'static reqwest::Client {
 /// (openssl-probe paths) does not find the system CA store. `None` on other
 /// platforms, where tokio-tungstenite's default connector is used.
 ///
-/// The aws-lc-rs provider is picked explicitly: the dependency graph compiles
-/// rustls with both `ring` and `aws-lc-rs` features (ring from `cli`, aws-lc-rs
-/// from reqwest), so `ClientConfig::builder()` cannot resolve a default
-/// provider and panics.
+/// The aws-lc-rs provider is picked explicitly (single-provider build since
+/// the ring removal): matches the process-wide provider installed by the
+/// CLI/GUI entrypoints and keeps this path independent of rustls
+/// default-feature drift.
 #[cfg(target_os = "android")]
 fn android_rustls_config(alpn: &[Vec<u8>]) -> rustls::ClientConfig {
     let provider = rustls::crypto::CryptoProvider::get_default()

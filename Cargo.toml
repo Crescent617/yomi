@@ -45,7 +45,6 @@ rmcp = { version = "3.16.0", default-features = false, features = [
 eventsource-stream = "0.2"
 sqlx = { version = "0.9", features = [
     "runtime-tokio",
-    "tls-rustls",
     "sqlite",
     "migrate",
     "chrono",
@@ -99,9 +98,6 @@ mime_guess = "2"
 # rustls instead of default native-tls: openssl does not build for
 # aarch64-linux-android (Termux) without extra setup, and webpki roots work
 # everywhere we ship.
-teloxide-core = { version = "0.10", default-features = false, features = [
-    "rustls",
-] }
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
 # 微信媒体链路：AES-128-ECB + PKCS#7（服务端约定的加密方式）
 aes = "0.9"

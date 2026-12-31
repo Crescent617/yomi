@@ -53,7 +53,7 @@ tauri-plugin-notification = { workspace = true }
 fix-path-env = { workspace = true }
 
 # rustls crypto provider (required before any TLS operations)
-rustls = { workspace = true, features = ["ring"] }
+rustls = { workspace = true, features = ["aws_lc_rs"] }
 
 # Load ~/.env on startup
 dotenvy = { workspace = true }

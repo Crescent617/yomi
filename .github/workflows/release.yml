@@ -59,9 +59,8 @@ jobs:
   # 自己的全部产物，互不干扰；audit 收尾清点。
   #
   # aarch64 走原生 arm64 runner（`ubuntu-22.04-arm`，公有仓库免费），
-  # 不交叉编译、也不用 docker / QEMU：交叉腿要为目标平台准备 OpenSSL
-  # （kernel 的 teloxide-core 走默认 native-tls，linux 目标会拉
-  # openssl-sys），原生腿没有这层。
+  # 不交叉编译、也不用 docker / QEMU：原生腿没有交叉工具链的额外
+  # 准备成本。
   # 两条腿都钉 22.04（glibc 2.35）：产物能跑在树莓派 OS bookworm
   # （2.36）、Debian 12 上。ubuntu-latest 是移动目标，已经滚到 26.04，
   # 24.04 起（glibc 2.39）就装不进 Debian 12，不钉死会随漂移继续抬高

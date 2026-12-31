@@ -192,8 +192,8 @@ pub async fn spawn_daemon() -> Result<kernel::config::Config> {
 
 async fn spawn_daemon_inner() -> Result<kernel::config::Config> {
     // Install rustls crypto provider before any TLS operations.
-    // Required by rustls 0.23+ when multiple crypto providers are available.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Single-provider build (aws-lc-rs, same as reqwest/kernel).
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     if try_connect().await.is_some() {
         tracing::info!("daemon already running, skipping spawn");

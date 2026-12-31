@@ -2959,8 +2959,8 @@ async fn e2e_ws_gateway_pongs_keep_connection_alive() {
     let app_id = std::env::var("FEISHU_E2E_APP_ID").expect("FEISHU_E2E_APP_ID");
     let app_secret = std::env::var("FEISHU_E2E_APP_SECRET").expect("FEISHU_E2E_APP_SECRET");
     // The binaries do this at startup; the test binary must pick its own
-    // rustls provider (both ring and aws-lc-rs are in the tree).
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // rustls provider (aws-lc-rs is the only provider in the tree).
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let adapter = super::FeishuAdapter::new(app_id, app_secret);
     let (url, service_id) = adapter.ws_endpoint().await.expect("ws endpoint");
     let (ws, _) = tokio_tungstenite::connect_async(&url)
@@ -3045,7 +3045,7 @@ async fn e2e_ws_gateway_pongs_keep_connection_alive() {
 #[tokio::test]
 #[ignore = "e2e: real Feishu API, needs FEISHU_E2E_APP_ID/FEISHU_E2E_APP_SECRET/FEISHU_E2E_USER_ID"]
 async fn e2e_fetch_message_round_trip() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let app_id = std::env::var("FEISHU_E2E_APP_ID").expect("FEISHU_E2E_APP_ID");
     let app_secret = std::env::var("FEISHU_E2E_APP_SECRET").expect("FEISHU_E2E_APP_SECRET");
     let user_id = std::env::var("FEISHU_E2E_USER_ID").expect("FEISHU_E2E_USER_ID");

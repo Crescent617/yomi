@@ -1,16 +1,21 @@
 use crate::types::ContentBlock;
-use teloxide_core::net::Download;
-use teloxide_core::requests::{Request, Requester};
-use teloxide_core::types::{ChatId, InputFile, MessageEntityKind, ParseMode, Recipient};
-use teloxide_core::Bot;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::channels::{ChannelError, ChannelEvent, ChannelMessage, PlatformAdapter};
 
+use api::TgClient;
+use types::{ChatId, MessageEntityKind, MessageId, ParseMode, ReactionType, ReplyParameters};
+
+mod api;
+#[cfg(test)]
+#[path = "telegram_test.rs"]
+mod tests;
+mod types;
+
 pub struct TelegramAdapter {
-    bot: Bot,
+    api: TgClient,
     bot_username: tokio::sync::OnceCell<String>,
     /// 蓝绿重建的接班 receiver 置 true：服务端确认位点即旧实例的
     /// 处理位点，未确认的更新是重建窗口的在途消息——续传，不能像
@@ -22,7 +27,7 @@ pub struct TelegramAdapter {
 /// Display name for a message header — Telegram carries it in the
 /// payload for free: "First Last", else the @username, else `None`
 /// (anonymous / channel posts) and the header keeps the bare id.
-fn tg_display_name(user: Option<&teloxide_core::types::User>) -> Option<String> {
+fn tg_display_name(user: Option<&types::User>) -> Option<String> {
     let u = user?;
     let full = format!("{} {}", u.first_name, u.last_name.as_deref().unwrap_or(""));
     let full = full.trim();
@@ -44,15 +49,15 @@ where
 }
 
 impl TelegramAdapter {
-    pub fn new(token: String, resume_pending: bool) -> Self {
-        let client = teloxide_core::net::default_reqwest_settings()
+    pub fn new(token: &str, resume_pending: bool) -> Self {
+        let client = crate::utils::http::http_client_builder()
             .timeout(std::time::Duration::from_mins(1))
             .build()
             .expect("creating reqwest client");
-        let bot = Bot::with_client(token, client);
+        let api = TgClient::new(client, token);
 
         Self {
-            bot,
+            api,
             bot_username: tokio::sync::OnceCell::new(),
             resume_pending,
             raw_subscribers: crate::channels::RawSubscriberState::default(),
@@ -66,11 +71,11 @@ impl TelegramAdapter {
         match self
             .bot_username
             .get_or_try_init(|| async {
-                self.bot
+                self.api
                     .get_me()
-                    .send()
                     .await
                     .map(|me| me.username.clone().unwrap_or_default())
+                    .map_err(|e| ChannelError::Platform(format!("get_me failed: {e}")))
             })
             .await
         {
@@ -83,16 +88,15 @@ impl TelegramAdapter {
     }
 
     async fn download_photo(&self, file_id: &str) -> Result<String, ChannelError> {
-        let file = self
-            .bot
+        let file_path = self
+            .api
             .get_file(file_id)
-            .send()
             .await
             .map_err(|e| ChannelError::Platform(format!("get_file failed: {e}")))?;
 
-        let mut buf = Vec::new();
-        self.bot
-            .download_file(&file.path, &mut buf)
+        let buf = self
+            .api
+            .download_file(&file_path)
             .await
             .map_err(|e| ChannelError::Platform(format!("download_file failed: {e}")))?;
 
@@ -135,11 +139,7 @@ impl TelegramAdapter {
         batches
     }
 
-    fn format_message_line(
-        msg: &teloxide_core::types::Message,
-        chat_id: &str,
-        user_id: &str,
-    ) -> Option<String> {
+    fn format_message_line(msg: &types::Message, chat_id: &str, user_id: &str) -> Option<String> {
         let text = msg.text().or_else(|| msg.caption())?;
         if text.is_empty() {
             return None;
@@ -155,7 +155,7 @@ impl TelegramAdapter {
                 id: user_id,
             },
             chat_id,
-            &msg.id.0.to_string(),
+            &msg.message_id.0.to_string(),
             None,
             None,
             "telegram",
@@ -163,10 +163,9 @@ impl TelegramAdapter {
         Some(format!("{header}\n{text}"))
     }
 
-    async fn build_channel_message(
-        &self,
+    fn build_channel_message(
         chat_id: &str,
-        msgs: &[teloxide_core::types::Message],
+        msgs: &[types::Message],
         bot_username: &str,
     ) -> Option<ChannelMessage> {
         let is_mention = msgs
@@ -189,7 +188,7 @@ impl TelegramAdapter {
             // travel with the message for post-gate download (see
             // `ChannelMessage::image_keys`).
             if let Some(photo) = msg.photo().and_then(|p| p.last()) {
-                image_keys.push(photo.file.id.clone());
+                image_keys.push(photo.file_id.clone());
             }
         }
 
@@ -219,7 +218,7 @@ impl TelegramAdapter {
         Some(ChannelMessage {
             external_chat_id: chat_id.to_string(),
             external_user_id: user_id,
-            external_message_id: msgs.last().map(|m| m.id.0.to_string()),
+            external_message_id: msgs.last().map(|m| m.message_id.0.to_string()),
             is_mention,
             raw_text,
             content,
@@ -233,12 +232,12 @@ impl TelegramAdapter {
         })
     }
 
-    fn is_mention_of_bot(msg: &teloxide_core::types::Message, bot_username: &str) -> bool {
+    fn is_mention_of_bot(msg: &types::Message, bot_username: &str) -> bool {
         if msg.chat.is_private() {
             return true;
         }
 
-        let check_entities = |entities: &[teloxide_core::types::MessageEntity], text: &str| {
+        let check_entities = |entities: &[types::MessageEntity], text: &str| {
             entities.iter().any(|e| {
                 if let MessageEntityKind::Mention = e.kind {
                     let mention = &text[e.offset..e.offset + e.length];
@@ -336,22 +335,16 @@ fn directed_at_bot(text: &str, bot_username: &str) -> bool {
     })
 }
 
-#[cfg(test)]
-#[path = "telegram_test.rs"]
-mod tests;
-
-use teloxide_core::payloads::SetMessageReactionSetters;
-use teloxide_core::types::{ReactionType, ReplyParameters};
-
 /// Build quote-reply parameters for a platform message ID. Returns `None`
 /// when the ID is absent or not a valid Telegram message ID.
 /// `allow_sending_without_reply` keeps the reply functional when the original
 /// message was deleted.
 fn reply_parameters(reply_msg_id: Option<&str>) -> Option<ReplyParameters> {
     let msg_id = reply_msg_id?.parse::<i32>().ok()?;
-    let mut params = ReplyParameters::new(teloxide_core::types::MessageId(msg_id));
-    params.allow_sending_without_reply = Some(true);
-    Some(params)
+    Some(ReplyParameters {
+        message_id: MessageId(msg_id),
+        allow_sending_without_reply: Some(true),
+    })
 }
 
 /// Telegram bot upload caps: photos 10MB, documents 50MB; empty uploads are
@@ -362,8 +355,8 @@ const DOCUMENT_MAX_BYTES: usize = 50 * 1024 * 1024;
 /// Upload a single file as a photo (image MIME) or document, preserving
 /// the original file name for the download.
 async fn send_one_file(
-    bot: &Bot,
-    recipient: &Recipient,
+    api: &TgClient,
+    chat_id: ChatId,
     path: &std::path::Path,
     caption: Option<&str>,
     reply_msg_id: Option<&str>,
@@ -376,26 +369,14 @@ async fn send_one_file(
         "document",
     )
     .await?;
-    let input = InputFile::memory(upload.bytes).file_name(upload.file_name);
+    let reply = reply_parameters(reply_msg_id);
 
     if upload.is_image {
-        let mut req = bot.send_photo(recipient.clone(), input);
-        if let Some(caption) = caption {
-            req.caption = Some(caption.to_string());
-            req.parse_mode = Some(ParseMode::MarkdownV2);
-        }
-        req.reply_parameters = reply_parameters(reply_msg_id);
-        req.send()
+        api.send_photo(chat_id, upload.bytes, upload.file_name, caption, reply)
             .await
             .map_err(|e| ChannelError::Platform(format!("send_photo failed: {e}")))?;
     } else {
-        let mut req = bot.send_document(recipient.clone(), input);
-        if let Some(caption) = caption {
-            req.caption = Some(caption.to_string());
-            req.parse_mode = Some(ParseMode::MarkdownV2);
-        }
-        req.reply_parameters = reply_parameters(reply_msg_id);
-        req.send()
+        api.send_document(chat_id, upload.bytes, upload.file_name, caption, reply)
             .await
             .map_err(|e| ChannelError::Platform(format!("send_document failed: {e}")))?;
     }
@@ -427,13 +408,9 @@ fn cap_message_length(text: &str) -> String {
 /// return only the latest one, confirming everything before it) and
 /// return the offset to poll from. Failure degrades to 0 — the old
 /// behavior of replaying the backlog.
-async fn skip_backlog(bot: &teloxide_core::Bot) -> i64 {
-    let mut req = bot.get_updates();
-    req.offset = Some(-1);
-    req.limit = Some(1);
-    req.timeout = Some(0);
-    match req.send().await {
-        Ok(updates) => updates.last().map_or(0, |u| i64::from(u.id.0) + 1),
+async fn skip_backlog(api: &TgClient) -> i64 {
+    match api.get_updates(Some(-1), 1, 0).await {
+        Ok(updates) => updates.last().map_or(0, |u| u.update_id + 1),
         Err(e) => {
             warn!("failed to skip Telegram update backlog: {e}");
             0
@@ -442,12 +419,10 @@ async fn skip_backlog(bot: &teloxide_core::Bot) -> i64 {
 }
 
 /// Serialize a non-`Message` update for raw subscribers. For unknown or
-/// failed-to-parse kinds, teloxide deserializes `UpdateKind::Error({})` and
-/// its `getUpdates` response path (`net/request.rs`, `Vec<Update>` fill-in
-/// hack) repopulates `Error` with the raw update object, so the payload and
-/// kind key survive. If that fill-in ever stops happening, the frame
-/// degrades to `event_type = "unknown"` with only `update_id`.
-fn raw_telegram_update(update: &teloxide_core::types::Update) -> Option<ChannelEvent> {
+/// failed-to-parse kinds our `Update` deserialization keeps the whole raw
+/// update object in `UpdateKind::Error`, so the payload and kind key
+/// survive (`types.rs`).
+fn raw_telegram_update(update: &types::Update) -> Option<ChannelEvent> {
     let serde_json::Value::Object(map) = serde_json::to_value(update).ok()? else {
         return None;
     };
@@ -483,26 +458,21 @@ impl PlatformAdapter for TelegramAdapter {
         let mut offset: i64 = if self.resume_pending {
             0
         } else {
-            skip_backlog(&self.bot).await
+            skip_backlog(&self.api).await
         };
 
         info!("starting Telegram long polling receiver");
 
         loop {
-            let mut req = self.bot.get_updates();
             // offset 0（续传起点 / skip 失败兜底）= 不传：从最早未确认
             // 更新拉起，且不确认任何更新。
-            req.offset = (offset > 0).then_some(offset as i32);
-            req.limit = Some(100);
-            req.timeout = Some(30);
-
             let result = tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
                     info!("Telegram receiver cancelled, exiting");
                     break;
                 }
-                r = req.send() => r,
+                r = self.api.get_updates((offset > 0).then_some(offset), 100, 30) => r,
             };
 
             match result {
@@ -510,8 +480,8 @@ impl PlatformAdapter for TelegramAdapter {
                     let mut messages = Vec::new();
                     let mut raws = Vec::new();
                     for update in updates {
-                        offset = offset.max(i64::from(update.id.0) + 1);
-                        if let teloxide_core::types::UpdateKind::Message(ref m) = update.kind {
+                        offset = offset.max(update.update_id + 1);
+                        if let types::UpdateKind::Message(ref m) = update.kind {
                             let text = m
                                 .text()
                                 .or_else(|| m.caption())
@@ -520,7 +490,7 @@ impl PlatformAdapter for TelegramAdapter {
                             if text.is_empty() && m.photo().is_none() {
                                 continue;
                             }
-                            messages.push(m.clone());
+                            messages.push((**m).clone());
                         } else if self.raw_subscribers.wants_raw() {
                             if let Some(raw) = raw_telegram_update(&update) {
                                 raws.push(raw);
@@ -539,10 +509,8 @@ impl PlatformAdapter for TelegramAdapter {
                         continue;
                     }
 
-                    let mut by_chat: std::collections::HashMap<
-                        String,
-                        Vec<teloxide_core::types::Message>,
-                    > = std::collections::HashMap::new();
+                    let mut by_chat: std::collections::HashMap<String, Vec<types::Message>> =
+                        std::collections::HashMap::new();
                     for msg in messages {
                         by_chat
                             .entry(msg.chat.id.0.to_string())
@@ -571,9 +539,8 @@ impl PlatformAdapter for TelegramAdapter {
                         );
 
                         for batch in batches {
-                            let Some(channel_msg) = self
-                                .build_channel_message(&chat_id, &batch, bot_username)
-                                .await
+                            let Some(channel_msg) =
+                                Self::build_channel_message(&chat_id, &batch, bot_username)
                             else {
                                 continue;
                             };
@@ -607,7 +574,7 @@ impl PlatformAdapter for TelegramAdapter {
     /// 切换全靠这个信号兜底，缺了它凭据改错就是盲切。网络类失败
     /// 同样报 false：探活窗口短，保守保留旧连接。
     async fn await_ready(&self, timeout: std::time::Duration) -> bool {
-        match tokio::time::timeout(timeout, self.bot.get_me().send()).await {
+        match tokio::time::timeout(timeout, self.api.get_me()).await {
             Ok(Ok(_)) => true,
             Ok(Err(e)) => {
                 debug!(error = %e, "Telegram readiness probe (getMe) failed");
@@ -637,17 +604,21 @@ impl PlatformAdapter for TelegramAdapter {
         // Platform-neutral `<@USER_ID>` contract → tg://user?id= link.
         let text = crate::channels::utils::rewrite_mentions(&text, &telegram_mention);
         let text = cap_message_length(&text);
+        let reply = reply_parameters(reply_msg_id);
 
-        let recipient = Recipient::Id(ChatId(chat_id));
-
-        let mut req = self.bot.send_message(recipient.clone(), text.clone());
-        req.parse_mode = Some(ParseMode::MarkdownV2);
-        req.reply_parameters = reply_parameters(reply_msg_id);
-        if let Err(e) = req.send().await {
+        if let Err(e) = self
+            .api
+            .send_message(
+                ChatId(chat_id),
+                &text,
+                Some(ParseMode::MarkdownV2),
+                reply.clone(),
+            )
+            .await
+        {
             warn!(error = %e, "MarkdownV2 send failed, falling back to plain text");
-            let mut req = self.bot.send_message(recipient, text);
-            req.reply_parameters = reply_parameters(reply_msg_id);
-            req.send()
+            self.api
+                .send_message(ChatId(chat_id), &text, None, reply)
                 .await
                 .map_err(|e| ChannelError::Platform(format!("send_message failed: {e}")))?;
         }
@@ -665,14 +636,13 @@ impl PlatformAdapter for TelegramAdapter {
         let chat_id: i64 = external_chat_id
             .parse()
             .map_err(|e| ChannelError::Platform(format!("invalid chat_id: {e}")))?;
-        let recipient = Recipient::Id(ChatId(chat_id));
+        let chat_id = ChatId(chat_id);
 
         // Per-file resilience: one bad file must not block the rest; the
         // aggregated error names every failure so the caller can surface it.
         let mut failures = Vec::new();
         for (path, caption) in files {
-            if let Err(e) = send_one_file(&self.bot, &recipient, path, *caption, reply_msg_id).await
-            {
+            if let Err(e) = send_one_file(&self.api, chat_id, path, *caption, reply_msg_id).await {
                 let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
                 warn!(error = %e, file = %path.display(), "failed to send file");
                 failures.push(format!("{name} ({e})"));
@@ -712,15 +682,14 @@ impl PlatformAdapter for TelegramAdapter {
             .parse()
             .map_err(|e| ChannelError::Platform(format!("invalid message_id: {e}")))?;
 
-        self.bot
+        self.api
             .set_message_reaction(
-                Recipient::Id(ChatId(chat_id)),
-                teloxide_core::types::MessageId(msg_id),
+                ChatId(chat_id),
+                MessageId(msg_id),
+                vec![ReactionType::Emoji {
+                    emoji: emoji.to_string(),
+                }],
             )
-            .reaction(vec![ReactionType::Emoji {
-                emoji: emoji.to_string(),
-            }])
-            .send()
             .await
             .map_err(|e| ChannelError::Platform(format!("set_message_reaction failed: {e}")))?;
         // Telegram reactions carry no removable ID.
@@ -732,12 +701,8 @@ impl PlatformAdapter for TelegramAdapter {
             .parse()
             .map_err(|e| ChannelError::Platform(format!("invalid chat_id: {e}")))?;
 
-        self.bot
-            .send_chat_action(
-                Recipient::Id(ChatId(chat_id)),
-                teloxide_core::types::ChatAction::Typing,
-            )
-            .send()
+        self.api
+            .send_chat_action(ChatId(chat_id), types::ChatAction::Typing)
             .await
             .map_err(|e| ChannelError::Platform(format!("send_chat_action failed: {e}")))?;
         Ok(())

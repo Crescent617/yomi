@@ -125,7 +125,7 @@ fn telegram_mention_leaves_foreign_id_as_is() {
 
 #[test]
 fn tg_display_name_prefers_full_name_then_username() {
-    use teloxide_core::types::User;
+    use super::types::User;
     let from = |v: serde_json::Value| serde_json::from_value::<User>(v).unwrap();
 
     let named = from(serde_json::json!({
@@ -172,7 +172,7 @@ fn format_header_ts_renders_given_timezone() {
 fn format_message_line_renders_local_time() {
     // 信封头时间戳与 feishu 一致渲染本地时区（DateTime<Utc> 直接 format
     // 会出 UTC，混合渠道部署下头慢 8 小时）。
-    let msg = serde_json::from_value::<teloxide_core::types::Message>(serde_json::json!({
+    let msg = serde_json::from_value::<super::types::Message>(serde_json::json!({
         "message_id": 7,
         "date": 1_700_000_000,
         "chat": {"id": 123, "type": "group"},
@@ -193,7 +193,7 @@ fn format_message_line_renders_local_time() {
 fn format_message_line_sanitizes_display_name() {
     // TG 名字用户可控：`]`/换行可伪造头字段——拼头前消毒（剥为空白
     // 并折叠）。
-    let msg = serde_json::from_value::<teloxide_core::types::Message>(serde_json::json!({
+    let msg = serde_json::from_value::<super::types::Message>(serde_json::json!({
         "message_id": 7,
         "date": 1_700_000_000,
         "chat": {"id": 123, "type": "group"},
@@ -211,7 +211,7 @@ fn format_message_line_sanitizes_display_name() {
 
 #[test]
 fn raw_telegram_update_extracts_kind_and_keeps_payload() {
-    let update: teloxide_core::types::Update = serde_json::from_str(
+    let update: super::types::Update = serde_json::from_str(
         r#"{"update_id":42,"edited_message":{"message_id":7,"date":1700000000,"chat":{"id":100,"type":"private"},"text":"edited"}}"#,
     )
     .unwrap();
@@ -229,15 +229,12 @@ fn raw_telegram_update_extracts_kind_and_keeps_payload() {
 }
 
 #[test]
-fn raw_telegram_update_preserves_unknown_kind_from_error_variant() {
-    let mut update: teloxide_core::types::Update =
+fn raw_telegram_update_preserves_unknown_kind_in_error_variant() {
+    // 未识别 kind 反序列化即保留完整原始 update 对象（原 teloxide-core
+    // `net/request.rs` fill-in hack 的内化），不需要二次回填。
+    let update: super::types::Update =
         serde_json::from_str(r#"{"update_id":43,"future_update":{"foo":"bar"}}"#).unwrap();
-    // Mirror teloxide-core `net/request.rs`: after `Vec<Update>` decodes
-    // with `Error({})`, it re-parses the body and stores the whole raw
-    // update object into `UpdateKind::Error`.
-    if let teloxide_core::types::UpdateKind::Error(ref mut v) = update.kind {
-        *v = serde_json::json!({"update_id": 43, "future_update": {"foo": "bar"}});
-    }
+    assert!(matches!(update.kind, super::types::UpdateKind::Error(_)));
     let ev = super::raw_telegram_update(&update).expect("raw event");
     let crate::channels::ChannelEvent::Raw {
         event_type,

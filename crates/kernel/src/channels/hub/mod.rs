@@ -710,7 +710,7 @@ fn build_adapter(
         crate::channels::PlatformConfig::Telegram { token } => Ok(Arc::new(
             // 蓝绿重建的接班 receiver 续传在途消息（服务端确认位点即
             // 旧实例处理位点），不能像冷启动那样 skip_backlog 确认丢弃。
-            crate::channels::telegram::TelegramAdapter::new(token.clone(), resume_pending),
+            crate::channels::telegram::TelegramAdapter::new(&token, resume_pending),
         )),
         #[cfg(feature = "feishu")]
         crate::channels::PlatformConfig::Feishu { app_id, app_secret } => Ok(Arc::new(

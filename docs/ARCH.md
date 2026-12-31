@@ -347,7 +347,7 @@ sequenceDiagram
 | **HTML/网页** | `scraper` / `html2text` / `urlencoding` | 网页抓取和文本提取 |
 | **网络搜索** | `duckduckgo` | DuckDuckGo 搜索工具 |
 | **通知** | `notify-rust` | 跨平台桌面通知 |
-| **即时通讯** | `teloxide-core` / `lark-websocket-protobuf` | Telegram Bot 和飞书集成 |
+| **即时通讯** | 自研 Bot API 客户端（`telegram/{api,types}.rs`）/ `lark-websocket-protobuf` | Telegram Bot 和飞书集成 |
 | **ID 生成** | `ulid` / `smol_str` | 全局唯一 ID（前缀 + ULID）和短字符串优化 |
 | **哈希** | `blake3` / `md5` | 文件内容校验 |
 | **其他** | `chrono` / `dashmap` / `arc-swap` / `lru` / `futures` / `tokio-util` | 时间、并发映射、原子指针交换、缓存、流工具 |

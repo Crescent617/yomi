@@ -53,3 +53,6 @@ protocol = "sparse"
 # 20.6m/39m；M4 业务增量编译+链接 257s→89s）。
 lto = "thin"
 strip = true
+# 体积优先：CLI/守护进程是 IO 型负载，-Oz 的运行时差异实测无感，
+# codegen 比 -O3 略快（CI 不亏）。二进制 53.8MB→35MB 量级的主要贡献项。
+opt-level = "z"

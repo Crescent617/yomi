@@ -30,7 +30,7 @@ toml_edit = { workspace = true }
 tempfile = { workspace = true }
 comfy-table = { workspace = true }
 
-rustls = { workspace = true, features = ["ring"] }
+rustls = { workspace = true, features = ["aws_lc_rs"] }
 
 tokio-util = { workspace = true }
 
