@@ -58,7 +58,7 @@ cargo build --release --bin yomi
   HTTP 客户端与 wss 长连接自动改用编译进的 Mozilla 根证书（webpki-roots），
   无需额外配置。
 - **交叉编译验证**：`cargo check --target aarch64-linux-android` 需 Android
-  NDK 的 clang 作 linker（本机验证）或交给 `android-check.yml` CI。
+  NDK 的 clang 作 linker（本机验证；原 `android-check.yml` CI 门禁已移除）。
 - TUI 可用；图片剪贴板粘贴不可用（arboard 无 Android 后端，终端也够不到
   系统剪贴板），OSC 52 写剪贴板正常。
 - daemon 常驻需自行保活：`termux-wake-lock`、电池优化白名单、
